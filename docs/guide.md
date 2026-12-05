@@ -482,11 +482,20 @@ solved with the other constraints in every sub-step:
 
 - **Suspension:** a spring along the contact normal, with the wheel rate
   and damping given as data. It only pushes, and a bump stop limits it.
-- **Tyres:** forces from a tyre model at the wheel's slip ratio, slip
-  angle and load. Pacejka's relaxation lengths carry the slip from
-  sub-step to sub-step, so a tyre is stable down to standstill.
-- **Drivetrain:** an engine torque curve, gear ratios, a final drive and
-  an open differential to the driven wheels, plus brakes.
+  Anti-roll bars join pairs of wheels (`add_anti_roll_bar`).
+- **Tyres:** forces and the aligning moment from a tyre model at the
+  wheel's slip ratio, slip angle and load. Pacejka's relaxation lengths
+  carry the slip from sub-step to sub-step, so a tyre is stable down to
+  standstill. The ground shape's friction over `reference_friction`
+  scales the tyre's grip.
+- **Drivetrain:** an engine torque curve with an idle governor, friction
+  (engine braking) and a limiter; a clutch, automatic or by pedal; a
+  manual or automatic gearbox; an open or limited-slip differential;
+  brakes and a handbrake. They are solved together as bounded impulses,
+  so an open differential gives both wheels the same torque, and a wheel
+  on ice spins up.
+- **Aero:** downforce at a front and a rear point and drag, each an area
+  table by ride height (`aero_count`, `front_lift_area`, ...).
 
 ```aether
 def = vehicle.default_vehicle_def()
@@ -500,9 +509,16 @@ w.tyre = tyre.magic_formula_model(&tyre_data)
 vehicle.add_wheel(car, w)              // and the other three
 vehicle.set_gear(car, 1)
 vehicle.set_input(car, throttle, brake, steer)
-state = vehicle.get_wheel_state(car, 0) // slip, load, forces, spin
+state = vehicle.get_wheel_state(car, 0) // slip, load, forces, Mz, spin, patch sliding velocity
+vehicle.set_wheel_tyre(car, 0, worn_model)    // a tyre changed as it heats, wears or deflates
 vehicle.destroy_vehicle(car)                    // before its world
 ```
+
+A world snapshot does not hold the vehicle's own state (spin, slip,
+engine, gearbox). Save it beside the snapshot with `save_state`. After
+`snapshot.load_world`, rebuild the vehicle with `restore_vehicle`, add the
+same wheels and bars in the same order, and call `load_state`. The restored
+vehicle runs on to the same bits.
 
 `aephysics.tyre` is the Magic Formula: Pacejka, *Tyre and Vehicle
 Dynamics*, 3rd ed., 2012, section 4.3.2, in its 6.1 form and in the form
