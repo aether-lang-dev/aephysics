@@ -53,6 +53,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.material` | `SurfaceMaterial` and `material.default_surface_material` |
 | `aephysics.joint_solver` | each joint kind's accessors: limits, springs, motors, angles, forces |
 | `aephysics.human` | the ragdoll |
+| `aephysics.vehicle`, `aephysics.tyre` | wheeled vehicles; tyre models and the Magic Formula |
 | `aephysics.snapshot`, `aephysics.recording` | saving and loading worlds; recording and replaying them |
 | `aephysics.debug_draw` | the callbacks a renderer draws a world with |
 | `aephysics.basics` | the host's allocator, log and assert hooks; the SIMD width |
@@ -471,6 +472,76 @@ root is std.math's, exact at every optimization level.
 The bits are the same across platforms but not across engine versions: a
 change that alters results says so in its commit and regenerates the
 golden trace.
+
+## Vehicles
+
+`aephysics.vehicle` puts wheels on a dynamic chassis body, as Jolt's
+`VehicleConstraint` and PhysX's Vehicle SDK do. Each step a listener casts
+a ray down each wheel's suspension. The vehicle is then a custom joint,
+solved with the other constraints in every sub-step:
+
+- **Suspension:** a spring along the contact normal, with the wheel rate
+  and damping given as data. It only pushes, and a bump stop limits it.
+  Anti-roll bars join pairs of wheels (`add_anti_roll_bar`).
+- **Tyres:** forces and the aligning moment from a tyre model at the
+  wheel's slip ratio, slip angle and load. Pacejka's relaxation lengths
+  carry the slip from sub-step to sub-step, so a tyre is stable down to
+  standstill. The ground shape's friction over `reference_friction`
+  scales the tyre's grip.
+- **Drivetrain:** an engine torque curve with an idle governor, friction
+  (engine braking) and a limiter; a clutch, automatic or by pedal; a
+  manual or automatic gearbox; an open or limited-slip differential;
+  brakes and a handbrake. They are solved together as bounded impulses,
+  so an open differential gives both wheels the same torque, and a wheel
+  on ice spins up.
+- **Aero:** downforce at a front and a rear point and drag, each an area
+  table by ride height (`aero_count`, `front_lift_area`, ...).
+
+```aether
+def = vehicle.default_vehicle_def()
+def.chassis = chassis                  // a dynamic body with its mass set
+// def.curve_rpm / curve_torque / curve_count, gear_ratios / gear_count, final_drive ...
+car = vehicle.create_vehicle(world, def)   // null: a def out of range, a chassis not dynamic, a world that records
+tyre_data = tyre.example_pac2002_235_60r16()   // or your tyre's coefficients
+w = vehicle.default_wheel_def()
+w.position = math.vec3(0.9, 0.38, 0.0)         // the suspension's top, chassis frame
+w.tyre = tyre.magic_formula_model(&tyre_data)
+vehicle.add_wheel(car, w)              // and the other three
+vehicle.set_gear(car, 1)
+vehicle.set_input(car, throttle, brake, steer)
+state = vehicle.get_wheel_state(car, 0) // slip, load, forces, Mz, spin, patch sliding velocity
+vehicle.set_wheel_tyre(car, 0, worn_model)    // a tyre changed as it heats, wears or deflates
+vehicle.destroy_vehicle(car)                    // false, nothing done, while the world steps
+```
+
+A world snapshot does not hold the vehicle's own state (spin, slip,
+engine, gearbox). Save it beside the snapshot with `save_state`:
+
+- Into a new world (`snapshot.load_world`, in this process or another):
+  rebuild the vehicle with `restore_vehicle`, add the same wheels and bars
+  in the same order, and call `load_state`.
+- In place (`snapshot.restore_world` on the car's own world, a rewind):
+  the vehicle stays, with its listener; call `load_state` on it.
+
+Loading a snapshot clears the vehicle joint's callbacks, which are the
+saving process's addresses. Until `restore_vehicle` or `load_state`
+binds them again, the joint does nothing. Either way the vehicle runs on
+to the same bits.
+
+The car keeps its chassis awake while it has throttle, a shift under way,
+the engine above idle or a wheel turning, as Jolt's does. Below
+`low_speed` the tyre is a damper with no static friction, so a car held
+on a slope by its brakes creeps while it is awake. It is still once it
+sleeps, which it may: brakes alone do not keep it awake.
+
+`aephysics.tyre` is the Magic Formula: Pacejka, *Tyre and Vehicle
+Dynamics*, 3rd ed., 2012, section 4.3.2, in its 6.1 form and in the form
+of the PAC2002 `.tir` property files. Its coefficients are a struct, named
+as in the book and the files. It uses TYDEX signs, as the files are
+measured. Set `mirrored` on a wheel that wears a tyre on the other side
+from where it was measured. A host can supply its own tyre model through
+`TyreModel`. The sine, arctangent and exponential are written in plain
+arithmetic, so a lap gives the same bits on every platform.
 
 ## Ragdolls
 

@@ -56,6 +56,8 @@ the world's bookkeeping is one module, `dynamics`. From the bottom up:
 | | `snapshot` | world_snapshot.c | a world as bytes and back |
 | | `recording` | recording.c, recording_replay.c | every call recorded, and a player that replays and seeks |
 | | `human` | shared/human.c | the ragdoll |
+| vehicles | `tyre` | (Pacejka, Tyre and Vehicle Dynamics; PAC2002) | tyre forces and aligning moment from slip and load behind a model interface; the Magic Formula |
+| | `vehicle` | (Jolt's VehicleConstraint) | wheels found by rays, suspension, anti-roll bars, tyres, engine, clutch, gearbox, open or limited-slip differential, brakes, aero, as a custom joint |
 
 The naming follows Box3D: where a function is the same thing it has
 Box3D's name without the prefix, in snake case, so a reader can hold a
