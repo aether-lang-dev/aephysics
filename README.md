@@ -36,6 +36,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   callable from any thread between steps.
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
+- **Vehicles:** wheels on a chassis with suspension, Magic Formula tyres
+  (Pacejka, PAC2002 files), an engine, a gearbox, an open differential and
+  brakes, solved in the sub-steps.
 - **Ragdolls:** a twelve-bone figure with a person's joint ranges, optional
   ankles, and pose drive through joint springs or kinematic anchors.
 - **Tooling:** snapshots that load and step on bit for bit, recording and
@@ -54,7 +57,7 @@ Install Aether with the version-pinned installer (it puts `ae` and `aeb` in
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aether-lang-dev/aeb/main/get.sh \
-  | AE_PIN=0.958.0 AEB_REF=v0.347 sh
+  | AE_PIN=0.967.0 AEB_REF=v0.347 sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 

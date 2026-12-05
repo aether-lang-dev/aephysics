@@ -1,0 +1,671 @@
+// aephysics.vehicle -- a wheeled vehicle on a rigid chassis (#245): wheels
+// that find the ground by a ray each step, suspension as a soft spring
+// along the contact normal, tyre forces from a tyre model (the Magic
+// Formula, aephysics.tyre) at the slip each sub-step, an engine through a
+// gearbox and an open differential to the driven wheels, and brakes.
+//
+// The layer Jolt (VehicleConstraint, WheeledVehicleController) and PhysX
+// (the Vehicle SDK) put inside the physics library. As in Jolt, the wheel
+// casts run in a step listener before the step and the vehicle is a
+// constraint the joint solver solves with the others each sub-step (a
+// custom joint between the chassis and a shapeless static anchor). Unlike
+// Jolt, the tyre is a force model: its lateral force comes from the slip
+// angle (Jolt's zeroes the sideways velocity up to a friction cap, so it
+// has no cornering stiffness and no understeer gradient).
+//
+// Per sub-step, for each wheel on the ground:
+// - the suspension: the soft step's spring along the contact normal with
+//   the wheel rate k and damping c, divided by the cosine between the
+//   strut and the normal (Jolt's correction), pushing only, sized to the
+//   chassis's effective mass at the contact so the spring is exactly k
+//   and c; a rigid bump stop at the shortest length;
+// - the tyre: Pacejka's first-order relaxation (Tyre and Vehicle
+//   Dynamics, 3rd ed., section 7.2): sigma_kappa dkappa'/dt + |V_x|
+//   kappa' = -V_sx and sigma_alpha dtan(alpha')/dt + |V_x| tan(alpha') =
+//   V_sy, the forces from the model at kappa' and tan(alpha') and the
+//   suspension's load, applied at the contact patch. Below `low_speed`
+//   (m/s) the |V_x| in both is held at low_speed, so a stopped tyre is a
+//   stiff damper rather than a singular slip (a parked car creeps at
+//   load / stiffness times low_speed, about a millimetre a second);
+// - the wheel's spin and the tyre's longitudinal slip state are advanced
+//   together implicitly (backward Euler with the force linearised at the
+//   tyre's slip stiffness), so a light wheel against tens of kilonewtons
+//   of slip stiffness is stable at the world's sub-step; the brake
+//   then takes its torque off the spin without reversing it.
+//
+// The engine: torque = throttle times the curve at the engine's speed
+// (the driven wheels' mean spin through the gearbox; the idle speed when
+// slower, as a slipping clutch launches; nothing past the redline). An
+// open differential splits it equally between the driven wheels, each
+// seeing a quarter of the engine's inertia through the ratio (the
+// cross-coupling between the two is left out in this first slice).
+// Steering is parallel (both front wheels at the same angle).
+//
+// Determinism: fixed sub-steps, the casts in wheel order, the tyre
+// maths in arithmetic only: the same inputs give the same bits.
+// Not yet: wheels on dynamic bodies (the ground is the static world),
+// a shape cast, limited-slip differentials, anti-roll bars, aero,
+// snapshot and recording of the vehicle's own state.
+import aephysics.math
+import aephysics.basics
+import aephysics.shape
+import aephysics.dynamics
+import aephysics.contact_solver
+import aephysics.joint_solver
+import aephysics.physics_world
+import aephysics.tyre
+
+exports (
+    Vehicle, VehicleDef, VehicleWheelDef, VehicleWheelState, MAX_WHEELS, MAX_CURVE_POINTS, MAX_GEARS,
+    default_vehicle_def, default_wheel_def, create_vehicle, destroy_vehicle, add_wheel,
+    set_input, set_gear, get_gear, engine_rpm, wheel_count,
+    get_wheel_state, wheel_local_transform, set_wheel_spin, engine_torque
+)
+
+const MAX_WHEELS = 8
+const MAX_CURVE_POINTS = 16
+const MAX_GEARS = 8
+const RPM_PER_RAD_S = 9.549296585513721   // 60 / (2 pi)
+const MIN_RELAXATION = 0.01               // metres: a relaxation length's floor
+
+// A wheel, in the chassis's frame (its body origin's).
+struct VehicleWheelDef {
+    position: Vec3          // the suspension's top: the hub at zero length
+    direction: Vec3         // unit: the suspension's travel, toward the ground
+    forward: Vec3           // unit: the wheel's rolling direction at zero steer, across `direction`
+    radius: float           // the rolling radius, metres
+    inertia: float          // about the axle, kg m^2
+    min_length: float       // the suspension's travel along `direction`, hub from `position`, metres
+    max_length: float
+    spring_rate: float      // the wheel rate, N/m
+    damping: float          // N s/m
+    preload: float          // the spring's force at max_length, newtons
+    max_steer: float        // radians at full steer; 0 for a fixed wheel
+    max_brake_torque: float // N m at full brake (the brake bias is this ratio front to rear)
+    driven: bool            // through the differential
+    camber: float           // the static camber, radians
+    mirrored: bool          // the tyre fitted on the other side from where it was measured: its
+                            // lateral force and camber mirrored (Adams' negative USE_MODE), so
+                            // ply steer and conicity pull the same way on both sides
+    tyre: TyreModel         // the model and its data, the host's, outliving the vehicle
+}
+
+// The chassis, the engine and the gearbox; the wheels are added after.
+struct VehicleDef {
+    chassis: BodyId
+    curve_count: int                    // the engine's torque curve: rpm, N m, rising rpm
+    curve_rpm: float[16]
+    curve_torque: float[16]
+    idle_rpm: float
+    max_rpm: float                      // no torque past it (the limiter)
+    engine_inertia: float               // kg m^2 at the crank
+    gear_count: int
+    gear_ratios: float[8]               // first gear at index 0
+    reverse_ratio: float                // above zero; reverse turns the wheels backwards
+    final_drive: float
+    efficiency: float                   // of the gearbox and differential, 0..1
+    low_speed: float                    // m/s: the tyres' relaxation holds |V_x| at least this
+}
+
+// What a wheel reads back.
+struct VehicleWheelState {
+    contact: bool
+    point: Vec3             // on the ground
+    normal: Vec3
+    suspension_length: float
+    omega: float            // the spin, rad/s, positive rolling forward
+    angle: float            // the spin's angle, radians (for drawing)
+    steer: float            // radians
+    slip_ratio: float       // kappa' (the relaxed slip ratio)
+    slip_angle: float       // radians, atan(tan(alpha'))
+    fx: float               // the tyre's forces, newtons
+    fy: float
+    fz: float               // the load
+}
+
+// A wheel's state through the step.
+struct VehicleWheel {
+    def: VehicleWheelDef
+    contact: bool
+    point: Vec3
+    normal: Vec3
+    length: float           // the suspension's length at the cast
+    // Set by the prepare, in the world, from the chassis's centre at the step's start.
+    r: Vec3                 // the contact point
+    r_top: Vec3             // the suspension's top
+    up: Vec3                // -direction
+    forward: Vec3           // steered
+    cos_tilt: float
+    free_length: float      // where the spring pushes nothing
+    spring_mass: float
+    spring_softness: Softness
+    spring_impulse: float
+    bump_impulse: float
+    sigma_x: float
+    sigma_y: float
+    slip_stiffness: float
+    // Kept from step to step.
+    omega: float
+    angle: float
+    steer: float
+    kappa: float            // kappa'
+    tan_alpha: float        // tan(alpha')
+    fx: float
+    fy: float
+    fz: float
+    patch: Vec3             // this sub-step's contact point and tyre impulse
+    impulse: Vec3
+}
+
+struct Vehicle {
+    world: WorldId
+    chassis: BodyId
+    anchor: BodyId
+    joint: JointId
+    functions: CustomJointFunctions
+    def: VehicleDef
+    wheels: ptr
+    wheel_count: int
+    throttle: float
+    brake: float
+    steer: float
+    gear: int               // 1..gear_count forward, 0 neutral, -1 reverse
+    engine_rpm: float
+    engine_torque: float
+}
+
+wheel_at(v: *Vehicle, i: int) -> *VehicleWheel { return (v.wheels + i * sizeof(VehicleWheel)) as *VehicleWheel }
+
+default_wheel_def() -> VehicleWheelDef {
+    return VehicleWheelDef {
+        position: math.vec3_zero(), direction: math.vec3(0.0, -1.0, 0.0), forward: math.vec3(0.0, 0.0, 1.0),
+        radius: 0.33, inertia: 1.2, min_length: 0.0, max_length: 0.1,
+        spring_rate: 100000.0, damping: 5000.0, preload: 0.0,
+        max_steer: 0.0, max_brake_torque: 2000.0, driven: false, camber: 0.0, mirrored: false,
+        tyre: TyreModel { forces: null, relaxation: null, model: null }
+    }
+}
+
+default_vehicle_def() -> VehicleDef {
+    d = VehicleDef {
+        chassis: BodyId { index1: 0, world0: 0, generation: 0 },
+        curve_count: 0, curve_rpm: [0.0], curve_torque: [0.0],
+        idle_rpm: 1000.0, max_rpm: 7000.0, engine_inertia: 0.2,
+        gear_count: 0, gear_ratios: [0.0], reverse_ratio: 3.0, final_drive: 4.0,
+        efficiency: 0.9, low_speed: 1.0
+    }
+    return d
+}
+
+// A vehicle on `def.chassis` (a dynamic body). Null when the chassis is
+// not a live body or the def is out of range. The vehicle is the
+// caller's: destroy_vehicle before its world.
+create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
+    if dynamics.body_is_valid(def.chassis) == false { return null }
+    if def.curve_count < 0 || def.curve_count > MAX_CURVE_POINTS || def.gear_count < 0 || def.gear_count > MAX_GEARS { return null }
+    if def.low_speed <= 0.0 { return null }
+    v = basics.alloc(sizeof(Vehicle)) as *Vehicle
+    v.world = world_id
+    v.chassis = def.chassis
+    v.def = def
+    v.wheels = basics.alloc(MAX_WHEELS * sizeof(VehicleWheel))
+    v.wheel_count = 0
+    v.throttle = 0.0
+    v.brake = 0.0
+    v.steer = 0.0
+    v.gear = 0
+    v.engine_rpm = def.idle_rpm
+    v.engine_torque = 0.0
+    anchor_def = dynamics.default_body_def()
+    anchor_def.kind = dynamics.BODY_STATIC
+    v.anchor = dynamics.create_body(world_id, &anchor_def)
+    v.functions = joint_solver.custom_joint_functions(prepare_vehicle, warm_start_vehicle, solve_vehicle)
+    jd = dynamics.default_custom_joint_def()
+    jd.base.body_id_a = def.chassis
+    jd.base.body_id_b = v.anchor
+    jd.functions = (&v.functions) as ptr
+    jd.user = v as ptr
+    v.joint = dynamics.create_custom_joint(world_id, &jd)
+    physics_world.add_step_listener(world_id, cast_wheels, v as ptr)
+    return v
+}
+
+destroy_vehicle(v: *Vehicle) {
+    if v == null { return }
+    physics_world.remove_step_listener(v.world, v as ptr)
+    if dynamics.joint_is_valid(v.joint) { dynamics.destroy_joint(v.joint, false) }
+    if dynamics.body_is_valid(v.anchor) { dynamics.destroy_body(v.anchor) }
+    basics.free_bytes(v.wheels, MAX_WHEELS * sizeof(VehicleWheel))
+    basics.free_bytes(v as ptr, sizeof(Vehicle))
+}
+
+// Adds a wheel; its index, or -1 when full or out of range.
+add_wheel(v: *Vehicle, def: VehicleWheelDef) -> int {
+    if v.wheel_count >= MAX_WHEELS { return 0 - 1 }
+    if def.radius <= 0.0 || def.inertia <= 0.0 || def.max_length < def.min_length || def.spring_rate <= 0.0 || def.damping < 0.0 { return 0 - 1 }
+    if def.tyre.model == null { return 0 - 1 }
+    w = wheel_at(v, v.wheel_count)
+    w.def = def
+    w.def.direction = math.normalize(def.direction)
+    w.def.forward = math.normalize(def.forward)
+    w.contact = false
+    w.length = def.max_length
+    w.spring_impulse = 0.0
+    w.bump_impulse = 0.0
+    w.omega = 0.0
+    w.angle = 0.0
+    w.steer = 0.0
+    w.kappa = 0.0
+    w.tan_alpha = 0.0
+    w.fx = 0.0
+    w.fy = 0.0
+    w.fz = 0.0
+    v.wheel_count = v.wheel_count + 1
+    return v.wheel_count - 1
+}
+
+// Throttle and brake in 0..1, steer in -1..1 (positive turns toward the
+// chassis's up cross forward). Wakes the chassis when any is set.
+set_input(v: *Vehicle, throttle: float, brake: float, steer: float) {
+    v.throttle = math.clamp_float(throttle, 0.0, 1.0)
+    v.brake = math.clamp_float(brake, 0.0, 1.0)
+    v.steer = math.clamp_float(steer, -1.0, 1.0)
+    if v.throttle > 0.0 || v.brake > 0.0 || v.steer != 0.0 { dynamics.body_set_awake(v.chassis, true) }
+}
+
+// 1..gear_count, 0 neutral, -1 reverse; out of range is refused.
+set_gear(v: *Vehicle, gear: int) -> bool {
+    if gear < -1 || gear > v.def.gear_count { return false }
+    v.gear = gear
+    return true
+}
+
+get_gear(v: *Vehicle) -> int { return v.gear }
+engine_rpm(v: *Vehicle) -> float { return v.engine_rpm }
+engine_torque(v: *Vehicle) -> float { return v.engine_torque }
+wheel_count(v: *Vehicle) -> int { return v.wheel_count }
+
+// Seeds a wheel's spin (rad/s), as a car set rolling at a speed is.
+set_wheel_spin(v: *Vehicle, index: int, omega: float) {
+    if index < 0 || index >= v.wheel_count { return }
+    wheel_at(v, index).omega = omega
+}
+
+get_wheel_state(v: *Vehicle, index: int) -> VehicleWheelState {
+    s = VehicleWheelState { contact: false, point: math.vec3_zero(), normal: math.vec3_zero(), suspension_length: 0.0, omega: 0.0,
+                            angle: 0.0, steer: 0.0, slip_ratio: 0.0, slip_angle: 0.0, fx: 0.0, fy: 0.0, fz: 0.0 }
+    if index < 0 || index >= v.wheel_count { return s }
+    w = wheel_at(v, index)
+    s.contact = w.contact
+    s.point = w.point
+    s.normal = w.normal
+    s.suspension_length = w.length
+    s.omega = w.omega
+    s.angle = w.angle
+    s.steer = w.steer
+    s.slip_ratio = w.kappa
+    s.slip_angle = tyre.exact_atan(w.tan_alpha)
+    s.fx = w.fx
+    s.fy = w.fy
+    s.fz = w.fz
+    return s
+}
+
+// The wheel's hub in the chassis's frame: at its suspension length,
+// turned by its steer about -direction and by its spin about the axle.
+wheel_local_transform(v: *Vehicle, index: int) -> Transform {
+    if index < 0 || index >= v.wheel_count { return math.transform_identity() }
+    w = wheel_at(v, index)
+    up = math.neg(w.def.direction)
+    axle = math.normalize(math.cross(up, w.def.forward))
+    steer_q = math.make_quat_from_axis_angle(up, w.steer)
+    spin_q = math.make_quat_from_axis_angle(axle, 0.0 - w.angle)
+    p = math.mul_add(w.def.position, w.length, w.def.direction)
+    return math.transform(p, math.mul_quat(steer_q, spin_q))
+}
+
+// The step listener: each wheel's ray from its suspension's top down its
+// travel plus its radius, skipping the chassis's own shapes.
+struct WheelCast {
+    chassis: int
+    result: RayResult
+}
+
+wheel_ray_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float, user_material_id: long, triangle_index: int, child_index: int, context: ptr) -> float {
+    c = context as *WheelCast
+    if dynamics.shape_get_body(shape_id).index1 == c.chassis { return 0.0 - 1.0 }
+    if fraction == 0.0 { return 0.0 - 1.0 }
+    c.result.shape_id = shape_id
+    c.result.point = point
+    c.result.normal = normal
+    c.result.fraction = fraction
+    c.result.hit = true
+    return fraction
+}
+
+cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
+    v = context as *Vehicle
+    if dynamics.body_is_valid(v.chassis) == false { return }
+    xf = dynamics.body_get_transform(v.chassis)
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        w.steer = v.steer * w.def.max_steer
+        top = math.transform_point(xf, w.def.position)
+        dir = math.rotate_vector(xf.q, w.def.direction)
+        reach = w.def.max_length + w.def.radius
+        cast = WheelCast { chassis: v.chassis.index1, result: physics_world.RayResult { shape_id: ShapeId { index1: 0, world0: 0, generation: 0 }, point: math.vec3_zero(),
+                normal: math.vec3_zero(), user_material_id: 0 as long, fraction: 0.0, triangle_index: 0, child_index: 0, node_visits: 0, leaf_visits: 0, hit: false } }
+        physics_world.cast_ray(world_id, top, math.mul_sv(reach, dir), shape.default_query_filter(), wheel_ray_visitor, (&cast) as ptr)
+        was = w.contact
+        w.contact = cast.result.hit
+        if w.contact {
+            w.point = cast.result.point
+            w.normal = cast.result.normal
+            w.length = math.max_float(cast.result.fraction * reach - w.def.radius, 0.0)
+        } else {
+            w.length = w.def.max_length
+        }
+        // A wheel leaving the ground lets its spring and slip go.
+        if w.contact == false || was == false {
+            w.spring_impulse = 0.0
+            w.bump_impulse = 0.0
+        }
+        if w.contact == false {
+            w.kappa = 0.0
+            w.tan_alpha = 0.0
+            w.fx = 0.0
+            w.fy = 0.0
+            w.fz = 0.0
+        }
+        i = i + 1
+    }
+}
+
+// The engine's torque at an engine speed: the curve, linear between its
+// points, flat before the first, nothing past max_rpm.
+curve_torque_at(d: *VehicleDef, rpm: float) -> float {
+    if d.curve_count == 0 || rpm > d.max_rpm { return 0.0 }
+    if rpm <= d.curve_rpm[0] { return d.curve_torque[0] }
+    i = 1
+    while i < d.curve_count {
+        if rpm <= d.curve_rpm[i] {
+            t = (rpm - d.curve_rpm[i - 1]) / (d.curve_rpm[i] - d.curve_rpm[i - 1])
+            return d.curve_torque[i - 1] + t * (d.curve_torque[i] - d.curve_torque[i - 1])
+        }
+        i = i + 1
+    }
+    return d.curve_torque[d.curve_count - 1]
+}
+
+// The gearbox and final drive's ratio, signed (reverse below zero), 0 in neutral.
+total_ratio(v: *Vehicle) -> float {
+    if v.gear == 0 { return 0.0 }
+    if v.gear < 0 { return 0.0 - v.def.reverse_ratio * v.def.final_drive }
+    return v.def.gear_ratios[v.gear - 1] * v.def.final_drive
+}
+
+// The tyre's slip stiffness dF_x/dkappa at kappa 0 and this load: the
+// slope the spin's implicit step linearises with.
+slip_stiffness_of(w: *VehicleWheel, load: float) -> float {
+    if load <= 0.0 { return 0.0 }
+    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
+    h = 0.0001
+    tyre.model_forces(&w.def.tyre, h, 0.0, load, w.def.camber, &out)
+    up = out.fx
+    tyre.model_forces(&w.def.tyre, 0.0 - h, 0.0, load, w.def.camber, &out)
+    return math.abs_float(up - out.fx) / (2.0 * h)
+}
+
+// The relaxation lengths at this load: the model's, else the radius.
+relaxation_of(w: *VehicleWheel, load: float) {
+    w.sigma_x = w.def.radius
+    w.sigma_y = w.def.radius
+    lengths = TyreRelaxation { longitudinal: 0.0, lateral: 0.0 }
+    if tyre.model_relaxation(&w.def.tyre, load, w.def.camber, &lengths) {
+        w.sigma_x = lengths.longitudinal
+        w.sigma_y = lengths.lateral
+    }
+    w.sigma_x = math.max_float(w.sigma_x, MIN_RELAXATION)
+    w.sigma_y = math.max_float(w.sigma_y, MIN_RELAXATION)
+}
+
+// Once a step: the wheels' geometry in the world from the chassis's
+// centre, the springs sized to the chassis at their contacts, the
+// tyres' relaxation and stiffness at last step's load.
+prepare_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
+    v = user as *Vehicle
+    w_ = ctx.world
+    sim = dynamics.get_body_sim(w_, dynamics.body_at(w_, base.body_id_a))
+    xf = sim.transform
+    center = sim.center
+    inv_i = math.widen_mat3(base.inv_inertia_a)
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        w.r_top = math.sub(math.transform_point(xf, w.def.position), center)
+        w.up = math.neg(math.rotate_vector(xf.q, w.def.direction))
+        local_up = math.neg(w.def.direction)
+        cs = math.compute_cos_sin(w.steer)
+        steered = math.add(math.mul_sv(cs.cosine, w.def.forward), math.mul_sv(cs.sine, math.cross(local_up, w.def.forward)))
+        w.forward = math.rotate_vector(xf.q, steered)
+        if w.contact {
+            w.r = math.sub(w.point, center)
+            w.cos_tilt = math.max_float(0.1, math.dot(w.up, w.normal))
+            rn = math.cross(w.r, w.normal)
+            k = base.inv_mass_a + math.dot(rn, math.mul_mv(inv_i, rn))
+            w.spring_mass = 0.0
+            if k > 0.0 { w.spring_mass = 1.0 / k }
+            rate = w.def.spring_rate / w.cos_tilt
+            damping = w.def.damping / w.cos_tilt
+            w.free_length = w.def.max_length + w.def.preload / w.def.spring_rate
+            w.spring_softness = Softness { bias_rate: 0.0, mass_scale: 0.0, impulse_scale: 0.0 }
+            if w.spring_mass > 0.0 {
+                omega = math.sqrt_float(rate / w.spring_mass)
+                zeta = damping / (2.0 * math.sqrt_float(rate * w.spring_mass))
+                w.spring_softness = dynamics.make_soft(omega / (2.0 * math.PI), zeta, ctx.h)
+            }
+            if ctx.enable_warm_starting == false {
+                w.spring_impulse = 0.0
+                w.bump_impulse = 0.0
+            }
+            load = 0.0
+            if ctx.h > 0.0 { load = (w.spring_impulse + w.bump_impulse) * ctx.inv_h }
+            relaxation_of(w, math.max_float(load, 1.0))
+            w.slip_stiffness = slip_stiffness_of(w, math.max_float(load, 1.0))
+        }
+        i = i + 1
+    }
+}
+
+// The chassis's offset this sub-step: a vector fixed in it, turned by
+// the rotation so far.
+turned(state: *BodyState, r: Vec3) -> Vec3 { return math.rotate_vector(math.widen_quat(state.dq), r) }
+
+apply_impulse(state: *BodyState, base: *JointSim, r: Vec3, impulse: Vec3) {
+    if (state.flags & dynamics.DYNAMIC_FLAG) == 0 { return }
+    state.v = math.narrow3(math.mul_add(math.widen3(state.v), base.inv_mass_a, impulse))
+    state.w = math.narrow3(math.add(math.widen3(state.w), math.mul_mv(math.widen_mat3(base.inv_inertia_a), math.cross(r, impulse))))
+}
+
+point_velocity(state: *BodyState, r: Vec3) -> Vec3 { return math.add(math.widen3(state.v), math.cross(math.widen3(state.w), r)) }
+
+warm_start_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
+    v = user as *Vehicle
+    c = dynamics.custom_joint_of(base)
+    state = joint_solver.state_of(ctx, c.index_a)
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        if w.contact {
+            apply_impulse(state, base, turned(state, w.r), math.mul_sv(w.spring_impulse + w.bump_impulse, w.normal))
+        }
+        i = i + 1
+    }
+}
+
+// The suspension's length now: the cast's, moved by the top's travel
+// along the normal over the strut's tilt.
+current_length(w: *VehicleWheel, state: *BodyState) -> float {
+    moved = math.add(math.widen3(state.dp), math.sub(turned(state, w.r_top), w.r_top))
+    return w.length + math.dot(w.normal, moved) / w.cos_tilt
+}
+
+solve_vehicle(base: *JointSim, ctx: *StepContext, user: ptr, use_bias: bool) {
+    v = user as *Vehicle
+    c = dynamics.custom_joint_of(base)
+    state = joint_solver.state_of(ctx, c.index_a)
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        if w.contact { solve_suspension(v, w, base, ctx, state, use_bias) }
+        i = i + 1
+    }
+    // The tyres and the drivetrain once a sub-step, in the biased pass.
+    if use_bias { solve_drive(v, base, ctx, state) }
+}
+
+solve_suspension(v: *Vehicle, w: *VehicleWheel, base: *JointSim, ctx: *StepContext, state: *BodyState, use_bias: bool) {
+    r = turned(state, w.r)
+    length = current_length(w, state)
+    cdot = math.dot(w.normal, point_velocity(state, r))
+    // The spring, a real one, in both passes; it only pushes.
+    soft = w.spring_softness
+    impulse = 0.0 - soft.mass_scale * w.spring_mass * (cdot + soft.bias_rate * (length - w.free_length)) - soft.impulse_scale * w.spring_impulse
+    total = math.max_float(w.spring_impulse + impulse, 0.0)
+    impulse = total - w.spring_impulse
+    w.spring_impulse = total
+    apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
+    // The bump stop, rigid, at the shortest length.
+    separation = length - w.def.min_length
+    if separation < 0.0 || w.bump_impulse > 0.0 {
+        cdot = math.dot(w.normal, point_velocity(state, r))
+        bias = 0.0
+        mass_scale = 1.0
+        impulse_scale = 0.0
+        if separation > 0.0 {
+            bias = separation * ctx.inv_h
+        } else if use_bias {
+            bias = base.constraint_softness.bias_rate * separation
+            mass_scale = base.constraint_softness.mass_scale
+            impulse_scale = base.constraint_softness.impulse_scale
+        }
+        impulse = 0.0 - mass_scale * w.spring_mass * (cdot + bias) - impulse_scale * w.bump_impulse
+        total = math.max_float(w.bump_impulse + impulse, 0.0)
+        impulse = total - w.bump_impulse
+        w.bump_impulse = total
+        apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
+    }
+}
+
+// The engine's torque at each driven wheel and the effective inertia it
+// adds there, from the driven wheels' mean spin.
+solve_drive(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
+    h = ctx.h
+    ratio = total_ratio(v)
+    driven = 0
+    spin = 0.0
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        if w.def.driven {
+            driven = driven + 1
+            spin = spin + w.omega
+        }
+        i = i + 1
+    }
+    wheel_torque = 0.0
+    added_inertia = 0.0
+    v.engine_torque = 0.0
+    if driven > 0 && ratio != 0.0 {
+        rpm = math.abs_float(spin / (driven as float) * ratio) * RPM_PER_RAD_S
+        v.engine_rpm = math.max_float(rpm, v.def.idle_rpm)
+        v.engine_torque = v.throttle * curve_torque_at(&v.def, v.engine_rpm)
+        wheel_torque = v.engine_torque * ratio * v.def.efficiency / (driven as float)
+        added_inertia = v.def.engine_inertia * ratio * ratio / ((driven * driven) as float)
+    } else {
+        v.engine_rpm = v.def.idle_rpm
+    }
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        drive = 0.0
+        inertia = w.def.inertia
+        if w.def.driven {
+            drive = wheel_torque
+            inertia = inertia + added_inertia
+        }
+        solve_tyre(v, w, ctx, state, drive, inertia, h)
+        w.angle = w.angle + h * w.omega
+        i = i + 1
+    }
+    // Every tyre read the same chassis velocity; their impulses go on after.
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        if w.contact { apply_impulse(state, base, w.patch, w.impulse) }
+        i = i + 1
+    }
+}
+
+// One wheel's spin, slip and tyre forces over a sub-step.
+solve_tyre(v: *Vehicle, w: *VehicleWheel, ctx: *StepContext, state: *BodyState, drive: float, inertia: float, h: float) {
+    radius = w.def.radius
+    brake_step = h * v.brake * w.def.max_brake_torque / inertia
+    if w.contact == false {
+        w.omega = brake_toward_zero(w.omega + h * drive / inertia, brake_step)
+        return
+    }
+    r = turned(state, w.r)
+    n = w.normal
+    fwd = turned(state, w.forward)
+    along = math.sub(fwd, math.mul_sv(math.dot(n, fwd), n))
+    longitudinal = math.normalize(along)
+    lateral = math.cross(n, longitudinal)
+    vp = point_velocity(state, r)
+    vx = math.dot(vp, longitudinal)
+    vsy = math.dot(vp, lateral)
+    speed = math.max_float(math.abs_float(vx), v.def.low_speed)
+    load = (w.spring_impulse + w.bump_impulse) / h
+    // The forces at this sub-step's start, for the linearisation.
+    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
+    tyre_forces(w, w.kappa, w.tan_alpha, load, &out)
+    // kappa' and the spin together, implicitly:
+    //   kappa1 = (S0 + B omega1) / A, A = 1 + h speed / sigma_x, B = h R / sigma_x, S0 = kappa - h V_x / sigma_x
+    //   omega1 = omega + h / I (T - R (F0 + K (kappa1 - kappa)))
+    a = 1.0 + h * speed / w.sigma_x
+    b = h * radius / w.sigma_x
+    s0 = w.kappa - h * vx / w.sigma_x
+    k = w.slip_stiffness
+    g = h * radius * k / inertia
+    w0 = w.omega + h / inertia * (drive - radius * out.fx + radius * k * w.kappa)
+    free = (w0 - g * s0 / a) / (1.0 + g * b / a)
+    w.omega = brake_toward_zero(free, brake_step / (1.0 + g * b / a))
+    w.kappa = (s0 + b * w.omega) / a
+    w.tan_alpha = (w.tan_alpha + h * vsy / w.sigma_y) / (1.0 + h * speed / w.sigma_y)
+    tyre_forces(w, w.kappa, w.tan_alpha, load, &out)
+    w.fx = out.fx
+    w.fy = out.fy
+    w.fz = load
+    force = math.add(math.mul_sv(out.fx, longitudinal), math.mul_sv(out.fy, lateral))
+    w.patch = r
+    w.impulse = math.mul_sv(h, force)
+}
+
+// The model's forces, mirrored for a tyre fitted on the other side.
+tyre_forces(w: *VehicleWheel, kappa: float, tan_alpha: float, load: float, out: *TyreForces) {
+    if w.def.mirrored == false {
+        tyre.model_forces(&w.def.tyre, kappa, tan_alpha, load, w.def.camber, out)
+        return
+    }
+    tyre.model_forces(&w.def.tyre, kappa, 0.0 - tan_alpha, load, 0.0 - w.def.camber, out)
+    out.fy = 0.0 - out.fy
+    out.mz = 0.0 - out.mz
+}
+
+// The brake takes up to `step` off the spin, never reversing it.
+brake_toward_zero(omega: float, step: float) -> float {
+    if omega > step { return omega - step }
+    if omega < 0.0 - step { return omega + step }
+    return 0.0
+}

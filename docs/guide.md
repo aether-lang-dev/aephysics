@@ -53,6 +53,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.material` | `SurfaceMaterial` and `material.default_surface_material` |
 | `aephysics.joint_solver` | each joint kind's accessors: limits, springs, motors, angles, forces |
 | `aephysics.human` | the ragdoll |
+| `aephysics.vehicle`, `aephysics.tyre` | wheeled vehicles; tyre models and the Magic Formula |
 | `aephysics.snapshot`, `aephysics.recording` | saving and loading worlds; recording and replaying them |
 | `aephysics.debug_draw` | the callbacks a renderer draws a world with |
 | `aephysics.basics` | the host's allocator, log and assert hooks; the SIMD width |
@@ -471,6 +472,46 @@ root is std.math's, exact at every optimization level.
 The bits are the same across platforms but not across engine versions: a
 change that alters results says so in its commit and regenerates the
 golden trace.
+
+## Vehicles
+
+`aephysics.vehicle` puts wheels on a dynamic chassis body, as Jolt's
+`VehicleConstraint` and PhysX's Vehicle SDK do. Each step a listener casts
+a ray down each wheel's suspension. The vehicle is then a custom joint,
+solved with the other constraints in every sub-step:
+
+- **Suspension:** a spring along the contact normal, with the wheel rate
+  and damping given as data. It only pushes, and a bump stop limits it.
+- **Tyres:** forces from a tyre model at the wheel's slip ratio, slip
+  angle and load. Pacejka's relaxation lengths carry the slip from
+  sub-step to sub-step, so a tyre is stable down to standstill.
+- **Drivetrain:** an engine torque curve, gear ratios, a final drive and
+  an open differential to the driven wheels, plus brakes.
+
+```aether
+def = vehicle.default_vehicle_def()
+def.chassis = chassis                  // a dynamic body with its mass set
+// def.curve_rpm / curve_torque / curve_count, gear_ratios / gear_count, final_drive ...
+car = vehicle.create_vehicle(world, def)
+tyre_data = tyre.example_pac2002_235_60r16()   // or your tyre's coefficients
+w = vehicle.default_wheel_def()
+w.position = math.vec3(0.9, 0.38, 0.0)         // the suspension's top, chassis frame
+w.tyre = tyre.magic_formula_model(&tyre_data)
+vehicle.add_wheel(car, w)              // and the other three
+vehicle.set_gear(car, 1)
+vehicle.set_input(car, throttle, brake, steer)
+state = vehicle.get_wheel_state(car, 0) // slip, load, forces, spin
+vehicle.destroy_vehicle(car)                    // before its world
+```
+
+`aephysics.tyre` is the Magic Formula: Pacejka, *Tyre and Vehicle
+Dynamics*, 3rd ed., 2012, section 4.3.2, in its 6.1 form and in the form
+of the PAC2002 `.tir` property files. Its coefficients are a struct, named
+as in the book and the files. It uses TYDEX signs, as the files are
+measured. Set `mirrored` on a wheel that wears a tyre on the other side
+from where it was measured. A host can supply its own tyre model through
+`TyreModel`. The sine, arctangent and exponential are written in plain
+arithmetic, so a lap gives the same bits on every platform.
 
 ## Ragdolls
 
