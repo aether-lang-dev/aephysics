@@ -133,6 +133,7 @@ Then:
 ```sh
 scripts/bench.sh tree           # one layer: bench/tree.ae against bench/tree_box3d.c
 scripts/bench.sh suite          # Box3D's benchmark suite: its scenes against ours
+scripts/bench.sh vehicle        # cars: bench/vehicle.ae against Jolt's VehicleConstraint (bench/vehicle_jolt.cpp)
 scripts/bake.sh 300             # the bake-off: Box3D and Jolt on identical scenes
 ```
 

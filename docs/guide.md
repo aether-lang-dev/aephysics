@@ -501,7 +501,7 @@ solved with the other constraints in every sub-step:
 def = vehicle.default_vehicle_def()
 def.chassis = chassis                  // a dynamic body with its mass set
 // def.curve_rpm / curve_torque / curve_count, gear_ratios / gear_count, final_drive ...
-car = vehicle.create_vehicle(world, def)
+car = vehicle.create_vehicle(world, def)   // null: a def out of range, a chassis not dynamic, a world that records
 tyre_data = tyre.example_pac2002_235_60r16()   // or your tyre's coefficients
 w = vehicle.default_wheel_def()
 w.position = math.vec3(0.9, 0.38, 0.0)         // the suspension's top, chassis frame
@@ -511,14 +511,28 @@ vehicle.set_gear(car, 1)
 vehicle.set_input(car, throttle, brake, steer)
 state = vehicle.get_wheel_state(car, 0) // slip, load, forces, Mz, spin, patch sliding velocity
 vehicle.set_wheel_tyre(car, 0, worn_model)    // a tyre changed as it heats, wears or deflates
-vehicle.destroy_vehicle(car)                    // before its world
+vehicle.destroy_vehicle(car)                    // false, nothing done, while the world steps
 ```
 
 A world snapshot does not hold the vehicle's own state (spin, slip,
-engine, gearbox). Save it beside the snapshot with `save_state`. After
-`snapshot.load_world`, rebuild the vehicle with `restore_vehicle`, add the
-same wheels and bars in the same order, and call `load_state`. The restored
-vehicle runs on to the same bits.
+engine, gearbox). Save it beside the snapshot with `save_state`:
+
+- Into a new world (`snapshot.load_world`, in this process or another):
+  rebuild the vehicle with `restore_vehicle`, add the same wheels and bars
+  in the same order, and call `load_state`.
+- In place (`snapshot.restore_world` on the car's own world, a rewind):
+  the vehicle stays, with its listener; call `load_state` on it.
+
+Loading a snapshot clears the vehicle joint's callbacks, which are the
+saving process's addresses. Until `restore_vehicle` or `load_state`
+binds them again, the joint does nothing. Either way the vehicle runs on
+to the same bits.
+
+The car keeps its chassis awake while it has throttle, a shift under way,
+the engine above idle or a wheel turning, as Jolt's does. Below
+`low_speed` the tyre is a damper with no static friction, so a car held
+on a slope by its brakes creeps while it is awake. It is still once it
+sleeps, which it may: brakes alone do not keep it awake.
 
 `aephysics.tyre` is the Magic Formula: Pacejka, *Tyre and Vehicle
 Dynamics*, 3rd ed., 2012, section 4.3.2, in its 6.1 form and in the form

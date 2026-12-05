@@ -33,12 +33,15 @@
 //   force linearised at the tyre's tangent at its slip now, and the
 //   chassis given that same linearised force), which makes the
 //   spin at the sub-step's end a linear function of the torque impulse
-//   on the wheel: an effective inverse inertia. The engine (its own
+//   on the wheel: an effective inverse inertia. The tangent is no bound:
+//   a tyre whose line would end past the model's F_x extremes has its
+//   force held there and the driveline is solved again. The engine (its own
 //   spin and inertia), the clutch (its capacity), the differential (a
 //   limited-slip one locks up to preload + ramp times its input torque)
 //   and the brakes (each up to its torque) are bounded impulses on those,
 //   solved together by sequential impulses, as Jolt couples its engine,
-//   transmission and differential;
+//   transmission and differential. The gearbox's loss falls on the side
+//   that receives the power (eta driving, 1/eta engine braking);
 // - the forces: every tyre reads the same chassis velocity and its
 //   impulse and aligning moment go on after them all; aero at its points.
 // The tyres read the load the springs ended the last sub-step with (the
@@ -49,9 +52,16 @@
 // tyre's friction peaks (the Magic Formula's lambda_mu).
 // Determinism: fixed sub-steps, the casts in wheel order, the tyre
 // maths in arithmetic only: the same inputs give the same bits.
-// Not yet: wheels on dynamic bodies (the ground is the static world, a
-// dynamic body under a wheel is ignored; #248), a shape cast for kerbs
-// (#249), and the vehicle in a world recording (#247).
+// Sleep: as Jolt's, the car keeps its chassis awake while it has throttle,
+// a shift under way, the engine above idle or a wheel turning.
+// Parked: below low_speed the tyre is a damper with no static friction,
+// so a car held on a slope by its brakes creeps while awake, and is still
+// once it sleeps (brakes alone do not keep it awake).
+// Not yet: wheels on moving ground (static ground is assumed: a dynamic
+// body under a wheel is ignored, a kinematic one's velocity too; #248),
+// a shape cast for kerbs (#249), per-triangle grip (the shape's friction
+// is read; #250), and the vehicle in a world recording (#247: refused
+// while the world records).
 import aephysics.math
 import aephysics.basics
 import aephysics.shape
@@ -84,9 +94,12 @@ const CLUTCH_AUTOMATIC = -1.0
 const RPM_PER_RAD_S = 9.549296585513721   // 60 / (2 pi)
 const MIN_RELAXATION = 0.01               // metres: a relaxation length's floor
 const DRIVELINE_ITERATIONS = 8
-const STATE_VERSION = 1
+const SLEEP_WHEEL_SPEED = 0.17453292519943295  // rad/s (10 degrees/s): a wheel faster keeps the car awake (Jolt's)
+const PEAK_PASSES = 2                     // driveline solves again with tyres held at their peak
+const STATE_FORMAT = 245002.0             // a state block's first double: its issue, 245, and format 2
 const STATE_HEAD = 16                     // doubles before the wheels
-const STATE_PER_WHEEL = 16
+const STATE_PER_WHEEL = 23
+const STATE_MAX_ID = 2147483647.0         // an id's largest index or generation
 
 // A wheel, in the chassis's frame (its body origin's).
 struct VehicleWheelDef {
@@ -134,10 +147,10 @@ struct VehicleDef {
     shift_up_rpm: float                 // keep shift_up / shift_down above the largest gear step, or it hunts
     shift_down_rpm: float
     shift_time: float                   // seconds the clutch is out for a shift
-    differential: int                   // DIFFERENTIAL_OPEN or DIFFERENTIAL_LIMITED_SLIP
+    differential: int                   // DIFFERENTIAL_OPEN or DIFFERENTIAL_LIMITED_SLIP (it locks two driven wheels; with any other count it is open)
     lsd_preload: float                  // N m the differential locks with no input torque ...
     lsd_ramp: float                     // ... plus this times its input torque
-    ackermann_wheelbase: float          // metres from the steered wheels to the rear axle; 0: parallel steer
+    ackermann_wheelbase: float          // metres from the steered wheels to the rear axle; 0: parallel steer (sides from the chassis's origin)
     ackermann: float                    // 0 parallel .. 1 full Ackermann geometry
     low_speed: float                    // m/s: the tyres' relaxation holds |V_x| at least this
     reference_friction: float           // the ground friction that is the tyres' measured grip
@@ -200,6 +213,9 @@ struct VehicleWheel {
     slip_slope: float       // this sub-step's dF_x/dkappa
     fx_start: float         // and F_x at its start
     kappa_start: float
+    fx_max: float           // the model's bounds on F_x this sub-step (both 0: none)
+    fx_min: float
+    omega_start: float      // the spin at the sub-step's start
     // Kept from step to step.
     omega: float
     angle: float
@@ -290,23 +306,70 @@ default_vehicle_def() -> VehicleDef {
     }
 }
 
+finite(a: float) -> bool { return math.is_valid_float(a) }
+
+// In range and finite. The engine idles above zero (its governor and the
+// automatic clutch work from idle), and the gearbox passes some torque.
 valid_def(def: VehicleDef) -> bool {
     if def.curve_count < 0 || def.curve_count > MAX_CURVE_POINTS || def.gear_count < 0 || def.gear_count > MAX_GEARS { return false }
     if def.aero_count < 0 || def.aero_count > MAX_AERO_POINTS { return false }
-    if def.low_speed <= 0.0 || def.engine_inertia <= 0.0 || def.reference_friction <= 0.0 { return false }
-    if def.launch_rpm <= def.idle_rpm || def.clutch_strength < 0.0 { return false }
     if def.differential != DIFFERENTIAL_OPEN && def.differential != DIFFERENTIAL_LIMITED_SLIP { return false }
+    if (finite(def.idle_rpm) && finite(def.max_rpm) && finite(def.engine_inertia) && finite(def.engine_friction) && finite(def.engine_friction_slope)) == false { return false }
+    if (finite(def.clutch_strength) && finite(def.launch_rpm) && finite(def.reverse_ratio) && finite(def.final_drive) && finite(def.efficiency)) == false { return false }
+    if (finite(def.shift_up_rpm) && finite(def.shift_down_rpm) && finite(def.shift_time) && finite(def.lsd_preload) && finite(def.lsd_ramp)) == false { return false }
+    if (finite(def.ackermann_wheelbase) && finite(def.ackermann) && finite(def.low_speed) && finite(def.reference_friction) && finite(def.air_density)) == false { return false }
+    if (math.is_valid_vec3(def.front_aero_point) && math.is_valid_vec3(def.rear_aero_point) && math.is_valid_vec3(def.drag_point)) == false { return false }
+    i = 0
+    while i < def.curve_count {
+        if (finite(def.curve_rpm[i]) && finite(def.curve_torque[i])) == false { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < def.gear_count {
+        if finite(def.gear_ratios[i]) == false || def.gear_ratios[i] <= 0.0 { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < def.aero_count {
+        if (finite(def.aero_height[i]) && finite(def.front_lift_area[i]) && finite(def.rear_lift_area[i]) && finite(def.drag_area[i])) == false { return false }
+        i = i + 1
+    }
+    if def.idle_rpm <= 0.0 || def.launch_rpm <= def.idle_rpm || def.max_rpm <= def.idle_rpm { return false }
+    if def.low_speed <= 0.0 || def.engine_inertia <= 0.0 || def.reference_friction <= 0.0 || def.clutch_strength < 0.0 { return false }
+    if def.efficiency <= 0.0 || def.efficiency > 1.0 || def.final_drive <= 0.0 || def.reverse_ratio <= 0.0 { return false }
+    if def.shift_time < 0.0 || def.lsd_preload < 0.0 || def.lsd_ramp < 0.0 || def.air_density < 0.0 || def.ackermann_wheelbase < 0.0 { return false }
     return true
 }
 
+// In range and finite, its directions not zero and not along each other.
+valid_wheel_def(def: VehicleWheelDef) -> bool {
+    if (finite(def.radius) && finite(def.inertia) && finite(def.min_length) && finite(def.max_length) && finite(def.spring_rate) && finite(def.damping)) == false { return false }
+    if (finite(def.preload) && finite(def.max_steer) && finite(def.max_brake_torque) && finite(def.max_handbrake_torque) && finite(def.camber)) == false { return false }
+    if math.is_valid_vec3(def.position) == false || math.is_valid_vec3(def.direction) == false || math.is_valid_vec3(def.forward) == false { return false }
+    if def.radius <= 0.0 || def.inertia <= 0.0 || def.min_length < 0.0 || def.max_length < def.min_length { return false }
+    if def.spring_rate <= 0.0 || def.damping < 0.0 || def.preload < 0.0 { return false }
+    if def.max_brake_torque < 0.0 || def.max_handbrake_torque < 0.0 || def.tyre.forces == null { return false }
+    d = math.length(def.direction)
+    f = math.length(def.forward)
+    if d <= 0.0 || f <= 0.0 { return false }
+    // Forward must have a part across the travel to roll along.
+    return math.length(math.cross(def.direction, def.forward)) > 0.001 * d * f
+}
+
+// Null if the host's allocator gives nothing.
 new_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     v = basics.alloc(sizeof(Vehicle)) as *Vehicle
+    if v == null { return null }
+    v.wheels = basics.alloc(MAX_WHEELS * sizeof(VehicleWheel))
+    v.bars = basics.alloc(MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar))
+    if v.wheels == null || v.bars == null {
+        free_vehicle(v)
+        return null
+    }
     v.world = world_id
     v.chassis = def.chassis
     v.def = def
-    v.wheels = basics.alloc(MAX_WHEELS * sizeof(VehicleWheel))
     v.wheel_count = 0
-    v.bars = basics.alloc(MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar))
     v.bar_count = 0
     v.throttle = 0.0
     v.brake = 0.0
@@ -322,12 +385,26 @@ new_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     return v
 }
 
-// A vehicle on `def.chassis` (a dynamic body). Null when the chassis is
-// not a live body or the def is out of range. The vehicle is the
-// caller's: destroy_vehicle before its world.
+// A live world, not mid-step and not recording (a recording could not
+// replay the vehicle's callbacks, #247), and a live dynamic chassis in it.
+can_attach(world_id: WorldId, chassis: BodyId) -> bool {
+    if physics_world.world_of(world_id) == null || dynamics.recording_on(world_id.index1 - 1) { return false }
+    if dynamics.body_is_valid(chassis) == false || chassis.world0 != world_id.index1 - 1 { return false }
+    return dynamics.body_get_type(chassis) == dynamics.BODY_DYNAMIC
+}
+
+// A vehicle on `def.chassis`, a dynamic body of the world. Null when the
+// chassis is not one, the def is out of range, or the world is mid-step
+// or records. The vehicle is the caller's: destroy_vehicle frees it.
 create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
-    if dynamics.body_is_valid(def.chassis) == false || valid_def(def) == false { return null }
+    if can_attach(world_id, def.chassis) == false || valid_def(def) == false { return null }
     v = new_vehicle(world_id, def)
+    if v == null { return null }
+    // The listener first: whatever fails after, nothing holds v.
+    if physics_world.add_step_listener(world_id, cast_wheels, v as ptr) == false {
+        free_vehicle(v)
+        return null
+    }
     anchor_def = dynamics.default_body_def()
     anchor_def.kind = dynamics.BODY_STATIC
     v.anchor = dynamics.create_body(world_id, &anchor_def)
@@ -337,27 +414,45 @@ create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     jd.functions = (&v.functions) as ptr
     jd.user = v as ptr
     v.joint = dynamics.create_custom_joint(world_id, &jd)
-    physics_world.add_step_listener(world_id, cast_wheels, v as ptr)
+    if dynamics.joint_is_valid(v.joint) == false {
+        if dynamics.body_is_valid(v.anchor) { dynamics.destroy_body(v.anchor) }
+        physics_world.remove_step_listener(world_id, v as ptr)
+        free_vehicle(v)
+        return null
+    }
     return v
 }
 
-destroy_vehicle(v: *Vehicle) {
-    if v == null { return }
-    physics_world.remove_step_listener(v.world, v as ptr)
-    if dynamics.joint_is_valid(v.joint) { dynamics.destroy_joint(v.joint, false) }
-    if dynamics.body_is_valid(v.anchor) { dynamics.destroy_body(v.anchor) }
-    basics.free_bytes(v.wheels, MAX_WHEELS * sizeof(VehicleWheel))
-    basics.free_bytes(v.bars, MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar))
+free_vehicle(v: *Vehicle) {
+    if v.wheels != null { basics.free_bytes(v.wheels, MAX_WHEELS * sizeof(VehicleWheel)) }
+    if v.bars != null { basics.free_bytes(v.bars, MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar)) }
     basics.free_bytes(v as ptr, sizeof(Vehicle))
+}
+
+// Frees the vehicle, with its anchor and joint and its listener. False,
+// and nothing changed, while its world steps (from a callback in the
+// step): call it after. After its world is destroyed it only frees.
+destroy_vehicle(v: *Vehicle) -> bool {
+    if v == null { return true }
+    if physics_world.is_valid(v.world) {
+        if physics_world.world_of(v.world) == null { return false }
+        physics_world.remove_step_listener(v.world, v as ptr)
+        // The joint and anchor only while bound to this vehicle: a second
+        // vehicle restored onto them owns them now.
+        if dynamics.joint_is_valid(v.joint) && dynamics.custom_joint_user(v.joint) == (v as ptr) {
+            dynamics.destroy_joint(v.joint, false)
+            if dynamics.body_is_valid(v.anchor) { dynamics.destroy_body(v.anchor) }
+        }
+    }
+    free_vehicle(v)
+    return true
 }
 
 chassis_of(v: *Vehicle) -> BodyId { return v.chassis }
 
 // Adds a wheel; its index, or -1 when full or out of range.
 add_wheel(v: *Vehicle, def: VehicleWheelDef) -> int {
-    if v.wheel_count >= MAX_WHEELS { return 0 - 1 }
-    if def.radius <= 0.0 || def.inertia <= 0.0 || def.max_length < def.min_length || def.spring_rate <= 0.0 || def.damping < 0.0 { return 0 - 1 }
-    if def.max_brake_torque < 0.0 || def.max_handbrake_torque < 0.0 || def.tyre.forces == null { return 0 - 1 }
+    if v.wheel_count >= MAX_WHEELS || valid_wheel_def(def) == false { return 0 - 1 }
     w = wheel_at(v, v.wheel_count)
     w.def = def
     w.def.direction = math.normalize(def.direction)
@@ -395,20 +490,28 @@ add_anti_roll_bar(v: *Vehicle, left: int, right: int, stiffness: float) -> int {
     return v.bar_count - 1
 }
 
+// A control's value clamped to its range; not a number is zero.
+control(value: float, low: float, high: float) -> float {
+    if math.is_valid_float(value) == false { return 0.0 }
+    return math.clamp_float(value, low, high)
+}
+
 // Throttle and brake in 0..1, steer in -1..1 (positive turns toward the
-// chassis's up cross forward). Wakes the chassis when any is set.
+// chassis's up cross forward). Wakes the chassis when any is set; at each
+// step the car keeps itself awake while busy (see wants_awake).
 set_input(v: *Vehicle, throttle: float, brake: float, steer: float) {
-    v.throttle = math.clamp_float(throttle, 0.0, 1.0)
-    v.brake = math.clamp_float(brake, 0.0, 1.0)
-    v.steer = math.clamp_float(steer, -1.0, 1.0)
+    v.throttle = control(throttle, 0.0, 1.0)
+    v.brake = control(brake, 0.0, 1.0)
+    v.steer = control(steer, -1.0, 1.0)
     if v.throttle > 0.0 || v.brake > 0.0 || v.steer != 0.0 { dynamics.body_set_awake(v.chassis, true) }
 }
 
-set_handbrake(v: *Vehicle, handbrake: float) { v.handbrake = math.clamp_float(handbrake, 0.0, 1.0) }
+set_handbrake(v: *Vehicle, handbrake: float) { v.handbrake = control(handbrake, 0.0, 1.0) }
 
 // The clutch pedal: 0 out .. 1 in, or CLUTCH_AUTOMATIC (the default): in
 // by the engine's speed from idle to launch_rpm, out for a shift.
 set_clutch(v: *Vehicle, clutch: float) {
+    if math.is_valid_float(clutch) == false { return }
     if clutch < 0.0 {
         v.clutch_input = CLUTCH_AUTOMATIC
     } else {
@@ -435,11 +538,14 @@ ride_height_rear(v: *Vehicle) -> float { return v.rear_height }
 
 // Seeds a wheel's spin (rad/s), as a car set rolling at a speed is.
 set_wheel_spin(v: *Vehicle, index: int, omega: float) {
-    if index < 0 || index >= v.wheel_count { return }
+    if index < 0 || index >= v.wheel_count || math.is_valid_float(omega) == false { return }
     wheel_at(v, index).omega = omega
 }
 
-set_engine_rpm(v: *Vehicle, rpm: float) { v.engine_omega = math.max_float(rpm, 0.0) / RPM_PER_RAD_S }
+set_engine_rpm(v: *Vehicle, rpm: float) {
+    if math.is_valid_float(rpm) == false { return }
+    v.engine_omega = math.max_float(rpm, 0.0) / RPM_PER_RAD_S
+}
 
 get_wheel_state(v: *Vehicle, index: int) -> VehicleWheelState {
     s = VehicleWheelState { contact: false, point: math.vec3_zero(), normal: math.vec3_zero(), suspension_length: 0.0, omega: 0.0,
@@ -478,7 +584,7 @@ set_wheel_tyre(v: *Vehicle, index: int, model: @keep TyreModel) -> bool {
 // A wheel's radius from now on (a deflating tyre's, say). False if out of
 // range or not above zero.
 set_wheel_radius(v: *Vehicle, index: int, radius: float) -> bool {
-    if index < 0 || index >= v.wheel_count || radius <= 0.0 { return false }
+    if index < 0 || index >= v.wheel_count || math.is_valid_float(radius) == false || radius <= 0.0 { return false }
     wheel_at(v, index).def.radius = radius
     return true
 }
@@ -559,7 +665,10 @@ cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
             w.length = math.max_float(hit.fraction * reach - w.def.radius, 0.0)
             w.grip = dynamics.shape_get_friction(hit.shape_id) / v.def.reference_friction
         } else {
+            // Off the ground the readout shows the ray's end, facing up it.
             w.length = w.def.max_length
+            w.point = math.add(top, math.mul_sv(reach, dir))
+            w.normal = math.mul_sv(-1.0, dir)
         }
         // A wheel leaving the ground lets its spring and slip go.
         if w.contact == false || was == false {
@@ -585,7 +694,24 @@ cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
         v.front_height = ride_height(v, world_id, math.transform_point(xf, v.def.front_aero_point), down)
         v.rear_height = ride_height(v, world_id, math.transform_point(xf, v.def.rear_aero_point), down)
     }
-    shift_gears(v, time_step)
+    if time_step > 0.0 { shift_gears(v, time_step) }
+    // Jolt's rule (VehicleConstraint's PostSimulation): the car sleeps
+    // only with no throttle, no shift under way, the engine at idle and
+    // every wheel all but still. Otherwise its chassis's sleep timer
+    // starts again (waking it if asleep): a car spinning its wheels on
+    // ice, its chassis still, stays awake.
+    if dynamics.body_get_type(v.chassis) == dynamics.BODY_DYNAMIC && wants_awake(v) { dynamics.body_reset_sleep_time(v.chassis) }
+}
+
+wants_awake(v: *Vehicle) -> bool {
+    if v.throttle > 0.0 || v.shift_timer > 0.0 { return true }
+    if v.engine_omega > 1.01 * v.def.idle_rpm / RPM_PER_RAD_S { return true }
+    i = 0
+    while i < v.wheel_count {
+        if math.abs_float(wheel_at(v, i).omega) > SLEEP_WHEEL_SPEED { return true }
+        i = i + 1
+    }
+    return false
 }
 
 // The height of a point over the ground below it, along `down` (10 m if none).
@@ -658,12 +784,15 @@ total_ratio(v: *Vehicle) -> float {
 }
 
 // The tyre's tangent dF_x/dkappa at its slip now (combined, at this load
-// and grip): the slope the spin's implicit step linearises with. Past the
-// peak it falls to zero, never below (a falling slope would make the
-// implicit step unstable; there the spin runs explicitly, as it does).
-slip_slope(w: *VehicleWheel, kappa: float, tan_alpha: float, load: float) -> float {
+// and grip): the slope the spin's implicit step linearises with, the
+// model's own when it gives one (`at`, its forces there), else F_x
+// differenced. Past the peak it falls to zero, never below (a falling
+// slope would make the implicit step unstable; there the spin runs
+// explicitly, as it does).
+slip_slope(w: *VehicleWheel, kappa: float, tan_alpha: float, load: float, at: *TyreForces) -> float {
     if load <= 0.0 { return 0.0 }
-    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
+    if at.has_slope { return math.max_float(at.dfx_dkappa, 0.0) }
+    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0, dfx_dkappa: 0.0, fx_max: 0.0, fx_min: 0.0, has_slope: false, longitudinal_only: true, reversing: false }
     h = 0.0001
     tyre_forces(w, kappa + h, tan_alpha, load, &out)
     up = out.fx
@@ -809,26 +938,26 @@ solve_suspension(w: *VehicleWheel, base: *JointSim, ctx: *StepContext, state: *B
     impulse = total - w.spring_impulse
     w.spring_impulse = total
     apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
-    // The bump stop, rigid, at the shortest length.
+    // The bump stop, rigid, at the shortest length: solved always, as
+    // Box3D's limits are, speculatively while open (it acts only if the
+    // wheel would close the gap within the sub-step).
     separation = length - w.def.min_length
-    if separation < 0.0 || w.bump_impulse > 0.0 {
-        cdot = math.dot(w.normal, point_velocity(state, r))
-        bias = 0.0
-        mass_scale = 1.0
-        impulse_scale = 0.0
-        if separation > 0.0 {
-            bias = separation * ctx.inv_h
-        } else if use_bias {
-            bias = base.constraint_softness.bias_rate * separation
-            mass_scale = base.constraint_softness.mass_scale
-            impulse_scale = base.constraint_softness.impulse_scale
-        }
-        impulse = 0.0 - mass_scale * w.spring_mass * (cdot + bias) - impulse_scale * w.bump_impulse
-        total = math.max_float(w.bump_impulse + impulse, 0.0)
-        impulse = total - w.bump_impulse
-        w.bump_impulse = total
-        apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
+    cdot = math.dot(w.normal, point_velocity(state, r))
+    bias = 0.0
+    mass_scale = 1.0
+    impulse_scale = 0.0
+    if separation > 0.0 {
+        bias = separation * ctx.inv_h
+    } else if use_bias {
+        bias = base.constraint_softness.bias_rate * separation
+        mass_scale = base.constraint_softness.mass_scale
+        impulse_scale = base.constraint_softness.impulse_scale
     }
+    impulse = 0.0 - mass_scale * w.spring_mass * (cdot + bias) - impulse_scale * w.bump_impulse
+    total = math.max_float(w.bump_impulse + impulse, 0.0)
+    impulse = total - w.bump_impulse
+    w.bump_impulse = total
+    apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
 }
 
 // Each bar pushes its compressed wheel up and pulls the other down by
@@ -869,7 +998,27 @@ solve_drive(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) 
         spin_response(v, wheel_at(v, i), state, h)
         i = i + 1
     }
+    engine = v.engine_omega
     solve_driveline(v, h)
+    // The tangent is no bound: in the sub-step a slip passes the tyre's
+    // peak, the line through it runs past the force the tyre can give.
+    // A wheel whose line ends past the model's bound has its force held
+    // there (slope zero, so the wheel and chassis still share it), and the
+    // driveline is solved again from the sub-step's start.
+    pass = 0
+    while pass < PEAK_PASSES && hold_peaks(v, h) {
+        v.engine_omega = engine
+        i = 0
+        while i < v.wheel_count {
+            w = wheel_at(v, i)
+            w.omega = w.omega_start
+            w.torque_impulse = 0.0
+            w.brake_impulse = 0.0
+            i = i + 1
+        }
+        solve_driveline(v, h)
+        pass = pass + 1
+    }
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
@@ -906,12 +1055,14 @@ spin_response(v: *Vehicle, w: *VehicleWheel, state: *BodyState, h: float) {
     inertia = w.def.inertia
     w.torque_impulse = 0.0
     w.brake_impulse = 0.0
+    w.omega_start = w.omega
+    w.fx_max = 0.0
+    w.fx_min = 0.0
     if w.contact == false {
         w.spin_free = w.omega
         w.spin_response = 1.0 / inertia
         return
     }
-    radius = w.def.radius
     r = turned(state, w.r)
     n = w.normal
     fwd = turned(state, w.forward)
@@ -923,19 +1074,49 @@ spin_response(v: *Vehicle, w: *VehicleWheel, state: *BodyState, h: float) {
     w.vsy = math.dot(vp, w.lateral)
     w.speed = math.max_float(math.abs_float(w.vx), v.def.low_speed)
     w.load = w.settled_load
-    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
+    // F_x and its slope at the sub-step's start, for the linearisation.
+    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0, dfx_dkappa: 0.0, fx_max: 0.0, fx_min: 0.0, has_slope: false, longitudinal_only: true, reversing: false }
     tyre_forces(w, w.kappa, w.tan_alpha, w.load, &out)
+    w.fx_max = out.fx_max
+    w.fx_min = out.fx_min
+    w.kappa_start = w.kappa
+    spin_line(w, h, slip_slope(w, w.kappa, w.tan_alpha, w.load, &out), out.fx)
+}
+
+// The spin's line for F_x = f0 + k (kappa1 - kappa_start) (see above).
+spin_line(w: *VehicleWheel, h: float, k: float, f0: float) {
+    inertia = w.def.inertia
+    radius = w.def.radius
     a = 1.0 + h * w.speed / w.sigma_x
     b = h * radius / w.sigma_x
-    s0 = w.kappa - h * w.vx / w.sigma_x
-    k = slip_slope(w, w.kappa, w.tan_alpha, w.load)
+    s0 = w.kappa_start - h * w.vx / w.sigma_x
     w.slip_slope = k
-    w.fx_start = out.fx
-    w.kappa_start = w.kappa
+    w.fx_start = f0
     g = h * radius * k / inertia
     d = 1.0 + g * b / a
-    w.spin_free = (w.omega + h / inertia * (radius * k * w.kappa - radius * out.fx) - g * s0 / a) / d
+    w.spin_free = (w.omega_start + h / inertia * (radius * k * w.kappa_start - radius * f0) - g * s0 / a) / d
     w.spin_response = 1.0 / (inertia * d)
+}
+
+// Each wheel on the ground whose solved line ends past its tyre's bound
+// gets its force held at the bound; true if any did.
+hold_peaks(v: *Vehicle, h: float) -> bool {
+    held = false
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        if w.contact && w.fx_max > w.fx_min && w.slip_slope > 0.0 {
+            a = 1.0 + h * w.speed / w.sigma_x
+            kappa1 = (w.kappa_start - h * w.vx / w.sigma_x + h * w.def.radius / w.sigma_x * w.omega) / a
+            fx = w.fx_start + w.slip_slope * (kappa1 - w.kappa_start)
+            if fx > w.fx_max || fx < w.fx_min {
+                spin_line(w, h, 0.0, math.clamp_float(fx, w.fx_min, w.fx_max))
+                held = true
+            }
+        }
+        i = i + 1
+    }
+    return held
 }
 
 spin_now(w: *VehicleWheel) -> float { return w.spin_free + w.spin_response * (w.torque_impulse + w.brake_impulse) }
@@ -979,9 +1160,17 @@ solve_driveline(v: *Vehicle, h: float) {
         capacity = engaged * d.clutch_strength * h
     }
     share = 1.0 / (driven as float)
+    // The gearbox's loss falls on the side that receives the power: the
+    // wheels get eta of a driving engine's torque, and must give 1/eta of
+    // what an overrunning engine takes (engine braking), so the driveline
+    // never makes energy.
     eta = d.efficiency
-    clutch_mass = 0.0
-    if capacity > 0.0 { clutch_mass = 1.0 / (1.0 / d.engine_inertia + ratio * ratio * eta * share * share * response_sum) }
+    drive_mass = 0.0
+    overrun_mass = 0.0
+    if capacity > 0.0 {
+        drive_mass = 1.0 / (1.0 / d.engine_inertia + ratio * ratio * eta * share * share * response_sum)
+        overrun_mass = 1.0 / (1.0 / d.engine_inertia + ratio * ratio * share * share * response_sum / eta)
+    }
     lsd = driven == 2 && d.differential == DIFFERENTIAL_LIMITED_SLIP
     left = 0 - 1
     right = 0 - 1
@@ -999,17 +1188,18 @@ solve_driveline(v: *Vehicle, h: float) {
     iteration = 0
     while iteration < DRIVELINE_ITERATIONS {
         // The clutch: the engine at the ratio times the carrier's spin.
-        if clutch_mass > 0.0 {
+        if capacity > 0.0 {
             carrier = mean_driven_spin_now(v, driven)
             slip = (engine - clutch / d.engine_inertia) - ratio * carrier
-            delta = slip * clutch_mass
-            total = math.clamp_float(clutch + delta, 0.0 - capacity, capacity)
-            delta = total - clutch
+            mass = drive_mass
+            if clutch < 0.0 || (clutch == 0.0 && slip < 0.0) { mass = overrun_mass }
+            total = math.clamp_float(clutch + slip * mass, 0.0 - capacity, capacity)
+            delta = wheel_side(total, eta) - wheel_side(clutch, eta)
             clutch = total
             i = 0
             while i < v.wheel_count {
                 w = wheel_at(v, i)
-                if w.def.driven { w.torque_impulse = w.torque_impulse + delta * ratio * eta * share }
+                if w.def.driven { w.torque_impulse = w.torque_impulse + delta * ratio * share }
                 i = i + 1
             }
         }
@@ -1018,7 +1208,7 @@ solve_driveline(v: *Vehicle, h: float) {
         if lsd {
             l = wheel_at(v, left)
             rw = wheel_at(v, right)
-            limit = h * d.lsd_preload + d.lsd_ramp * math.abs_float(clutch * ratio * eta)
+            limit = h * d.lsd_preload + d.lsd_ramp * math.abs_float(wheel_side(clutch, eta) * ratio)
             mass = 1.0 / (l.spin_response + rw.spin_response)
             delta = (spin_now(l) - spin_now(rw)) * mass
             total = math.clamp_float(locking + delta, 0.0 - limit, limit)
@@ -1048,6 +1238,13 @@ solve_driveline(v: *Vehicle, h: float) {
         w.omega = spin_now(w)
         i = i + 1
     }
+}
+
+// The clutch's impulse as the wheels feel it, before the ratio: eta of
+// it while the engine drives, 1/eta of it while the wheels drive the engine.
+wheel_side(clutch: float, eta: float) -> float {
+    if clutch >= 0.0 { return clutch * eta }
+    return clutch / eta
 }
 
 mean_driven_spin(v: *Vehicle, driven: int) -> float {
@@ -1080,7 +1277,7 @@ finish_tyre(w: *VehicleWheel, h: float) {
     a = 1.0 + h * w.speed / w.sigma_x
     w.kappa = (w.kappa - h * w.vx / w.sigma_x + h * radius / w.sigma_x * w.omega) / a
     w.tan_alpha = (w.tan_alpha + h * w.vsy / w.sigma_y) / (1.0 + h * w.speed / w.sigma_y)
-    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
+    out = TyreForces { fx: 0.0, fy: 0.0, mz: 0.0, dfx_dkappa: 0.0, fx_max: 0.0, fx_min: 0.0, has_slope: false, longitudinal_only: false, reversing: w.vx < 0.0 }
     tyre_forces(w, w.kappa, w.tan_alpha, w.load, &out)
     // F_x as the spin's step had it (see spin_response); F_y at the new slip.
     out.fx = w.fx_start + w.slip_slope * (w.kappa - w.kappa_start)
@@ -1096,6 +1293,11 @@ finish_tyre(w: *VehicleWheel, h: float) {
 
 // The model's forces, mirrored for a tyre fitted on the other side.
 tyre_forces(w: *VehicleWheel, kappa: float, tan_alpha: float, load: float, out: *TyreForces) {
+    // A host model that gives no slope or peak leaves these unset.
+    out.has_slope = false
+    out.dfx_dkappa = 0.0
+    out.fx_max = 0.0
+    out.fx_min = 0.0
     if w.def.mirrored == false {
         tyre.model_forces(&w.def.tyre, kappa, tan_alpha, load, w.def.camber, w.grip, out)
         return
@@ -1150,8 +1352,9 @@ local_offset(v: *Vehicle, q: Quat, local_center: Vec3, point: Vec3) -> Vec3 {
 
 // The vehicle's own state as bytes (doubles), beside a world snapshot: the
 // anchor's and joint's ids, the inputs, the engine and gearbox, and each
-// wheel's spin, slip, impulses and last forces. state_size gives the
-// bytes save_state writes.
+// wheel's contact, spin, slip, impulses and last forces. state_size gives
+// the bytes save_state writes. The wheels' defs are not in it (the host
+// adds the same ones again, with any radius or tyre it changed since).
 state_size(v: *Vehicle) -> int { return (STATE_HEAD + STATE_PER_WHEEL * v.wheel_count) * 8 }
 
 put(block: ptr, index: int, x: float) {
@@ -1173,7 +1376,7 @@ flag(b: bool) -> float {
 // Writes the state into `block` (state_size bytes); false if too small.
 save_state(v: *Vehicle, block: ptr, size: int) -> bool {
     if block == null || size < state_size(v) { return false }
-    put(block, 0, STATE_VERSION as float)
+    put(block, 0, STATE_FORMAT)
     put(block, 1, v.wheel_count as float)
     put(block, 2, v.anchor.index1 as float)
     put(block, 3, v.anchor.generation as float)
@@ -1209,40 +1412,90 @@ save_state(v: *Vehicle, block: ptr, size: int) -> bool {
         put(block, at + 13, w.mz)
         put(block, at + 14, w.slide_x)
         put(block, at + 15, w.slide_y)
+        put(block, at + 16, w.point.x)
+        put(block, at + 17, w.point.y)
+        put(block, at + 18, w.point.z)
+        put(block, at + 19, w.normal.x)
+        put(block, at + 20, w.normal.y)
+        put(block, at + 21, w.normal.z)
+        put(block, at + 22, w.length)
         i = i + 1
     }
     return true
 }
 
+// A block that is a state, whole and finite, for `wheels` wheels (or
+// any number when wheels < 0); its ids fit an int.
+state_fits(block: ptr, size: int, wheels: int) -> bool {
+    if block == null || size < STATE_HEAD * 8 || take(block, 0) != STATE_FORMAT { return false }
+    count = take(block, 1)
+    if finite(count) == false || count < 0.0 || count > (MAX_WHEELS as float) || count != ((count as int) as float) { return false }
+    if wheels >= 0 && (count as int) != wheels { return false }
+    n = STATE_HEAD + STATE_PER_WHEEL * (count as int)
+    if size < n * 8 { return false }
+    i = 1
+    while i < n {
+        if finite(take(block, i)) == false { return false }
+        i = i + 1
+    }
+    i = 2
+    while i <= 5 {
+        id = take(block, i)
+        if id < 0.0 || id > STATE_MAX_ID || id != ((id as int) as float) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+same_body(a: BodyId, b: BodyId) -> bool { return a.index1 == b.index1 && a.world0 == b.world0 && a.generation == b.generation }
+
 // A vehicle bound again to its chassis, anchor and joint in a world loaded
-// from a snapshot (in this process or another): the anchor and joint ids
-// come from the state saved with it. Add the same wheels and bars in the
-// same order, then load_state. Null if the state or the ids do not fit.
+// from a snapshot (in this process or another), whose load left the joint
+// unbound: the anchor and joint ids come from the state saved with it.
+// Add the same wheels and bars in the same order, then load_state. Null
+// if the state or the ids do not fit: the joint must join this chassis to
+// the saved anchor and be bound to no other vehicle. (A world restored in
+// place keeps its vehicles: load_state on each binds it again.)
 restore_vehicle(world_id: WorldId, def: VehicleDef, block: ptr, size: int) -> *Vehicle {
-    if block == null || size < STATE_HEAD * 8 || take(block, 0) != (STATE_VERSION as float) { return null }
-    if dynamics.body_is_valid(def.chassis) == false || valid_def(def) == false { return null }
+    if state_fits(block, size, -1) == false { return null }
+    if can_attach(world_id, def.chassis) == false || valid_def(def) == false { return null }
     world0 = world_id.index1 - 1
     anchor = BodyId { index1: take(block, 2) as int, world0: world0, generation: take(block, 3) as int }
     joint = JointId { index1: take(block, 4) as int, world0: world0, generation: take(block, 5) as int }
     if dynamics.body_is_valid(anchor) == false || dynamics.joint_is_valid(joint) == false { return null }
+    if same_body(dynamics.joint_get_body_a(joint), def.chassis) == false || same_body(dynamics.joint_get_body_b(joint), anchor) == false { return null }
+    if dynamics.custom_joint_user(joint) != null { return null }
     v = new_vehicle(world_id, def)
+    if v == null { return null }
     v.anchor = anchor
     v.joint = joint
-    if dynamics.custom_joint_bind(joint, (&v.functions) as ptr, v as ptr) == false {
-        basics.free_bytes(v.wheels, MAX_WHEELS * sizeof(VehicleWheel))
-        basics.free_bytes(v.bars, MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar))
-        basics.free_bytes(v as ptr, sizeof(Vehicle))
+    if physics_world.add_step_listener(world_id, cast_wheels, v as ptr) == false {
+        free_vehicle(v)
         return null
     }
-    physics_world.add_step_listener(world_id, cast_wheels, v as ptr)
+    if dynamics.custom_joint_bind(joint, (&v.functions) as ptr, v as ptr) == false {
+        physics_world.remove_step_listener(world_id, v as ptr)
+        free_vehicle(v)
+        return null
+    }
     return v
 }
 
-// Sets the state saved by save_state on a vehicle with the same wheels;
-// false (nothing changed) if it does not fit.
+// Sets the state saved by save_state on this vehicle (its own, or the one
+// it was restored from), with the same wheels, and binds its joint again
+// (a world snapshot restored in place leaves it unbound). False, nothing
+// changed, if the block does not fit: another vehicle's, a gear out of
+// range, a value not finite, or the world mid-step.
 load_state(v: *Vehicle, block: ptr, size: int) -> bool {
-    if block == null || size < STATE_HEAD * 8 || take(block, 0) != (STATE_VERSION as float) { return false }
-    if (take(block, 1) as int) != v.wheel_count || size < state_size(v) { return false }
+    if state_fits(block, size, v.wheel_count) == false { return false }
+    gear = take(block, 11)
+    if gear != ((gear as int) as float) || gear < -1.0 || gear > (v.def.gear_count as float) { return false }
+    if (take(block, 2) as int) != v.anchor.index1 || (take(block, 3) as int) != v.anchor.generation { return false }
+    if (take(block, 4) as int) != v.joint.index1 || (take(block, 5) as int) != v.joint.generation { return false }
+    if physics_world.world_of(v.world) == null || dynamics.joint_is_valid(v.joint) == false { return false }
+    user = dynamics.custom_joint_user(v.joint)
+    if user != null && user != (v as ptr) { return false }
+    if dynamics.custom_joint_bind(v.joint, (&v.functions) as ptr, v as ptr) == false { return false }
     v.throttle = take(block, 6)
     v.brake = take(block, 7)
     v.steer = take(block, 8)
@@ -1273,6 +1526,9 @@ load_state(v: *Vehicle, block: ptr, size: int) -> bool {
         w.mz = take(block, at + 13)
         w.slide_x = take(block, at + 14)
         w.slide_y = take(block, at + 15)
+        w.point = math.vec3(take(block, at + 16), take(block, at + 17), take(block, at + 18))
+        w.normal = math.vec3(take(block, at + 19), take(block, at + 20), take(block, at + 21))
+        w.length = take(block, at + 22)
         i = i + 1
     }
     return true

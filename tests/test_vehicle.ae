@@ -36,10 +36,12 @@ import aephysics.physics_world
 import aephysics.tyre
 import aephysics.vehicle
 import aephysics.snapshot
+import aephysics.recording
 
 extern exit(code: int)
 extern malloc(size: int) -> ptr
 extern free(p: ptr)
+extern memcpy(to: ptr, from: ptr, size: int) -> ptr
 
 const TIME_STEP = 0.016666666666666666
 const SUB_STEPS = 4
@@ -290,6 +292,30 @@ straight_line() {
     check(a.x == b.x && a.y == b.y && a.z == b.z, "launch: the same bits twice")
 }
 
+// The published tyre's most braking force at a load: its pure
+// longitudinal curve's peak over slip ratios 0 to -1.
+braking_peak(fz: float) -> float {
+    m = g_tyre as *MagicFormula
+    peak = 0.0
+    best = 0.0
+    k = 0
+    while k <= 400 {
+        f = math.abs_float(tyre.magic_formula_pure_longitudinal(m, -0.0025 * k, fz, 0.0))
+        if f > peak {
+            peak = f
+            best = -0.0025 * k
+        }
+        k = k + 1
+    }
+    // Refined about the best sample, to a millionth in kappa.
+    k = 0 - 2500
+    while k <= 2500 {
+        peak = math.max_float(peak, math.abs_float(tyre.magic_formula_pure_longitudinal(m, best + 0.000001 * k, fz, 0.0)))
+        k = k + 1
+    }
+    return peak
+}
+
 braking() {
     world_id = make_world(0.0)
     speed = 30.0
@@ -298,6 +324,9 @@ braking() {
     start = dynamics.body_get_position(v.chassis)
     vehicle.set_input(v, 0.0, 1.0, 0.0)
     worst = 0.0
+    // Each tyre's force against its peak at the load it has, every step:
+    // never past it, even in the sub-step the slip passes the peak.
+    worst_share = 0.0
     previous = dynamics.body_get_linear_velocity(v.chassis).z
     steps = 0
     while steps < 600 && previous > 0.01 {
@@ -305,30 +334,28 @@ braking() {
         now = dynamics.body_get_linear_velocity(v.chassis).z
         decel = (previous - now) / TIME_STEP
         if decel > worst { worst = decel }
+        i = 0
+        while i < 4 {
+            s = vehicle.get_wheel_state(v, i)
+            if s.contact && s.fz > 0.0 { worst_share = math.max_float(worst_share, math.abs_float(s.fx) / braking_peak(s.fz)) }
+            i = i + 1
+        }
         previous = now
         steps = steps + 1
     }
     distance = dynamics.body_get_position(v.chassis).z - start.z
     // The tyres' most: each tyre's peak longitudinal force at its static load.
-    m = g_tyre as *MagicFormula
     limit = 0.0
     i = 0
     while i < 4 {
-        fz = corner_mass(i < 2) * GRAVITY
-        peak = 0.0
-        k = 0
-        while k < 400 {
-            f = math.abs_float(tyre.magic_formula_pure_longitudinal(m, -0.0025 * k, fz, 0.0))
-            if f > peak { peak = f }
-            k = k + 1
-        }
-        limit = limit + peak
+        limit = limit + braking_peak(corner_mass(i < 2) * GRAVITY)
         i = i + 1
     }
     limit = limit / MASS
-    println("braking from ${speed} m/s: stopped in ${distance} m after ${steps} steps, worst ${worst} m/s^2 (tyres' static-load peak ${limit})")
+    println("braking from ${speed} m/s: stopped in ${distance} m after ${steps} steps, worst ${worst} m/s^2 (tyres' static-load peak ${limit}); worst tyre past its peak by ${worst_share - 1.0}")
     check(previous <= 0.01, "braking: the car stops")
     check(worst < 1.1 * limit, "braking: no faster than the tyres allow")
+    check(worst_share < 1.000001, "braking: no tyre's force past its peak at its load (to round-off)")
     check(distance > speed * speed / (2.0 * 1.1 * limit), "braking: no shorter than the tyres allow")
     vehicle.destroy_vehicle(v)
     dynamics.destroy_world(world_id)
@@ -398,8 +425,8 @@ axle_trail(front: bool) -> float {
     m = g_tyre as *MagicFormula
     fz = corner_mass(front) * GRAVITY
     h = 0.000001
-    up = tyre.TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
-    down = tyre.TyreForces { fx: 0.0, fy: 0.0, mz: 0.0 }
+    up = tyre.TyreForces { fx: 0.0, fy: 0.0, mz: 0.0, dfx_dkappa: 0.0, fx_max: 0.0, fx_min: 0.0, has_slope: false, longitudinal_only: false, reversing: false }
+    down = tyre.TyreForces { fx: 0.0, fy: 0.0, mz: 0.0, dfx_dkappa: 0.0, fx_max: 0.0, fx_min: 0.0, has_slope: false, longitudinal_only: false, reversing: false }
     tyre.magic_formula_forces(m, 0.0, h, fz, 0.0, 1.0, &up)
     tyre.magic_formula_forces(m, 0.0, 0.0 - h, fz, 0.0, 1.0, &down)
     return 0.0 - (up.mz - down.mz) / (up.fy - down.fy)
@@ -663,34 +690,37 @@ handbrake() {
 
 // A tyre swapped at run time: the same car on tyres of half the
 // longitudinal grip (lambda_mu_x 0.5) brakes at most half as hard.
-tyre_swap() {
+// Full brakes from 20 m/s for a second, on the published tyres or on
+// worn ones swapped in at run time; the mean deceleration.
+brake_second(worn_tyres: bool) -> float {
     world_id = make_world(0.0)
     v = make_car(world_id, 20.0)
     worn = tyre.example_pac2002_235_60r16()
     worn.lmux = 0.5
-    model = tyre.magic_formula_model(&worn)
-    check(vehicle.set_wheel_tyre(v, 9, model) == false, "tyre swap: refused out of range")
-    i = 0
-    while i < 4 {
-        check(vehicle.set_wheel_tyre(v, i, model), "tyre swap: taken")
-        i = i + 1
+    if worn_tyres {
+        model = tyre.magic_formula_model(&worn)
+        check(vehicle.set_wheel_tyre(v, 9, model) == false, "tyre swap: refused out of range")
+        i = 0
+        while i < 4 {
+            check(vehicle.set_wheel_tyre(v, i, model), "tyre swap: taken")
+            i = i + 1
+        }
     }
     run(world_id, 0.25)
     vehicle.set_input(v, 0.0, 1.0, 0.0)
-    worst = 0.0
-    previous = dynamics.body_get_linear_velocity(v.chassis).z
-    steps = 0
-    while steps < 60 {
-        physics_world.step(world_id, TIME_STEP, SUB_STEPS)
-        now = dynamics.body_get_linear_velocity(v.chassis).z
-        worst = math.max_float(worst, (previous - now) / TIME_STEP)
-        previous = now
-        steps = steps + 1
-    }
-    println("tyre swap: on half the grip, worst ${worst} m/s^2")
-    check(worst < 0.55 * 12.6935 && worst > 0.4 * 12.6935, "tyre swap: half the grip, half the braking")
+    v0 = dynamics.body_get_linear_velocity(v.chassis).z
+    run(world_id, 1.0)
+    decel = v0 - dynamics.body_get_linear_velocity(v.chassis).z
     vehicle.destroy_vehicle(v)
     dynamics.destroy_world(world_id)
+    return decel
+}
+
+tyre_swap() {
+    full = brake_second(false)
+    worn = brake_second(true)
+    println("tyre swap: braking ${full} m/s^2 on the published tyres, ${worn} on half the grip (ratio ${worn / full})")
+    check(worn / full > 0.4 && worn / full < 0.6, "tyre swap: half the grip, half the braking")
 }
 
 // Engine braking: off the throttle in second, the engine's friction
@@ -719,7 +749,9 @@ coast(gear: int) -> float {
         ratio = 2.1 * 3.8
         torque = 30.0 + 0.02 * 0.5 * (e0 + e1)
         wheels = 2.0 * 0.7 * 17.0 + 2.0 * 0.7 * 22.0
-        expected = torque * ratio * 0.92 / (RADIUS * (MASS + wheels + 0.06 * ratio * ratio * 0.92 / (RADIUS * RADIUS)))
+        // Overrun: the wheels drive the engine, so they give 1/eta of
+        // the torque it takes.
+        expected = torque * ratio / (0.92 * RADIUS * (MASS + wheels + 0.06 * ratio * ratio / (0.92 * RADIUS * RADIUS)))
     }
     println("coasting in gear ${gear} from ${speed} m/s: ${decel} m/s^2 (expected ${expected})")
     vehicle.destroy_vehicle(v)
@@ -795,10 +827,151 @@ main() {
     tyre_swap()
     engine_braking()
     snapshot_round_trip()
+    snapshot_in_place()
+    refusals()
+    stays_awake()
     hull.destroy_hull(g_ground as *HullData)
     hull.destroy_hull(g_split_left as *HullData)
     hull.destroy_hull(g_split_right as *HullData)
     hull.destroy_hull(g_chassis_hull as *HullData)
     println("test_vehicle: ${g_checks - g_failures}/${g_checks} checks passed")
     if g_failures > 0 { exit(1) }
+}
+
+// The block's doubles, one changed: a copy for the refusals.
+changed_block(block: ptr, size: int, index: int, value: float) -> ptr {
+    copy = malloc(size)
+    memcpy(copy, block, size)
+    x = value
+    memcpy(copy + index * 8, (&x) as ptr, 8)
+    return copy
+}
+
+// Not a number, made at run time.
+nan() -> float {
+    zero = 0.0
+    return zero / zero
+}
+
+// A world snapshot restored in place (rewinding the world the car is in):
+// its listeners stay, its joint's callbacks are cleared by the load, and
+// load_state on the live vehicle binds them again and runs on to the same
+// bits. Then the blocks load_state refuses, a second restore onto a bound
+// joint, and a loaded world stepped before its vehicle is restored.
+snapshot_in_place() {
+    world_id = make_world(0.0)
+    v = make_car(world_id, 0.0)
+    vehicle.set_gear(v, 1)
+    vehicle.set_input(v, 0.25, 0.0, 0.3)
+    run(world_id, 1.0)
+    data, size = snapshot.save_world(world_id)
+    state_size = vehicle.state_size(v)
+    block = malloc(state_size)
+    vehicle.save_state(v, block, state_size)
+    run(world_id, 1.0)
+    a = dynamics.body_get_position(v.chassis)
+    a_rpm = vehicle.engine_rpm(v)
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - GRAVITY, 0.0 - GRAVITY * tyre.exact_sin(0.0))
+    check(snapshot.restore_world(world_id, &wdef, data, size), "snapshot in place: the world restored")
+    check(dynamics.custom_joint_user(v.joint) == null, "snapshot in place: the load leaves the joint unbound")
+    // Refused: a gear out of range, a value not finite, another vehicle's ids, the wrong size.
+    bad = changed_block(block, state_size, 11, 12.0)
+    check(vehicle.load_state(v, bad, state_size) == false, "load_state: refuses a gear out of range")
+    free(bad)
+    bad = changed_block(block, state_size, 13, nan())
+    check(vehicle.load_state(v, bad, state_size) == false, "load_state: refuses a value not finite")
+    free(bad)
+    bad = changed_block(block, state_size, 4, (v.joint.index1 + 1) as float)
+    check(vehicle.load_state(v, bad, state_size) == false, "load_state: refuses another vehicle's state")
+    free(bad)
+    bad = changed_block(block, state_size, 0, 1.0)
+    check(vehicle.load_state(v, bad, state_size) == false, "load_state: refuses another format")
+    free(bad)
+    check(vehicle.load_state(v, block, state_size - 8) == false, "load_state: refuses a short block")
+    check(vehicle.load_state(v, block, state_size), "snapshot in place: the live vehicle takes its state")
+    check(dynamics.custom_joint_user(v.joint) == (v as ptr), "snapshot in place: and its joint is bound again")
+    // The joint is bound: a second vehicle is not restored onto it.
+    check(vehicle.restore_vehicle(world_id, engine_def(v.chassis), block, state_size) == null, "restore_vehicle: refuses a joint bound to a vehicle")
+    run(world_id, 1.0)
+    b = dynamics.body_get_position(v.chassis)
+    println("snapshot in place: original ${a.x} ${a.y} ${a.z}, ${a_rpm} rpm; rewound ${b.x} ${b.y} ${b.z}, ${vehicle.engine_rpm(v)} rpm")
+    check(a.x == b.x && a.y == b.y && a.z == b.z && a_rpm == vehicle.engine_rpm(v), "snapshot in place: runs on to the same bits")
+    // Loaded and stepped with no vehicle restored: the joint does nothing.
+    loaded = snapshot.load_world(&wdef, data, size)
+    chassis = BodyId { index1: v.chassis.index1, world0: loaded.index1 - 1, generation: v.chassis.generation }
+    run(loaded, 0.5)
+    p = dynamics.body_get_position(chassis)
+    check(math.is_valid_vec3(p), "snapshot: a loaded world steps safely before its vehicle is restored")
+    // Restored onto the wrong chassis (the anchor in its place): refused.
+    anchor = BodyId { index1: v.anchor.index1, world0: loaded.index1 - 1, generation: v.anchor.generation }
+    check(vehicle.restore_vehicle(loaded, engine_def(anchor), block, state_size) == null, "restore_vehicle: refuses a chassis the joint does not hold")
+    dynamics.destroy_world(loaded)
+    free(block)
+    snapshot.free_snapshot(data, size)
+    check(vehicle.destroy_vehicle(v), "destroy_vehicle: done")
+    dynamics.destroy_world(world_id)
+}
+
+// Defs out of range and worlds that cannot take a vehicle.
+refusals() {
+    world_id = make_world(0.0)
+    def = car_def(world_id, 0.0)
+    bad = def
+    bad.idle_rpm = 0.0
+    check(vehicle.create_vehicle(world_id, bad) == null, "create_vehicle: refuses an engine with no idle")
+    bad = def
+    bad.efficiency = nan()
+    check(vehicle.create_vehicle(world_id, bad) == null, "create_vehicle: refuses a value not finite")
+    bad = def
+    bad.gear_ratios[3] = 0.0
+    check(vehicle.create_vehicle(world_id, bad) == null, "create_vehicle: refuses a gear with no ratio")
+    bad = def
+    bad.lsd_preload = -1.0
+    check(vehicle.create_vehicle(world_id, bad) == null, "create_vehicle: refuses a negative differential lock")
+    bdef = dynamics.default_body_def()
+    bad = def
+    bad.chassis = dynamics.create_body(world_id, &bdef)
+    check(vehicle.create_vehicle(world_id, bad) == null, "create_vehicle: refuses a static chassis")
+    r = recording.create_recording()
+    recording.start_recording(world_id, r)
+    check(vehicle.create_vehicle(world_id, def) == null, "create_vehicle: refused while the world records (#247)")
+    recording.stop_recording(world_id)
+    recording.destroy_recording(r)
+    v = vehicle.create_vehicle(world_id, def)
+    check(v != null, "create_vehicle: the def itself is taken")
+    model = tyre.magic_formula_model(g_tyre as *MagicFormula)
+    w = wheel_def(0.9, 0.0, true, model)
+    w.forward = w.direction
+    check(vehicle.add_wheel(v, w) < 0, "add_wheel: refuses a forward along the travel")
+    w = wheel_def(0.9, 0.0, true, model)
+    w.spring_rate = nan()
+    check(vehicle.add_wheel(v, w) < 0, "add_wheel: refuses a value not finite")
+    vehicle.set_input(v, nan(), 0.5, 0.0)
+    vehicle.set_input(v, nan(), 0.0, 0.0)
+    check(vehicle.add_wheel(v, wheel_def(0.9, 0.0, true, model)) == 0, "add_wheel: a good wheel is taken")
+    vehicle.destroy_vehicle(v)
+    dynamics.destroy_world(world_id)
+}
+
+// The chassis held still on ice with the throttle on: its wheels spin,
+// so the car stays awake (Jolt's rule) rather than sleeping with them.
+// Parked with nothing on, it sleeps.
+stays_awake() {
+    world_id = make_world(0.0)
+    def = car_def(world_id, 0.0)
+    def.reference_friction = 600000.0   // the ground's 0.6 a millionth of the tyres' grip: ice and less
+    v = build_car(world_id, def, 0.0)
+    vehicle.set_gear(v, 1)
+    vehicle.set_input(v, 0.0, 0.0, 0.0)
+    run(world_id, 3.0)
+    asleep_parked = dynamics.body_is_awake(v.chassis) == false
+    vehicle.set_input(v, 0.3, 0.0, 0.0)
+    run(world_id, 3.0)
+    spin = vehicle.get_wheel_state(v, 3).omega
+    println("awake: parked asleep ${asleep_parked}; on ice with throttle, rear spin ${spin} rad/s, awake ${dynamics.body_is_awake(v.chassis)}")
+    check(asleep_parked, "sleep: a parked car with nothing on sleeps")
+    check(spin > 1.0 && dynamics.body_is_awake(v.chassis), "sleep: a car spinning its wheels stays awake")
+    vehicle.destroy_vehicle(v)
+    dynamics.destroy_world(world_id)
 }

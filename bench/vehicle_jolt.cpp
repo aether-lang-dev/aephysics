@@ -2,9 +2,12 @@
 // on a flat ground, 600 steps of 1/60. Jolt's VehicleConstraint with a
 // WheeledVehicleController (rays, its default tyre friction curves), on
 // the same chassis (505 kg, the same centre of mass and inertia), wheels,
-// springs (3 Hz, damping ratio 0.3), engine curve, gears and brakes.
-// Jolt's recommended setting is one collision step a 60 Hz step; it is
-// also run at four, the sub-steps ours takes.
+// springs (3 Hz, damping ratio 0.3), engine curve, gears, shift time,
+// brakes (no handbrake) and an open differential. Jolt's recommended
+// setting is one collision step a 60 Hz step, and that is the like for
+// like figure: a Jolt collision step is a whole step (the wheels cast
+// again, the solver's iterations again), where ours casts once a step and
+// sub-steps its solve. It is also run at four, for reference.
 //
 //   vehicle_jolt [collision steps]
 #include <Jolt/Jolt.h>
@@ -22,6 +25,7 @@
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -89,7 +93,7 @@ static WheelSettingsWV* wheel( float x, float z, bool front )
 	w->mSuspensionSpring.mDamping = 0.3f;
 	w->mMaxSteerAngle = front ? 0.3f : 0.0f;
 	w->mMaxBrakeTorque = front ? 2500.0f : 1500.0f;
-	w->mMaxHandBrakeTorque = front ? 0.0f : 1000.0f;
+	w->mMaxHandBrakeTorque = 0.0f;
 	w->mInertia = 0.7f * ( front ? 17.0f : 22.0f ) * RADIUS * RADIUS;
 	return w;
 }
@@ -122,7 +126,7 @@ static void run( int count, int collisionSteps )
 		s.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
 		s.mMassPropertiesOverride.mMass = 505.0f;
 		s.mMassPropertiesOverride.mInertia = Mat44::sScale( Vec3( 678.9f, 764.8f, 116.5f ) );
-		s.mAllowSleeping = false;
+		s.mAllowSleeping = true; // as ours; a car with throttle on keeps itself awake in both
 		Body* body = bodies.CreateBody( s );
 		bodies.AddBody( body->GetID(), EActivation::Activate );
 		cars.push_back( body->GetID() );
@@ -135,7 +139,7 @@ static void run( int count, int collisionSteps )
 		controller->mEngine.mMaxRPM = 13500.0f;
 		controller->mEngine.mInertia = 0.06f;
 		controller->mEngine.mNormalizedTorque.Clear();
-		controller->mEngine.mNormalizedTorque.AddPoint( 0.0f, 0.6f );
+		controller->mEngine.mNormalizedTorque.AddPoint( 0.0f, 250.0f / 390.0f ); // ours holds the first point's torque below it
 		controller->mEngine.mNormalizedTorque.AddPoint( 4000.0f / 13500.0f, 250.0f / 390.0f );
 		controller->mEngine.mNormalizedTorque.AddPoint( 7000.0f / 13500.0f, 330.0f / 390.0f );
 		controller->mEngine.mNormalizedTorque.AddPoint( 10500.0f / 13500.0f, 1.0f );
@@ -144,10 +148,16 @@ static void run( int count, int collisionSteps )
 		controller->mTransmission.mGearRatios = { 2.9f, 2.1f, 1.7f, 1.4f, 1.2f, 1.05f };
 		controller->mTransmission.mShiftUpRPM = 12500.0f;
 		controller->mTransmission.mShiftDownRPM = 7000.0f;
+		// Ours: the clutch out for shift_time (0.1 s), then back in by the
+		// engine's speed, and no wait before the next shift.
+		controller->mTransmission.mSwitchTime = 0.1f;
+		controller->mTransmission.mClutchReleaseTime = 0.0f;
+		controller->mTransmission.mSwitchLatency = 0.0f;
 		controller->mDifferentials.resize( 1 );
 		controller->mDifferentials[0].mLeftWheel = 2;
 		controller->mDifferentials[0].mRightWheel = 3;
 		controller->mDifferentials[0].mDifferentialRatio = 3.8f;
+		controller->mDifferentials[0].mLimitedSlipRatio = FLT_MAX; // open, as ours (Jolt's default is 1.4)
 		vehicle.mController = controller;
 		Ref<VehicleConstraint> c = new VehicleConstraint( *body, vehicle );
 		c->SetVehicleCollisionTester( new VehicleCollisionTesterRay( Layers::MOVING ) );

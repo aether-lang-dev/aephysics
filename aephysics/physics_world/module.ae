@@ -34,7 +34,7 @@ import aephysics.parallel
 import aephysics.debug_draw
 
 exports (
-    add_step_listener, remove_step_listener, MAX_STEP_LISTENERS,
+    add_step_listener, remove_step_listener,
     get_profile, get_max_capacity, world_byte_count, dump_memory_stats, world_draw, Version, get_version, is_double_precision, is_avx2_available, get_world_count, get_max_world_count,
     RayResult, BodyCastResult, BodyPlaneResult, BodyTOIResult, ExplosionDef, Counters,
     step, world_of, is_valid,
@@ -170,54 +170,42 @@ is_valid(id: WorldId) -> bool { return dynamics.world_is_valid(id) }
 
 // --- the step ----------------------------------------------------------------------------------------------------
 
-// One step of the world (b3World_Step): the events cleared, the broad
-// phase's new pairs made contacts, the step's context (the contact
-// hertz reduced for large steps, the static contacts twice as stiff
-// and half as damped), the narrow phase, the solve when time passes,
-// the sensors, the stack grown to the step's peak, the end events
-// swapped. A zero time step collides without solving.
 // Step listeners (#245; Jolt's PhysicsStepListener): functions called at
 // the start of each step of a world, before its pairs update, with the
 // world unlocked (they may query it and set velocities, forces and joint
 // settings) and in the order they were added. A vehicle casts its wheels
-// in one. Kept by the world's slot and generation, so a listener of a
-// destroyed world is dropped, never called on its successor.
-const MAX_STEP_LISTENERS = 16
+// in one. The world keeps them, as many as are added, through
+// reset_world, and lets them go with it. A listener added by a listener
+// is called from the next step; one removed by a listener is not called
+// again, in this step or after.
 
-struct StepListener {
-    world0: int
-    generation: int
-    listener_fn: fn(WorldId, float, ptr)
-    context: ptr
-}
+listener_at(w: *World, i: int) -> *StepListener { return (w.step_listeners.data + i * sizeof(StepListener)) as *StepListener }
 
-var g_step_listeners: ptr = null
-var g_step_listener_count = 0
-
-step_listener_at(i: int) -> *StepListener { return (g_step_listeners + i * sizeof(StepListener)) as *StepListener }
-
-// Adds a listener; false when the world is not live or the table is full.
+// Adds a listener; false when the world is not live or is mid-step.
 add_step_listener(id: WorldId, listener_fn: fn(WorldId, float, ptr), context: ptr) -> bool {
-    if world_of(id) == null { return false }
-    if g_step_listeners == null { g_step_listeners = basics.alloc(MAX_STEP_LISTENERS * sizeof(StepListener)) }
-    drop_stale_listeners()
-    if g_step_listener_count >= MAX_STEP_LISTENERS { return false }
-    l = step_listener_at(g_step_listener_count)
-    l.world0 = id.index1 - 1
-    l.generation = id.generation
+    w = world_of(id)
+    if w == null { return false }
+    index = basics.buffer_push(&w.step_listeners)
+    l = listener_at(w, index)
     l.listener_fn = listener_fn
     l.context = context
-    g_step_listener_count = g_step_listener_count + 1
+    l.removed = false
     return true
 }
 
-// Removes the world's listener with this context; false if none.
+// Removes the world's first listener with this context; false if none,
+// or when the world is not live or is mid-step.
 remove_step_listener(id: WorldId, context: ptr) -> bool {
+    w = world_of(id)
+    if w == null { return false }
     i = 0
-    while i < g_step_listener_count {
-        l = step_listener_at(i)
-        if l.world0 == id.index1 - 1 && l.generation == id.generation && l.context == context {
-            remove_listener_at(i)
+    while i < w.step_listeners.count {
+        l = listener_at(w, i)
+        if l.removed == false && l.context == context {
+            l.removed = true
+            // While listeners are being called it is only marked: the
+            // calls go on by index, and the list closes up after them.
+            if w.listener_depth == 0 { compact_listeners(w) }
             return true
         }
         i = i + 1
@@ -225,48 +213,45 @@ remove_step_listener(id: WorldId, context: ptr) -> bool {
     return false
 }
 
-remove_listener_at(index: int) {
-    i = index
-    while i + 1 < g_step_listener_count {
-        memmove_listener(i, i + 1)
-        i = i + 1
-    }
-    g_step_listener_count = g_step_listener_count - 1
-}
-
-memmove_listener(to: int, from: int) {
-    a = step_listener_at(to)
-    b = step_listener_at(from)
-    a.world0 = b.world0
-    a.generation = b.generation
-    a.listener_fn = b.listener_fn
-    a.context = b.context
-}
-
-// Listeners whose world has gone (destroyed, its slot maybe reused).
-drop_stale_listeners() {
+// The removed listeners taken out, the rest kept in order.
+compact_listeners(w: *World) {
+    kept = 0
     i = 0
-    while i < g_step_listener_count {
-        l = step_listener_at(i)
-        live = WorldId { index1: l.world0 + 1, generation: l.generation }
-        if dynamics.world_is_valid(live) == false {
-            remove_listener_at(i)
-        } else {
-            i = i + 1
+    while i < w.step_listeners.count {
+        l = listener_at(w, i)
+        if l.removed == false {
+            if kept != i {
+                k = listener_at(w, kept)
+                k.listener_fn = l.listener_fn
+                k.context = l.context
+                k.removed = false
+            }
+            kept = kept + 1
         }
-    }
-}
-
-call_step_listeners(id: WorldId, time_step: float) {
-    if g_step_listener_count == 0 { return }
-    i = 0
-    while i < g_step_listener_count {
-        l = step_listener_at(i)
-        if l.world0 == id.index1 - 1 && l.generation == id.generation { l.listener_fn(id, time_step, l.context) }
         i = i + 1
     }
+    while w.step_listeners.count > kept { basics.buffer_pop(&w.step_listeners) }
 }
 
+call_step_listeners(id: WorldId, w: *World, time_step: float) {
+    count = w.step_listeners.count
+    w.listener_depth = w.listener_depth + 1
+    i = 0
+    while i < count {
+        l = listener_at(w, i)
+        if l.removed == false { l.listener_fn(id, time_step, l.context) }
+        i = i + 1
+    }
+    w.listener_depth = w.listener_depth - 1
+    if w.listener_depth == 0 { compact_listeners(w) }
+}
+
+// One step of the world (b3World_Step): the events cleared, the broad
+// phase's new pairs made contacts, the step's context (the contact
+// hertz reduced for large steps, the static contacts twice as stiff
+// and half as damped), the narrow phase, the solve when time passes,
+// the sensors, the stack grown to the step's peak, the end events
+// swapped. A zero time step collides without solving.
 step(id: WorldId, time_step: float, sub_step_count: int) {
     if dynamics.recording_on(id.index1 - 1) { recorder = dynamics.rec_begin(id.index1 - 1, dynamics.OP_STEP); dynamics.rec_float(recorder, time_step); dynamics.rec_int(recorder, sub_step_count); dynamics.rec_end(recorder) }
     w = world_of(id)
@@ -275,7 +260,7 @@ step(id: WorldId, time_step: float, sub_step_count: int) {
     // refused with it. Zero and negative steps collide without solving,
     // as the reference's do.
     if math.is_valid_float(time_step) == false { return }
-    call_step_listeners(id, time_step)
+    call_step_listeners(id, w, time_step)
     // The step runs on the calling thread as the world's first worker slot
     // (its task context and scratch), whatever the thread's index in a host's
     // pool; the index is given back at the end.
