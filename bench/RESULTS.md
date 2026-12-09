@@ -22,6 +22,11 @@ the same machine, aephysics' time per step over Box3D's (`e77352c`):
 | convex pile: 5,120 hulls | 1.21x, then 1.19x with the wide separating axis test | [the suite](#suite-the-references-benchmark-suite), [2026-10-20](#the-references-wide-sat-the-lanes-transposed-the-width-at-run-time-2026-10-20-150-121-156) |
 | rain: 300 ragdolls on meshes | 1.05x | [human](#human) |
 
+Vehicles have no Box3D counterpart; against Jolt's VehicleConstraint at
+its recommended one collision step (the like-for-like setting: ours casts
+once a step and sub-steps its solve four times), 64 cars cost 1.33x Jolt,
+16 cars 1.00x and one car 0.20x ([vehicles](#vehicles-2026-12-05-245)).
+
 ## Contents
 
 - [The bake-off](#the-bake-off): Box3D and Jolt on identical scenes, and
@@ -44,6 +49,8 @@ the same machine, aephysics' time per step over Box3D's (`e77352c`):
 - [suite](#suite-the-references-benchmark-suite): the rest of Box3D's
   benchmark suite and its separating axis runs, with the rounds after.
 - [Build flags](#build-flags-inlining): why `-O3` and the inlining budget.
+- [Vehicles](#vehicles-2026-12-05-245): cars against Jolt's
+  VehicleConstraint.
 
 # The bake-off
 
@@ -1599,3 +1606,50 @@ every double into a float in the emitted C (an experiment, not a
 change) made the grid slower, 26 ms, so precision is not where the time
 goes at present. An emitter-side `static inline` for small leaf
 functions is asked of Aether in aether-lang-dev/aether#2123.
+
+# Vehicles (2026-12-05, #245)
+
+`bench/vehicle.ae` against `bench/vehicle_jolt.cpp` (`scripts/bench.sh
+vehicle`), i7-13700K, one thread, Aether 0.967.0, Jolt v5.3.0 at its
+bake-off flags. N cars drive circles from rest on a flat ground, 600
+steps of 1/60: test_vehicle's car (Paddock's 505 kg chassis, four wheels
+by rays, 3 Hz springs at damping ratio 0.3, the engine curve, six gears,
+an automatic box, an open differential to the rear). Jolt's
+WheeledVehicleController carries the same chassis, centre of mass,
+inertia, wheels, springs, engine curve (its point at 0 rpm the curve's
+first torque, as ours holds it), gears, shift time (0.1 s, no clutch
+release or latency after), brakes (no handbrake) and an open differential
+(`mLimitedSlipRatio` FLT_MAX; Jolt's default, 1.4, is a limited slip).
+Both may sleep. The tyres differ: Jolt's is its friction curves on
+velocity impulses, ours the PAC2002 Magic Formula with relaxation and the
+aligning moment, so the cars do not drive the same lines (ours went 6892
+m in all at 64 cars, Jolt's 3681) and the comparison is a car's cost.
+
+Jolt at one collision step is the like-for-like figure. A Jolt collision
+step is a whole step: the wheels cast again and the solver runs its
+iterations again. Ours casts once a step and sub-steps its solve. Jolt
+at four collision steps is shown for reference only.
+
+| cars | ours, 4 sub-steps | Jolt, 1 collision step | ours / Jolt | Jolt, 4 collision steps |
+|---|---|---|---|---|
+| 1 | 14.11 us per car-step | 72.32 | 0.20x | 110.86 |
+| 16 | 14.08 | 14.04 | 1.00x | 42.83 |
+| 64 | 14.49 | 10.87 | 1.33x | 40.66 |
+
+One Magic Formula call (combined slip, both forces, the aligning moment)
+costs 415 ns. A wheel takes two a sub-step: F_x and its slope (the
+longitudinal part alone) at the sub-step's start, all of it at the end.
+The first version, at 44 us per car-step, made four full calls (the slope
+by differencing) and computed the lateral terms twice; the model's own
+analytic dF_x/dkappa (checked against differences to 1.6e-10 of the slip
+stiffness), the longitudinal-only call and exact identities for cos(atan
+x) and sin(2 atan x) took it to 13.5. The review's correctness fixes then
+cost about 1 (13.5 to 14.5 at 64 cars, one run each): the bump stop
+solved always (speculatively, as Box3D's limits), the driveline solved
+again for a tyre whose linearised force passed its peak, and the sleep
+test. The arithmetic functions cost 4 to 7 ns each (atan 7.4, against
+libm's 2.5); a call makes about 28.
+
+The first run also found that the world's step listeners were capped at
+16, so cars past the sixteenth never cast their wheels; the listeners are
+now the world's own, as many as are added.

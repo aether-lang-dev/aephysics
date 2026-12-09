@@ -1,0 +1,797 @@
+// aephysics.tyre -- a tyre's forces from its slip and load: the model a
+// vehicle's wheels read, behind an interface so a host can supply its own.
+//
+// The first model is the Magic Formula, version 6.1 without inflation
+// pressure or turn slip: H. B. Pacejka, "Tyre and Vehicle Dynamics", 3rd
+// ed., 2012, section 4.3.2, the steady-state pure-slip equations (4.E1 to
+// 4.E30) and combined slip by weighting functions (4.E50 to 4.E67); E.
+// Bakker, L. Nyborg and H. B. Pacejka, "Tyre modelling for use in vehicle
+// dynamics studies", SAE 870421, 1987. The coefficient names are the
+// book's and the .tir files' (pCx1, pDy2, rBx1, ...) in lower case, the
+// scaling factors (lambda) included. The PAC2002 property files (MSC
+// Adams' format, the common .tir files) differ from 6.1 only in the
+// lateral force's camber terms; `format` picks which.
+//
+// Conventions (TYDEX, as the .tir files are measured): `slip_ratio` is
+// kappa = (Omega R_e - V_cx) / |V_cx|, positive when the wheel drives;
+// `slip_tan` is tan(alpha) = V_sy / |V_cx|, the contact's sideways slip
+// velocity over its forward speed, so a cornering stiffness factor p_Ky1
+// below zero makes the lateral force push against the sideways motion. A
+// coefficient set written in the book's ISO convention (p_Ky1 above zero)
+// is used by negating p_Ky1 and the lateral shifts. `load` is F_z,
+// newtons, above zero (a tyre off the ground gives nothing); `camber` is
+// gamma, radians. Forces are newtons along the wheel's longitudinal and
+// lateral axes on the ground.
+//
+// The transcendental functions are written here in arithmetic only
+// (range reduction and series), so a lap gives the same bits on every
+// platform: libm's sin, atan and exp differ between Windows, Linux and
+// macOS in the last bits.
+import std.math as stdmath
+
+exports (
+    MagicFormula, TyreForces, TyreModel, TyreRelaxation, model_relaxation, FORMAT_MF61, FORMAT_PAC2002,
+    magic_formula_default, example_pac2002_235_60r16, magic_formula_relaxation_longitudinal, magic_formula_relaxation_lateral, magic_formula_forces, magic_formula_pure_lateral, magic_formula_pure_longitudinal,
+    magic_formula_model, model_forces,
+    exact_atan, exact_sin, exact_cos, exact_exp, exact_tan
+)
+
+// The forces at the contact patch, newtons, and the aligning moment about
+// the contact normal, N m (TYDEX: z up, so a positive slip angle's
+// moment turns the wheel toward its velocity). A model may also give
+// dF_x/dkappa at the slip, setting has_slope: a vehicle's spin step
+// linearises with it (left unset, the vehicle differences F_x itself).
+// `longitudinal_only` is the caller's: set, it reads only fx and the
+// slope, and a model may leave fy and mz at zero. `fx_max` and `fx_min`,
+// when a model gives them (else both 0), are F_x's extremes over the slip
+// ratio at this load, grip and slip angle (for the Magic Formula: the pure
+// curve's, under this slip's combined weight, so exact in pure slip): the
+// vehicle's spin step holds its linearised F_x between them. `reversing` is the caller's too: set when the wheel's centre
+// moves backwards (V_cx < 0), which turns the aligning moment's trail
+// and residual around. The slips are taken over |V_cx| (the book's
+// alpha*), so the forces need no such sign.
+struct TyreForces {
+    fx: float
+    fy: float
+    mz: float
+    dfx_dkappa: float
+    fx_max: float
+    fx_min: float
+    has_slope: bool
+    longitudinal_only: bool
+    reversing: bool
+}
+
+// A tyre model: `forces` fills `out` from the model block, the slip
+// ratio, tan(slip angle), the load, the camber and the grip (the road's
+// friction over the one the tyre was measured on: it scales the friction
+// peaks, the Magic Formula's lambda_mu, not the stiffnesses); `relaxation` (may be
+// null: the radius is used) gives the longitudinal and lateral relaxation
+// lengths, metres, at a load and camber. The host may supply its own;
+// magic_formula_model wraps the Magic Formula.
+struct TyreModel {
+    forces: fn(ptr, float, float, float, float, float, *TyreForces)
+    relaxation: fn(ptr, float, float, *TyreRelaxation)
+    model: ptr
+}
+
+struct TyreRelaxation {
+    longitudinal: float
+    lateral: float
+}
+
+// The Magic Formula's coefficients, the book's names in lower case.
+struct MagicFormula {
+    format: int              // FORMAT_MF61 or FORMAT_PAC2002
+    unloaded_radius: float   // R_0, metres (the relaxation lengths scale with it)
+    fnomin: float   // F_z0, the nominal load, newtons
+    // Scaling factors, 1 for the measured tyre.
+    lfzo: float
+    lcx: float
+    lmux: float
+    lex: float
+    lkx: float
+    lhx: float
+    lvx: float
+    lcy: float
+    lmuy: float
+    ley: float
+    lky: float
+    lhy: float
+    lvy: float
+    lkyc: float
+    lxal: float
+    lyka: float
+    lvyka: float
+    lsgkp: float    // the longitudinal relaxation length's
+    lsgal: float    // the lateral relaxation length's
+    ltr: float      // the pneumatic trail's peak
+    lres: float     // the residual moment's
+    lgaz: float     // camber's on the aligning moment (lambda_Kz-gamma)
+    ls: float       // F_x's moment arm
+    // Pure longitudinal slip.
+    pcx1: float
+    pdx1: float
+    pdx2: float
+    pdx3: float
+    pex1: float
+    pex2: float
+    pex3: float
+    pex4: float
+    pkx1: float
+    pkx2: float
+    pkx3: float
+    phx1: float
+    phx2: float
+    pvx1: float
+    pvx2: float
+    // Pure lateral slip.
+    pcy1: float
+    pdy1: float
+    pdy2: float
+    pdy3: float
+    pey1: float
+    pey2: float
+    pey3: float
+    pey4: float
+    pey5: float
+    pky1: float
+    pky2: float
+    pky3: float
+    pky4: float
+    pky5: float
+    pky6: float
+    pky7: float
+    phy1: float
+    phy2: float
+    phy3: float     // PAC2002 only: the shift's camber term
+    pvy1: float
+    pvy2: float
+    pvy3: float
+    pvy4: float
+    // Combined slip.
+    rbx1: float
+    rbx2: float
+    rbx3: float
+    rcx1: float
+    rex1: float
+    rex2: float
+    rhx1: float
+    rby1: float
+    rby2: float
+    rby3: float
+    rby4: float
+    rcy1: float
+    rey1: float
+    rey2: float
+    rhy1: float
+    rhy2: float
+    rvy1: float
+    rvy2: float
+    rvy3: float
+    rvy4: float
+    rvy5: float
+    rvy6: float
+    // Aligning moment: the pneumatic trail (q_Bz, q_Cz, q_Dz1-4, q_Ez,
+    // q_Hz), the residual moment (q_Bz9-10, q_Dz6-11) and F_x's arm (s_sz).
+    qbz1: float
+    qbz2: float
+    qbz3: float
+    qbz4: float     // PAC2002 only: B_t's camber term
+    qbz5: float
+    qbz6: float     // 6.1 only: B_t's camber squared term
+    qbz9: float
+    qbz10: float
+    qcz1: float
+    qdz1: float
+    qdz2: float
+    qdz3: float
+    qdz4: float
+    qdz6: float
+    qdz7: float
+    qdz8: float
+    qdz9: float
+    qdz10: float    // 6.1 only
+    qdz11: float    // 6.1 only
+    qez1: float
+    qez2: float
+    qez3: float
+    qez4: float
+    qez5: float
+    qhz1: float
+    qhz2: float
+    qhz3: float
+    qhz4: float
+    ssz1: float
+    ssz2: float
+    ssz3: float
+    ssz4: float
+    // Relaxation lengths (PAC2002 and 6.1's transient, section 7.2.2).
+    ptx1: float
+    ptx2: float
+    ptx3: float
+    pty1: float
+    pty2: float
+}
+
+const FORMAT_MF61 = 0
+const FORMAT_PAC2002 = 1
+
+const HALF_PI = 1.5707963267948966
+const PIO2_HI = 1.5707963267341256
+const PIO2_LO = 0.00000000006077100506506192
+const LN2 = 0.6931471805599453
+const LN2_HI = 0.6931471803691238
+const LN2_LO = 0.00000000019082149292705877
+// The book's epsilon_x, epsilon_y and epsilon_K: keep the stiffness
+// factors finite at zero load or zero peak.
+const MF_EPSILON = 0.000000001
+
+// A generic racing-car tyre's shape at a nominal load of 4 kN: peak
+// friction 1.6 falling with load, cornering stiffness about 18 per radian
+// of load at the nominal load. Illustrative, not a published measured set;
+// a host loads its tyre's own coefficients.
+magic_formula_default() -> MagicFormula {
+    return MagicFormula {
+        format: FORMAT_MF61, unloaded_radius: 0.33,
+        fnomin: 4000.0,
+        lfzo: 1.0, lcx: 1.0, lmux: 1.0, lex: 1.0, lkx: 1.0, lhx: 1.0, lvx: 1.0,
+        lcy: 1.0, lmuy: 1.0, ley: 1.0, lky: 1.0, lhy: 1.0, lvy: 1.0, lkyc: 1.0,
+        lxal: 1.0, lyka: 1.0, lvyka: 1.0, lsgkp: 1.0, lsgal: 1.0, ltr: 1.0, lres: 1.0, lgaz: 1.0, ls: 1.0,
+        pcx1: 1.65, pdx1: 1.6, pdx2: -0.1, pdx3: 0.0, pex1: 0.2, pex2: 0.1, pex3: 0.0, pex4: 0.0,
+        pkx1: 25.0, pkx2: 0.0, pkx3: 0.0, phx1: 0.0, phx2: 0.0, pvx1: 0.0, pvx2: 0.0,
+        pcy1: 1.35, pdy1: 1.6, pdy2: -0.1, pdy3: 0.0, pey1: -0.6, pey2: 0.0, pey3: 0.0, pey4: 0.0, pey5: 0.0,
+        pky1: -18.0, pky2: 2.0, pky3: 0.0, pky4: 2.0, pky5: 0.0, pky6: 0.0, pky7: 0.0,
+        phy1: 0.0, phy2: 0.0, phy3: 0.0, pvy1: 0.0, pvy2: 0.0, pvy3: 0.0, pvy4: 0.0,
+        rbx1: 13.0, rbx2: 9.7, rbx3: 0.0, rcx1: 1.0, rex1: 0.0, rex2: 0.0, rhx1: 0.0,
+        rby1: 10.6, rby2: 7.8, rby3: 0.0, rby4: 0.0, rcy1: 1.0, rey1: 0.0, rey2: 0.0,
+        rhy1: 0.0, rhy2: 0.0, rvy1: 0.0, rvy2: 0.0, rvy3: 0.0, rvy4: 0.0, rvy5: 0.0, rvy6: 0.0,
+        qbz1: 10.0, qbz2: 0.0, qbz3: 0.0, qbz4: 0.0, qbz5: 0.0, qbz6: 0.0, qbz9: 10.0, qbz10: 0.0, qcz1: 1.2,
+        qdz1: 0.1, qdz2: 0.0, qdz3: 0.0, qdz4: 0.0, qdz6: 0.0, qdz7: 0.0, qdz8: 0.0, qdz9: 0.0, qdz10: 0.0, qdz11: 0.0,
+        qez1: -1.5, qez2: 0.0, qez3: 0.0, qez4: 0.0, qez5: 0.0, qhz1: 0.0, qhz2: 0.0, qhz3: 0.0, qhz4: 0.0,
+        ssz1: 0.0, ssz2: 0.0, ssz3: 0.0, ssz4: 0.0,
+        ptx1: 1.0, ptx2: 0.0, ptx3: 0.0, pty1: 1.5, pty2: 2.0
+    }
+}
+
+// A published PAC2002 coefficient set: pac2002_235_60R16.tir, MSC
+// Software's Adams/Tire example (235/60R16, 200 kPa, measured at 16.6
+// m/s, dry), as Project Chrono ships it in data/vehicle/hmmwv/pactest.tir
+// (BSD-3-Clause). Every coefficient the model reads is set from it (the
+// overturning and rolling-resistance moments are not modelled). A road
+// tyre, the example set the tests and a host without data of its own can use.
+example_pac2002_235_60r16() -> MagicFormula {
+    m = magic_formula_default()
+    m.format = FORMAT_PAC2002
+    m.unloaded_radius = 0.344
+    m.fnomin = 4850.0
+    m.pcx1 = 1.6411
+    m.pdx1 = 1.1739
+    m.pdx2 = -0.16395
+    m.pdx3 = 0.0
+    m.pex1 = 0.46403
+    m.pex2 = 0.25022
+    m.pex3 = 0.067842
+    m.pex4 = -0.000037604
+    m.pkx1 = 22.303
+    m.pkx2 = 0.48896
+    m.pkx3 = 0.21253
+    m.phx1 = 0.0012297
+    m.phx2 = 0.0004318
+    m.pvx1 = -0.0000088098
+    m.pvx2 = 0.00001862
+    m.rbx1 = 13.276
+    m.rbx2 = -13.778
+    m.rcx1 = 1.2568
+    m.rex1 = 0.65225
+    m.rex2 = -0.24948
+    m.rhx1 = 0.0050722
+    m.ptx1 = 2.3657
+    m.ptx2 = 1.4112
+    m.ptx3 = 0.56626
+    m.pcy1 = 1.3507
+    m.pdy1 = 1.0489
+    m.pdy2 = -0.18033
+    m.pdy3 = -2.8821
+    m.pey1 = -0.0074722
+    m.pey2 = -0.0063208
+    m.pey3 = -9.9935
+    m.pey4 = -760.14
+    m.pey5 = 0.0
+    m.pky1 = -21.92
+    m.pky2 = 2.0012
+    m.pky3 = -0.024778
+    m.pky4 = 2.0
+    m.pky5 = 0.0
+    m.phy1 = 0.0026747
+    m.phy2 = 0.000089094
+    m.phy3 = 0.031415
+    m.pvy1 = 0.037318
+    m.pvy2 = -0.010049
+    m.pvy3 = -0.32931
+    m.pvy4 = -0.69553
+    m.rby1 = 7.1433
+    m.rby2 = 9.1916
+    m.rby3 = -0.027856
+    m.rby4 = 0.0
+    m.rcy1 = 1.0719
+    m.rey1 = -0.27572
+    m.rey2 = 0.32802
+    m.rhy1 = 0.0000057448
+    m.rhy2 = -0.000031368
+    m.rvy1 = -0.027825
+    m.rvy2 = 0.053604
+    m.rvy3 = -0.27568
+    m.rvy4 = 12.12
+    m.rvy5 = 1.9
+    m.rvy6 = -10.704
+    m.pty1 = 2.1439
+    m.pty2 = 1.9829
+    m.qbz1 = 10.904
+    m.qbz2 = -1.8412
+    m.qbz3 = -0.52041
+    m.qbz4 = 0.039211
+    m.qbz5 = 0.41511
+    m.qbz9 = 8.9846
+    m.qbz10 = 0.0
+    m.qcz1 = 1.2136
+    m.qdz1 = 0.093509
+    m.qdz2 = -0.0092183
+    m.qdz3 = -0.057061
+    m.qdz4 = 0.73954
+    m.qdz6 = -0.0067783
+    m.qdz7 = 0.0052254
+    m.qdz8 = -0.18175
+    m.qdz9 = 0.029952
+    m.qez1 = -1.5697
+    m.qez2 = 0.33394
+    m.qez3 = 0.0
+    m.qez4 = 0.26711
+    m.qez5 = -3.594
+    m.qhz1 = 0.0047326
+    m.qhz2 = 0.0026687
+    m.qhz3 = 0.11998
+    m.qhz4 = 0.059083
+    m.ssz1 = 0.033372
+    m.ssz2 = 0.0043624
+    m.ssz3 = 0.56742
+    m.ssz4 = -0.24116
+    return m
+}
+
+abs_of(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+// The vertical shifts' friction scale (Pacejka 2012, 4.E8): MF 6.1 takes
+// lambda* through lambda' = A lambda* / (1 + (A - 1) lambda*), A = 10, so
+// the shifts fade less than the peaks on a slippery road; PAC2002 takes
+// lambda_mu as it is.
+degressive(m: *MagicFormula, l: float) -> float {
+    if m.format == FORMAT_PAC2002 { return l }
+    return 10.0 * l / (1.0 + 9.0 * l)
+}
+
+max_of(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+sign_of(x: float) -> float {
+    if x > 0.0 { return 1.0 }
+    if x < 0.0 { return -1.0 }
+    return 0.0
+}
+
+// The Magic Formula's shape: D sin(C atan(B x - E (B x - atan(B x)))).
+shape(b: float, c: float, d: float, e: float, x: float) -> float {
+    bx = b * x
+    return d * exact_sin(c * exact_atan(bx - e * (bx - exact_atan(bx))))
+}
+
+// The combined-slip weighting's cosine form: cos(C atan(B x - E (B x - atan(B x)))).
+weight_shape(b: float, c: float, e: float, x: float) -> float {
+    bx = b * x
+    return exact_cos(c * exact_atan(bx - e * (bx - exact_atan(bx))))
+}
+
+// The weighting and its derivative in B (x held).
+struct Weight {
+    g: float
+    dg_db: float
+}
+
+weight_terms(b: float, c: float, e: float, x: float) -> Weight {
+    bx = b * x
+    psi = bx - e * (bx - exact_atan(bx))
+    angle = c * exact_atan(psi)
+    dpsi = x - e * (x - x / (1.0 + bx * bx))
+    return Weight { g: exact_cos(angle), dg_db: 0.0 - exact_sin(angle) * c / (1.0 + psi * psi) * dpsi }
+}
+
+// cos(atan(x)) = 1 / sqrt(1 + x^2), exactly, with a correctly rounded sqrt.
+cos_atan(x: float) -> float { return 1.0 / stdmath.sqrt(1.0 + x * x) }
+
+// sin(c atan(x)); c = 2 (the usual p_Ky4 and the relaxation's) is 2x / (1 + x^2).
+sin_c_atan(c: float, x: float) -> float {
+    if c == 2.0 { return 2.0 * x / (1.0 + x * x) }
+    return exact_sin(c * exact_atan(x))
+}
+
+// gamma* of 4.E4: sin(gamma) in 6.1, gamma itself in PAC2002.
+camber_term(m: *MagicFormula, camber: float) -> float {
+    if m.format == FORMAT_PAC2002 { return camber }
+    return exact_sin(camber)
+}
+
+// The longitudinal relaxation length sigma_kappa, metres (PAC2002's
+// F_z (p_Tx1 + p_Tx2 dfz) exp(-p_Tx3 dfz) R_0 / F_z0).
+magic_formula_relaxation_longitudinal(m: *MagicFormula, load: float) -> float {
+    if load <= 0.0 { return 0.0 }
+    fz0 = m.fnomin * m.lfzo
+    dfz = (load - fz0) / fz0
+    // R_0 over the nominal load as published (F_z0, not the scaled F'_z0).
+    return load * (m.ptx1 + m.ptx2 * dfz) * exact_exp(0.0 - m.ptx3 * dfz) * m.unloaded_radius / m.fnomin * m.lsgkp
+}
+
+// The lateral relaxation length sigma_alpha, metres (PAC2002's
+// p_Ty1 sin(2 atan(F_z / (p_Ty2 F_z0))) (1 - p_Ky3 |gamma|) R_0).
+magic_formula_relaxation_lateral(m: *MagicFormula, load: float, camber: float) -> float {
+    if load <= 0.0 { return 0.0 }
+    fz0 = m.fnomin * m.lfzo
+    gs = camber_term(m, camber)
+    return m.pty1 * sin_c_atan(2.0, load / (m.pty2 * fz0)) * (1.0 - m.pky3 * stdmath.abs_float(gs)) * m.unloaded_radius * m.lfzo * m.lsgal
+}
+
+// The pure longitudinal force F_x0 (4.E9 to 4.E18).
+magic_formula_pure_longitudinal(m: *MagicFormula, slip_ratio: float, load: float, camber: float) -> float {
+    return pure_longitudinal(m, slip_ratio, load, camber, 1.0)
+}
+
+pure_longitudinal(m: *MagicFormula, slip_ratio: float, load: float, camber: float, grip: float) -> float {
+    if load <= 0.0 { return 0.0 }
+    return longitudinal(m, slip_ratio, load, camber, grip).f
+}
+
+// F_x0, its slope in kappa, the slip stiffness K_x-kappa and a bound on
+// F_x0's bounds over every slip ratio (S_Vx +- |D_x|).
+struct Longitudinal {
+    f: float
+    slope: float
+    kxk: float
+    most: float
+    least: float
+}
+
+longitudinal(m: *MagicFormula, slip_ratio: float, load: float, camber: float, grip: float) -> Longitudinal {
+    fz0 = m.fnomin * m.lfzo
+    dfz = (load - fz0) / fz0
+    cx = m.pcx1 * m.lcx
+    mux = (m.pdx1 + m.pdx2 * dfz) * (1.0 - m.pdx3 * camber * camber) * m.lmux * grip
+    dx = mux * load
+    kxk = load * (m.pkx1 + m.pkx2 * dfz) * exact_exp(m.pkx3 * dfz) * m.lkx
+    bx = kxk / (cx * dx + MF_EPSILON)
+    shx = (m.phx1 + m.phx2 * dfz) * m.lhx
+    svx = load * (m.pvx1 + m.pvx2 * dfz) * m.lvx * degressive(m, m.lmux * grip)
+    kx = slip_ratio + shx
+    ex = (m.pex1 + m.pex2 * dfz + m.pex3 * dfz * dfz) * (1.0 - m.pex4 * sign_of(kx)) * m.lex
+    if ex > 1.0 { ex = 1.0 }
+    // D sin(C atan(phi)), phi = B k - E (B k - atan(B k)), and its derivative.
+    bk = bx * kx
+    phi = bk - ex * (bk - exact_atan(bk))
+    angle = cx * exact_atan(phi)
+    dphi = bx - ex * (bx - bx / (1.0 + bk * bk))
+    return Longitudinal { f: dx * exact_sin(angle) + svx, slope: dx * exact_cos(angle) * cx / (1.0 + phi * phi) * dphi, kxk: kxk,
+                          most: abs_of(dx) + svx, least: svx - abs_of(dx) }
+}
+
+// The pure lateral force F_y0 (4.E19 to 4.E30); `slip_tan` is tan(alpha).
+magic_formula_pure_lateral(m: *MagicFormula, slip_tan: float, load: float, camber: float) -> float {
+    return pure_lateral(m, slip_tan, load, camber, 1.0)
+}
+
+pure_lateral(m: *MagicFormula, slip_tan: float, load: float, camber: float, grip: float) -> float {
+    if load <= 0.0 { return 0.0 }
+    t = lateral_terms(m, load, camber, grip)
+    return lateral_from(m, t, slip_tan, load, camber)
+}
+
+lateral_from(m: *MagicFormula, t: LateralTerms, slip_tan: float, load: float, camber: float) -> float {
+    ay = slip_tan + t.shy
+    dfz = (load - m.fnomin * m.lfzo) / (m.fnomin * m.lfzo)
+    gs = camber_term(m, camber)
+    ey = (m.pey1 + m.pey2 * dfz) * (1.0 + m.pey5 * gs * gs - (m.pey3 + m.pey4 * gs) * sign_of(ay)) * m.ley
+    if ey > 1.0 { ey = 1.0 }
+    return shape(t.by, t.cy, t.dy, ey, ay) + t.svy
+}
+
+// The pure lateral force's factors at a load (4.E19 to 4.E30 but E):
+// the aligning moment reads them too.
+struct LateralTerms {
+    kya: float
+    by: float
+    cy: float
+    dy: float
+    shy: float
+    svy: float
+}
+
+lateral_terms(m: *MagicFormula, load: float, camber: float, grip: float) -> LateralTerms {
+    fz0 = m.fnomin * m.lfzo
+    dfz = (load - fz0) / fz0
+    gs = camber_term(m, camber)
+    cy = m.pcy1 * m.lcy
+    muy = (m.pdy1 + m.pdy2 * dfz) * (1.0 - m.pdy3 * gs * gs) * m.lmuy * grip
+    dy = muy * load
+    kya = m.pky1 * fz0 * sin_c_atan(m.pky4, load / ((m.pky2 + m.pky5 * gs * gs) * fz0)) * (1.0 - m.pky3 * stdmath.abs_float(gs)) * m.lky
+    by = kya / (cy * dy + MF_EPSILON)
+    kyg0 = load * (m.pky6 + m.pky7 * dfz) * m.lkyc
+    svyg = load * (m.pvy3 + m.pvy4 * dfz) * gs * m.lkyc * degressive(m, m.lmuy * grip)
+    shy = (m.phy1 + m.phy2 * dfz) * m.lhy + (kyg0 * gs - svyg) / (kya + MF_EPSILON)
+    if m.format == FORMAT_PAC2002 { shy = (m.phy1 + m.phy2 * dfz) * m.lhy + m.phy3 * gs }
+    svy = load * (m.pvy1 + m.pvy2 * dfz) * m.lvy * degressive(m, m.lmuy * grip) + svyg
+    return LateralTerms { kya: kya, by: by, cy: cy, dy: dy, shy: shy, svy: svy }
+}
+
+// The aligning moment M_z (4.E31 to 4.E49 pure, 4.E71 to 4.E78
+// combined): the pneumatic trail t times the lateral force without its
+// slip-ratio-induced part, plus the residual moment M_zr, plus F_x on
+// its arm s. Under combined slip, t and M_zr read the equivalent slip
+// angles sqrt(alpha^2 + (K_x kappa / K_y alpha)^2 kappa^2). `fy_alpha` is
+// G_yk F_y0, `fx` the combined F_x, `fy` the combined F_y. PAC2002 (MSC
+// Adams' MF-Tyre 5.2) differs from 6.1 in the camber terms: gamma times
+// lambda_gamma-z, B_t's q_Bz4 gamma + q_Bz5 |gamma|, D_t's q_Dz3 gamma.
+aligning_moment(m: *MagicFormula, slip_ratio: float, slip_tan: float, load: float, camber: float, grip: float,
+                lat: LateralTerms, kxk: float, fy_alpha: float, fx: float, fy: float, direction: float) -> float {
+    fz0 = m.fnomin * m.lfzo
+    dfz = (load - fz0) / fz0
+    pac = m.format == FORMAT_PAC2002
+    gz = camber_term(m, camber)
+    if pac { gz = camber * m.lgaz }
+    ag = stdmath.abs_float(gz)
+    mu_scale = m.lmuy * grip
+    cos_alpha = 1.0 / stdmath.sqrt(1.0 + slip_tan * slip_tan)
+    r0 = m.unloaded_radius
+    // The trail.
+    sht = m.qhz1 + m.qhz2 * dfz + (m.qhz3 + m.qhz4 * dfz) * gz
+    bt = (m.qbz1 + m.qbz2 * dfz + m.qbz3 * dfz * dfz) * (1.0 + m.qbz5 * ag + m.qbz6 * gz * gz) * m.lky / mu_scale
+    dt = load * r0 / fz0 * (m.qdz1 + m.qdz2 * dfz) * m.ltr * (1.0 + m.qdz3 * ag + m.qdz4 * gz * gz)
+    if pac {
+        bt = (m.qbz1 + m.qbz2 * dfz + m.qbz3 * dfz * dfz) * (1.0 + m.qbz4 * gz + m.qbz5 * ag) * m.lky / mu_scale
+        dt = load * r0 / fz0 * (m.qdz1 + m.qdz2 * dfz) * m.ltr * (1.0 + m.qdz3 * gz + m.qdz4 * gz * gz)
+    }
+    ct = m.qcz1
+    // The residual moment.
+    kya = lat.kya + MF_EPSILON
+    shf = lat.shy + lat.svy / kya
+    // B_y C_y by its size: the book's ISO B_y is positive, TYDEX's negative.
+    br = m.qbz9 * m.lky / mu_scale + m.qbz10 * stdmath.abs_float(lat.by * lat.cy)
+    dr = load * r0 * ((m.qdz6 + m.qdz7 * dfz) * m.lres + ((m.qdz8 + m.qdz9 * dfz) + (m.qdz10 + m.qdz11 * dfz) * ag) * gz * m.lgaz) * mu_scale
+    if pac { dr = load * r0 * ((m.qdz6 + m.qdz7 * dfz) * m.lres + (m.qdz8 + m.qdz9 * dfz) * gz) * mu_scale }
+    // The equivalent slip angles (4.E77, 4.E78), without their sign: the
+    // trail's and the residual's shapes are even in them.
+    kk = kxk / kya * slip_ratio
+    at = slip_tan + sht
+    ar = slip_tan + shf
+    at_eq = stdmath.sqrt(at * at + kk * kk)
+    ar_eq = stdmath.sqrt(ar * ar + kk * kk)
+    et = (m.qez1 + m.qez2 * dfz + m.qez3 * dfz * dfz) * (1.0 + (m.qez4 + m.qez5 * gz) * (2.0 / 3.141592653589793) * exact_atan(bt * ct * at))
+    if et > 1.0 { et = 1.0 }
+    trail = direction * dt * weight_shape(bt, ct, et, at_eq) * cos_alpha
+    residual = direction * dr * cos_atan(br * ar_eq) * cos_alpha
+    s = r0 * (m.ssz1 + m.ssz2 * (fy / fz0) + (m.ssz3 + m.ssz4 * dfz) * gz) * m.ls
+    return 0.0 - trail * fy_alpha + residual + s * fx
+}
+
+// Combined slip (4.E50 to 4.E67): the pure forces weighted by the other
+// direction's slip, plus the lateral force the slip ratio induces.
+magic_formula_forces(m: *MagicFormula, slip_ratio: float, slip_tan: float, load: float, camber: float, grip: float, out: *TyreForces) {
+    out.fx = 0.0
+    out.fy = 0.0
+    out.mz = 0.0
+    out.dfx_dkappa = 0.0
+    out.fx_max = 0.0
+    out.fx_min = 0.0
+    out.has_slope = true
+    if load <= 0.0 { return }
+    fz0 = m.fnomin * m.lfzo
+    dfz = (load - fz0) / fz0
+    gs = camber_term(m, camber)
+    lon = longitudinal(m, slip_ratio, load, camber, grip)
+    fx0 = lon.f
+    // Longitudinal, weighted by the slip angle: G_xa(kappa) F_x0(kappa),
+    // and its derivative in kappa (B_xa = B cos(atan(r_Bx2 kappa))).
+    u = m.rbx2 * slip_ratio
+    cu = cos_atan(u)
+    bxa_base = (m.rbx1 + m.rbx3 * gs * gs) * m.lxal
+    bxa = bxa_base * cu
+    dbxa = 0.0 - bxa_base * u * m.rbx2 * cu * cu * cu
+    if bxa < 0.0 {
+        bxa = 0.0
+        dbxa = 0.0
+    }
+    exa = m.rex1 + m.rex2 * dfz
+    if exa > 1.0 { exa = 1.0 }
+    w0 = weight_terms(bxa, m.rcx1, exa, m.rhx1)
+    w = weight_terms(bxa, m.rcx1, exa, slip_tan + m.rhx1)
+    gxa = w.g / w0.g
+    dgxa = dbxa * (w.dg_db * w0.g - w.g * w0.dg_db) / (w0.g * w0.g)
+    out.fx = gxa * fx0
+    out.dfx_dkappa = dgxa * fx0 + gxa * lon.slope
+    // The pure curve's extremes under this slip's weight G_xa: exact in
+    // pure slip (G_xa is 1 at any kappa), and G_xa changes slowly in kappa.
+    out.fx_max = max_of(gxa * lon.most, 0.0)
+    out.fx_min = 0.0 - max_of(0.0 - gxa * lon.least, 0.0)
+    if out.longitudinal_only { return }
+    // Lateral, weighted by the slip ratio.
+    lat = lateral_terms(m, load, camber, grip)
+    fy0 = lateral_from(m, lat, slip_tan, load, camber)
+    byk = (m.rby1 + m.rby4 * gs * gs) * cos_atan(m.rby2 * (slip_tan - m.rby3)) * m.lyka
+    if byk < 0.0 { byk = 0.0 }
+    eyk = m.rey1 + m.rey2 * dfz
+    if eyk > 1.0 { eyk = 1.0 }
+    shyk = m.rhy1 + m.rhy2 * dfz
+    gyk0 = weight_shape(byk, m.rcy1, eyk, shyk)
+    gyk = weight_shape(byk, m.rcy1, eyk, slip_ratio + shyk) / gyk0
+    muy = (m.pdy1 + m.pdy2 * dfz) * (1.0 - m.pdy3 * gs * gs) * m.lmuy * grip
+    dvyk = muy * load * (m.rvy1 + m.rvy2 * dfz + m.rvy3 * gs) * cos_atan(m.rvy4 * slip_tan)
+    svyk = dvyk * exact_sin(m.rvy5 * exact_atan(m.rvy6 * slip_ratio)) * m.lvyka
+    out.fy = gyk * fy0 + svyk
+    // sgn(V_cx): rolling backwards, the trail and the residual moment
+    // reverse (4.E42, 4.E47); the slips are already the book's alpha*.
+    direction = 1.0
+    if out.reversing { direction = -1.0 }
+    out.mz = aligning_moment(m, slip_ratio, slip_tan, load, camber, grip, lat, lon.kxk, gyk * fy0, out.fx, out.fy, direction)
+}
+
+magic_formula_dispatch(model: ptr, slip_ratio: float, slip_tan: float, load: float, camber: float, grip: float, out: *TyreForces) {
+    magic_formula_forces(model as *MagicFormula, slip_ratio, slip_tan, load, camber, grip, out)
+}
+
+magic_formula_relaxation_dispatch(model: ptr, load: float, camber: float, out: *TyreRelaxation) {
+    m = model as *MagicFormula
+    out.longitudinal = magic_formula_relaxation_longitudinal(m, load)
+    out.lateral = magic_formula_relaxation_lateral(m, load, camber)
+}
+
+// The Magic Formula as a TyreModel; the coefficients stay the caller's
+// and must outlive every wheel that uses them.
+magic_formula_model(m: *MagicFormula) -> TyreModel {
+    return TyreModel { forces: magic_formula_dispatch, relaxation: magic_formula_relaxation_dispatch, model: m as ptr }
+}
+
+// False when the model has no relaxation lengths (out is left alone).
+model_relaxation(t: *TyreModel, load: float, camber: float, out: *TyreRelaxation) -> bool {
+    if t.relaxation == null { return false }
+    t.relaxation(t.model, load, camber, out)
+    return true
+}
+
+model_forces(t: *TyreModel, slip_ratio: float, slip_tan: float, load: float, camber: float, grip: float, out: *TyreForces) {
+    t.forces(t.model, slip_ratio, slip_tan, load, camber, grip, out)
+}
+
+// atan in arithmetic: |x| > 1 through pi/2 - atan(1/x), then two
+// half-angle steps (|t| <= tan(pi/16)) and the series to t^23.
+exact_atan(x: float) -> float {
+    if x != x { return x }
+    negative = x < 0.0
+    a = x
+    if negative { a = 0.0 - x }
+    inverted = a > 1.0
+    if inverted { a = 1.0 / a }
+    t = a / (1.0 + stdmath.sqrt(1.0 + a * a))
+    t = t / (1.0 + stdmath.sqrt(1.0 + t * t))
+    t2 = t * t
+    // t - t^3/3 + t^5/5 - ... - t^23/23, Horner from the top.
+    s = -1.0 / 23.0
+    s = 1.0 / 21.0 + t2 * s
+    s = -1.0 / 19.0 + t2 * s
+    s = 1.0 / 17.0 + t2 * s
+    s = -1.0 / 15.0 + t2 * s
+    s = 1.0 / 13.0 + t2 * s
+    s = -1.0 / 11.0 + t2 * s
+    s = 1.0 / 9.0 + t2 * s
+    s = -1.0 / 7.0 + t2 * s
+    s = 1.0 / 5.0 + t2 * s
+    s = -1.0 / 3.0 + t2 * s
+    s = 1.0 + t2 * s
+    r = 4.0 * t * s
+    if inverted { r = HALF_PI - r }
+    if negative { return 0.0 - r }
+    return r
+}
+
+// sin and cos of |r| <= pi/4 by their series.
+sin_kernel(r: float) -> float {
+    r2 = r * r
+    s = -1.0 / 1307674368000.0
+    s = 1.0 / 6227020800.0 + r2 * s
+    s = -1.0 / 39916800.0 + r2 * s
+    s = 1.0 / 362880.0 + r2 * s
+    s = -1.0 / 5040.0 + r2 * s
+    s = 1.0 / 120.0 + r2 * s
+    s = -1.0 / 6.0 + r2 * s
+    return r + r * r2 * s
+}
+
+cos_kernel(r: float) -> float {
+    r2 = r * r
+    s = 1.0 / 20922789888000.0
+    s = -1.0 / 87178291200.0 + r2 * s
+    s = 1.0 / 479001600.0 + r2 * s
+    s = -1.0 / 3628800.0 + r2 * s
+    s = 1.0 / 40320.0 + r2 * s
+    s = -1.0 / 720.0 + r2 * s
+    s = 1.0 / 24.0 + r2 * s
+    s = -0.5 + r2 * s
+    return 1.0 + r2 * s
+}
+
+// x = k pi/2 + r with |r| <= pi/4 (Cody and Waite's two-part pi/2;
+// exact for the angles a vehicle meets), and k's quadrant 0..3.
+quadrant_of(x: float) -> float {
+    return stdmath.floor(x / HALF_PI + 0.5)
+}
+
+exact_sin(x: float) -> float {
+    if x != x { return x }
+    k = quadrant_of(x)
+    r = (x - k * PIO2_HI) - k * PIO2_LO
+    q = k - 4.0 * stdmath.floor(k / 4.0)
+    if q == 0.0 { return sin_kernel(r) }
+    if q == 1.0 { return cos_kernel(r) }
+    if q == 2.0 { return 0.0 - sin_kernel(r) }
+    return 0.0 - cos_kernel(r)
+}
+
+exact_cos(x: float) -> float {
+    if x != x { return x }
+    k = quadrant_of(x)
+    r = (x - k * PIO2_HI) - k * PIO2_LO
+    q = k - 4.0 * stdmath.floor(k / 4.0)
+    if q == 0.0 { return cos_kernel(r) }
+    if q == 1.0 { return 0.0 - sin_kernel(r) }
+    if q == 2.0 { return 0.0 - cos_kernel(r) }
+    return sin_kernel(r)
+}
+
+exact_tan(x: float) -> float {
+    return exact_sin(x) / exact_cos(x)
+}
+
+// exp: x = k ln 2 + r, |r| <= ln2/2, the series to r^14, times 2^k by
+// exact doublings.
+exact_exp(x: float) -> float {
+    if x != x { return x }
+    if x > 709.0 { return 1.0 / 0.0 }
+    if x < -745.0 { return 0.0 }
+    k = stdmath.floor(x / LN2 + 0.5)
+    r = (x - k * LN2_HI) - k * LN2_LO
+    s = 1.0 / 87178291200.0
+    s = 1.0 / 6227020800.0 + r * s
+    s = 1.0 / 479001600.0 + r * s
+    s = 1.0 / 39916800.0 + r * s
+    s = 1.0 / 3628800.0 + r * s
+    s = 1.0 / 362880.0 + r * s
+    s = 1.0 / 40320.0 + r * s
+    s = 1.0 / 5040.0 + r * s
+    s = 1.0 / 720.0 + r * s
+    s = 1.0 / 120.0 + r * s
+    s = 1.0 / 24.0 + r * s
+    s = 1.0 / 6.0 + r * s
+    s = 0.5 + r * s
+    s = 1.0 + r * s
+    e = 1.0 + r * s
+    n = k as int
+    while n > 0 {
+        e = e * 2.0
+        n = n - 1
+    }
+    while n < 0 {
+        e = e * 0.5
+        n = n + 1
+    }
+    return e
+}
