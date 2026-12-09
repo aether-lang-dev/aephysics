@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# PhysX 5 for the bake-off (scripts/bake.sh): fetched into reference/physx
+# (ignored by git; pinned below), built CPU-only as static libraries with
+# its supported Windows toolchain, Visual Studio 2022, and the bake program
+# bench/bake_physx.cpp linked against them into target/bake_physx.exe.
+# Windows only: PhysX does not support MinGW.
+#
+#   scripts/build_physx.sh
+#
+# PhysX: NVIDIA, C++, BSD-3-Clause.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+PHYSX_REF="${PHYSX_REF:-f87feb8}"
+mkdir -p reference target
+if [ ! -d reference/physx ]; then
+    git clone -q https://github.com/NVIDIA-Omniverse/PhysX.git reference/physx
+fi
+if ! git -C reference/physx cat-file -e "$PHYSX_REF^{commit}" 2>/dev/null; then
+    git -C reference/physx fetch -q origin
+fi
+git -C reference/physx checkout -q "$PHYSX_REF"
+
+cmake -S reference/physx/physx -B reference/physx/out -G "Visual Studio 17 2022" -A x64 -DPHYSX_PRESET=vc17win64-cpu-only \
+      -DPX_BUILDSNIPPETS=OFF -DPX_BUILDPVDRUNTIME=OFF -DPX_GENERATE_STATIC_LIBRARIES=ON \
+      -DNV_USE_STATIC_WINCRT=ON -DNV_USE_DEBUG_WINCRT=OFF >/dev/null
+cmake --build reference/physx/out --config Release --parallel 6 >/dev/null
+
+# The bake program, with MSVC: vswhere finds Visual Studio, vcvars64 sets
+# it up. Paths are Windows paths with forward slashes, which MSVC takes.
+vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+vs="$("$vswhere" -latest -version "[17.0,18.0)" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+vs="$(cygpath -m "$vs")"
+px="$(cygpath -m "$root/reference/physx/physx")"
+lib="$px/lib/bin/win.x86_64.vc143.mt/release"
+obj="$(cygpath -m "$root/reference/physx/out/sdk_source_bin")"
+libs="$lib/PhysXExtensions_static_64.lib $lib/PhysX_static_64.lib $lib/PhysXPvdSDK_static_64.lib $lib/PhysXCommon_static_64.lib $lib/PhysXFoundation_static_64.lib"
+for part in LowLevel LowLevelAABB LowLevelDynamics PhysXTask SceneQuery SimulationController; do
+    libs="$libs $obj/$part.dir/release/$part.lib"
+done
+cat > target/build_bake_physx.bat <<BAT
+@echo off
+call "$vs/VC/Auxiliary/Build/vcvars64.bat" >nul
+cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/bake_physx.cpp /Fetarget/bake_physx.exe /Fotarget/ /link $libs
+BAT
+cmd //c "target\build_bake_physx.bat" >/dev/null
+echo "physx built: $PHYSX_REF, target/bake_physx.exe"

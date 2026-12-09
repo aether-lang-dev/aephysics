@@ -25,4 +25,12 @@ for scene in pyramid pile chain; do
     "$jolt" "$scene" "$steps" 1
     "$jolt" "$scene" "$steps" 4
     "$box3d" "$scene" "$steps" 16
+    # PhysX when scripts/build_physx.sh has built it: its default PGS and
+    # its TGS solver at the default 4 position and 1 velocity iterations,
+    # one simulate a frame, and TGS given Box3D's four sub-steps.
+    if [ -x target/bake_physx.exe ]; then
+        target/bake_physx.exe "$scene" "$steps" 1 pgs 4 1
+        target/bake_physx.exe "$scene" "$steps" 1 tgs 4 1
+        target/bake_physx.exe "$scene" "$steps" 4 tgs 4 1
+    fi
 done
