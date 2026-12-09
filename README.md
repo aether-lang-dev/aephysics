@@ -171,7 +171,10 @@ chaotic, the two engines agree to the printed digit.
 Box3D's design was chosen by measurement. On identical scenes its solver
 held a 100-row pyramid at 9.6 ms a step where Jolt's collapsed at 44.5, and
 given the same budget as Jolt at its stiffest it was tighter on every scene
-([the bake-off](bench/RESULTS.md#the-bake-off)).
+([the bake-off](bench/RESULTS.md#the-bake-off)). PhysX 5.13 joined the
+bake-off in December 2026 and the design still leads: the same pyramid
+takes Box3D 6.2 ms a step, while PhysX's default solver drops it at 9.1 ms
+and its TGS solver holds it only with four sub-steps, at 39 ms.
 
 ## Building and testing
 
