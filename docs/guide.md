@@ -273,6 +273,36 @@ touching materials mix through the world's friction and restitution
 callbacks, by default the geometric mean of the frictions and the larger
 restitution.
 
+A material can also be compliant: rubber, foam, mud, a trampoline.
+`contact_hertz` is its contact spring's frequency and
+`contact_damping_ratio` the spring's damping, in place of the world's
+`contact_hertz` and `contact_damping_ratio`. 0 hertz, the default, is the
+world's rigid contact; a ratio of 0 with a frequency set takes the world's
+ratio. Of two touching materials the softer spring wins, the one of lower
+frequency, with its ratio. A body rests sunk into a compliant surface by
+g / (2 pi f)^2: 10 mm at 5 Hz, 63 mm at 2 Hz. A lightly damped spring
+throws a dropped body back up (ratio 0.05: 2.7 m/s back from a 4.47 m/s
+landing), a heavily damped one (ratio 2) absorbs it. The frequency is
+capped at an eighth of the sub-step rate, as the world's.
+
+```aether
+floor = dynamics.default_shape_def()
+floor.base_material.contact_hertz = 5.0          // a soft mat
+floor.base_material.contact_damping_ratio = 0.5
+```
+
+Change one at run time with `dynamics.shape_set_surface_material`; the
+contacts it touches take the new spring on the next step.
+
+A compliant contact is a spring the way a joint's is: soft in every solver
+pass, so its velocity is kept and it can rebound, and its push is the
+spring's, not held to the world's `contact_speed`. A rigid contact is soft
+only while it pushes apart and then is solved rigid, as Box3D's, which is
+why a stiff world's contacts never bounce without restitution. This is
+PhysX's compliant contact (a material's stiffness and damping), in Box3D's
+frequency and ratio. A mesh's per-triangle materials mix the same way, the
+softest wins.
+
 A shape's `Filter` decides what it collides with: `category_bits` (what it
 is), `mask_bits` (what it collides with) and `group_index`. Two shapes
 collide when each one's category is in the other's mask. A shared positive
@@ -783,6 +813,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Travel speculation** (`enable_travel_speculation`): the same for every
   moving body, for fast dynamic bodies below Box3D's continuous threshold,
   such as a car.
+- **Compliant materials** (`contact_hertz`, `contact_damping_ratio` on a
+  `SurfaceMaterial`): a surface with its own contact spring that a body
+  sinks into and bounces off as its frequency and ratio say, as PhysX's
+  compliant contacts. See [Materials and filtering](#materials-and-filtering).
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the
   game drives hard does not sink into what it pushes.
