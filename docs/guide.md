@@ -235,6 +235,34 @@ material can change (`shape_set_density`, `shape_set_filter`,
 (`shape_set_sphere`, `shape_set_capsule`, `shape_set_hull`,
 `shape_set_mesh`). `destroy_shape(shape, update_body_mass)` removes one.
 
+### A body with its mass set by hand
+
+With `update_body_mass` on (the default), creating or destroying a shape
+masses the body from its shapes again, as Box3D does, and drops what
+`body_set_mass_data` had set. A car whose 505 kg were set by hand weighs
+its colliders' few kilograms after one more shape. To add a part to such a
+body, create its shape with `update_body_mass = false` and fold its mass in
+with `shape.mass_data_combine`. To take it off again, use
+`shape.mass_data_remove`:
+
+```aether
+sdef.update_body_mass = false
+part = dynamics.create_hull_shape(chassis, &sdef, bumper_hull)
+part_mass = dynamics.shape_compute_mass_data(part)
+dynamics.body_set_mass_data(chassis, shape.mass_data_combine(dynamics.body_get_mass_data(chassis), part_mass))
+// The bumper breaks off:
+dynamics.body_set_mass_data(chassis, shape.mass_data_remove(dynamics.body_get_mass_data(chassis), part_mass))
+dynamics.destroy_shape(part, false)
+```
+
+The masses add, the centre is their mass-weighted mean, and each inertia
+moves to the new centre by the parallel axis theorem. These are the same
+sums the dynamics does over a body's shapes, so the result matches massing
+the body from its shapes, and removing a part gives back what was set
+before it. A massless part changes nothing. Removing all of the mass, or
+more, leaves none, at the old centre. Jolt handles an overridden mass the
+same way: the program composes the mass properties itself.
+
 ## Materials and filtering
 
 A `SurfaceMaterial` has `friction` (default 0.6), `restitution` (0),
