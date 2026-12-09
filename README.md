@@ -23,7 +23,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   motion locks, sleeping, bullets and continuous collision for fast bodies.
 - **Shapes:** spheres, capsules, convex hulls (quickhull), triangle meshes,
   height fields and baked compounds. Materials carry friction, restitution,
-  rolling resistance and conveyor speeds.
+  rolling resistance, conveyor speeds and their own contact spring, so a
+  surface can be soft as rubber or foam (a body sinks into it and bounces
+  off as the spring's frequency and damping say).
 - **Joints:** distance, motor, filter, parallel, prismatic, revolute,
   spherical, weld and wheel, with springs, motors and limits. A spherical
   joint's cone can sit off its axis and be elliptical.
