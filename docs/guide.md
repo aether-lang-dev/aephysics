@@ -389,6 +389,23 @@ flexion and a rigid twist takes 0 hertz for the twist. UE5's constraint,
 PhysX's D6 and Unity's ConfigurableJoint soften swing and twist limits
 apart in the same way.
 
+A ball joint's spring toward its target rotation can differ per axis of
+frame A: `spherical_joint_set_spring_axes(joint, hertz, damping_ratio)`
+with a `Vec3` of each, x and y the two swings and z the twist, or
+`spring_per_axis`, `axis_hertz` and `axis_damping_ratio` on the
+definition. Each axis is then its own spring row, pulling its part of the
+rotation back at its own frequency without turning the others. An axis of
+0 hertz is free. A shoulder can be stiff across its swing and loose in its
+twist, and a joint whose passive moment a host reads off a curve can
+re-tune each axis every step. These are PhysX D6's swing and twist drives
+(`PxD6Drive::eSWING1`, `eSWING2`, `eTWIST`) and UE5's twist-and-swing
+angular drive, in hertz and damping ratio. `spherical_joint_set_spring_hertz`
+and `set_spring_damping_ratio` set all three axes; with three equal
+values the joint is the one spring about the rotation it always was, bit
+for bit. Swung by 0.3 rad from rest, a cube on axes of 2, 2 and 0.5 Hz
+comes back through zero in 0.127 s about x and y and 0.503 s about z (a
+quarter period: 0.125 and 0.5), turning nothing else.
+
 ## Events
 
 Events are collected during a step and read after it, from `physics_world`.
@@ -827,6 +844,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Elliptical and off-axis cones** on spherical joints
   (`spherical_joint_set_cone_ellipse`, `spherical_joint_set_cone_axis`),
   for hips and shoulders. A circle about z stays the default, bit for bit.
+- **A spring per axis** on spherical joints
+  (`spherical_joint_set_spring_axes`): the swings and the twist sprung
+  apart, as PhysX D6's swing and twist drives. Equal axes stay Box3D's one
+  spring, bit for bit.
 - **A locked minor on a cone** (`spherical_joint_lock_cone_minor`): the
   joint swings only along one arc and still twists, as an elbow does.
 - **Twist read from a cone's centre.** Box3D reads a spherical joint's
