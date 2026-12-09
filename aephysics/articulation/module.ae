@@ -1,0 +1,559 @@
+// aephysics.articulation -- a tree of links in joint coordinates (#252):
+// reduced-coordinate articulations, as PhysX 5.13's
+// (physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp and
+// DyFeatherstoneForwardDynamic.cpp at f87feb8, BSD-3).
+//
+// The state is each joint's position and velocity, so a chain cannot
+// stretch or drift whatever its mass ratios: the links' poses come from
+// the joints by forward kinematics. The accelerations are Featherstone's
+// articulated-body algorithm (R. Featherstone, "Rigid Body Dynamics
+// Algorithms", 2008, table 7.1), O(links): spatial vectors in each link's
+// own frame, Plucker transforms between a parent and its child.
+//
+// This is the core (#252 part A): the tree, its joints, its forward
+// dynamics and its sub-stepped integration, standalone. Links as bodies
+// of a world, with contacts and other joints on them, come next.
+//
+// Conventions:
+// - A link's frame is its joint's frame on the child side: its origin is
+//   the joint, and the link's mass, centre of mass and inertia are given
+//   in it. A joint frame is given in the parent link's frame (the world's
+//   for a root fixed to the world).
+// - A motion vector is (angular, linear), the linear part the velocity of
+//   the body point at the frame's origin; a force vector is (moment about
+//   the origin, force).
+// - A revolute joint turns about its axis (in the joint frame) by its
+//   angle, a prismatic one slides along it, a spherical one turns by a
+//   quaternion and its velocity is the child's angular velocity relative
+//   to the parent, in the child's frame. A fixed joint has none. A
+//   floating root's state is its world pose and its velocity in its own
+//   frame.
+// - Sine and cosine are the tyre module's, arithmetic only, so a run
+//   gives the same bits on every platform.
+import aephysics.math
+import aephysics.basics
+import aephysics.tyre
+
+exports (
+    Articulation, ArticulationLink, SpatialVector, SpatialMatrix, Plucker,
+    JOINT_FIXED, JOINT_REVOLUTE, JOINT_PRISMATIC, JOINT_SPHERICAL, JOINT_FREE,
+    create_articulation, destroy_articulation, articulation_add_link, articulation_link, articulation_link_count,
+    articulation_set_gravity, articulation_set_joint_position, articulation_get_joint_position,
+    articulation_set_joint_velocity, articulation_get_joint_velocity, articulation_get_joint_acceleration,
+    articulation_set_joint_rotation, articulation_get_joint_rotation, articulation_set_joint_angular_velocity,
+    articulation_get_joint_angular_velocity, articulation_set_joint_force, articulation_set_root_pose,
+    articulation_get_root_pose, articulation_set_root_velocity, articulation_get_root_velocity,
+    articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
+    articulation_link_transform, articulation_link_com, articulation_link_velocity,
+    articulation_kinetic_energy, articulation_potential_energy, articulation_linear_momentum, articulation_angular_momentum,
+    spatial_motion_cross, spatial_force_cross, spatial_dot, spatial_apply, plucker_apply_motion, plucker_apply_force_transpose,
+    plucker_transform_inertia, rigid_spatial_inertia, spatial_solve
+)
+
+const JOINT_FIXED = 0
+const JOINT_REVOLUTE = 1
+const JOINT_PRISMATIC = 2
+const JOINT_SPHERICAL = 3
+const JOINT_FREE = 4         // a floating root's six
+
+// A motion (angular velocity, velocity of the point at the origin) or a
+// force (moment about the origin, force).
+struct SpatialVector {
+    angular: Vec3
+    linear: Vec3
+}
+
+// A 6x6 matrix in 3x3 blocks, acting on (angular, linear):
+// [[aa, al], [la, ll]].
+struct SpatialMatrix {
+    aa: Matrix3
+    al: Matrix3
+    la: Matrix3
+    ll: Matrix3
+}
+
+// The Plucker transform from a frame A to a frame B (Featherstone's
+// B_X_A): `e` turns A's coordinates into B's, `r` is B's origin in A's
+// coordinates.
+struct Plucker {
+    e: Matrix3
+    r: Vec3
+}
+
+struct ArticulationLink {
+    parent: int                    // -1: the world (a fixed root) or none (the floating root)
+    kind: int
+    dofs: int                      // 0, 1, 3 or 6
+    axis: Vec3                     // a revolute or prismatic joint's, unit, in the joint frame
+    joint_frame: Transform         // in the parent's frame (the world's for a root)
+    mass: float
+    com: Vec3                      // in the link's frame
+    inertia: Matrix3               // about the centre of mass, in the link's frame
+    // The joint's state: an angle or a distance in position.x, a
+    // spherical joint's rotation in rotation; velocities and accelerations
+    // in the first `dofs` components.
+    position: float
+    rotation: Quat
+    velocity: Vec3
+    acceleration: Vec3
+    force: Vec3                    // the joint's generalised force, its first `dofs` components
+    // Each step's: the link's world pose, the transform from its parent,
+    // its velocity, the velocity-product acceleration, the articulated
+    // inertia and bias force, the projections of the backward pass, its
+    // spatial acceleration.
+    world: Transform
+    x_up: Plucker
+    v: SpatialVector
+    c: SpatialVector
+    ia: SpatialMatrix
+    pa: SpatialVector
+    u0: SpatialVector              // U = IA S, by column
+    u1: SpatialVector
+    u2: SpatialVector
+    d_inv: Matrix3                 // (S^T IA S)^-1, padded with the identity past `dofs`
+    u: Vec3                        // tau - S^T pA
+    a: SpatialVector
+}
+
+struct Articulation {
+    links: ptr                     // ArticulationLink[capacity]
+    count: int
+    capacity: int
+    gravity: Vec3
+    floating: bool
+    // A floating root's state: its world pose, its velocity in its own
+    // frame, its acceleration.
+    root_pose: Transform
+    root_velocity: SpatialVector
+    root_acceleration: SpatialVector
+}
+
+// --- spatial algebra ----------------------------------------------------------------------------
+
+spatial_zero() -> SpatialVector { return SpatialVector { angular: math.vec3_zero(), linear: math.vec3_zero() } }
+spatial_add(a: SpatialVector, b: SpatialVector) -> SpatialVector { return SpatialVector { angular: math.add(a.angular, b.angular), linear: math.add(a.linear, b.linear) } }
+spatial_sub(a: SpatialVector, b: SpatialVector) -> SpatialVector { return SpatialVector { angular: math.sub(a.angular, b.angular), linear: math.sub(a.linear, b.linear) } }
+spatial_scale(s: float, a: SpatialVector) -> SpatialVector { return SpatialVector { angular: math.mul_sv(s, a.angular), linear: math.mul_sv(s, a.linear) } }
+
+// A force applied to a motion: the power.
+spatial_dot(force: SpatialVector, motion: SpatialVector) -> float { return math.dot(force.angular, motion.angular) + math.dot(force.linear, motion.linear) }
+
+// v x m, of two motions.
+spatial_motion_cross(v: SpatialVector, m: SpatialVector) -> SpatialVector {
+    return SpatialVector { angular: math.cross(v.angular, m.angular), linear: math.add(math.cross(v.angular, m.linear), math.cross(v.linear, m.angular)) }
+}
+
+// v x* f, a motion on a force.
+spatial_force_cross(v: SpatialVector, f: SpatialVector) -> SpatialVector {
+    return SpatialVector { angular: math.add(math.cross(v.angular, f.angular), math.cross(v.linear, f.linear)), linear: math.cross(v.angular, f.linear) }
+}
+
+spatial_apply(m: SpatialMatrix, a: SpatialVector) -> SpatialVector {
+    return SpatialVector { angular: math.add(math.mul_mv(m.aa, a.angular), math.mul_mv(m.al, a.linear)),
+                           linear: math.add(math.mul_mv(m.la, a.angular), math.mul_mv(m.ll, a.linear)) }
+}
+
+spatial_matrix_add(a: SpatialMatrix, b: SpatialMatrix) -> SpatialMatrix {
+    return SpatialMatrix { aa: math.add_mm(a.aa, b.aa), al: math.add_mm(a.al, b.al), la: math.add_mm(a.la, b.la), ll: math.add_mm(a.ll, b.ll) }
+}
+
+spatial_matrix_sub(a: SpatialMatrix, b: SpatialMatrix) -> SpatialMatrix {
+    return SpatialMatrix { aa: math.sub_mm(a.aa, b.aa), al: math.sub_mm(a.al, b.al), la: math.sub_mm(a.la, b.la), ll: math.sub_mm(a.ll, b.ll) }
+}
+
+outer(a: Vec3, b: Vec3) -> Matrix3 { return Matrix3 { cx: math.mul_sv(b.x, a), cy: math.mul_sv(b.y, a), cz: math.mul_sv(b.z, a) } }
+
+// s a b^T, of two force vectors.
+spatial_outer(s: float, a: SpatialVector, b: SpatialVector) -> SpatialMatrix {
+    return SpatialMatrix { aa: math.mul_sm(s, outer(a.angular, b.angular)), al: math.mul_sm(s, outer(a.angular, b.linear)),
+                           la: math.mul_sm(s, outer(a.linear, b.angular)), ll: math.mul_sm(s, outer(a.linear, b.linear)) }
+}
+
+// A rigid body's spatial inertia about its frame's origin, from its mass,
+// its centre of mass and its inertia about that (Featherstone 2.63).
+rigid_spatial_inertia(mass: float, com: Vec3, inertia: Matrix3) -> SpatialMatrix {
+    c = math.skew(com)
+    return SpatialMatrix { aa: math.add_mm(inertia, math.mul_sm(mass, math.mul_mm(c, math.transpose(c)))), al: math.mul_sm(mass, c),
+                           la: math.mul_sm(mass, math.transpose(c)), ll: math.mul_sm(mass, math.mat3_identity()) }
+}
+
+// X m: a motion in A's coordinates in B's.
+plucker_apply_motion(x: Plucker, m: SpatialVector) -> SpatialVector {
+    return SpatialVector { angular: math.mul_mv(x.e, m.angular), linear: math.mul_mv(x.e, math.sub(m.linear, math.cross(x.r, m.angular))) }
+}
+
+// X^T f: a force in B's coordinates in A's.
+plucker_apply_force_transpose(x: Plucker, f: SpatialVector) -> SpatialVector {
+    force = math.mul_mv(math.transpose(x.e), f.linear)
+    return SpatialVector { angular: math.add(math.mul_mv(math.transpose(x.e), f.angular), math.cross(x.r, force)), linear: force }
+}
+
+// X^T M X: an inertia in B's coordinates in A's. With M' = E^T M E by
+// block and S = skew(r), X = [[E, 0], [-E S, E]] gives
+// [[aa' - al' S + S la' - S ll' S, al' + S ll'], [la' - ll' S, ll']].
+plucker_transform_inertia(x: Plucker, m: SpatialMatrix) -> SpatialMatrix {
+    et = math.transpose(x.e)
+    aa = math.mul_mm(et, math.mul_mm(m.aa, x.e))
+    al = math.mul_mm(et, math.mul_mm(m.al, x.e))
+    la = math.mul_mm(et, math.mul_mm(m.la, x.e))
+    ll = math.mul_mm(et, math.mul_mm(m.ll, x.e))
+    s = math.skew(x.r)
+    top = math.add_mm(math.sub_mm(aa, math.mul_mm(al, s)), math.sub_mm(math.mul_mm(s, la), math.mul_mm(s, math.mul_mm(ll, s))))
+    return SpatialMatrix { aa: top, al: math.add_mm(al, math.mul_mm(s, ll)), la: math.sub_mm(la, math.mul_mm(ll, s)), ll: ll }
+}
+
+// M x = b for a symmetric positive definite M, by its Schur complement.
+spatial_solve(m: SpatialMatrix, b: SpatialVector) -> SpatialVector {
+    aa_inv = math.invert_matrix(m.aa)
+    schur = math.sub_mm(m.ll, math.mul_mm(m.la, math.mul_mm(aa_inv, m.al)))
+    linear = math.solve3(schur, math.sub(b.linear, math.mul_mv(m.la, math.mul_mv(aa_inv, b.angular))))
+    angular = math.mul_mv(aa_inv, math.sub(b.angular, math.mul_mv(m.al, linear)))
+    return SpatialVector { angular: angular, linear: linear }
+}
+
+// --- the tree -----------------------------------------------------------------------------------
+
+create_articulation(capacity: int, floating: bool) -> *Articulation {
+    a = basics.alloc(sizeof(Articulation)) as *Articulation
+    a.capacity = math.max_int(capacity, 1)
+    a.links = basics.alloc(a.capacity * sizeof(ArticulationLink))
+    a.count = 0
+    a.gravity = math.vec3(0.0, 0.0 - 10.0, 0.0)
+    a.floating = floating
+    a.root_pose = math.transform_identity()
+    a.root_velocity = spatial_zero()
+    a.root_acceleration = spatial_zero()
+    return a
+}
+
+destroy_articulation(a: *Articulation) {
+    if a == null { return }
+    basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
+    basics.free_bytes(a as ptr, sizeof(Articulation))
+}
+
+articulation_link(a: *Articulation, index: int) -> *ArticulationLink { return (a.links + index * sizeof(ArticulationLink)) as *ArticulationLink }
+articulation_link_count(a: *Articulation) -> int { return a.count }
+
+joint_dofs(kind: int) -> int {
+    if kind == JOINT_REVOLUTE || kind == JOINT_PRISMATIC { return 1 }
+    if kind == JOINT_SPHERICAL { return 3 }
+    if kind == JOINT_FREE { return 6 }
+    return 0
+}
+
+// A link on `parent` (an earlier link, or -1 for the root) by a joint of
+// `kind` whose frame is `joint_frame` in the parent's frame. The first
+// link is the root: on a floating articulation it is free (its kind and
+// joint frame are its pose), on a fixed one its joint holds it to the
+// world. Returns the link's index, or -1 when the tree is full or the
+// parent is not an earlier link.
+articulation_add_link(a: *Articulation, parent: int, kind: int, axis: Vec3, joint_frame: Transform, mass: float, com: Vec3, inertia: Matrix3) -> int {
+    if a.count >= a.capacity { return 0 - 1 }
+    if a.count == 0 && parent != 0 - 1 { return 0 - 1 }
+    if a.count > 0 && (parent < 0 || parent >= a.count) { return 0 - 1 }
+    index = a.count
+    link = articulation_link(a, index)
+    link.parent = parent
+    link.kind = kind
+    if index == 0 && a.floating {
+        link.kind = JOINT_FREE
+        a.root_pose = joint_frame
+    }
+    link.dofs = joint_dofs(link.kind)
+    link.axis = math.normalize(axis)
+    link.joint_frame = joint_frame
+    link.mass = mass
+    link.com = com
+    link.inertia = inertia
+    link.position = 0.0
+    link.rotation = math.quat_identity()
+    link.velocity = math.vec3_zero()
+    link.acceleration = math.vec3_zero()
+    link.force = math.vec3_zero()
+    a.count = a.count + 1
+    articulation_update_kinematics(a)
+    return index
+}
+
+articulation_set_gravity(a: *Articulation, gravity: Vec3) { a.gravity = gravity }
+articulation_set_joint_position(a: *Articulation, index: int, value: float) { articulation_link(a, index).position = value }
+articulation_get_joint_position(a: *Articulation, index: int) -> float { return articulation_link(a, index).position }
+articulation_set_joint_velocity(a: *Articulation, index: int, value: float) { articulation_link(a, index).velocity = math.vec3(value, 0.0, 0.0) }
+articulation_get_joint_velocity(a: *Articulation, index: int) -> float { return articulation_link(a, index).velocity.x }
+articulation_get_joint_acceleration(a: *Articulation, index: int) -> float { return articulation_link(a, index).acceleration.x }
+articulation_set_joint_rotation(a: *Articulation, index: int, q: Quat) { articulation_link(a, index).rotation = math.normalize_quat(q) }
+articulation_get_joint_rotation(a: *Articulation, index: int) -> Quat { return articulation_link(a, index).rotation }
+articulation_set_joint_angular_velocity(a: *Articulation, index: int, w: Vec3) { articulation_link(a, index).velocity = w }
+articulation_get_joint_angular_velocity(a: *Articulation, index: int) -> Vec3 { return articulation_link(a, index).velocity }
+articulation_set_joint_force(a: *Articulation, index: int, force: Vec3) { articulation_link(a, index).force = force }
+articulation_set_root_pose(a: *Articulation, pose: Transform) { a.root_pose = pose }
+articulation_get_root_pose(a: *Articulation) -> Transform { return a.root_pose }
+// The floating root's velocity in its own frame: angular, and the velocity
+// of its frame's origin.
+articulation_set_root_velocity(a: *Articulation, v: SpatialVector) { a.root_velocity = v }
+articulation_get_root_velocity(a: *Articulation) -> SpatialVector { return a.root_velocity }
+
+// --- kinematics ---------------------------------------------------------------------------------
+
+axis_rotation(axis: Vec3, angle: float) -> Quat {
+    s = tyre.exact_sin(0.5 * angle)
+    return math.quat_vs(math.mul_sv(s, axis), tyre.exact_cos(0.5 * angle))
+}
+
+// The link's pose in its parent's frame (the world's for a root).
+local_pose(a: *Articulation, link: *ArticulationLink) -> Transform {
+    f = link.joint_frame
+    if link.kind == JOINT_FREE { return a.root_pose }
+    if link.kind == JOINT_REVOLUTE { return Transform { p: f.p, q: math.mul_quat(f.q, axis_rotation(link.axis, link.position)) } }
+    if link.kind == JOINT_PRISMATIC { return Transform { p: math.add(f.p, math.rotate_vector(f.q, math.mul_sv(link.position, link.axis))), q: f.q } }
+    if link.kind == JOINT_SPHERICAL { return Transform { p: f.p, q: math.mul_quat(f.q, link.rotation) } }
+    return f
+}
+
+// The joint's motion subspace's column `k`, in the link's frame.
+subspace(link: *ArticulationLink, k: int) -> SpatialVector {
+    if link.kind == JOINT_REVOLUTE { return SpatialVector { angular: link.axis, linear: math.vec3_zero() } }
+    if link.kind == JOINT_PRISMATIC { return SpatialVector { angular: math.vec3_zero(), linear: link.axis } }
+    unit = math.vec3_axis_x()
+    if k == 1 { unit = math.vec3_axis_y() }
+    if k == 2 { unit = math.vec3_axis_z() }
+    return SpatialVector { angular: unit, linear: math.vec3_zero() }
+}
+
+// S qd: the joint's velocity as a motion in the link's frame.
+joint_motion(link: *ArticulationLink) -> SpatialVector {
+    if link.kind == JOINT_REVOLUTE { return SpatialVector { angular: math.mul_sv(link.velocity.x, link.axis), linear: math.vec3_zero() } }
+    if link.kind == JOINT_PRISMATIC { return SpatialVector { angular: math.vec3_zero(), linear: math.mul_sv(link.velocity.x, link.axis) } }
+    if link.kind == JOINT_SPHERICAL { return SpatialVector { angular: link.velocity, linear: math.vec3_zero() } }
+    return spatial_zero()
+}
+
+// Every link's world pose, its transform from its parent and its velocity,
+// from the joints (Featherstone table 7.1's first pass).
+articulation_update_kinematics(a: *Articulation) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        local = local_pose(a, link)
+        // B_X_A for A the parent, B the link: E = R^T, r = the link's origin.
+        link.x_up = Plucker { e: math.transpose(math.make_matrix_from_quat(local.q)), r: local.p }
+        if link.parent < 0 {
+            link.world = local
+            if link.kind == JOINT_FREE {
+                link.v = a.root_velocity
+            } else {
+                link.v = joint_motion(link)
+            }
+            link.c = spatial_zero()
+        } else {
+            parent = articulation_link(a, link.parent)
+            link.world = math.mul_transforms(parent.world, local)
+            motion = joint_motion(link)
+            link.v = spatial_add(plucker_apply_motion(link.x_up, parent.v), motion)
+            link.c = spatial_motion_cross(link.v, motion)
+        }
+        i = i + 1
+    }
+}
+
+// --- forward dynamics ---------------------------------------------------------------------------
+
+// The joint accelerations (and a floating root's) from the joint forces,
+// gravity and the velocities: the articulated-body algorithm.
+articulation_compute_accelerations(a: *Articulation) {
+    articulation_update_kinematics(a)
+    // The rigid inertias and the bias forces: v x* I v less gravity.
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        inertia = rigid_spatial_inertia(link.mass, link.com, link.inertia)
+        link.ia = inertia
+        weight = math.mul_sv(link.mass, math.inv_rotate_vector(link.world.q, a.gravity))
+        gravity = SpatialVector { angular: math.cross(link.com, weight), linear: weight }
+        link.pa = spatial_sub(spatial_force_cross(link.v, spatial_apply(inertia, link.v)), gravity)
+        i = i + 1
+    }
+    // Backward: each link's articulated inertia and bias passed to its parent.
+    i = a.count - 1
+    while i >= 0 {
+        link = articulation_link(a, i)
+        ia = link.ia
+        pa = link.pa
+        if link.dofs > 0 && link.kind != JOINT_FREE {
+            link.u0 = spatial_apply(link.ia, subspace(link, 0))
+            link.u1 = spatial_zero()
+            link.u2 = spatial_zero()
+            d = math.mat3_identity()
+            d.cx.x = spatial_dot(link.u0, subspace(link, 0))
+            u = math.vec3(link.force.x - spatial_dot(link.pa, subspace(link, 0)), 0.0, 0.0)
+            if link.dofs == 3 {
+                link.u1 = spatial_apply(link.ia, subspace(link, 1))
+                link.u2 = spatial_apply(link.ia, subspace(link, 2))
+                s0 = subspace(link, 0)
+                s1 = subspace(link, 1)
+                s2 = subspace(link, 2)
+                d = Matrix3 { cx: math.vec3(spatial_dot(link.u0, s0), spatial_dot(link.u0, s1), spatial_dot(link.u0, s2)),
+                                   cy: math.vec3(spatial_dot(link.u1, s0), spatial_dot(link.u1, s1), spatial_dot(link.u1, s2)),
+                                   cz: math.vec3(spatial_dot(link.u2, s0), spatial_dot(link.u2, s1), spatial_dot(link.u2, s2)) }
+                u = math.sub(link.force, math.vec3(spatial_dot(link.pa, s0), spatial_dot(link.pa, s1), spatial_dot(link.pa, s2)))
+            }
+            link.d_inv = math.invert_matrix(d)
+            link.u = u
+            // IA - U D^-1 U^T, pA + IA c + U D^-1 u.
+            k = math.mul_mv(link.d_inv, u)
+            ia = spatial_matrix_sub(ia, projection(link))
+            pa = spatial_add(spatial_add(pa, spatial_apply(ia, link.c)), spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+        } else {
+            pa = spatial_add(pa, spatial_apply(ia, link.c))
+        }
+        if link.parent >= 0 {
+            parent = articulation_link(a, link.parent)
+            parent.ia = spatial_matrix_add(parent.ia, plucker_transform_inertia(link.x_up, ia))
+            parent.pa = spatial_add(parent.pa, plucker_apply_force_transpose(link.x_up, pa))
+        }
+        i = i - 1
+    }
+    // Forward: the accelerations, root first.
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        base = spatial_zero()
+        if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).a) }
+        if link.kind == JOINT_FREE {
+            link.a = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.pa))
+            a.root_acceleration = link.a
+        } else if link.dofs > 0 {
+            prime = spatial_add(base, link.c)
+            qdd = math.mul_mv(link.d_inv, math.sub(link.u, math.vec3(spatial_dot(link.u0, prime), spatial_dot(link.u1, prime), spatial_dot(link.u2, prime))))
+            if link.dofs == 1 { qdd = math.vec3(qdd.x, 0.0, 0.0) }
+            link.acceleration = qdd
+            s = spatial_add(spatial_scale(qdd.x, subspace(link, 0)), spatial_zero())
+            if link.dofs == 3 { s = spatial_add(s, spatial_add(spatial_scale(qdd.y, subspace(link, 1)), spatial_scale(qdd.z, subspace(link, 2)))) }
+            link.a = spatial_add(prime, s)
+        } else {
+            link.a = spatial_add(base, link.c)
+        }
+        i = i + 1
+    }
+}
+
+// U D^-1 U^T, over the joint's columns.
+projection(link: *ArticulationLink) -> SpatialMatrix {
+    m = link.d_inv
+    p = spatial_outer(m.cx.x, link.u0, link.u0)
+    if link.dofs == 3 {
+        p = spatial_matrix_add(p, spatial_outer(m.cy.x, link.u0, link.u1))
+        p = spatial_matrix_add(p, spatial_outer(m.cz.x, link.u0, link.u2))
+        p = spatial_matrix_add(p, spatial_outer(m.cx.y, link.u1, link.u0))
+        p = spatial_matrix_add(p, spatial_outer(m.cy.y, link.u1, link.u1))
+        p = spatial_matrix_add(p, spatial_outer(m.cz.y, link.u1, link.u2))
+        p = spatial_matrix_add(p, spatial_outer(m.cx.z, link.u2, link.u0))
+        p = spatial_matrix_add(p, spatial_outer(m.cy.z, link.u2, link.u1))
+        p = spatial_matrix_add(p, spatial_outer(m.cz.z, link.u2, link.u2))
+    }
+    return p
+}
+
+// --- integration --------------------------------------------------------------------------------
+
+// `dt` in `sub_steps` sub-steps, each semi-implicit Euler in the joint
+// coordinates: the velocities from the accelerations, then the positions
+// from the new velocities.
+articulation_step(a: *Articulation, dt: float, sub_steps: int) {
+    n = math.max_int(sub_steps, 1)
+    h = dt / (n as float)
+    step = 0
+    while step < n {
+        articulation_compute_accelerations(a)
+        i = 0
+        while i < a.count {
+            link = articulation_link(a, i)
+            if link.kind == JOINT_FREE {
+                v = spatial_add(a.root_velocity, spatial_scale(h, a.root_acceleration))
+                a.root_velocity = v
+                pose = a.root_pose
+                w = math.rotate_vector(pose.q, v.angular)
+                a.root_pose = Transform { p: math.add(pose.p, math.mul_sv(h, math.rotate_vector(pose.q, v.linear))), q: math.integrate_rotation(pose.q, math.mul_sv(h, w)) }
+            } else if link.dofs == 1 {
+                link.velocity = math.vec3(link.velocity.x + h * link.acceleration.x, 0.0, 0.0)
+                link.position = link.position + h * link.velocity.x
+            } else if link.dofs == 3 {
+                link.velocity = math.add(link.velocity, math.mul_sv(h, link.acceleration))
+                // The child's relative angular velocity is in its own frame:
+                // the turn multiplies on the right.
+                q = link.rotation
+                turn = math.mul_quat(q, math.quat_vs(math.mul_sv(0.5 * h, link.velocity), 0.0))
+                link.rotation = math.normalize_quat(Quat { x: q.x + turn.x, y: q.y + turn.y, z: q.z + turn.z, w: q.w + turn.w })
+            }
+            i = i + 1
+        }
+        step = step + 1
+    }
+    articulation_update_kinematics(a)
+}
+
+// --- reading the links --------------------------------------------------------------------------
+
+articulation_link_transform(a: *Articulation, index: int) -> Transform { return articulation_link(a, index).world }
+articulation_link_com(a: *Articulation, index: int) -> Vec3 {
+    link = articulation_link(a, index)
+    return math.transform_point(link.world, link.com)
+}
+
+// A link's velocity in the world: its angular velocity and the velocity of
+// its centre of mass.
+articulation_link_velocity(a: *Articulation, index: int) -> SpatialVector {
+    link = articulation_link(a, index)
+    w = link.v.angular
+    v = math.add(link.v.linear, math.cross(w, link.com))
+    return SpatialVector { angular: math.rotate_vector(link.world.q, w), linear: math.rotate_vector(link.world.q, v) }
+}
+
+articulation_kinetic_energy(a: *Articulation) -> float {
+    e = 0.0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        inertia = rigid_spatial_inertia(link.mass, link.com, link.inertia)
+        e = e + 0.5 * spatial_dot(spatial_apply(inertia, link.v), link.v)
+        i = i + 1
+    }
+    return e
+}
+
+articulation_potential_energy(a: *Articulation) -> float {
+    e = 0.0
+    i = 0
+    while i < a.count {
+        e = e - articulation_link(a, i).mass * math.dot(a.gravity, articulation_link_com(a, i))
+        i = i + 1
+    }
+    return e
+}
+
+articulation_linear_momentum(a: *Articulation) -> Vec3 {
+    p = math.vec3_zero()
+    i = 0
+    while i < a.count {
+        p = math.add(p, math.mul_sv(articulation_link(a, i).mass, articulation_link_velocity(a, i).linear))
+        i = i + 1
+    }
+    return p
+}
+
+// About the world's origin.
+articulation_angular_momentum(a: *Articulation) -> Vec3 {
+    l = math.vec3_zero()
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        velocity = articulation_link_velocity(a, i)
+        world_inertia = math.rotate_inertia(link.world.q, link.inertia)
+        spin = math.mul_mv(world_inertia, velocity.angular)
+        orbit = math.cross(articulation_link_com(a, i), math.mul_sv(link.mass, velocity.linear))
+        l = math.add(l, math.add(spin, orbit))
+        i = i + 1
+    }
+    return l
+}
