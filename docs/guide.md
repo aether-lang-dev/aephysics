@@ -926,3 +926,13 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   worlds share, so a late join stays bit for bit.
 - **Mesh queries without a cap.** Box3D's mesh contact fills a buffer of 256
   triangles and warns; here the buffer grows.
+- **No sideways ghosts on a flat floor.** Box3D takes a hull's face as the
+  contact normal against a triangle whenever the hull is more than 1 cm
+  deep, whatever the angle, so a hull cannot tunnel at a border or a step.
+  Where a triangle reaches under one side of a box only by a sliver, that
+  side is the separating axis, and the contact pushed the box sideways
+  even on a level floor: about 3% of the contacts of a box pressed 1 cm into a
+  flat grid, turned and tipped a little. A triangle whose three edges are
+  flat lies inside a level area, so such a contact on it is dropped;
+  borders, ridges and steps keep Box3D's rule. PhysX 5.13 fixed the same
+  kind of ghost in its mesh contacts.

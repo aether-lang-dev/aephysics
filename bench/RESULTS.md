@@ -29,8 +29,8 @@ once a step and sub-steps its solve four times), 64 cars cost 1.33x Jolt,
 
 ## Contents
 
-- [The bake-off](#the-bake-off): Box3D and Jolt on identical scenes, and
-  why aephysics follows Box3D.
+- [The bake-off](#the-bake-off): Box3D, Jolt and PhysX 5.13 on identical
+  scenes, and why aephysics follows Box3D.
 - [Layer by layer](#layer-by-layer): each module against the same code in
   Box3D: [dynamic_tree](#dynamic_tree), [hull](#hull),
   [distance](#distance), [lanes](#lanes), [manifold](#manifold),
@@ -115,8 +115,47 @@ ratios do not.
   7950X; Jolt is known to scale); the port is single-threaded first, so
   the single-thread numbers are the ones that matter for it.
 
-Not measured: PhysX 5 (too heavy to build for a bake-off tick; GPU-first)
-and Bullet (an older sequential-impulse design without sub-stepping, the
+### PhysX 5.13 joins (2026-12-09)
+
+PhysX 5.13 (`f87feb8`, NVIDIA, BSD-3) on the same three scenes, built
+CPU-only with its supported Windows toolchain, MSVC 2022 `/O2`, static
+libraries, PCM contacts and its default broad phase. Box3D and Jolt were
+rerun beside it, so all rows are from one sitting on an idle machine (the
+i7-13700K above). PhysX's recommended game setting is one `simulate` a
+frame with its default PGS solver at 4 position and 1 velocity iterations;
+TGS is its newer solver, the default for articulations. Note the compiler
+differs: MSVC for PhysX, GCC for the other two.
+
+| scene | Box3D 4 sub-steps | Jolt 1 step | PhysX PGS 1 step | PhysX TGS 1 step | PhysX TGS 4 sub-steps |
+|---|---|---|---|---|---|
+| pyramid, ms/step | **6.2** | 51.8 | 9.1 | 10.1 | 39.2 |
+| how it held | drift 0.79 m | 17.5 m, falls | 57 m, falls | 11.9 m, falls | **0.13 m** |
+| pile, ms/step | **8.0** | 40.6 | 24.2 | 13.4 | 23.8 |
+| lowest box (0.5 rests flush) | 0.498 | 0.473 | 0.475 | 0.4994 | **0.5000** |
+| chain, ms/step | 10.7 | 11.7 | **6.6** | 10.6 | 42.6 |
+| sag of the bottom corner | 0.94 m | 1.97 m | 6.3 m | 0.77 m | **0.15 m** |
+
+What it says:
+
+- At each engine's recommended setting, Box3D's design (this engine's)
+  is still the fastest that holds every scene. PhysX's PGS is quick but
+  drops the pyramid and lets the chain sag 6 m; its TGS at one step also
+  drops the pyramid.
+- PhysX TGS is the closest rival. On the pile it is 1.7 times Box3D's
+  cost and has no penetration where Box3D's soft contacts leave 2 mm. On
+  the chain it costs the same as Box3D and sags 0.77 m against 0.94 m:
+  Box3D's joints are capped at a quarter of the sub-step rate (60 Hz at 4
+  sub-steps), TGS's are rigid.
+- Given four sub-steps TGS holds everything stiffly, at 3 to 6 times
+  Box3D's cost. Box3D at 16 sub-steps (15 to 41 ms) is comparable.
+- The PhysX features worth having are not in its rigid solver's speed:
+  reduced-coordinate articulations, per-material compliant contacts and
+  D6 drives. They are filed as issues.
+
+`scripts/build_physx.sh` builds PhysX and `bench/bake_physx.cpp`;
+`scripts/bake.sh 300` then runs it beside the other two.
+
+Not measured: Bullet (an older sequential-impulse design without sub-stepping, the
 collision library under GTA IV/V's RAGE -- Euphoria sat on it, but the
 solver is not where the field is today). Rapier is Rust and its idioms
 would port worst.
