@@ -142,7 +142,8 @@ damping, as forces in the tree's articulated-body pass. A tree's joint
 rows (limits, drives, friction) are solved after its contacts in each
 pass, in joint space: a joint impulse enters the articulated-body
 algorithm's backward pass at the joint, so it moves the tree and leaves
-its momentum.
+its momentum. A pass is one depth-first sweep, exact Gauss-Seidel, on
+responses taken down the tree from each parent's in O(n).
 
 ## Precision
 
