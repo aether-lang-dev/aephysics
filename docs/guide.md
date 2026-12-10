@@ -1080,8 +1080,6 @@ target every frame lets its arm sleep once it is there. A world with
 What is not there yet:
 - Custom joints on link bodies are refused (#277): their callbacks move their
   bodies by their masses, which a link alone does not have.
-- `save_body_set` refuses a set holding an articulation's links (#284):
-  save the whole world instead.
 
 ## Snapshots, recording and replay
 
@@ -1125,6 +1123,18 @@ their contacts with manifolds and caches. `restore_body_set` writes them
 into another world that holds the same bodies, however it was built. A
 shape outside the set, such as the ground, is translated through a map of
 shape ids.
+
+A set may hold an articulation's links, but only whole trees (#284). A
+tree's motion lives in its state (joint positions and rates, the root's
+pose, the rows' impulses), not in its links' bodies, so the set carries
+each tree's state (`articulation.save_state`) beside the bodies. On
+restore it goes into the other world's articulation whose links are the
+same bodies of the set, link for link. That articulation must have the
+same shape: as many links, each with the same joint kind under the same
+parent, and the same root, fixed or floating. A networked ragdoll on an
+articulation then joins bit for bit. A set holding part of a tree is
+refused at the save. A tree of another shape is refused at the restore,
+and the world is left as it was.
 
 ```aether
 data, size = snapshot.save_body_set(world, bones, bone_count)
@@ -1357,7 +1367,8 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   measured against the ellipse's radius toward frame B's z, not against its
   major half-angle.
 - **A set of bodies' solver state** (`save_body_set`, `restore_body_set`,
-  `joint_get_impulses`, `joint_set_impulses`), for late-joining peers.
+  `joint_get_impulses`, `joint_set_impulses`), for late-joining peers,
+  whole articulations included (#284).
 - **Canonical begin order** (`canonical_begin_order`, `order_key`):
   contacts that start touching together are coloured in an order two
   worlds share, so a late join stays bit for bit.
