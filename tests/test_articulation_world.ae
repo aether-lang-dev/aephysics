@@ -12,10 +12,16 @@
 // plain body, a box hung from an arm by a ball, distance or prismatic
 // joint is held with its anchors moving together after the relax pass, a
 // jointed ball keeps a floating chain's momentum, a tree holding a welded
-// ball lands without flaring, and the kinds not solved on links yet and
-// loops closed in one tree are refused.
+// ball lands without flaring, and the kinds not solved on links yet are
+// refused. Then self-collision and loops (#267): the cross response of two
+// links of one tree against the impulse and its transpose, the filter (on
+// and off, a link never against its parent), an arm striking its own root
+// elastically, a triangle closed by a joint in one tree held rigid (hung
+// and afloat), and the ragdoll colliding with itself gaining no energy.
 
+extern calloc(count: int, size: int) -> ptr
 extern exit(code: int)
+extern free(p: ptr)
 
 import aephysics.math
 import aephysics.basics
@@ -309,8 +315,14 @@ test_elastic_strike() {
 // and it comes to rest, explicit and implicit. Both ways once went wrong
 // here: the momentum projection's velocities unseen by the relax pass, and
 // the implicit step's centrifugal stiffness growing the legs' rates to the
-// cap.
-tree_lands(implicit: bool, holds_ball: bool) {
+// cap. Colliding with itself (#267), its legs hung from the torso's
+// corners (clear of it and of each other), they strike the torso and each
+// other as they fold: its total energy, kinetic and potential, never
+// rises after landing (a leg falling over may turn height into speed, and
+// a capsule spinning about its own axis keeps on: no rest check). The
+// coupled contacts' responses are taken again at the pose the relax pass
+// sees: from the sub-step's start, the explicit tree gained 1120 J.
+tree_lands(implicit: bool, holds_ball: bool, self_collision: bool) {
     def = dynamics.default_world_def()
     world_id = dynamics.create_world(&def)
     box = ground(world_id)
@@ -321,6 +333,7 @@ tree_lands(implicit: bool, holds_ball: bool) {
     while limb < 4 {
         parent = 0
         offset = math.vec3(0.2 * ((limb % 2) as float) - 0.1, 0.3 * ((limb / 2) as float) - 0.15, 0.0)
+        if self_collision { offset = math.vec3(0.5 * ((limb % 2) as float) - 0.25, 0.7 * ((limb / 2) as float) - 0.35, 0.0) }
         k = 0
         while k < 6 {
             parent = articulation.add_link(a, parent, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(offset), 2.0, math.vec3(0.0, 0.0 - 0.1, 0.0), math.box_inertia(2.0, math.neg(half), half))
@@ -332,6 +345,7 @@ tree_lands(implicit: bool, holds_ball: bool) {
     }
     articulation.enable_implicit(a, implicit)
     index = dynamics.add_articulation(world_id, a)
+    dynamics.articulation_set_self_collision(world_id, index, self_collision)
     torso = hull.make_box_hull(0.2, 0.3, 0.1)
     sdef = dynamics.default_shape_def()
     sdef.density = 10.0 / (0.4 * 0.6 * 0.2)
@@ -370,18 +384,27 @@ tree_lands(implicit: bool, holds_ball: bool) {
     // the legs fold and settle.
     landed = 0.0
     highest = 0.0
+    landed_total = 0.0
+    gained = 0.0
     i = 0
     while i < 300 {
         physics_world.step(world_id, 1.0 / 60.0, 4)
-        if i == 40 { landed = articulation.kinetic_energy(a) }
+        total = articulation.kinetic_energy(a) + articulation.potential_energy(a)
+        if i == 40 { landed = articulation.kinetic_energy(a); landed_total = total }
         if i > 60 { highest = math.max_float(highest, articulation.kinetic_energy(a)) }
+        if i > 40 { gained = math.max_float(gained, total - landed_total) }
         i = i + 1
     }
     name = "explicit"
     if implicit { name = "implicit" }
     if holds_ball { name = "${name}, holding a ball" }
-    ensure("${name}: no flare after landing (${highest} J at most, ${landed} J landed)", landed > 0.0 && highest < landed)
-    if holds_ball == false { ensure("${name}: at rest (${articulation.kinetic_energy(a)} J)", articulation.kinetic_energy(a) < 0.1) }
+    if self_collision {
+        name = "${name}, colliding with itself"
+        ensure("${name}: gains no energy after landing (${gained} J)", landed > 0.0 && gained < 0.5)
+    } else {
+        ensure("${name}: no flare after landing (${highest} J at most, ${landed} J landed)", landed > 0.0 && highest < landed)
+        if holds_ball == false { ensure("${name}: at rest (${articulation.kinetic_energy(a)} J)", articulation.kinetic_energy(a) < 0.1) }
+    }
     lowest = 100.0
     k = 0
     while k < 25 {
@@ -484,10 +507,6 @@ test_no_self_collision_no_joints() {
     jdef.base.body_id_b = other
     joint = dynamics.create_wheel_joint(world_id, &jdef)
     ensure("a wheel joint on a link is refused (#268)", dynamics.joint_is_valid(joint) == false)
-    ldef = dynamics.default_spherical_joint_def()
-    ldef.base.body_id_a = dynamics.articulation_link_body(world_id, index, 0)
-    ldef.base.body_id_b = dynamics.articulation_link_body(world_id, index, 1)
-    ensure("a joint closing a loop in one tree is refused (#267)", dynamics.joint_is_valid(dynamics.create_spherical_joint(world_id, &ldef)) == false)
     // Not saved while it holds one (its state is not in a snapshot yet).
     held, held_count = snapshot.save_world(world_id)
     ensure("a world holding an articulation is not saved", held == null && held_count == 0)
@@ -760,6 +779,238 @@ test_jointed_ball_momentum() {
     dynamics.destroy_world(world_id)
 }
 
+// --- self-collision and loops (#267) -----------------------------------------------------------
+
+// The cross response of two links of one branched floating tree: what an
+// impulse on one does to the other, checked against the impulse applied;
+// the response the other way is its transpose; a link's own is its
+// response.
+test_cross_response() {
+    a = articulation.create_articulation(5, true)
+    articulation.set_gravity(a, math.vec3_zero())
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3(0.1, 0.2, 0.3)), 3.0, math.vec3_zero(), math.make_diagonal_matrix(0.2, 0.3, 0.25))
+    articulation.add_link(a, 0, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3(0.3, 0.0, 0.0)), 1.0, math.vec3(0.25, 0.0, 0.0), rod_inertia(1.0, 0.5))
+    articulation.add_link(a, 1, articulation.JOINT_REVOLUTE, math.vec3_axis_y(), at(math.vec3(0.5, 0.0, 0.0)), 0.7, math.vec3(0.2, 0.0, 0.0), rod_inertia(0.7, 0.4))
+    articulation.add_link(a, 0, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3(0.0 - 0.3, 0.0, 0.0)), 1.2, math.vec3(0.0, 0.0 - 0.3, 0.0), rod_inertia(1.2, 0.6))
+    articulation.add_link(a, 3, articulation.JOINT_PRISMATIC, math.vec3_axis_x(), at(math.vec3(0.0, 0.0 - 0.6, 0.0)), 0.5, math.vec3(0.1, 0.0, 0.0), rod_inertia(0.5, 0.2))
+    articulation.set_joint_rotation(a, 1, math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 2.0, 0.5)), 0.7))
+    articulation.set_joint_position(a, 2, 0.4)
+    articulation.set_joint_rotation(a, 3, math.make_quat_from_axis_angle(math.normalize(math.vec3(0.0, 1.0, 1.0)), 1.1))
+    articulation.set_joint_position(a, 4, 0.2)
+    articulation.update_kinematics(a)
+    articulation.compute_accelerations(a)
+    impulse = math.vec3(0.3, 0.0 - 1.2, 0.8)
+    angular = math.vec3(0.0 - 0.4, 0.25, 0.1)
+    pairs = 0
+    while pairs < 3 {
+        from = 2
+        to = 4
+        if pairs == 1 { from = 4; to = 1 }
+        if pairs == 2 { from = 2; to = 0 }
+        cross = articulation.cross_response(a, from, to)
+        back = articulation.cross_response(a, to, from)
+        before = articulation.link_velocity(a, to)
+        articulation.apply_world_impulse(a, from, impulse, angular)
+        after = articulation.link_velocity(a, to)
+        predicted_v = math.add(math.mul_mv(cross.linear_from_force, impulse), math.mul_mv(cross.linear_from_torque, angular))
+        predicted_w = math.add(math.mul_mv(cross.angular_from_force, impulse), math.mul_mv(cross.angular_from_torque, angular))
+        miss = math.length(math.sub(math.sub(after.linear, before.linear), predicted_v)) + math.length(math.sub(math.sub(after.angular, before.angular), predicted_w))
+        ensure("link ${from}'s impulse moves link ${to} as its cross response says (${miss} off)", miss < 1e-9)
+        moved = math.length(predicted_v) + math.length(predicted_w)
+        ensure("link ${from}'s impulse moves link ${to} at all (${moved})", moved > 0.01)
+        asym = matrix_gap(back.linear_from_force, math.transpose(cross.linear_from_force)) + matrix_gap(back.linear_from_torque, math.transpose(cross.angular_from_force))
+        asym = asym + matrix_gap(back.angular_from_force, math.transpose(cross.linear_from_torque)) + matrix_gap(back.angular_from_torque, math.transpose(cross.angular_from_torque))
+        ensure("links ${from} and ${to}: the way back is the transpose (${asym})", asym < 1e-9)
+        pairs = pairs + 1
+    }
+    own = articulation.cross_response(a, 2, 2)
+    response = articulation.link_response(a, 2)
+    same = matrix_gap(own.linear_from_force, response.linear_from_force) + matrix_gap(own.linear_from_torque, response.linear_from_torque)
+    same = same + matrix_gap(own.angular_from_force, response.angular_from_force) + matrix_gap(own.angular_from_torque, response.angular_from_torque)
+    ensure("a link's cross response with itself is its response (${same})", same < 1e-12)
+    articulation.destroy_articulation(a)
+}
+
+// Touching contacts on a body.
+touching(body: BodyId) -> int {
+    block = calloc(8, sizeof(ContactData))
+    found = dynamics.body_get_contact_data(body, block as ContactData[], 8)
+    free(block)
+    return found
+}
+
+// How far apart two matrices are, column by column.
+matrix_gap(m: Matrix3, n: Matrix3) -> float {
+    return math.length(math.sub(m.cx, n.cx)) + math.length(math.sub(m.cy, n.cy)) + math.length(math.sub(m.cz, n.cz))
+}
+
+// Three overlapping cubes on a floating chain: with self-collision off
+// they stay still; on, the grandchild and the root push apart while a
+// link never touches its parent; off again, their contacts are gone.
+test_self_collision_filter() {
+    world_id = zero_gravity_world()
+    a = articulation.create_articulation(3, true)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.mat3_identity())
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.1, 0.0, 0.0)), 1.0, math.vec3_zero(), math.mat3_identity())
+    articulation.add_link(a, 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.1, 0.0, 0.0)), 1.0, math.vec3_zero(), math.mat3_identity())
+    index = dynamics.add_articulation(world_id, a)
+    cube = hull.make_box_hull(0.5, 0.5, 0.5)
+    sdef = dynamics.default_shape_def()
+    k = 0
+    while k < 3 {
+        dynamics.create_hull_shape(dynamics.articulation_link_body(world_id, index, k), &sdef, cube)
+        k = k + 1
+    }
+    root = dynamics.articulation_link_body(world_id, index, 0)
+    middle = dynamics.articulation_link_body(world_id, index, 1)
+    ensure("self-collision is off when added", dynamics.articulation_self_collision(world_id, index) == false)
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    ensure("off: the overlapping links stay still", articulation.kinetic_energy(a) < 1e-12)
+    ensure("off: no contacts", dynamics.body_get_contact_capacity(root) == 0)
+    dynamics.articulation_set_self_collision(world_id, index, true)
+    ensure("turned on", dynamics.articulation_self_collision(world_id, index))
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    ensure("on: the root touches its grandchild (${touching(root)})", touching(root) == 1)
+    ensure("on: the middle touches neither its parent nor its child", touching(middle) == 0)
+    ensure("on: they push apart", articulation.kinetic_energy(a) > 1e-6)
+    dynamics.articulation_set_self_collision(world_id, index, false)
+    ensure("off again: the contacts are gone", dynamics.body_get_contact_capacity(root) == 0)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(cube)
+}
+
+// A floating tree in zero gravity whose arm swings back onto its own root:
+// a plate, a post at its end, an arm on the post carrying an elastic ball
+// over the plate. The strike is between two links of one tree, each
+// impulse moving the other through the post: with the coupled response
+// one restitution pass reverses the approach at once and the tree keeps
+// its energy and momentum. What is left is the step's: the anchors are
+// held from its start while the arm turns 3 degrees in it (1% of the
+// energy at 60 Hz, 0.2% at 240 Hz); each link's response alone loses 29%
+// and leaves at 0.99 m/s of the 1.30 it came in at.
+test_self_strike() {
+    def = dynamics.default_world_def()
+    def.gravity = math.vec3_zero()
+    def.restitution_iterations = 1
+    world_id = dynamics.create_world(&def)
+    a = articulation.create_articulation(3, true)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.2, 0.1))
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_x(), at(math.vec3(0.6, 0.0, 0.0)), 0.5, math.vec3(0.0, 0.3, 0.0), rod_inertia(0.5, 0.6))
+    articulation.add_link(a, 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0, 0.6, 0.0)), 0.5, math.vec3(0.0 - 0.6, 0.0, 0.0), math.make_diagonal_matrix(0.002, 0.002, 0.002))
+    articulation.set_joint_velocity(a, 2, 3.0)
+    index = dynamics.add_articulation(world_id, a)
+    dynamics.articulation_set_self_collision(world_id, index, true)
+    plate = hull.make_box_hull(0.5, 0.1, 0.5)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.restitution = 1.0
+    sdef.base_material.friction = 0.0
+    root = dynamics.articulation_link_body(world_id, index, 0)
+    arm = dynamics.articulation_link_body(world_id, index, 2)
+    dynamics.create_hull_shape(root, &sdef, plate)
+    dynamics.create_sphere_shape(arm, &sdef, manifold.sphere(math.vec3(0.0 - 0.6, 0.0, 0.0), 0.1))
+    // The shapes' own mass properties replaced by the links'.
+    dynamics.body_set_mass_data(root, MassData { mass: 1.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.1, 0.2, 0.1) })
+    dynamics.body_set_mass_data(arm, MassData { mass: 0.5, center: math.vec3(0.0 - 0.6, 0.0, 0.0), inertia: math.make_diagonal_matrix(0.002, 0.002, 0.002) })
+    p0 = articulation.linear_momentum(a)
+    e0 = articulation.kinetic_energy(a)
+    approach = 0.0
+    leave = 0.0
+    struck = 0 - 1
+    i = 0
+    while i < 60 && struck < 0 {
+        ball = math.transform_point(dynamics.body_get_transform(arm), math.vec3(0.0 - 0.6, 0.0, 0.0))
+        up = math.rotate_vector(dynamics.body_get_rotation(root), math.vec3_axis_y())
+        point = math.sub(ball, math.mul_sv(0.1, up))
+        vn = math.dot(math.sub(dynamics.body_get_world_point_velocity(arm, point), dynamics.body_get_world_point_velocity(root, point)), up)
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        after = math.dot(math.sub(dynamics.body_get_world_point_velocity(arm, point), dynamics.body_get_world_point_velocity(root, point)), up)
+        if vn < 0.0 && after > 0.0 {
+            struck = i
+            approach = vn
+            leave = after
+        }
+        i = i + 1
+    }
+    ensure("the arm strikes its own root (step ${struck})", struck > 0)
+    close("one restitution pass reverses the approach", leave, 0.0 - approach, 0.02 * math.abs_float(approach))
+    e1 = articulation.kinetic_energy(a)
+    close("the tree keeps its energy", e1, e0, 0.02 * e0)
+    drift = math.length(math.sub(articulation.linear_momentum(a), p0))
+    ensure("and its momentum (${drift} kg m/s drifted)", drift < 1e-6)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(plate)
+}
+
+// Three 1 m rods hinged in a plane, folded into a triangle and closed by
+// a ball joint from the last rod's tip back to the first rod's root end:
+// a loop in one tree, solved with the links' coupled response. Hung from
+// a fixed pivot in gravity it swings as one rigid body; floating in zero
+// gravity and spun about two axes, the spin's pull would open it, and the
+// joint, whose end on the first rod is no longer pinned, holds it through
+// the coupling: an impulse on either end moves the other. Either way its
+// hinges hold their 120 degrees, the loop stays shut, its points move
+// together after the relax pass, and afloat the momentum holds.
+loop_triangle(floating: bool) {
+    def = dynamics.default_world_def()
+    if floating { def.gravity = math.vec3_zero() }
+    world_id = dynamics.create_world(&def)
+    a = chain(3, 1.0, floating, true, math.vec3_zero())
+    third = 2.0 * math.PI / 3.0
+    if floating {
+        articulation.set_root_velocity(a, SpatialVector { angular: math.vec3(0.4, 0.0, 3.0), linear: math.vec3(0.5, 0.0, 0.0) })
+    } else {
+        articulation.set_joint_position(a, 0, 0.5)
+    }
+    articulation.set_joint_position(a, 1, third)
+    articulation.set_joint_position(a, 2, third)
+    index = dynamics.add_articulation(world_id, a)
+    first = dynamics.articulation_link_body(world_id, index, 0)
+    last = dynamics.articulation_link_body(world_id, index, 2)
+    jdef = dynamics.default_spherical_joint_def()
+    jdef.base.body_id_a = first
+    jdef.base.body_id_b = last
+    jdef.base.local_frame_a = at(math.vec3_zero())
+    jdef.base.local_frame_b = at(math.vec3(0.0, 0.0 - 1.0, 0.0))
+    joint = dynamics.create_spherical_joint(world_id, &jdef)
+    name = "hung"
+    if floating { name = "afloat" }
+    ensure("${name}: a joint closing a loop in one tree is made", dynamics.joint_is_valid(joint))
+    p0 = articulation.linear_momentum(a)
+    bend = 0.0
+    gap = 0.0
+    slip = 0.0
+    swing = 0.0
+    i = 0
+    while i < 240 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        bend = math.max_float(bend, math.abs_float(articulation.get_joint_position(a, 1) - third) + math.abs_float(articulation.get_joint_position(a, 2) - third))
+        pa = math.transform_point(dynamics.body_get_transform(first), math.vec3_zero())
+        pb = math.transform_point(dynamics.body_get_transform(last), math.vec3(0.0, 0.0 - 1.0, 0.0))
+        gap = math.max_float(gap, math.length(math.sub(pa, pb)))
+        // Each end's point on its own rod: the anchors are apart by the gap.
+        slip = math.max_float(slip, math.length(math.sub(dynamics.body_get_world_point_velocity(last, pb), dynamics.body_get_world_point_velocity(first, pa))))
+        swing = math.max_float(swing, math.length(dynamics.body_get_angular_velocity(first)))
+        i = i + 1
+    }
+    ensure("${name}: it turns (${swing} rad/s at most)", swing > 0.5)
+    ensure("${name}: the hinges hold the triangle (${bend} rad off at worst)", bend < 0.002)
+    ensure("${name}: the loop holds (${gap} m open at worst)", gap < 0.001)
+    ensure("${name}: its points move together (${slip} m/s apart at worst)", slip < 2e-5)
+    if floating {
+        drift = math.length(math.sub(articulation.linear_momentum(a), p0)) / math.length(p0)
+        ensure("${name}: momentum holds (${drift} of it drifted)", drift < 1e-6)
+    }
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
 // A world with a box on the ground stepped and destroyed: what the first
 // contacts allocate once for the process is made before the count.
 warm_up() {
@@ -787,10 +1038,12 @@ main() {
     test_chain_on_ground()
     test_ball_strikes_chain()
     test_elastic_strike()
-    tree_lands(false, false)
-    tree_lands(true, false)
-    tree_lands(false, true)
-    tree_lands(true, true)
+    tree_lands(false, false, false)
+    tree_lands(true, false, false)
+    tree_lands(false, true, false)
+    tree_lands(true, true, false)
+    tree_lands(false, false, true)
+    tree_lands(true, false, true)
     test_impulse_on_link_body()
     test_box_on_arm()
     test_no_self_collision_no_joints()
@@ -801,6 +1054,11 @@ main() {
     box_hangs_from_arm(dynamics.JOINT_DISTANCE)
     box_hangs_from_arm(dynamics.JOINT_PRISMATIC)
     test_jointed_ball_momentum()
+    test_cross_response()
+    test_self_collision_filter()
+    test_self_strike()
+    loop_triangle(false)
+    loop_triangle(true)
     ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
     if failures > 0 {
         println("articulation_world: ${failures} of ${checks} checks failed")

@@ -3358,6 +3358,7 @@ prepare_overflow_joints(ctx: *StepContext, color: *GraphColor) {
             aj = dynamics.articulated_joint_at(w, basics.buffer_push(&w.articulated_joints))
             aj.a = contact_solver.contact_side(w, dynamics.body_link(w, base.body_id_a), base.inv_mass_a, math.widen_mat3(base.inv_inertia_a))
             aj.b = contact_solver.contact_side(w, dynamics.body_link(w, base.body_id_b), base.inv_mass_b, math.widen_mat3(base.inv_inertia_b))
+            contact_solver.couple_sides(w, &aj.a, &aj.b)
             prepare_articulated_joint(base, aj)
         }
         i = i + 1
@@ -3366,7 +3367,9 @@ prepare_overflow_joints(ctx: *StepContext, color: *GraphColor) {
 
 // Each sub-step after the first, the sides' responses and the masses
 // taken again at the trees' poses, as for contacts on links.
-refresh_articulated_joints(ctx: *StepContext, color: *GraphColor) {
+// With `coupled_only`, the loops alone, after the sub-step's positions, as
+// for contacts (refresh_articulated_contacts).
+refresh_articulated_joints(ctx: *StepContext, color: *GraphColor, coupled_only: bool) {
     w = ctx.world
     if w.articulated_joints.count == 0 { return }
     k = 0
@@ -3375,9 +3378,10 @@ refresh_articulated_joints(ctx: *StepContext, color: *GraphColor) {
         base = dynamics.joint_sim_at(&color.joint_sims, i)
         if dynamics.joint_on_link(w, base) {
             aj = dynamics.articulated_joint_at(w, k)
-            contact_solver.refresh_side(w, &aj.a)
-            contact_solver.refresh_side(w, &aj.b)
-            prepare_articulated_joint(base, aj)
+            if coupled_only == false || aj.a.coupled {
+                contact_solver.refresh_pair(w, &aj.a, &aj.b)
+                prepare_articulated_joint(base, aj)
+            }
             k = k + 1
         }
         i = i + 1
@@ -3428,8 +3432,9 @@ solve_overflow_joints(ctx: *StepContext, color: *GraphColor, use_bias: bool, joi
 }
 
 // The sides' angular responses to a torque, summed: a body's inverse
-// inertia, a link's in its tree.
-side_turn(aj: *ArticulatedJoint) -> Matrix3 { return math.add_mm(aj.a.angular_from_torque, aj.b.angular_from_torque) }
+// inertia, a link's in its tree; less the coupling when both are links of
+// one tree (a loop, #267).
+side_turn(aj: *ArticulatedJoint) -> Matrix3 { return contact_solver.pair_turn(&aj.a, &aj.b) }
 
 // One over a row's J R J^T along `axis` of the angular responses, 0 for none.
 axis_mass(turn: Matrix3, axis: Vec3) -> float {
@@ -3451,22 +3456,37 @@ point_column(s: *ContactSide, r: Vec3, d: Vec3) -> Vec3 {
     return math.add(dv, math.cross(dw, r))
 }
 
+// The velocity change of a side's point at r per unit impulse at the other
+// side's point r_other, by column, when the sides are coupled.
+other_point_response(s: *ContactSide, r: Vec3, r_other: Vec3) -> Matrix3 {
+    return Matrix3 { cx: other_point_column(s, r, r_other, math.vec3_axis_x()), cy: other_point_column(s, r, r_other, math.vec3_axis_y()),
+                     cz: other_point_column(s, r, r_other, math.vec3_axis_z()) }
+}
+
+other_point_column(s: *ContactSide, r: Vec3, r_other: Vec3, d: Vec3) -> Vec3 {
+    t = math.cross(r_other, d)
+    dv = math.add(math.mul_mv(s.linear_from_other_force, d), math.mul_mv(s.linear_from_other_torque, t))
+    dw = math.add(math.mul_mv(s.angular_from_other_force, d), math.mul_mv(s.angular_from_other_torque, t))
+    return math.add(dv, math.cross(dw, r))
+}
+
 // The point block's matrix: the relative velocity of the two points per
-// unit impulse between them.
+// unit impulse between them, less what each point gets from the impulse on
+// the other when the sides are coupled.
 point_pair_matrix(aj: *ArticulatedJoint, r_a: Vec3, r_b: Vec3) -> Matrix3 {
-    return math.add_mm(point_response(&aj.a, r_a), point_response(&aj.b, r_b))
+    k = math.add_mm(point_response(&aj.a, r_a), point_response(&aj.b, r_b))
+    if aj.a.coupled { k = math.sub_mm(k, math.add_mm(other_point_response(&aj.a, r_a, r_b), other_point_response(&aj.b, r_b, r_a))) }
+    return k
 }
 
 // An impulse p at the points, on B and its negative on A.
 push_pair(aj: *ArticulatedJoint, p: Vec3, r_a: Vec3, r_b: Vec3, v_a: *Vec3, w_a: *Vec3, v_b: *Vec3, w_b: *Vec3) {
-    contact_solver.push_side(&aj.a, math.neg(p), r_a, v_a, w_a)
-    contact_solver.push_side(&aj.b, p, r_b, v_b, w_b)
+    contact_solver.push_pair(&aj.a, &aj.b, p, r_a, r_b, v_a, w_a, v_b, w_b)
 }
 
 // An angular impulse t, on B and its negative on A.
 twist_pair(aj: *ArticulatedJoint, t: Vec3, v_a: *Vec3, w_a: *Vec3, v_b: *Vec3, w_b: *Vec3) {
-    contact_solver.twist_side(&aj.a, math.neg(t), v_a, w_a)
-    contact_solver.twist_side(&aj.b, t, v_b, w_b)
+    contact_solver.twist_pair(&aj.a, &aj.b, t, v_a, w_a, v_b, w_b)
 }
 
 // The joint's velocities kept: a link's through its tree.
@@ -3479,11 +3499,14 @@ finish_pair(ctx: *StepContext, aj: *ArticulatedJoint, state_a: *BodyState, v_a: 
 // made them for plain bodies.
 prepare_articulated_joint(base: *JointSim, aj: *ArticulatedJoint) {
     turn = side_turn(aj)
-    base.fixed_rotation = math.det(turn) < 1000.0 * math.TINY
+    // Fixed only when neither side turns at all: a link's response may
+    // turn it about some axes and not others (a planar chain's about its
+    // hinges' axis alone), which the masses below take in their range.
+    base.fixed_rotation = turn.cx.x + turn.cy.y + turn.cz.z < 1000.0 * math.TINY
     kind = base.kind
     if kind == dynamics.JOINT_WELD {
         j = dynamics.weld_joint_of(base)
-        j.angular_mass = math.invert_matrix(turn)
+        j.angular_mass = math.semidefinite_inverse(turn)
     } else if kind == dynamics.JOINT_REVOLUTE {
         r = dynamics.revolute_joint_of(base)
         r.axial_mass = axis_mass(turn, r.rotation_axis_z)
@@ -3491,7 +3514,7 @@ prepare_articulated_joint(base: *JointSim, aj: *ArticulatedJoint) {
         s = dynamics.spherical_joint_of(base)
         spherical_angular_rows(s, s.frame_a.q, s.frame_b.q, turn)
         if s.enable_spring || s.enable_motor {
-            if base.fixed_rotation == false { s.rotation_mass = math.invert_matrix(turn) } else { s.rotation_mass = math.mat3_zero() }
+            if base.fixed_rotation == false { s.rotation_mass = math.semidefinite_inverse(turn) } else { s.rotation_mass = math.mat3_zero() }
         }
     } else if kind == dynamics.JOINT_DISTANCE {
         d = dynamics.distance_joint_of(base)
@@ -3499,7 +3522,7 @@ prepare_articulated_joint(base: *JointSim, aj: *ArticulatedJoint) {
         d.axial_mass = inverse_or_zero(pair_mass_along(aj, d.anchor_a, d.anchor_b, axis))
     } else if kind == dynamics.JOINT_PRISMATIC {
         p = dynamics.prismatic_joint_of(base)
-        p.rotation_mass = math.invert_matrix(turn)
+        p.rotation_mass = math.semidefinite_inverse(turn)
     }
 }
 
@@ -3625,7 +3648,7 @@ solve_articulated_point(base: *JointSim, aj: *ArticulatedJoint, state_a: *BodySt
         mass_scale = soft.mass_scale
         impulse_scale = soft.impulse_scale
     }
-    b = math.solve3(point_pair_matrix(aj, r_a, r_b), math.add(cdot, bias))
+    b = math.semidefinite_solve(point_pair_matrix(aj, r_a, r_b), math.add(cdot, bias))
     delta = math.mul_sub(math.mul_sv(0.0 - mass_scale, b), impulse_scale, impulse[0])
     impulse[0] = math.add(impulse[0], delta)
     push_pair(aj, delta, r_a, r_b, v_a, w_a, v_b, w_b)
@@ -3882,14 +3905,12 @@ solve_articulated_spherical(base: *JointSim, ctx: *StepContext, aj: *Articulated
 // A row's J R J^T along `u` at the points: the relative velocity along u
 // of A's point at r_a and B's at r_b per unit impulse along u there.
 pair_mass_along(aj: *ArticulatedJoint, r_a: Vec3, r_b: Vec3, u: Vec3) -> float {
-    return contact_solver.side_mass(&aj.a, r_a, u, u) + contact_solver.side_mass(&aj.b, r_b, u, u)
+    return contact_solver.pair_mass(&aj.a, &aj.b, r_a, r_b, u, u)
 }
 
 // The same across two directions, symmetrized (the responses are).
 pair_mass_across(aj: *ArticulatedJoint, r_a: Vec3, r_b: Vec3, u: Vec3, t: Vec3) -> float {
-    forward = contact_solver.side_mass(&aj.a, r_a, u, t) + contact_solver.side_mass(&aj.b, r_b, u, t)
-    back = contact_solver.side_mass(&aj.a, r_a, t, u) + contact_solver.side_mass(&aj.b, r_b, t, u)
-    return 0.5 * (forward + back)
+    return 0.5 * (contact_solver.pair_mass(&aj.a, &aj.b, r_a, r_b, u, t) + contact_solver.pair_mass(&aj.a, &aj.b, r_a, r_b, t, u))
 }
 
 inverse_or_zero(k: float) -> float {
