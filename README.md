@@ -61,8 +61,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   rest sleeps whole and costs nothing until a contact, a joint or one of
   its setters wakes it.
 - **Tooling:** snapshots that load and step on bit for bit, recording and
-  replay of every call with seeking, debug drawing, and host hooks for the
-  allocator, the log and assertions.
+  replay of every call with seeking (articulations included), debug
+  drawing, and host hooks for the allocator, the log and assertions.
 - **Large worlds:** positions in double precision, so a scene ten thousand
   kilometres from the origin behaves as one at it.
 - **Determinism:** the same scene gives the same bits on Linux, macOS and

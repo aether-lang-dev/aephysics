@@ -64,6 +64,8 @@ exports (
     articulation_set_self_collision, articulation_self_collision,
     world_articulation_at, world_articulation_count, world_has_articulations, body_link, body_is_articulation_link,
     articulation_is_awake, wake_articulation, wake_requested_articulations, clear_articulation_wake_requests, articulation_tree_root,
+    world_articulation, add_owned_articulation, place_loaded_articulation, grow_articulation_slots, set_articulation_state, record_articulation_changes, note_articulation_states,
+    OP_ADD_ARTICULATION, OP_REMOVE_ARTICULATION, OP_ARTICULATION_SET_SELF_COLLISION, OP_WAKE_ARTICULATION, OP_ARTICULATION_STATE,
     World, Body, BodySim, BodyState, WorldShape, Contact, ContactEdge, Joint, JointEdge,
     SolverSet, Island, IslandSim, ContactLink, JointLink,
     NULL_INDEX, MAX_WORLDS, STATIC_SET, DISABLED_SET, AWAKE_SET, FIRST_SLEEPING_SET, SPECULATIVE_DISTANCE, MAX_RESTITUTION_ITERATIONS,
@@ -500,6 +502,7 @@ wake_articulation(world_id: WorldId, index: int) {
     if w.locked || index < 0 || index >= w.articulations.count { return }
     wa = world_articulation_at(w, index)
     if wa.in_use == false { return }
+    if recording_on(world_id.index1 - 1) { recorder = rec_begin(world_id.index1 - 1, OP_WAKE_ARTICULATION); rec_int(recorder, index); rec_end(recorder) }
     w.locked = true
     wake_body(w, body_at(w, (wa.bodies as int[])[0]))
     w.locked = false
@@ -523,6 +526,125 @@ clear_articulation_wake_requests(w: *World) {
     while i < w.articulations.count {
         wa = world_articulation_at(w, i)
         if wa.in_use { articulation.clear_wake_request(wa.articulation) }
+        i = i + 1
+    }
+}
+
+// --- saved and recorded (#270) ------------------------------------------------------------------
+
+// The world's articulation `index`, or null: a host reaches one a loaded
+// snapshot or a replay made through it.
+world_articulation(world_id: WorldId, index: int) -> *Articulation {
+    if world_is_valid(world_id) == false { return null }
+    w = get_world_from_id(world_id)
+    if index < 0 || index >= w.articulations.count { return null }
+    wa = world_articulation_at(w, index)
+    if wa.in_use == false { return null }
+    return wa.articulation
+}
+
+// add_articulation for one the world will own (a replay's): destroyed with
+// the world or on removal. Recorded as add_articulation is.
+add_owned_articulation(world_id: WorldId, a: *Articulation) -> int {
+    index = add_articulation(world_id, a)
+    if index != NULL_INDEX { world_articulation_at(get_world_from_id(world_id), index).owned = true }
+    return index
+}
+
+// A loaded snapshot's articulation into slot `index` (the slots before it
+// already placed), its links the bodies `ids` (count of them, copied):
+// false when a body is not a link body of the world or another tree's.
+// The world owns it when `owned`.
+place_loaded_articulation(w: *World, index: int, a: *Articulation, ids: ptr, count: int, self_collision: bool, owned: bool) -> bool {
+    grow_articulation_slots(w, index + 1)
+    wa = world_articulation_at(w, index)
+    wa.articulation = a
+    wa.count = count
+    wa.bodies = basics.alloc(count * 4)
+    memcpy(wa.bodies, ids, count * 4)
+    wa.in_use = true
+    wa.self_collision = self_collision
+    wa.owned = owned
+    wa.recorded = null
+    wa.recorded_bytes = 0
+    body_ids = wa.bodies as int[]
+    k = 0
+    while k < count {
+        id = body_ids[k]
+        if id < 0 || id >= w.bodies.count { return false }
+        body = body_at(w, id)
+        if body.id != id || (body.flags & IS_ARTICULATION_LINK) == 0 || body_link(w, id).articulation != NULL_INDEX { return false }
+        set_body_link(w, id, index, k)
+        k = k + 1
+    }
+    return true
+}
+
+// The world's articulation slots made `count` at least, the new ones free.
+grow_articulation_slots(w: *World, count: int) {
+    while w.articulations.count < count {
+        fresh = world_articulation_at(w, basics.buffer_push(&w.articulations))
+        fresh.articulation = null
+        fresh.bodies = null
+        fresh.count = 0
+        fresh.in_use = false
+        fresh.self_collision = false
+        fresh.owned = false
+        fresh.recorded = null
+        fresh.recorded_bytes = 0
+    }
+}
+
+// A replayed state into the world's articulation `index`: false when there
+// is none there or the state is not one of the same number of links.
+set_articulation_state(w: *World, index: int, src: ptr, size: int) -> bool {
+    if index < 0 || index >= w.articulations.count || size < 12 { return false }
+    wa = world_articulation_at(w, index)
+    if wa.in_use == false || (src as int[])[2] != wa.count { return false }
+    return articulation.load_state(wa.articulation, src, size) != null
+}
+
+// At a recording step's start: each articulation whose state the host has
+// changed since the last step (any setter, or the struct itself) recorded
+// whole, so the replay sets the same bytes.
+record_articulation_changes(w: *World) {
+    world0 = w.world_id
+    i = 0
+    while i < w.articulations.count {
+        wa = world_articulation_at(w, i)
+        if wa.in_use {
+            bytes = articulation.state_size(wa.articulation)
+            block = basics.alloc(bytes)
+            articulation.save_state(wa.articulation, block)
+            same = wa.recorded != null && wa.recorded_bytes == bytes && articulation.state_equal(block, wa.recorded, bytes)
+            if same == false {
+                recorder = rec_begin(world0, OP_ARTICULATION_STATE)
+                rec_int(recorder, i)
+                rec_int(recorder, bytes)
+                rec_raw(recorder, block, bytes)
+                rec_end(recorder)
+            }
+            basics.free_bytes(block, bytes)
+        }
+        i = i + 1
+    }
+}
+
+// At a recording step's end: each articulation's state as the step left it.
+note_articulation_states(w: *World) {
+    i = 0
+    while i < w.articulations.count {
+        wa = world_articulation_at(w, i)
+        if wa.in_use {
+            bytes = articulation.state_size(wa.articulation)
+            if wa.recorded != null && wa.recorded_bytes != bytes {
+                basics.free_bytes(wa.recorded, wa.recorded_bytes)
+                wa.recorded = null
+            }
+            if wa.recorded == null { wa.recorded = basics.alloc(bytes) }
+            wa.recorded_bytes = bytes
+            articulation.save_state(wa.articulation, wa.recorded)
+        }
         i = i + 1
     }
 }
@@ -561,15 +683,31 @@ body_is_articulation_link(id: BodyId) -> bool {
 // (articulation_set_self_collision). Joints on links take the kinds of
 // kind_on_links, also between two links of one tree (a loop, solved with
 // the links' coupled response). The world holds `a` but does not own it:
-// remove it before destroying it. A world that holds one is not saved or
-// recorded until its state is in a snapshot (#252 part E). Returns its
-// index in the world, or -1 (a locked or recording world, an empty
-// articulation).
+// remove it before destroying it. A world that holds one is saved and
+// recorded with its state (#270). Returns its index in the world, or -1
+// (a locked world, an empty articulation).
 add_articulation(world_id: WorldId, a: *Articulation) -> int {
     if world_is_valid(world_id) == false || a == null || a.count == 0 { return NULL_INDEX }
-    if recording_on(world_id.index1 - 1) { return NULL_INDEX }
     w = get_world_from_id(world_id)
     if w.locked { return NULL_INDEX }
+    if recording_on(world_id.index1 - 1) {
+        // The whole articulation as the call found it, then the index made.
+        bytes = articulation.state_size(a)
+        block = basics.alloc(bytes)
+        articulation.save_state(a, block)
+        made = add_articulation_unrecorded(w, world_id, a)
+        recorder = rec_begin(world_id.index1 - 1, OP_ADD_ARTICULATION)
+        rec_int(recorder, bytes)
+        rec_raw(recorder, block, bytes)
+        rec_int(recorder, made)
+        rec_end(recorder)
+        basics.free_bytes(block, bytes)
+        return made
+    }
+    return add_articulation_unrecorded(w, world_id, a)
+}
+
+add_articulation_unrecorded(w: *World, world_id: WorldId, a: *Articulation) -> int {
     index = NULL_INDEX
     i = 0
     while i < w.articulations.count && index == NULL_INDEX {
@@ -583,6 +721,9 @@ add_articulation(world_id: WorldId, a: *Articulation) -> int {
     wa.bodies = basics.alloc(a.count * 4)
     wa.in_use = true
     wa.self_collision = false
+    wa.owned = false
+    wa.recorded = null
+    wa.recorded_bytes = 0
     ids = wa.bodies as int[]
     articulation.update_kinematics(a)
     k = 0
@@ -602,7 +743,7 @@ add_articulation(world_id: WorldId, a: *Articulation) -> int {
         set_body_link(w, body.id, index, k)
         body.flags = body.flags | IS_ARTICULATION_LINK
         sync_body_flags(w, body)
-        body_set_mass_data(id, MassData { mass: link.mass, center: link.com, inertia: link.inertia })
+        set_mass_data_unrecorded(id, MassData { mass: link.mass, center: link.com, inertia: link.inertia })
         // One island for the tree (#269): it sleeps and wakes whole.
         join_tree_island(w, body)
         k = k + 1
@@ -620,18 +761,30 @@ remove_articulation(world_id: WorldId, index: int) {
     if w.locked || index < 0 || index >= w.articulations.count { return }
     wa = world_articulation_at(w, index)
     if wa.in_use == false { return }
+    if recording_on(world_id.index1 - 1) { recorder = rec_begin(world_id.index1 - 1, OP_REMOVE_ARTICULATION); rec_int(recorder, index); rec_end(recorder) }
     ids = wa.bodies as int[]
     k = 0
     while k < wa.count {
         set_body_link(w, ids[k], NULL_INDEX, NULL_INDEX)
-        destroy_body(make_body_id(w, ids[k]))
+        destroy_body_unrecorded(make_body_id(w, ids[k]))
         k = k + 1
     }
     basics.free_bytes(wa.bodies, wa.count * 4)
+    release_world_articulation(wa)
+}
+
+// A slot's articulation let go: destroyed when the world made it, its
+// recorded state freed.
+release_world_articulation(wa: *WorldArticulation) {
+    if wa.owned { articulation.destroy_articulation(wa.articulation) }
+    if wa.recorded != null { basics.free_bytes(wa.recorded, wa.recorded_bytes) }
+    wa.recorded = null
+    wa.recorded_bytes = 0
     wa.bodies = null
     wa.articulation = null
     wa.count = 0
     wa.in_use = false
+    wa.owned = false
 }
 
 // Whether the links of the world's articulation `index` collide with each
@@ -646,6 +799,7 @@ articulation_set_self_collision(world_id: WorldId, index: int, enabled: bool) {
     if w.locked || index < 0 || index >= w.articulations.count { return }
     wa = world_articulation_at(w, index)
     if wa.in_use == false || wa.self_collision == enabled { return }
+    if recording_on(world_id.index1 - 1) { recorder = rec_begin(world_id.index1 - 1, OP_ARTICULATION_SET_SELF_COLLISION); rec_int(recorder, index); rec_bool(recorder, enabled); rec_end(recorder) }
     wa.self_collision = enabled
     ids = wa.bodies as int[]
     k = 0
@@ -1896,6 +2050,13 @@ struct WorldArticulation {
     count: int
     in_use: bool
     self_collision: bool           // its links collide with each other but parent and child (#267)
+    // The world made it (a loaded snapshot's, a replay's) and destroys it
+    // with itself (#270); else it is the host's.
+    owned: bool
+    // While the world records: the articulation's state as the last step
+    // left it, so what the host changes before the next is recorded.
+    recorded: ptr
+    recorded_bytes: int
 }
 
 // The link a body is, or articulation -1.
@@ -2262,7 +2423,10 @@ free_world_contents(w: *World) {
     i = 0
     while i < w.articulations.count {
         wa = world_articulation_at(w, i)
-        if wa.in_use { basics.free_bytes(wa.bodies, wa.count * 4) }
+        if wa.in_use {
+            basics.free_bytes(wa.bodies, wa.count * 4)
+            release_world_articulation(wa)
+        }
         i = i + 1
     }
     basics.buffer_destroy(&w.articulations)
@@ -2703,6 +2867,11 @@ wake_body(w: *World, body: *Body) -> bool {
 // proxies), its island, its sim and state, then its id (the generation stays).
 destroy_body(id: BodyId) {
     if recording_on(id.world0) { recorder = rec_begin(id.world0, OP_DESTROY_BODY); rec_id(recorder, id.index1, id.generation); rec_end(recorder) }
+    destroy_body_unrecorded(id)
+}
+
+// destroy_body's work, for a call that records itself (remove_articulation).
+destroy_body_unrecorded(id: BodyId) {
     if body_is_valid(id) == false { return }
     w = world_at(id.world0)
     if w.locked { return }
@@ -3000,7 +3169,7 @@ struct RecordedGeometry {
 // which older players skip.
 const RECORDING_MAGIC = 0x43525041    // "APRC", little-endian
 const RECORDING_MAJOR_VERSION = 3       // 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232)
-const RECORDING_MINOR_VERSION = 0
+const RECORDING_MINOR_VERSION = 1       // 1: articulations (#270)
 const RECORDING_HEADER_BYTES = 32
 
 const OP_STATE_HASH = 2
@@ -3185,6 +3354,11 @@ const OP_ENABLE_LOADED_LIMITS = 183
 const OP_JOINT_SET_LIMIT_TUNING = 184
 const OP_SPHERICAL_JOINT_SET_TWIST_LIMIT_TUNING = 185
 const OP_SPHERICAL_JOINT_SET_SPRING_AXES = 186
+const OP_ADD_ARTICULATION = 187
+const OP_REMOVE_ARTICULATION = 188
+const OP_ARTICULATION_SET_SELF_COLLISION = 189
+const OP_WAKE_ARTICULATION = 190
+const OP_ARTICULATION_STATE = 191
 
 // Whether the world of this index is recording: the hooks' test, false
 // for an index that is not a world's.
@@ -3359,6 +3533,15 @@ finish_recording(w: *World) {
     if w.recording == null { return }
     r = w.recording as *Recording
     w.recording = null
+    // The articulations' states kept for the next step's record, let go.
+    i = 0
+    while i < w.articulations.count {
+        wa = world_articulation_at(w, i)
+        if wa.recorded != null { basics.free_bytes(wa.recorded, wa.recorded_bytes) }
+        wa.recorded = null
+        wa.recorded_bytes = 0
+        i = i + 1
+    }
     r.owner = 0
     rec_lock(r)
     rec_int(r, OP_BOUNDS)
@@ -4879,6 +5062,11 @@ body_get_max_extent_origin(id: BodyId) -> Vec3 {
 // to the new centre, the extents about it; fixed rotation zeroes the inertia.
 body_set_mass_data(id: BodyId, mass_data: MassData) {
     if recording_on(id.world0) { recorder = rec_begin(id.world0, OP_BODY_SET_MASS_DATA); rec_id(recorder, id.index1, id.generation); rec_mass_data_value(recorder, mass_data); rec_end(recorder) }
+    set_mass_data_unrecorded(id, mass_data)
+}
+
+// body_set_mass_data's work, for a call that records itself (add_articulation).
+set_mass_data_unrecorded(id: BodyId, mass_data: MassData) {
     if valid_nonnegative(mass_data.mass) == false || math.is_valid_matrix3(mass_data.inertia) == false || math.is_valid_vec3(mass_data.center) == false { return }
     w = body_world(id)
     if w.locked { return }
