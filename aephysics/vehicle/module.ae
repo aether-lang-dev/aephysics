@@ -57,11 +57,18 @@
 // Parked: below low_speed the tyre is a damper with no static friction,
 // so a car held on a slope by its brakes creeps while awake, and is still
 // once it sleeps (brakes alone do not keep it awake).
-// Not yet: wheels on moving ground (static ground is assumed: a dynamic
-// body under a wheel is ignored, a kinematic one's velocity too; #248),
-// a shape cast for kerbs (#249), per-triangle grip (the shape's friction
-// is read; #250), and the vehicle in a world recording (#247: refused
-// while the world records).
+// Moving ground (#248): a wheel stands on whatever its ray finds but the
+// chassis, and every velocity it reads is the chassis point's over the
+// ground point's (PhysX's road velocity), so a kinematic platform carries
+// the car. On a dynamic body the wheel's impulses also go on that body,
+// equal and opposite at the contact, and its velocity is read live in the
+// solve (Jolt's two-body wheel parts): the vehicle's joint is then solved
+// serially, in the overflow colour, which may touch a third body. A wheel
+// on an articulation link reads the link's velocity but does not push it
+// (#297).
+// Not yet: a shape cast for kerbs (#249), per-triangle grip (the shape's
+// friction is read; #250), and the vehicle in a world recording (#247:
+// refused while the world records).
 import aephysics.math
 import aephysics.basics
 import aephysics.shape
@@ -195,6 +202,16 @@ struct VehicleWheel {
     normal: Vec3
     length: float           // the suspension's length at the cast
     grip: float
+    // The ground under the wheel (#248), from the cast.
+    ground: BodyId          // null for none or static
+    ground_moving: bool     // kinematic or dynamic: velocities are taken over its point's
+    ground_velocity: Vec3   // its point's velocity at the cast
+    // A plain dynamic body under the wheel, awake: set by the prepare, its
+    // state pushed back by the wheel's impulses.
+    ground_state: *BodyState
+    ground_inv_mass: float
+    ground_inv_inertia: Matrix3
+    ground_r: Vec3          // the contact from its centre at the step's start
     // Set by the prepare, in the world, from the chassis's centre at the step's start.
     r: Vec3                 // the contact point
     r_top: Vec3             // the suspension's top
@@ -605,7 +622,7 @@ wheel_local_transform(v: *Vehicle, index: int) -> Transform {
 
 // The step listener: each wheel's ray from its suspension's top down its
 // travel plus its radius, and the aero points' rays, skipping the
-// chassis's own shapes and any dynamic body; the gearbox's shifts.
+// chassis's own shapes; the gearbox's shifts.
 struct WheelCast {
     chassis: int
     result: RayResult
@@ -615,7 +632,6 @@ wheel_ray_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float,
     c = context as *WheelCast
     body = dynamics.shape_get_body(shape_id)
     if body.index1 == c.chassis { return 0.0 - 1.0 }
-    if dynamics.body_get_type(body) == dynamics.BODY_DYNAMIC { return 0.0 - 1.0 }
     if dynamics.shape_is_sensor(shape_id) { return 0.0 - 1.0 }
     if fraction == 0.0 { return 0.0 - 1.0 }
     c.result.shape_id = shape_id
@@ -650,10 +666,14 @@ cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
     v = context as *Vehicle
     if dynamics.body_is_valid(v.chassis) == false { return }
     xf = dynamics.body_get_transform(v.chassis)
+    on_dynamic = false
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
         w.steer = wheel_steer(v, w)
+        w.ground = dynamics.null_body_id()
+        w.ground_moving = false
+        w.ground_velocity = math.vec3_zero()
         top = math.transform_point(xf, w.def.position)
         dir = math.rotate_vector(xf.q, w.def.direction)
         reach = w.def.max_length + w.def.radius
@@ -665,6 +685,14 @@ cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
             w.normal = hit.normal
             w.length = math.max_float(hit.fraction * reach - w.def.radius, 0.0)
             w.grip = dynamics.shape_get_friction(hit.shape_id) / v.def.reference_friction
+            ground = dynamics.shape_get_body(hit.shape_id)
+            kind = dynamics.body_get_type(ground)
+            if kind != dynamics.BODY_STATIC {
+                w.ground = ground
+                w.ground_moving = true
+                w.ground_velocity = dynamics.body_get_world_point_velocity(ground, hit.point)
+                if kind == dynamics.BODY_DYNAMIC && dynamics.body_is_articulation_link(ground) == false { on_dynamic = true }
+            }
         } else {
             // Off the ground the readout shows the ray's end, facing up it.
             w.length = w.def.max_length
@@ -702,6 +730,36 @@ cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
     // starts again (waking it if asleep): a car spinning its wheels on
     // ice, its chassis still, stays awake.
     if dynamics.body_get_type(v.chassis) == dynamics.BODY_DYNAMIC && wants_awake(v) { dynamics.body_reset_sleep_time(v.chassis) }
+    // On a dynamic body the two sleep and wake together: the solve pushes
+    // it, so it must be awake whenever the car is, and a moving body under
+    // a sleeping car wakes the car.
+    if on_dynamic {
+        chassis_awake = dynamics.body_is_awake(v.chassis)
+        i = 0
+        while i < v.wheel_count {
+            g = wheel_at(v, i).ground
+            if dynamics.body_is_valid(g) && dynamics.body_get_type(g) == dynamics.BODY_DYNAMIC && dynamics.body_is_articulation_link(g) == false {
+                if chassis_awake {
+                    dynamics.body_reset_sleep_time(g)
+                } else if dynamics.body_is_awake(g) {
+                    dynamics.body_reset_sleep_time(v.chassis)
+                    chassis_awake = true
+                }
+            }
+            i = i + 1
+        }
+        // Woken now, the ground bodies before the chassis's: one loop more
+        // so every ground body is awake with it.
+        if chassis_awake {
+            i = 0
+            while i < v.wheel_count {
+                g = wheel_at(v, i).ground
+                if dynamics.body_is_valid(g) && dynamics.body_get_type(g) == dynamics.BODY_DYNAMIC && dynamics.body_is_articulation_link(g) == false { dynamics.body_reset_sleep_time(g) }
+                i = i + 1
+            }
+        }
+    }
+    dynamics.joint_set_solve_serially(v.joint, on_dynamic)
 }
 
 wants_awake(v: *Vehicle) -> bool {
@@ -834,10 +892,12 @@ prepare_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
         cs = math.compute_cos_sin(w.steer)
         steered = math.add(math.mul_sv(cs.cosine, w.def.forward), math.mul_sv(cs.sine, math.cross(local_up, w.def.forward)))
         w.forward = math.rotate_vector(xf.q, steered)
+        w.ground_state = null
         if w.contact {
             w.r = math.sub(w.point, center)
             w.cos_tilt = math.max_float(0.1, math.dot(up, w.normal))
-            k = joint_solver.custom_pair_mass(&p, w.r, math.vec3_zero(), w.normal)
+            prepare_ground(w, base, ctx)
+            k = joint_solver.custom_pair_mass(&p, w.r, math.vec3_zero(), w.normal) + ground_mass(w, w.ground_r, w.normal)
             w.spring_mass = 0.0
             if k > 0.0 { w.spring_mass = 1.0 / k }
             rate = w.def.spring_rate / w.cos_tilt
@@ -857,6 +917,64 @@ prepare_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
         }
         i = i + 1
     }
+}
+
+// A plain dynamic body under the wheel, awake and with the joint in the
+// overflow colour (so its state may be pushed here): its state, mass and
+// inertia, and the contact's offset from its centre.
+prepare_ground(w: *VehicleWheel, base: *JointSim, ctx: *StepContext) {
+    if w.ground_moving == false { return }
+    w_ = ctx.world
+    if dynamics.joint_at(w_, base.joint_id).color_index != dynamics.OVERFLOW_INDEX { return }
+    body = dynamics.body_at(w_, w.ground.index1 - 1)
+    if body.kind != dynamics.BODY_DYNAMIC || body.set_index != dynamics.AWAKE_SET || (body.flags & dynamics.IS_ARTICULATION_LINK) != 0 { return }
+    sim = dynamics.get_body_sim(w_, body)
+    w.ground_state = joint_solver.state_of(ctx, body.local_index)
+    w.ground_inv_mass = sim.inv_mass
+    w.ground_inv_inertia = math.widen_mat3(sim.inv_inertia_world)
+    w.ground_r = math.sub(w.point, sim.center)
+}
+
+// The ground's response along d at its point r, for the wheel's effective mass.
+ground_mass(w: *VehicleWheel, r: Vec3, d: Vec3) -> float {
+    if w.ground_state == null { return 0.0 }
+    rn = math.cross(r, d)
+    return w.ground_inv_mass + math.dot(rn, math.mul_mv(w.ground_inv_inertia, rn))
+}
+
+// The ground's point under the wheel this sub-step, from its centre.
+ground_offset(w: *VehicleWheel) -> Vec3 { return math.rotate_vector(math.widen_quat(w.ground_state.dq), w.ground_r) }
+
+// The ground point's velocity: a dynamic body's live, else the cast's.
+ground_point_velocity(w: *VehicleWheel) -> Vec3 {
+    if w.ground_state == null { return w.ground_velocity }
+    gs = w.ground_state
+    return math.add(math.widen3(gs.v), math.cross(math.widen3(gs.w), ground_offset(w)))
+}
+
+// The chassis point's velocity over the ground's.
+wheel_velocity(p: *CustomPair, w: *VehicleWheel, r: Vec3) -> Vec3 {
+    vp = point_velocity(p, r)
+    if w.ground_moving == false { return vp }
+    return math.sub(vp, ground_point_velocity(w))
+}
+
+// An impulse on the chassis at r from the wheel, and its opposite on a
+// dynamic ground at the contact.
+wheel_push(p: *CustomPair, w: *VehicleWheel, r: Vec3, impulse: Vec3) {
+    apply_impulse(p, r, impulse)
+    if w.ground_state == null { return }
+    gs = w.ground_state
+    rg = ground_offset(w)
+    gs.v = math.narrow3(math.mul_sub(math.widen3(gs.v), w.ground_inv_mass, impulse))
+    gs.w = math.narrow3(math.sub(math.widen3(gs.w), math.mul_mv(w.ground_inv_inertia, math.cross(rg, impulse))))
+}
+
+wheel_twist(p: *CustomPair, w: *VehicleWheel, t: Vec3) {
+    apply_angular_impulse(p, t)
+    if w.ground_state == null { return }
+    gs = w.ground_state
+    gs.w = math.narrow3(math.sub(math.widen3(gs.w), math.mul_mv(w.ground_inv_inertia, t)))
 }
 
 // The chassis's offset this sub-step: a vector fixed in it, turned by
@@ -879,7 +997,7 @@ warm_start_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
     while i < v.wheel_count {
         w = wheel_at(v, i)
         if w.contact {
-            apply_impulse(&p, turned(p.state_a, w.r), math.mul_sv(w.spring_impulse + w.bump_impulse, w.normal))
+            wheel_push(&p, w, turned(p.state_a, w.r), math.mul_sv(w.spring_impulse + w.bump_impulse, w.normal))
         }
         i = i + 1
     }
@@ -929,19 +1047,19 @@ solve_vehicle(base: *JointSim, ctx: *StepContext, user: ptr, use_bias: bool) {
 solve_suspension(w: *VehicleWheel, base: *JointSim, ctx: *StepContext, p: *CustomPair, use_bias: bool) {
     r = turned(p.state_a, w.r)
     length = current_length(w, p)
-    cdot = math.dot(w.normal, point_velocity(p, r))
+    cdot = math.dot(w.normal, wheel_velocity(p, w, r))
     // The spring, a real one, in both passes; it only pushes.
     soft = w.spring_softness
     impulse = 0.0 - soft.mass_scale * w.spring_mass * (cdot + soft.bias_rate * (length - w.free_length)) - soft.impulse_scale * w.spring_impulse
     total = math.max_float(w.spring_impulse + impulse, 0.0)
     impulse = total - w.spring_impulse
     w.spring_impulse = total
-    apply_impulse(p, r, math.mul_sv(impulse, w.normal))
+    wheel_push(p, w, r, math.mul_sv(impulse, w.normal))
     // The bump stop, rigid, at the shortest length: solved always, as
     // Box3D's limits are, speculatively while open (it acts only if the
     // wheel would close the gap within the sub-step).
     separation = length - w.def.min_length
-    cdot = math.dot(w.normal, point_velocity(p, r))
+    cdot = math.dot(w.normal, wheel_velocity(p, w, r))
     bias = 0.0
     mass_scale = 1.0
     impulse_scale = 0.0
@@ -956,7 +1074,7 @@ solve_suspension(w: *VehicleWheel, base: *JointSim, ctx: *StepContext, p: *Custo
     total = math.max_float(w.bump_impulse + impulse, 0.0)
     impulse = total - w.bump_impulse
     w.bump_impulse = total
-    apply_impulse(p, r, math.mul_sv(impulse, w.normal))
+    wheel_push(p, w, r, math.mul_sv(impulse, w.normal))
 }
 
 // Each bar pushes its compressed wheel up and pulls the other down by
@@ -984,7 +1102,7 @@ solve_bars(v: *Vehicle, ctx: *StepContext, p: *CustomPair) {
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
-        if w.contact && w.bar_impulse != 0.0 { apply_impulse(p, turned(p.state_a, w.r), math.mul_sv(w.bar_impulse, w.normal)) }
+        if w.contact && w.bar_impulse != 0.0 { wheel_push(p, w, turned(p.state_a, w.r), math.mul_sv(w.bar_impulse, w.normal)) }
         i = i + 1
     }
 }
@@ -1034,8 +1152,8 @@ solve_drive(v: *Vehicle, ctx: *StepContext, p: *CustomPair) {
     while i < v.wheel_count {
         w = wheel_at(v, i)
         if w.contact {
-            apply_impulse(p, w.patch, w.impulse)
-            apply_angular_impulse(p, math.mul_sv(h * w.mz, w.normal))
+            wheel_push(p, w, w.patch, w.impulse)
+            wheel_twist(p, w, math.mul_sv(h * w.mz, w.normal))
         }
         i = i + 1
     }
@@ -1070,7 +1188,7 @@ spin_response(v: *Vehicle, w: *VehicleWheel, p: *CustomPair, h: float) {
     w.longitudinal = math.normalize(math.sub(fwd, math.mul_sv(math.dot(n, fwd), n)))
     w.lateral = math.cross(n, w.longitudinal)
     w.patch = r
-    vp = point_velocity(p, r)
+    vp = wheel_velocity(p, w, r)
     w.vx = math.dot(vp, w.longitudinal)
     w.vsy = math.dot(vp, w.lateral)
     w.speed = math.max_float(math.abs_float(w.vx), v.def.low_speed)
