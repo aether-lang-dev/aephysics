@@ -38,7 +38,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   callable from any thread between steps.
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
-- **Vehicles:** wheels on a chassis with suspension and anti-roll bars,
+- **Vehicles:** wheels on a chassis (a body or an articulation's link)
+  with suspension and anti-roll bars,
   Magic Formula tyres (Pacejka, PAC2002 files) with their aligning moment,
   an engine, a clutch, a manual or automatic gearbox, an open or
   limited-slip differential, brakes and aero, solved in the sub-steps.
@@ -48,7 +49,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   articulated-body algorithm, as PhysX's reduced-coordinate ones), with
   an explicit midpoint step or an implicit one for stiff rigs. In a world,
   each link is a body that collides and takes joints to other bodies, and
-  a contact or a joint moves the whole tree through the link's response.
+  a contact or a joint (a custom one too) moves the whole tree through the
+  link's response.
   Links may also collide with each other, and joints may close loops
   through a tree, solved with the two links' coupled response. Links take
   their bodies' damping and are held to the world's speeds as bodies are,

@@ -26,6 +26,7 @@ import aephysics.contact_solver
 
 exports (
     CustomJointFunctions, custom_joint_functions, state_of,
+    CustomPair, custom_pair, custom_pair_mass, custom_pair_point_matrix, custom_pair_turn, custom_pair_push, custom_pair_twist, custom_pair_finish,
     prepare_joint, warm_start_joint, solve_joint, dummy_state, point_mass_matrix, prepare_joints, warm_start_joints, solve_joints, prepare_joints_range, warm_start_joints_range, solve_joints_range,
     prepare_overflow_joints, refresh_articulated_joints, warm_start_overflow_joints, solve_overflow_joints,
     joint_get_constraint_force, joint_get_constraint_torque, get_joint_constraint_force, get_joint_constraint_torque,
@@ -131,15 +132,138 @@ custom_joint_functions(prepare: fn(*JointSim, *StepContext, ptr), warm_start: fn
 }
 
 prepare_custom_joint(base: *JointSim, ctx: *StepContext) {
+    prepare_custom_base(base, ctx)
+    call_custom_prepare(base, ctx)
+}
+
+// The bodies' masses onto the sim, their places onto the CustomJoint, and
+// no link sides (the overflow gives a joint on a link its sides after).
+prepare_custom_base(base: *JointSim, ctx: *StepContext) {
     bodies = prepare_base(base, ctx)
     c = dynamics.custom_joint_of(base)
     c.index_a = bodies.index_a
     c.index_b = bodies.index_b
+    c.linked = NULL_INDEX
+}
+
+call_custom_prepare(base: *JointSim, ctx: *StepContext) {
+    c = dynamics.custom_joint_of(base)
     // Unbound (loaded from a snapshot, not yet given this process's
     // callbacks by custom_joint_bind): it does nothing.
     if c.functions == null { return }
     f = c.functions as *CustomJointFunctions
     f.prepare(base, ctx, c.user)
+}
+
+// A custom joint's two sides, for its callbacks (#277): a plain body by its
+// inverse mass and inertia, a link of an articulation by its response in
+// the tree (an impulse on it moves the whole tree), both alike. The pair
+// reads the bodies' velocities; custom_pair_push and custom_pair_twist
+// apply impulses to them through the sides' responses, the masses come
+// from custom_pair_mass, custom_pair_point_matrix and custom_pair_turn,
+// and custom_pair_finish keeps the result: a body's into its state, a
+// link's into its tree. A callback written with these works on bodies and
+// links alike; one that writes the states itself works on bodies alone.
+// A link's response is the tree's at the sub-step's pose: masses taken in
+// the prepare are the step's start, so a callback on links takes them in
+// its solve. Between plain bodies the pair is the bodies' masses alone,
+// no dearer than a callback's own arithmetic (`linked` is null).
+struct CustomPair {
+    linked: *ArticulatedJoint
+    inv_mass_a: float
+    inv_mass_b: float
+    inv_inertia_a: Matrix3
+    inv_inertia_b: Matrix3
+    state_a: *BodyState
+    state_b: *BodyState
+    v_a: Vec3
+    w_a: Vec3
+    v_b: Vec3
+    w_b: Vec3
+}
+
+custom_pair(base: *JointSim, ctx: *StepContext) -> CustomPair {
+    c = dynamics.custom_joint_of(base)
+    state_a = state_of(ctx, c.index_a)
+    state_b = state_of(ctx, c.index_b)
+    linked = null as *ArticulatedJoint
+    if c.linked != NULL_INDEX { linked = dynamics.articulated_joint_at(ctx.world, c.linked) }
+    return CustomPair { linked: linked, inv_mass_a: base.inv_mass_a, inv_mass_b: base.inv_mass_b,
+                        inv_inertia_a: math.widen_mat3(base.inv_inertia_a), inv_inertia_b: math.widen_mat3(base.inv_inertia_b),
+                        state_a: state_a, state_b: state_b,
+                        v_a: math.widen3(state_a.v), w_a: math.widen3(state_a.w), v_b: math.widen3(state_b.v), w_b: math.widen3(state_b.w) }
+}
+
+// The relative velocity of B's point at r_b over A's at r_a along d per
+// unit impulse along d between them (on B, its negative on A): one over
+// the row's effective mass.
+custom_pair_mass(p: *CustomPair, r_a: Vec3, r_b: Vec3, d: Vec3) -> float {
+    if p.linked != null { return contact_solver.pair_mass(&p.linked.a, &p.linked.b, r_a, r_b, d, d) }
+    rn_a = math.cross(r_a, d)
+    rn_b = math.cross(r_b, d)
+    return p.inv_mass_a + p.inv_mass_b + math.dot(rn_a, math.mul_mv(p.inv_inertia_a, rn_a)) + math.dot(rn_b, math.mul_mv(p.inv_inertia_b, rn_b))
+}
+
+// A plain body's point velocity per unit impulse along d at its point r.
+plain_point_column(inv_mass: float, inv_inertia: Matrix3, r: Vec3, d: Vec3) -> Vec3 {
+    return math.mul_add(math.cross(math.mul_mv(inv_inertia, math.cross(r, d)), r), inv_mass, d)
+}
+
+// The same for every direction at once: the point block's matrix, whose
+// inverse is a ball joint's mass.
+custom_pair_point_matrix(p: *CustomPair, r_a: Vec3, r_b: Vec3) -> Matrix3 {
+    if p.linked != null { return point_pair_matrix(p.linked, r_a, r_b) }
+    a = Matrix3 { cx: plain_point_column(p.inv_mass_a, p.inv_inertia_a, r_a, math.vec3_axis_x()), cy: plain_point_column(p.inv_mass_a, p.inv_inertia_a, r_a, math.vec3_axis_y()),
+                  cz: plain_point_column(p.inv_mass_a, p.inv_inertia_a, r_a, math.vec3_axis_z()) }
+    b = Matrix3 { cx: plain_point_column(p.inv_mass_b, p.inv_inertia_b, r_b, math.vec3_axis_x()), cy: plain_point_column(p.inv_mass_b, p.inv_inertia_b, r_b, math.vec3_axis_y()),
+                  cz: plain_point_column(p.inv_mass_b, p.inv_inertia_b, r_b, math.vec3_axis_z()) }
+    return math.add_mm(a, b)
+}
+
+// The relative angular velocity per unit angular impulse between the sides.
+custom_pair_turn(p: *CustomPair) -> Matrix3 {
+    if p.linked != null { return side_turn(p.linked) }
+    return math.add_mm(p.inv_inertia_a, p.inv_inertia_b)
+}
+
+// An impulse on B at r_b and its negative on A at r_a: the pair's
+// velocities follow.
+custom_pair_push(p: *CustomPair, impulse: Vec3, r_a: Vec3, r_b: Vec3) {
+    if p.linked != null {
+        push_pair(p.linked, impulse, r_a, r_b, &p.v_a, &p.w_a, &p.v_b, &p.w_b)
+        return
+    }
+    p.v_a = math.mul_sub(p.v_a, p.inv_mass_a, impulse)
+    p.w_a = math.sub(p.w_a, math.mul_mv(p.inv_inertia_a, math.cross(r_a, impulse)))
+    p.v_b = math.mul_add(p.v_b, p.inv_mass_b, impulse)
+    p.w_b = math.add(p.w_b, math.mul_mv(p.inv_inertia_b, math.cross(r_b, impulse)))
+}
+
+// An angular impulse on B and its negative on A.
+custom_pair_twist(p: *CustomPair, t: Vec3) {
+    if p.linked != null {
+        twist_pair(p.linked, t, &p.v_a, &p.w_a, &p.v_b, &p.w_b)
+        return
+    }
+    p.w_a = math.sub(p.w_a, math.mul_mv(p.inv_inertia_a, t))
+    p.w_b = math.add(p.w_b, math.mul_mv(p.inv_inertia_b, t))
+}
+
+// The pair's velocities kept: a body's into its state, a link's impulses
+// into its tree (every link's body following).
+custom_pair_finish(ctx: *StepContext, p: *CustomPair) {
+    if p.linked != null {
+        finish_pair(ctx, p.linked, p.state_a, p.v_a, p.w_a, p.state_b, p.v_b, p.w_b)
+        return
+    }
+    if (p.state_a.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        p.state_a.v = math.narrow3(p.v_a)
+        p.state_a.w = math.narrow3(p.w_a)
+    }
+    if (p.state_b.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        p.state_b.v = math.narrow3(p.v_b)
+        p.state_b.w = math.narrow3(p.w_b)
+    }
 }
 
 warm_start_custom_joint(base: *JointSim, ctx: *StepContext) {
@@ -3210,13 +3334,19 @@ wheel_joint_get_steering_torque(id: JointId) -> float {
 
 // --- the dispatch (joint.c) ------------------------------------------------------------------------------------------
 
+// The constraint's softness, its hertz clamped to a quarter of the
+// sub-step rate (against jitter), and the limits' own stiffness (#226),
+// else the constraint's; every joint's, a custom joint's on a link too.
+prepare_softness(base: *JointSim, ctx: *StepContext) {
+    hertz = math.min_float(base.constraint_hertz, 0.25 * ctx.inv_h)
+    base.constraint_softness = dynamics.make_soft(hertz, base.constraint_damping_ratio, ctx.h)
+    base.limit_softness = limit_softness_of(base, ctx, base.limit_hertz, base.limit_damping_ratio)
+}
+
 // Every joint's prepare: the constraint hertz clamped to a quarter of
 // the sub-step rate (against jitter), its softness made, then the kind's.
 prepare_joint(base: *JointSim, ctx: *StepContext) {
-    hertz = math.min_float(base.constraint_hertz, 0.25 * ctx.inv_h)
-    base.constraint_softness = dynamics.make_soft(hertz, base.constraint_damping_ratio, ctx.h)
-    // The limits' own stiffness (#226), else the constraint's; held as it is.
-    base.limit_softness = limit_softness_of(base, ctx, base.limit_hertz, base.limit_damping_ratio)
+    prepare_softness(base, ctx)
     // A ball joint's twist stops may have their own (#231).
     if base.kind == dynamics.JOINT_SPHERICAL {
         s = dynamics.spherical_joint_of(base)
@@ -3353,13 +3483,27 @@ prepare_overflow_joints(ctx: *StepContext, color: *GraphColor) {
     i = 0
     while i < color.joint_sims.count {
         base = dynamics.joint_sim_at(&color.joint_sims, i)
-        prepare_joint(base, ctx)
-        if w.articulations.count > 0 && dynamics.joint_on_link(w, base) {
-            aj = dynamics.articulated_joint_at(w, basics.buffer_push(&w.articulated_joints))
+        on_link = w.articulations.count > 0 && dynamics.joint_on_link(w, base)
+        // A custom joint on a link is given its sides before its callback's
+        // prepare, which takes its masses through them (#277).
+        custom = on_link && base.kind == dynamics.JOINT_CUSTOM
+        if custom {
+            prepare_softness(base, ctx)
+            prepare_custom_base(base, ctx)
+        } else {
+            prepare_joint(base, ctx)
+        }
+        if on_link {
+            k = basics.buffer_push(&w.articulated_joints)
+            aj = dynamics.articulated_joint_at(w, k)
             aj.a = contact_solver.contact_side(w, dynamics.body_link(w, base.body_id_a), base.inv_mass_a, math.widen_mat3(base.inv_inertia_a))
             aj.b = contact_solver.contact_side(w, dynamics.body_link(w, base.body_id_b), base.inv_mass_b, math.widen_mat3(base.inv_inertia_b))
             contact_solver.couple_sides(w, &aj.a, &aj.b)
             prepare_articulated_joint(base, aj)
+            if custom {
+                dynamics.custom_joint_of(base).linked = k
+                call_custom_prepare(base, ctx)
+            }
         }
         i = i + 1
     }
@@ -3538,6 +3682,10 @@ prepare_articulated_joint(base: *JointSim, aj: *ArticulatedJoint) {
 
 warm_start_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
     kind = base.kind
+    if kind == dynamics.JOINT_CUSTOM {
+        warm_start_custom_joint(base, ctx)
+        return
+    }
     if kind == dynamics.JOINT_DISTANCE {
         warm_start_articulated_distance(base, ctx, aj)
         return
@@ -3652,7 +3800,8 @@ warm_start_articulated_prismatic(base: *JointSim, ctx: *StepContext, aj: *Articu
 
 solve_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
     kind = base.kind
-    if kind == dynamics.JOINT_DISTANCE { solve_articulated_distance(base, ctx, aj, use_bias) }
+    if kind == dynamics.JOINT_CUSTOM { solve_custom_joint(base, ctx, use_bias) }
+    else if kind == dynamics.JOINT_DISTANCE { solve_articulated_distance(base, ctx, aj, use_bias) }
     else if kind == dynamics.JOINT_PRISMATIC { solve_articulated_prismatic(base, ctx, aj, use_bias) }
     else if kind == dynamics.JOINT_WELD { solve_articulated_weld(base, ctx, aj, use_bias) }
     else if kind == dynamics.JOINT_REVOLUTE { solve_articulated_revolute(base, ctx, aj, use_bias) }

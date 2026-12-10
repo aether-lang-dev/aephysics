@@ -553,7 +553,12 @@ golden trace.
 ## Vehicles
 
 `aephysics.vehicle` puts wheels on a dynamic chassis body, as Jolt's
-`VehicleConstraint` and PhysX's Vehicle SDK do. Each step a listener casts
+`VehicleConstraint` and PhysX's Vehicle SDK do. The chassis may be an
+articulation's link (#277), say the root of a tree that carries a hinged
+wing or a towed arm: the vehicle's impulses then move the whole tree. A
+car on a lone root, or on a root with 60 kg of its mass on a second
+link, launches within 0.02 mm of the same car on a body
+(tests/test_vehicle.ae). Each step a listener casts
 a ray down each wheel's suspension. The vehicle is then a custom joint,
 solved with the other constraints in every sub-step:
 
@@ -1077,9 +1082,28 @@ target every frame lets its arm sleep once it is there. A world with
 `enable_sleep` off, or a link whose body has sleep turned off
 (`body_enable_sleep`), keeps its tree awake.
 
-What is not there yet:
-- Custom joints on link bodies are refused (#277): their callbacks move their
-  bodies by their masses, which a link alone does not have.
+**Custom joints on links (#277).** A custom joint's callbacks reach its
+two bodies through a `CustomPair`, the same operations the built-in kinds
+use on links, so one callback works on plain bodies and links alike:
+
+```aether
+p = joint_solver.custom_pair(base, ctx)               // the sides, their velocities
+k = joint_solver.custom_pair_point_matrix(&p, r_a, r_b) // a ball's block (custom_pair_mass: one row, custom_pair_turn: angular)
+joint_solver.custom_pair_push(&p, impulse, r_a, r_b)    // on B at r_b, its negative on A at r_a
+joint_solver.custom_pair_twist(&p, angular_impulse)
+joint_solver.custom_pair_finish(ctx, &p)                // a body's into its state, a link's into its tree
+```
+
+Between plain bodies the pair is the bodies' inverse masses and inertias,
+no dearer than a callback's own arithmetic. On a link it is the link's
+response in its tree, so an impulse on it moves every link. A link's
+response changes with the tree's pose, so a callback on links takes its
+masses in its solve. A callback that writes the body states itself still
+works on plain bodies only. A ball joint written this way swings a lone
+link exactly as it swings a body of the same mass, and holds a five-link
+chain by its tip to 1 cm while the chain swings down
+(tests/test_articulation_world.ae). The vehicle is such a callback, so a
+car drives on a link chassis (below).
 
 ## Snapshots, recording and replay
 
