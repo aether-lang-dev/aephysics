@@ -48,6 +48,13 @@ exports (
     articulation_set_link_gravity_scale, articulation_set_link_external, articulation_get_link_mass, articulation_set_link_mass,
     articulation_set_link_damping, articulation_get_link_linear_damping, articulation_get_link_angular_damping,
     articulation_set_link_max_velocity, articulation_get_link_max_linear_velocity, articulation_get_link_max_angular_velocity,
+    articulation_set_joint_armature, articulation_get_joint_armature, articulation_set_joint_limits, articulation_enable_joint_limit,
+    articulation_set_spherical_limits, articulation_get_joint_lower_limit, articulation_get_joint_upper_limit, articulation_get_joint_cone_limit,
+    articulation_set_joint_drive, articulation_set_drive_target, articulation_set_drive_target_rotation, articulation_enable_joint_drive,
+    articulation_set_joint_friction, articulation_set_limit_tuning, articulation_set_joint_iterations, articulation_get_joint_iterations,
+    articulation_get_joint_limit_impulse, articulation_get_joint_drive_impulse, articulation_get_joint_friction_impulse,
+    articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
+    articulation_propagate_joint_impulse, articulation_joint_response,
     articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_integrate_velocities, articulation_integrate_positions,
@@ -182,6 +189,52 @@ struct Articulation {
     // any; and 1 / h of the sub-step under way, which the drag is for.
     drag: ptr
     inv_h: float
+    // The joints' limits, drives, friction and armature (#252 part C),
+    // JointRow[capacity], null until a joint has any; the iterations the
+    // standalone step solves them by, and the limits' softness.
+    rows: ptr
+    joint_iterations: int
+    limit_hertz: float
+    limit_damping_ratio: float
+}
+
+// A joint's rows (#252 part C, PhysX's internal constraints): what is set
+// on it, and the solver's state for it. A revolute or prismatic joint's
+// limits are positions (rad or m); a spherical joint's are Box3D's
+// spherical ones, a cone about the parent frame's z the child's z keeps
+// within and a twist range about the child's z. A drive is PhysX's: a
+// spring of `stiffness` and `damping` towards a target position (a
+// rotation for a spherical joint) and velocity, its impulse at most
+// max_force h, in force (N, N m) or, `acceleration`, in rate per unit
+// response. Friction is PhysX 5.13's: held below the static effort, then
+// the dynamic effort and the viscous coefficient times the rate. The
+// armature is added to the joint's own inertia.
+struct JointRow {
+    armature: Vec3
+    limited: bool
+    lower: float
+    upper: float
+    cone: float
+    driven: bool
+    stiffness: float
+    damping: float
+    max_force: float
+    acceleration: bool
+    target_position: float
+    target_rotation: Quat
+    target_velocity: Vec3
+    static_friction: float
+    dynamic_friction: float
+    viscous_friction: float
+    // The sub-step's: the joint's response to an impulse on itself, by
+    // column, a 1-dof joint's in cx.x; the cone's push axis (child frame).
+    response: Matrix3
+    cone_axis: Vec3
+    lower_impulse: float
+    upper_impulse: float
+    cone_impulse: float
+    drive_impulse: Vec3
+    friction_impulse: Vec3
 }
 
 // A link's drag, PhysX's on an articulation link (#274): its damping (1/s,
@@ -309,6 +362,10 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.impulse_stamp = 0
     a.drag = null
     a.inv_h = 0.0
+    a.rows = null
+    a.joint_iterations = 4
+    a.limit_hertz = 60.0
+    a.limit_damping_ratio = 2.0
     return a
 }
 
@@ -316,6 +373,7 @@ destroy_articulation(a: *Articulation) {
     if a == null { return }
     if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
     if a.drag != null { basics.free_bytes(a.drag, a.capacity * sizeof(LinkDrag)) }
+    if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
 }
@@ -614,6 +672,7 @@ accelerations(a: *Articulation) {
                                    cy: math.vec3(spatial_dot(link.u1, s0), spatial_dot(link.u1, s1), spatial_dot(link.u1, s2)),
                                    cz: math.vec3(spatial_dot(link.u2, s0), spatial_dot(link.u2, s1), spatial_dot(link.u2, s2)) }
             }
+            if a.rows != null { d = with_armature(d, joint_row(a, i).armature, link.dofs) }
             link.d_inv = math.invert_matrix(d)
             // IA - U D^-1 U^T.
             ia = spatial_matrix_sub(ia, projection(link))
@@ -739,10 +798,30 @@ articulation_step(a: *Articulation, dt: float, sub_steps: int) {
     n = math.max_int(sub_steps, 1)
     h = dt / (n as float)
     step = 0
+    rows = articulation_has_joint_rows(a)
     while step < n {
         // A floating tree's projection leaves the kinematics current.
         new_velocities(a, h, step > 0 && is_floating(a))
+        // The joints' rows as a world solves its constraints (Box3D's soft
+        // step): warm-started, solved with their bias, the positions moved,
+        // relaxed without it.
+        if rows {
+            articulation_prepare_joint_rows(a, h)
+            articulation_warm_start_joint_rows(a)
+            k = 0
+            while k < a.joint_iterations {
+                articulation_solve_joint_rows(a, h, true)
+                k = k + 1
+            }
+        }
         moved_positions(a, h)
+        if rows {
+            k = 0
+            while k < a.joint_iterations {
+                articulation_solve_joint_rows(a, h, false)
+                k = k + 1
+            }
+        }
         step = step + 1
     }
     articulation_update_kinematics(a)
@@ -1481,4 +1560,510 @@ articulation_angular_momentum(a: *Articulation) -> Vec3 {
         i = i + 1
     }
     return l
+}
+
+// --- the joints' rows (#252 part C) ------------------------------------------------------------
+
+joint_row(a: *Articulation, index: int) -> *JointRow { return (a.rows + index * sizeof(JointRow)) as *JointRow }
+
+// The rows made, every joint with none.
+ensure_rows(a: *Articulation) {
+    if a.rows != null { return }
+    a.rows = basics.alloc(a.capacity * sizeof(JointRow))
+    i = 0
+    while i < a.capacity {
+        r = joint_row(a, i)
+        r.armature = math.vec3_zero()
+        r.limited = false
+        r.lower = 0.0 - math.MAX_FLOAT
+        r.upper = math.MAX_FLOAT
+        r.cone = math.PI
+        r.driven = false
+        r.stiffness = 0.0
+        r.damping = 0.0
+        r.max_force = math.MAX_FLOAT
+        r.acceleration = false
+        r.target_position = 0.0
+        r.target_rotation = math.quat_identity()
+        r.target_velocity = math.vec3_zero()
+        r.static_friction = 0.0
+        r.dynamic_friction = 0.0
+        r.viscous_friction = 0.0
+        r.response = math.mat3_zero()
+        r.cone_axis = math.vec3_axis_x()
+        r.lower_impulse = 0.0
+        r.upper_impulse = 0.0
+        r.cone_impulse = 0.0
+        r.drive_impulse = math.vec3_zero()
+        r.friction_impulse = math.vec3_zero()
+        i = i + 1
+    }
+}
+
+// The joint's inertia S^T I^A S with its armature added on the diagonal.
+with_armature(d: Matrix3, armature: Vec3, dofs: int) -> Matrix3 {
+    m = d
+    m.cx.x = m.cx.x + armature.x
+    if dofs == 3 {
+        m.cy.y = m.cy.y + armature.y
+        m.cz.z = m.cz.z + armature.z
+    }
+    return m
+}
+
+// A joint that takes rows: a revolute, prismatic or spherical one.
+row_joint(a: *Articulation, index: int) -> bool {
+    if index < 0 || index >= a.count { return false }
+    k = articulation_link(a, index).kind
+    return k == JOINT_REVOLUTE || k == JOINT_PRISMATIC || k == JOINT_SPHERICAL
+}
+
+// The joint's armature (kg m^2 or kg, per degree of freedom, PhysX's): added
+// to its own inertia S^T I^A S, as a motor's rotor adds to a robot's joint.
+articulation_set_joint_armature(a: *Articulation, index: int, armature: Vec3) {
+    if row_joint(a, index) == false || (armature.x >= 0.0 && armature.y >= 0.0 && armature.z >= 0.0) == false { return }
+    ensure_rows(a)
+    joint_row(a, index).armature = armature
+}
+articulation_get_joint_armature(a: *Articulation, index: int) -> Vec3 {
+    if a.rows == null || row_joint(a, index) == false { return math.vec3_zero() }
+    return joint_row(a, index).armature
+}
+
+// A revolute or prismatic joint's positions held within [lower, upper],
+// and the limit turned on.
+articulation_set_joint_limits(a: *Articulation, index: int, lower: float, upper: float) {
+    if row_joint(a, index) == false || articulation_link(a, index).dofs != 1 || (lower <= upper) == false { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.lower = lower
+    r.upper = upper
+    r.limited = true
+}
+
+// A spherical joint's cone (rad, the angle between the parent frame's z
+// and the child's) and twist range (rad, about the child's z), turned on.
+articulation_set_spherical_limits(a: *Articulation, index: int, cone: float, twist_lower: float, twist_upper: float) {
+    if row_joint(a, index) == false || articulation_link(a, index).dofs != 3 || (cone >= 0.0) == false || (twist_lower <= twist_upper) == false { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.cone = cone
+    r.lower = twist_lower
+    r.upper = twist_upper
+    r.limited = true
+}
+
+articulation_enable_joint_limit(a: *Articulation, index: int, enabled: bool) {
+    if row_joint(a, index) == false { return }
+    if enabled == false && a.rows == null { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.limited = enabled
+    if enabled == false {
+        r.lower_impulse = 0.0
+        r.upper_impulse = 0.0
+        r.cone_impulse = 0.0
+    }
+}
+
+articulation_get_joint_lower_limit(a: *Articulation, index: int) -> float {
+    if a.rows == null || row_joint(a, index) == false { return 0.0 - math.MAX_FLOAT }
+    return joint_row(a, index).lower
+}
+articulation_get_joint_upper_limit(a: *Articulation, index: int) -> float {
+    if a.rows == null || row_joint(a, index) == false { return math.MAX_FLOAT }
+    return joint_row(a, index).upper
+}
+articulation_get_joint_cone_limit(a: *Articulation, index: int) -> float {
+    if a.rows == null || row_joint(a, index) == false { return math.PI }
+    return joint_row(a, index).cone
+}
+
+// The joint's drive (PhysX's PxArticulationDrive): its stiffness (N/m or
+// N m/rad), damping (N s/m or N m s/rad) and force cap, and whether it
+// drives the rate itself (`acceleration`: the gains per unit of the
+// joint's response, the same motion whatever the load), turned on.
+articulation_set_joint_drive(a: *Articulation, index: int, stiffness: float, damping: float, max_force: float, acceleration: bool) {
+    if row_joint(a, index) == false || (stiffness >= 0.0) == false || (damping >= 0.0) == false || (max_force > 0.0) == false { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.stiffness = stiffness
+    r.damping = damping
+    r.max_force = max_force
+    r.acceleration = acceleration
+    r.driven = true
+}
+
+// The drive's target: a position (the joint's angle or distance) and a
+// rate (a spherical joint's angular velocity, in the child's frame).
+articulation_set_drive_target(a: *Articulation, index: int, position: float, velocity: Vec3) {
+    if row_joint(a, index) == false { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.target_position = position
+    r.target_velocity = velocity
+}
+
+// A spherical joint's target rotation, of the child relative to the joint frame.
+articulation_set_drive_target_rotation(a: *Articulation, index: int, rotation: Quat) {
+    if row_joint(a, index) == false { return }
+    ensure_rows(a)
+    joint_row(a, index).target_rotation = math.normalize_quat(rotation)
+}
+
+articulation_enable_joint_drive(a: *Articulation, index: int, enabled: bool) {
+    if row_joint(a, index) == false { return }
+    if enabled == false && a.rows == null { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.driven = enabled
+    if enabled == false { r.drive_impulse = math.vec3_zero() }
+}
+
+// The joint's friction (PhysX 5.13): the static and dynamic efforts (N or
+// N m) and the viscous coefficient (N s/m or N m s/rad).
+articulation_set_joint_friction(a: *Articulation, index: int, static_effort: float, dynamic_effort: float, viscous: float) {
+    if row_joint(a, index) == false || (static_effort >= 0.0) == false || (dynamic_effort >= 0.0) == false || (viscous >= 0.0) == false { return }
+    if a.rows == null && static_effort == 0.0 && dynamic_effort == 0.0 && viscous == 0.0 { return }
+    ensure_rows(a)
+    r = joint_row(a, index)
+    r.static_friction = static_effort
+    r.dynamic_friction = dynamic_effort
+    r.viscous_friction = viscous
+    if static_effort == 0.0 && dynamic_effort == 0.0 && viscous == 0.0 { r.friction_impulse = math.vec3_zero() }
+}
+
+// The limits' softness (Box3D's joint softness, 60 Hz and 2 by default).
+articulation_set_limit_tuning(a: *Articulation, hertz: float, damping_ratio: float) {
+    if (hertz >= 0.0) == false || (damping_ratio >= 0.0) == false { return }
+    a.limit_hertz = hertz
+    a.limit_damping_ratio = damping_ratio
+}
+
+// The iterations the standalone step solves the rows by (4 by default).
+articulation_set_joint_iterations(a: *Articulation, iterations: int) { if iterations > 0 { a.joint_iterations = iterations } }
+articulation_get_joint_iterations(a: *Articulation) -> int { return a.joint_iterations }
+
+// What the last sub-step's rows applied (N s or N m s): the limit's (the
+// lower's less the upper's, a spherical joint's twist), the drive's and
+// the friction's, per degree of freedom.
+articulation_get_joint_limit_impulse(a: *Articulation, index: int) -> float {
+    if a.rows == null || row_joint(a, index) == false { return 0.0 }
+    r = joint_row(a, index)
+    return r.lower_impulse - r.upper_impulse
+}
+articulation_get_joint_drive_impulse(a: *Articulation, index: int) -> Vec3 {
+    if a.rows == null || row_joint(a, index) == false { return math.vec3_zero() }
+    return joint_row(a, index).drive_impulse
+}
+articulation_get_joint_friction_impulse(a: *Articulation, index: int) -> Vec3 {
+    if a.rows == null || row_joint(a, index) == false { return math.vec3_zero() }
+    return joint_row(a, index).friction_impulse
+}
+
+// Whether any joint has a limit, a drive or friction on (armature alone
+// needs no rows).
+articulation_has_joint_rows(a: *Articulation) -> bool {
+    if a.rows == null { return false }
+    i = 0
+    while i < a.count {
+        if row_active(joint_row(a, i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+row_active(r: *JointRow) -> bool {
+    return r.limited || r.driven || r.static_friction > 0.0 || r.dynamic_friction > 0.0 || r.viscous_friction > 0.0
+}
+
+// An impulse on link `index`'s joint, `tau` per degree of freedom: equal
+// and opposite on the link and its parent, the articulated-body
+// algorithm's generalised force (its u = tau - S^T p with no p). Every
+// joint's rate and every link's velocity change with `apply`; returns the
+// joint's own change of rate.
+articulation_propagate_joint_impulse(a: *Articulation, index: int, tau: Vec3, apply: bool) -> Vec3 {
+    a.impulse_stamp = a.impulse_stamp + 1
+    stamp = a.impulse_stamp
+    bias = spatial_zero()
+    i = index
+    while i >= 0 {
+        link = articulation_link(a, i)
+        link.impulse_mark = stamp
+        link.impulse_bias = bias
+        link.impulse_u = math.vec3_zero()
+        if link.dofs > 0 && link.kind != JOINT_FREE {
+            u = tau
+            if i != index {
+                u = math.vec3(0.0 - spatial_dot(bias, subspace(link, 0)), 0.0, 0.0)
+                if link.dofs == 3 { u = math.vec3(u.x, 0.0 - spatial_dot(bias, subspace(link, 1)), 0.0 - spatial_dot(bias, subspace(link, 2))) }
+            }
+            if link.dofs == 1 { u = math.vec3(u.x, 0.0, 0.0) }
+            link.impulse_u = u
+            k = math.mul_mv(link.d_inv, u)
+            bias = spatial_add(bias, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+        }
+        if link.parent >= 0 { bias = plucker_apply_force_transpose(link.x_up, bias) }
+        i = link.parent
+    }
+    own = math.vec3_zero()
+    last = index
+    if apply { last = a.count - 1 }
+    i = 0
+    while i <= last {
+        link = articulation_link(a, i)
+        on_path = link.impulse_mark == stamp
+        if apply == false && on_path == false {
+            i = i + 1
+            continue
+        }
+        base = spatial_zero()
+        if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).delta_v) }
+        if link.kind == JOINT_FREE {
+            base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+            if apply { a.root_velocity = spatial_add(a.root_velocity, base) }
+        } else if link.dofs > 0 {
+            u = math.vec3_zero()
+            if on_path { u = link.impulse_u }
+            dq = math.mul_mv(link.d_inv, math.sub(u, math.vec3(spatial_dot(link.u0, base), spatial_dot(link.u1, base), spatial_dot(link.u2, base))))
+            if link.dofs == 1 { dq = math.vec3(dq.x, 0.0, 0.0) }
+            base = spatial_add(base, spatial_scale(dq.x, subspace(link, 0)))
+            if link.dofs == 3 { base = spatial_add(base, spatial_add(spatial_scale(dq.y, subspace(link, 1)), spatial_scale(dq.z, subspace(link, 2)))) }
+            if apply { link.velocity = math.add(link.velocity, dq) }
+            if i == index { own = dq }
+        }
+        link.delta_v = base
+        if apply { link.v = spatial_add(link.v, base) }
+        i = i + 1
+    }
+    return own
+}
+
+// The joint's response: its change of rate per unit impulse on itself, by
+// column (a 1-dof joint's in cx.x), the rest of the tree moving with it.
+articulation_joint_response(a: *Articulation, index: int) -> Matrix3 {
+    link = articulation_link(a, index)
+    c0 = articulation_propagate_joint_impulse(a, index, math.vec3_axis_x(), false)
+    if link.dofs == 1 { return Matrix3 { cx: math.vec3(c0.x, 0.0, 0.0), cy: math.vec3_zero(), cz: math.vec3_zero() } }
+    c1 = articulation_propagate_joint_impulse(a, index, math.vec3_axis_y(), false)
+    c2 = articulation_propagate_joint_impulse(a, index, math.vec3_axis_z(), false)
+    return Matrix3 { cx: c0, cy: c1, cz: c2 }
+}
+
+// Each sub-step, on the articulated inertias at its start: the joints'
+// responses, a spherical joint's cone axis, the rows' impulses dropped
+// where they are off.
+articulation_prepare_joint_rows(a: *Articulation, h: float) {
+    if a.rows == null { return }
+    i = 0
+    while i < a.count {
+        r = joint_row(a, i)
+        if row_active(r) && row_joint(a, i) {
+            link = articulation_link(a, i)
+            r.response = articulation_joint_response(a, i)
+            if link.dofs == 3 && r.limited {
+                // The swing axis in the child's frame: the parent's z turned
+                // onto the child's, about it the angle grows.
+                z_child = math.rotate_vector(link.rotation, math.vec3_axis_z())
+                axis = math.cross(math.vec3_axis_z(), z_child)
+                if math.length(axis) > 1e-9 { r.cone_axis = math.inv_rotate_vector(link.rotation, math.normalize(axis)) }
+            }
+            if r.limited == false {
+                r.lower_impulse = 0.0
+                r.upper_impulse = 0.0
+                r.cone_impulse = 0.0
+            }
+            if r.driven == false { r.drive_impulse = math.vec3_zero() }
+        }
+        i = i + 1
+    }
+}
+
+// The impulses the rows applied last, applied again.
+articulation_warm_start_joint_rows(a: *Articulation) {
+    if a.rows == null { return }
+    i = 0
+    while i < a.count {
+        r = joint_row(a, i)
+        if row_active(r) && row_joint(a, i) {
+            tau = math.add(r.drive_impulse, r.friction_impulse)
+            if articulation_link(a, i).dofs == 1 {
+                tau = math.vec3(tau.x + r.lower_impulse - r.upper_impulse, 0.0, 0.0)
+            } else {
+                tau = math.add(tau, math.mul_sv(r.lower_impulse - r.upper_impulse, math.vec3_axis_z()))
+                tau = math.sub(tau, math.mul_sv(r.cone_impulse, r.cone_axis))
+            }
+            if math.length_squared(tau) > 0.0 { articulation_propagate_joint_impulse(a, i, tau, true) }
+        }
+        i = i + 1
+    }
+}
+
+// A row along `j` (a unit direction over the joint's rates): its response.
+row_response(r: *JointRow, j: Vec3) -> float { return math.dot(j, math.mul_mv(r.response, j)) }
+
+// A limit side's new accumulated impulse: c the gap (>= 0 open), v the
+// rate closing it negative, `soft` on when solved with its bias. Box3D's
+// limit: an open gap may close by c / h and no more; a closed one is
+// pushed out softly, or held, in the relax pass, with no bias.
+limit_side(a: *Articulation, h: float, c: float, v: float, response: float, old: float, use_bias: bool) -> float {
+    if (response > 0.0) == false { return old }
+    mass = 1.0 / response
+    bias = 0.0
+    mass_scale = 1.0
+    impulse_scale = 0.0
+    if c > 0.0 {
+        bias = c / h
+    } else if use_bias && a.limit_hertz > 0.0 {
+        omega = 2.0 * math.PI * a.limit_hertz
+        a1 = 2.0 * a.limit_damping_ratio + h * omega
+        a2 = h * omega * a1
+        a3 = 1.0 / (1.0 + a2)
+        bias = omega / a1 * c
+        mass_scale = a2 * a3
+        impulse_scale = a3
+    }
+    return math.max_float(old - mass_scale * mass * (v + bias) - impulse_scale * old, 0.0)
+}
+
+// One pass over the rows: each joint's drive, friction, then limits, each
+// row's impulse going through the tree at once (Gauss-Seidel). With
+// `use_bias` the limits push out of a violation softly; the drives and the
+// friction are the same in either pass, as a body's springs are.
+articulation_solve_joint_rows(a: *Articulation, h: float, use_bias: bool) {
+    if a.rows == null { return }
+    i = 0
+    while i < a.count {
+        r = joint_row(a, i)
+        if row_active(r) && row_joint(a, i) {
+            link = articulation_link(a, i)
+            if link.dofs == 1 {
+                solve_rows_1(a, i, link, r, h, use_bias)
+            } else {
+                solve_rows_3(a, i, link, r, h, use_bias)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// A drive's new accumulated impulse along one row (PhysX's implicit
+// spring, DyCpuGpuArticulation.h): the impulse lambda that, with the rate
+// v' it leaves, satisfies lambda = s (h k (e - h v') + h c (v* - v')), s 1
+// for a force drive and 1 / response for an acceleration one, held to
+// max_force h. e is the target less the position.
+drive_row(r: *JointRow, h: float, e: float, target_rate: float, v: float, response: float, old: float) -> float {
+    if (response > 0.0) == false { return old }
+    scale = 1.0
+    if r.acceleration { scale = 1.0 / response }
+    gain = h * (h * r.stiffness + r.damping)
+    b = h * (r.stiffness * e + r.damping * target_rate)
+    total = scale * (b - gain * v + gain * response * old) / (1.0 + scale * gain * response)
+    top = r.max_force * h
+    return math.clamp_float(total, 0.0 - top, top)
+}
+
+// Friction's new accumulated impulse along one row: what would stop the
+// rate, held while it is within the static effort, else clamped to the
+// dynamic and viscous ones.
+friction_row(r: *JointRow, h: float, v: float, response: float, old: float) -> float {
+    if (response > 0.0) == false { return old }
+    stop = old - v / response
+    if math.abs_float(stop) > r.static_friction * h {
+        top = h * (r.dynamic_friction + r.viscous_friction * math.abs_float(v))
+        stop = math.clamp_float(stop, 0.0 - top, top)
+    }
+    return stop
+}
+
+friction_on(r: *JointRow) -> bool { return r.static_friction > 0.0 || r.dynamic_friction > 0.0 || r.viscous_friction > 0.0 }
+
+// A joint's rows solved one after another against its own response, the
+// joint's rates moved by each row's impulse at once (response times it,
+// exact: the rest of the tree's answer is in the response), the impulses
+// summed and sent through the tree once: one propagation a joint, not one
+// a row, the same Gauss-Seidel solve.
+struct RowPass {
+    velocity: Vec3
+    impulse: Vec3
+}
+
+take_row(p: *RowPass, r: *JointRow, j: Vec3, lambda: float) {
+    if lambda == 0.0 { return }
+    tau = math.mul_sv(lambda, j)
+    p.impulse = math.add(p.impulse, tau)
+    p.velocity = math.add(p.velocity, math.mul_mv(r.response, tau))
+}
+
+solve_rows_1(a: *Articulation, i: int, link: *ArticulationLink, r: *JointRow, h: float, use_bias: bool) {
+    p = RowPass { velocity: link.velocity, impulse: math.vec3_zero() }
+    x = math.vec3_axis_x()
+    response = r.response.cx.x
+    if r.driven {
+        old = r.drive_impulse.x
+        total = drive_row(r, h, r.target_position - link.position, r.target_velocity.x, p.velocity.x, response, old)
+        r.drive_impulse = math.vec3(total, 0.0, 0.0)
+        take_row(&p, r, x, total - old)
+    }
+    if friction_on(r) {
+        old = r.friction_impulse.x
+        total = friction_row(r, h, p.velocity.x, response, old)
+        r.friction_impulse = math.vec3(total, 0.0, 0.0)
+        take_row(&p, r, x, total - old)
+    }
+    if r.limited {
+        old = r.lower_impulse
+        r.lower_impulse = limit_side(a, h, link.position - r.lower, p.velocity.x, response, old, use_bias)
+        take_row(&p, r, x, r.lower_impulse - old)
+        old = r.upper_impulse
+        r.upper_impulse = limit_side(a, h, r.upper - link.position, 0.0 - p.velocity.x, response, old, use_bias)
+        take_row(&p, r, x, old - r.upper_impulse)
+    }
+    if p.impulse.x != 0.0 { articulation_propagate_joint_impulse(a, i, p.impulse, true) }
+}
+
+solve_rows_3(a: *Articulation, i: int, link: *ArticulationLink, r: *JointRow, h: float, use_bias: bool) {
+    p = RowPass { velocity: link.velocity, impulse: math.vec3_zero() }
+    if r.driven {
+        // The error rotation, the target's from the joint's, in the
+        // child's frame: a row along each of its axes.
+        e = math.inv_rotate_vector(link.rotation, math.delta_quat_to_rotation(link.rotation, r.target_rotation))
+        old = r.drive_impulse
+        tx = drive_row(r, h, e.x, r.target_velocity.x, p.velocity.x, r.response.cx.x, old.x)
+        take_row(&p, r, math.vec3_axis_x(), tx - old.x)
+        ty = drive_row(r, h, e.y, r.target_velocity.y, p.velocity.y, r.response.cy.y, old.y)
+        take_row(&p, r, math.vec3_axis_y(), ty - old.y)
+        tz = drive_row(r, h, e.z, r.target_velocity.z, p.velocity.z, r.response.cz.z, old.z)
+        take_row(&p, r, math.vec3_axis_z(), tz - old.z)
+        r.drive_impulse = math.vec3(tx, ty, tz)
+    }
+    if friction_on(r) {
+        old = r.friction_impulse
+        fx = friction_row(r, h, p.velocity.x, r.response.cx.x, old.x)
+        take_row(&p, r, math.vec3_axis_x(), fx - old.x)
+        fy = friction_row(r, h, p.velocity.y, r.response.cy.y, old.y)
+        take_row(&p, r, math.vec3_axis_y(), fy - old.y)
+        fz = friction_row(r, h, p.velocity.z, r.response.cz.z, old.z)
+        take_row(&p, r, math.vec3_axis_z(), fz - old.z)
+        r.friction_impulse = math.vec3(fx, fy, fz)
+    }
+    if r.limited {
+        // The cone: the swing angle grows along the cone axis.
+        if r.cone < math.PI {
+            swing = math.get_swing_angle(link.rotation)
+            old = r.cone_impulse
+            r.cone_impulse = limit_side(a, h, r.cone - swing, 0.0 - math.dot(r.cone_axis, p.velocity), row_response(r, r.cone_axis), old, use_bias)
+            take_row(&p, r, r.cone_axis, old - r.cone_impulse)
+        }
+        // The twist about the child's z.
+        z = math.vec3_axis_z()
+        twist = math.get_twist_angle(link.rotation)
+        old = r.lower_impulse
+        r.lower_impulse = limit_side(a, h, twist - r.lower, p.velocity.z, r.response.cz.z, old, use_bias)
+        take_row(&p, r, z, r.lower_impulse - old)
+        old = r.upper_impulse
+        r.upper_impulse = limit_side(a, h, r.upper - twist, 0.0 - p.velocity.z, r.response.cz.z, old, use_bias)
+        take_row(&p, r, z, old - r.upper_impulse)
+    }
+    if math.length_squared(p.impulse) > 0.0 { articulation_propagate_joint_impulse(a, i, p.impulse, true) }
 }
