@@ -1172,7 +1172,7 @@ const BODY_SET_MAGIC = 0x53425041    // "APBS", little-endian
 // 2: the body sims lead with the flags and local centre, and a convex
 // contact's cache with its axis (aephysics#229); a set of either order is
 // the other's bytes misread, so the version says which.
-const BODY_SET_VERSION = 2
+const BODY_SET_VERSION = 3    // 3: the set's articulations' states (#284)
 
 // The flags a contact carries as its state; the rest are its shapes' and
 // bodies' settings, which the world it is made again in gives it.
@@ -1295,15 +1295,15 @@ save_body_set(world_id: WorldId, bodies: ptr, count: int) -> (ptr, int) {
     if count <= 0 || bodies == null || dynamics.world_is_valid(world_id) == false { return null, 0 }
     w = dynamics.get_world(world_id.index1 - 1)
     if w.locked { return null, 0 }
-    // Nor a set with an articulation's link in it (save_world).
-    k = 0
-    while k < count {
-        if dynamics.body_is_articulation_link((bodies as BodyId[])[k]) { return null, 0 }
-        k = k + 1
-    }
     local_block, set_index = set_bodies(w, bodies, count, true)
     if local_block == null { return null, 0 }
     local = local_block as int[]
+    // An articulation's links only whole (#284): a tree's motion is its
+    // state, not its links' bodies, and goes with them as a whole.
+    if whole_trees(w, local, count) == false {
+        basics.free_bytes(local_block, count * 4)
+        return null, 0
+    }
     wr = SnapWriter { data: null, size: 0, capacity: 0 }
     w_int(&wr, BODY_SET_MAGIC)
     w_int(&wr, BODY_SET_VERSION)
@@ -1435,6 +1435,36 @@ save_body_set(world_id: WorldId, bodies: ptr, count: int) -> (ptr, int) {
     }
     basics.free_bytes(found_block, math.max_int(total, 1) * 4)
 
+    // The trees whose links they are (#284), each once, in the order its
+    // first link comes in the set: its links' places in the set, then its
+    // state (articulation.save_state).
+    tree_count = 0
+    i = 0
+    while i < count {
+        if first_of_tree(w, local, i) { tree_count = tree_count + 1 }
+        i = i + 1
+    }
+    w_int(&wr, tree_count)
+    i = 0
+    while i < count {
+        if first_of_tree(w, local, i) {
+            wa = dynamics.world_articulation_at(w, dynamics.body_link(w, local[i]).articulation)
+            ids = wa.bodies as int[]
+            w_int(&wr, wa.count)
+            k = 0
+            while k < wa.count {
+                w_int(&wr, local_index_of(local, count, ids[k]))
+                k = k + 1
+            }
+            bytes = articulation.state_size(wa.articulation)
+            w_int(&wr, bytes)
+            writer_grow(&wr, bytes)
+            articulation.save_state(wa.articulation, wr.data + wr.size)
+            wr.size = wr.size + bytes
+        }
+        i = i + 1
+    }
+
     // Their island's removed constraints (when to split it before it sleeps).
     island_id = dynamics.body_at(w, local[0]).island_id
     removed = 0 - 1
@@ -1443,6 +1473,37 @@ save_body_set(world_id: WorldId, bodies: ptr, count: int) -> (ptr, int) {
     basics.free_bytes(no_state, sizeof(BodyState))
     basics.free_bytes(local_block, count * 4)
     return wr.data, wr.size
+}
+
+// Every link of each tree a body of the set is a link of is in the set.
+whole_trees(w: *World, local: int[], count: int) -> bool {
+    i = 0
+    while i < count {
+        link = dynamics.body_link(w, local[i])
+        if link.articulation != NULL_INDEX {
+            wa = dynamics.world_articulation_at(w, link.articulation)
+            ids = wa.bodies as int[]
+            k = 0
+            while k < wa.count {
+                if local_index_of(local, count, ids[k]) < 0 { return false }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The set's i-th body is a link, and the first of its tree's in the set.
+first_of_tree(w: *World, local: int[], i: int) -> bool {
+    tree = dynamics.body_link(w, local[i]).articulation
+    if tree == NULL_INDEX { return false }
+    k = 0
+    while k < i {
+        if dynamics.body_link(w, local[k]).articulation == tree { return false }
+        k = k + 1
+    }
+    return true
 }
 
 sort_ints(a: int[], n: int) {
@@ -1762,6 +1823,40 @@ apply_body_set(w: *World, local: int[], count: int, shape_map: ptr, map_count: i
         k = k + 1
     }
     basics.free_bytes(pairs_block, math.max_int(contact_count, 1) * 12)
+
+    // The trees (#284): each into the world's articulation whose links are
+    // the same bodies of the set, as link for link, of the same shape.
+    tree_count = 0
+    if ok { tree_count = r_int(&rd) }
+    if rd.ok == false || tree_count < 0 || tree_count > count { ok = false }
+    t = 0
+    while ok && t < tree_count {
+        n = r_int(&rd)
+        if rd.ok == false || n < 1 || n > count { ok = false }
+        tree = NULL_INDEX
+        k = 0
+        while ok && k < n {
+            at = r_int(&rd)
+            if rd.ok == false || at < 0 || at >= count { ok = false }
+            if ok {
+                link = dynamics.body_link(w, local[at])
+                if link.articulation == NULL_INDEX || link.link != k || (k > 0 && link.articulation != tree) { ok = false }
+                tree = link.articulation
+            }
+            k = k + 1
+        }
+        bytes = 0
+        if ok { bytes = r_int(&rd) }
+        if rd.ok == false || bytes <= 0 || bytes > size - rd.at { ok = false }
+        if ok {
+            wa = dynamics.world_articulation_at(w, tree)
+            if wa.count != n || articulation.state_fits(wa.articulation, data + rd.at, bytes) == false { ok = false }
+        }
+        if ok && apply { ok = dynamics.set_articulation_state(w, tree, data + rd.at, bytes) }
+        if ok { rd.at = rd.at + bytes }
+        t = t + 1
+    }
+
     removed = 0
     if ok { removed = r_int(&rd) }
     if apply && ok && removed >= 0 {
