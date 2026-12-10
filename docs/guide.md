@@ -637,6 +637,13 @@ carries the car. On a dynamic body the wheel's impulses also go on that
 body, equal and opposite at the contact, and its velocity is read live in
 the solve, as Jolt's wheels are two-body constraints: a car pushes a
 trolley back as it drives off it, and loads a crate it stands on. The
+suspension's length in the solve follows the ground point as it moves
+within the step too (a deck falling under the car, a rising lift), not
+the chassis alone. On an articulation's link the impulses go through
+the tree's response, as a contact's on a link (PhysX's impulse
+response), gathered up the link's path and moved into the whole tree
+once at the end of each of the joint's passes (#297): a car drives a
+floating trolley and its hanging arm back. The
 vehicle's joint is then solved serially (in the overflow colour, which
 runs on one thread before the colours and may touch a third body; see
 `joint_set_solve_serially`), and the car and the body under it sleep and
@@ -646,8 +653,11 @@ and every existing car gives the same bits. Measured
 3 m/s moves with it, 0.27 mm along the deck after 3 s; a car driving off
 on a free 2 t flatbed on a frictionless floor pushes the flatbed back,
 the two keeping their momentum to 4e-6 of the car's, and the floor
-carries both their weights to 0.1 %. A wheel on an articulation's link
-reads the link's velocity but does not push it yet (#297).
+carries both their weights to 0.1 %. On a 2 t trolley that is a
+floating tree's root, with a 300 kg arm hung from it, the car and the
+tree keep their momentum to 1e-5 of the car's; the same trolley
+weightless in the air, nothing but the car touching it, falls with the
+car's weight's impulse alone to 1e-6.
 
 The car keeps its chassis awake while it has throttle, a shift under way,
 the engine above idle or a wheel turning, as Jolt's does. Below
