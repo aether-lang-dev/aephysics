@@ -43,6 +43,8 @@ exports (
     articulation_set_joint_rotation, articulation_get_joint_rotation, articulation_set_joint_angular_velocity,
     articulation_get_joint_angular_velocity, articulation_set_joint_force, articulation_set_root_pose,
     articulation_get_root_pose, articulation_set_root_velocity, articulation_get_root_velocity,
+    articulation_set_joint_damping, articulation_get_joint_damping, articulation_set_max_joint_velocity, articulation_get_max_joint_velocity,
+    articulation_enable_implicit, articulation_is_implicit, articulation_dof_count,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_link_transform, articulation_link_com, articulation_link_velocity,
     articulation_kinetic_energy, articulation_potential_energy, articulation_linear_momentum, articulation_angular_momentum,
@@ -126,6 +128,23 @@ struct Articulation {
     root_pose: Transform
     root_velocity: SpatialVector
     root_acceleration: SpatialVector
+    // The guards on the explicit step, PhysX's (#259): every joint's rate
+    // damped by joint_damping (1/s, implicit, as a body's damping), and
+    // held to max_joint_velocity (rad/s or m/s; PhysX's default 100).
+    joint_damping: float
+    max_joint_velocity: float
+    // The implicit step instead (#259): linearly implicit Euler in the
+    // joint coordinates, stable at any mass ratio; its scratch, sized to
+    // the degrees of freedom.
+    implicit: bool
+    scratch: ptr
+    scratch_bytes: int
+}
+
+// A link's joint position, saved while the implicit step probes.
+struct LinkPose {
+    position: float
+    rotation: Quat
 }
 
 // --- spatial algebra ----------------------------------------------------------------------------
@@ -223,11 +242,17 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.root_pose = math.transform_identity()
     a.root_velocity = spatial_zero()
     a.root_acceleration = spatial_zero()
+    a.joint_damping = 0.0
+    a.max_joint_velocity = 100.0
+    a.implicit = false
+    a.scratch = null
+    a.scratch_bytes = 0
     return a
 }
 
 destroy_articulation(a: *Articulation) {
     if a == null { return }
+    if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
 }
@@ -277,6 +302,20 @@ articulation_add_link(a: *Articulation, parent: int, kind: int, axis: Vec3, join
 }
 
 articulation_set_gravity(a: *Articulation, gravity: Vec3) { a.gravity = gravity }
+// Every joint's rate damped at `rate` per second (0, the default, for
+// none), implicitly: a rate falls by 1 / (1 + h rate) each sub-step.
+articulation_set_joint_damping(a: *Articulation, rate: float) { if rate >= 0.0 { a.joint_damping = rate } }
+articulation_get_joint_damping(a: *Articulation) -> float { return a.joint_damping }
+// The most any joint turns or slides in rad/s or m/s (100 by default, as
+// PhysX's): a guard, not physics; a step that reaches it has outrun its
+// sub-steps (#259).
+articulation_set_max_joint_velocity(a: *Articulation, speed: float) { if speed > 0.0 { a.max_joint_velocity = speed } }
+articulation_get_max_joint_velocity(a: *Articulation) -> float { return a.max_joint_velocity }
+// The implicit step (#259): stable whatever the links' masses, at the cost
+// of 2 n + 1 accelerations and an n x n solve per sub-step for n degrees of
+// freedom. Off by default.
+articulation_enable_implicit(a: *Articulation, flag: bool) { a.implicit = flag }
+articulation_is_implicit(a: *Articulation) -> bool { return a.implicit }
 articulation_set_joint_position(a: *Articulation, index: int, value: float) { articulation_link(a, index).position = value }
 articulation_get_joint_position(a: *Articulation, index: int) -> float { return articulation_link(a, index).position }
 articulation_set_joint_velocity(a: *Articulation, index: int, value: float) { articulation_link(a, index).velocity = math.vec3(value, 0.0, 0.0) }
@@ -457,40 +496,320 @@ projection(link: *ArticulationLink) -> SpatialMatrix {
 
 // --- integration --------------------------------------------------------------------------------
 
-// `dt` in `sub_steps` sub-steps, each semi-implicit Euler in the joint
-// coordinates: the velocities from the accelerations, then the positions
-// from the new velocities.
+// `dt` in `sub_steps` sub-steps. Each takes the velocities a sub-step on,
+// explicitly (semi-implicit Euler: from this sub-step's accelerations) or,
+// with the implicit step on, by linearly implicit Euler; then the guards;
+// then the positions from the new velocities.
 articulation_step(a: *Articulation, dt: float, sub_steps: int) {
     n = math.max_int(sub_steps, 1)
     h = dt / (n as float)
     step = 0
     while step < n {
-        articulation_compute_accelerations(a)
-        i = 0
-        while i < a.count {
-            link = articulation_link(a, i)
-            if link.kind == JOINT_FREE {
-                v = spatial_add(a.root_velocity, spatial_scale(h, a.root_acceleration))
-                a.root_velocity = v
-                pose = a.root_pose
-                w = math.rotate_vector(pose.q, v.angular)
-                a.root_pose = Transform { p: math.add(pose.p, math.mul_sv(h, math.rotate_vector(pose.q, v.linear))), q: math.integrate_rotation(pose.q, math.mul_sv(h, w)) }
-            } else if link.dofs == 1 {
-                link.velocity = math.vec3(link.velocity.x + h * link.acceleration.x, 0.0, 0.0)
-                link.position = link.position + h * link.velocity.x
-            } else if link.dofs == 3 {
-                link.velocity = math.add(link.velocity, math.mul_sv(h, link.acceleration))
-                // The child's relative angular velocity is in its own frame:
-                // the turn multiplies on the right.
-                q = link.rotation
-                turn = math.mul_quat(q, math.quat_vs(math.mul_sv(0.5 * h, link.velocity), 0.0))
-                link.rotation = math.normalize_quat(Quat { x: q.x + turn.x, y: q.y + turn.y, z: q.z + turn.z, w: q.w + turn.w })
-            }
-            i = i + 1
+        if a.implicit && articulation_dof_count(a) > 0 {
+            implicit_velocities(a, h)
+        } else {
+            articulation_compute_accelerations(a)
+            explicit_velocities(a, h)
         }
+        guard_velocities(a, h)
+        advance_positions(a, h)
         step = step + 1
     }
     articulation_update_kinematics(a)
+}
+
+explicit_velocities(a: *Articulation, h: float) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE {
+            a.root_velocity = spatial_add(a.root_velocity, spatial_scale(h, a.root_acceleration))
+        } else if link.dofs == 1 {
+            link.velocity = math.vec3(link.velocity.x + h * link.acceleration.x, 0.0, 0.0)
+        } else if link.dofs == 3 {
+            link.velocity = math.add(link.velocity, math.mul_sv(h, link.acceleration))
+        }
+        i = i + 1
+    }
+}
+
+// The joint damping and the speed cap; the floating root is not a joint.
+guard_velocities(a: *Articulation, h: float) {
+    keep = 1.0 / (1.0 + h * a.joint_damping)
+    top = a.max_joint_velocity
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.dofs == 1 {
+            link.velocity = math.vec3(math.clamp_float(keep * link.velocity.x, 0.0 - top, top), 0.0, 0.0)
+        } else if link.dofs == 3 {
+            w = math.mul_sv(keep, link.velocity)
+            speed = math.length(w)
+            if speed > top { w = math.mul_sv(top / speed, w) }
+            link.velocity = w
+        }
+        i = i + 1
+    }
+}
+
+// Every joint moved on by its velocity for `h`: a slide or an angle along
+// it, a spherical joint's rotation turned by it (in the child's frame, on
+// the right), the floating root's pose by its body-frame velocity.
+advance_positions(a: *Articulation, h: float) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE {
+            v = a.root_velocity
+            pose = a.root_pose
+            w = math.rotate_vector(pose.q, v.angular)
+            a.root_pose = Transform { p: math.add(pose.p, math.mul_sv(h, math.rotate_vector(pose.q, v.linear))), q: math.integrate_rotation(pose.q, math.mul_sv(h, w)) }
+        } else if link.dofs == 1 {
+            link.position = link.position + h * link.velocity.x
+        } else if link.dofs == 3 {
+            q = link.rotation
+            turn = math.mul_quat(q, math.quat_vs(math.mul_sv(0.5 * h, link.velocity), 0.0))
+            link.rotation = math.normalize_quat(Quat { x: q.x + turn.x, y: q.y + turn.y, z: q.z + turn.z, w: q.w + turn.w })
+        }
+        i = i + 1
+    }
+}
+
+// --- the implicit step (#259) ------------------------------------------------------------------
+
+// The degrees of freedom: a floating root's six, a spherical joint's three,
+// a revolute or prismatic joint's one.
+articulation_dof_count(a: *Articulation) -> int {
+    n = 0
+    i = 0
+    while i < a.count {
+        n = n + articulation_link(a, i).dofs
+        i = i + 1
+    }
+    return n
+}
+
+// The joint velocities (or accelerations) into `out`, in link order, a
+// floating root's as angular then linear, its own frame.
+gather(a: *Articulation, out: float[], accelerations: bool) {
+    k = 0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE {
+            v = a.root_velocity
+            if accelerations { v = a.root_acceleration }
+            out[k] = v.angular.x
+            out[k + 1] = v.angular.y
+            out[k + 2] = v.angular.z
+            out[k + 3] = v.linear.x
+            out[k + 4] = v.linear.y
+            out[k + 5] = v.linear.z
+        } else {
+            x = link.velocity
+            if accelerations { x = link.acceleration }
+            if link.dofs >= 1 { out[k] = x.x }
+            if link.dofs == 3 {
+                out[k + 1] = x.y
+                out[k + 2] = x.z
+            }
+        }
+        k = k + link.dofs
+        i = i + 1
+    }
+}
+
+scatter_velocities(a: *Articulation, values: float[]) {
+    k = 0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE {
+            a.root_velocity = SpatialVector { angular: math.vec3(values[k], values[k + 1], values[k + 2]), linear: math.vec3(values[k + 3], values[k + 4], values[k + 5]) }
+        } else if link.dofs == 1 {
+            link.velocity = math.vec3(values[k], 0.0, 0.0)
+        } else if link.dofs == 3 {
+            link.velocity = math.vec3(values[k], values[k + 1], values[k + 2])
+        }
+        k = k + link.dofs
+        i = i + 1
+    }
+}
+
+save_positions(a: *Articulation, poses: ptr) -> Transform {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        slot = (poses + i * sizeof(LinkPose)) as *LinkPose
+        slot.position = link.position
+        slot.rotation = link.rotation
+        i = i + 1
+    }
+    return a.root_pose
+}
+
+restore_positions(a: *Articulation, poses: ptr, root: Transform) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        slot = (poses + i * sizeof(LinkPose)) as *LinkPose
+        link.position = slot.position
+        link.rotation = slot.rotation
+        i = i + 1
+    }
+    a.root_pose = root
+}
+
+// The scratch for `n` degrees of freedom: the n x n matrix, four vectors
+// of n and the saved poses.
+implicit_scratch(a: *Articulation, n: int) -> ptr {
+    bytes = (n * n + 4 * n) * 8 + a.count * sizeof(LinkPose)
+    if a.scratch_bytes != bytes {
+        if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
+        a.scratch = basics.alloc(bytes)
+        a.scratch_bytes = bytes
+    }
+    return a.scratch
+}
+
+// Linearly implicit Euler: with f(q, v) the accelerations, the new velocity
+// solves v+ = v + h f(q + h v+, v+) taken to first order about (q, v),
+//   (I - h dF/dv - h^2 dF/dq) v+ = v + h f - h (dF/dv) v,
+// the derivatives by forward differences of the articulated-body algorithm
+// (a position probed along each degree of freedom's tangent: an angle, a
+// slide, a turn in the child's frame, the root's pose in its own frame).
+// Stiff modes (a light link whipping under a heavy one's pull) are damped
+// rather than blown up; energy is lost, not gained.
+implicit_velocities(a: *Articulation, h: float) {
+    n = articulation_dof_count(a)
+    block = implicit_scratch(a, n)
+    m = block as float[]
+    v0 = (block + n * n * 8) as float[]
+    f0 = (block + (n * n + n) * 8) as float[]
+    probe = (block + (n * n + 2 * n) * 8) as float[]
+    rhs = (block + (n * n + 3 * n) * 8) as float[]
+    poses = block + (n * n + 4 * n) * 8
+    eps = 0.000001
+    articulation_compute_accelerations(a)
+    gather(a, v0, false)
+    gather(a, f0, true)
+    root = save_positions(a, poses)
+    // The columns of dF/dv, and the matrix's -h dF/dv; the right side's v + h f.
+    k = 0
+    while k < n {
+        rhs[k] = v0[k] + h * f0[k]
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        j = 0
+        while j < n {
+            probe[j] = v0[j]
+            j = j + 1
+        }
+        probe[k] = v0[k] + eps
+        scatter_velocities(a, probe)
+        articulation_compute_accelerations(a)
+        gather(a, probe, true)
+        j = 0
+        while j < n {
+            dfdv = (probe[j] - f0[j]) / eps
+            m[j * n + k] = 0.0 - h * dfdv
+            rhs[j] = rhs[j] - h * dfdv * v0[k]
+            j = j + 1
+        }
+        k = k + 1
+    }
+    // The columns of dF/dq: each position nudged along its tangent by eps
+    // (the velocities set to the unit tangent and the positions advanced).
+    k = 0
+    while k < n {
+        j = 0
+        while j < n {
+            probe[j] = 0.0
+            j = j + 1
+        }
+        probe[k] = 1.0
+        scatter_velocities(a, probe)
+        advance_positions(a, eps)
+        scatter_velocities(a, v0)
+        articulation_compute_accelerations(a)
+        gather(a, probe, true)
+        j = 0
+        while j < n {
+            m[j * n + k] = m[j * n + k] - h * h * (probe[j] - f0[j]) / eps
+            j = j + 1
+        }
+        restore_positions(a, poses, root)
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        m[k * n + k] = m[k * n + k] + 1.0
+        k = k + 1
+    }
+    solve_dense(m, rhs, n)
+    scatter_velocities(a, rhs)
+    // The accelerations left readable are those at the new velocities.
+    articulation_compute_accelerations(a)
+}
+
+// m x = b in place (b becomes x): Gaussian elimination with partial pivoting.
+solve_dense(m: float[], b: float[], n: int) {
+    col = 0
+    while col < n {
+        pivot = col
+        best = math.abs_float(m[col * n + col])
+        r = col + 1
+        while r < n {
+            if math.abs_float(m[r * n + col]) > best {
+                best = math.abs_float(m[r * n + col])
+                pivot = r
+            }
+            r = r + 1
+        }
+        if pivot != col {
+            c = 0
+            while c < n {
+                t = m[col * n + c]
+                m[col * n + c] = m[pivot * n + c]
+                m[pivot * n + c] = t
+                c = c + 1
+            }
+            t = b[col]
+            b[col] = b[pivot]
+            b[pivot] = t
+        }
+        d = m[col * n + col]
+        if d != 0.0 {
+            r = col + 1
+            while r < n {
+                factor = m[r * n + col] / d
+                if factor != 0.0 {
+                    c = col
+                    while c < n {
+                        m[r * n + c] = m[r * n + c] - factor * m[col * n + c]
+                        c = c + 1
+                    }
+                    b[r] = b[r] - factor * b[col]
+                }
+                r = r + 1
+            }
+        }
+        col = col + 1
+    }
+    row = n - 1
+    while row >= 0 {
+        sum = b[row]
+        c = row + 1
+        while c < n {
+            sum = sum - m[row * n + c] * b[c]
+            c = c + 1
+        }
+        d = m[row * n + row]
+        if d != 0.0 { b[row] = sum / d } else { b[row] = 0.0 }
+        row = row - 1
+    }
 }
 
 // --- reading the links --------------------------------------------------------------------------
