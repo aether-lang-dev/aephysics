@@ -1,0 +1,448 @@
+// aephysics.articulation (#252 part C): the joints' rows, PhysX's
+// internal constraints in joint space. A joint impulse's response against
+// the pivot inertia; armature against a pendulum's period; limits that stop
+// a swing and a slide with no energy gained; a spherical joint's cone and
+// twist; drives against the damped spring's closed form, stiff ones
+// stable, acceleration ones the same whatever the inertia, capped ones at
+// their force; friction that holds below its static effort and slides at
+// its dynamic and viscous ones.
+
+extern exit(code: int)
+
+import aephysics.math
+import aephysics.basics
+import aephysics.tyre
+import aephysics.articulation
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("rows: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+at(p: Vec3) -> Transform { return Transform { p: p, q: math.quat_identity() } }
+
+const MASS = 2.0
+const ARM = 1.0
+
+block_inertia() -> Matrix3 {
+    half = math.vec3(0.1, 0.2, 0.1)
+    return math.box_inertia(MASS, math.neg(half), half)
+}
+
+pivot_inertia() -> float { return block_inertia().cz.z + MASS * ARM * ARM }
+
+// A 2 kg block 1 m below a revolute pivot about z.
+pendulum() -> *Articulation {
+    a = articulation.create_articulation(2, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), MASS, math.vec3(0.0, 0.0 - ARM, 0.0), block_inertia())
+    return a
+}
+
+energy(a: *Articulation) -> float {
+    articulation.articulation_update_kinematics(a)
+    return articulation.articulation_kinetic_energy(a) + articulation.articulation_potential_energy(a)
+}
+
+// The first time the joint's angle crosses zero going down.
+first_crossing(a: *Articulation, dt: float, sub_steps: int, seconds: float) -> float {
+    last = articulation.articulation_get_joint_position(a, 0)
+    t = 0.0
+    while t < seconds {
+        articulation.articulation_step(a, dt, sub_steps)
+        t = t + dt
+        now = articulation.articulation_get_joint_position(a, 0)
+        if last > 0.0 && now <= 0.0 { return t - dt + dt * last / (last - now) }
+        last = now
+    }
+    return 0.0 - 1.0
+}
+
+// A joint impulse's response is the inverse of the joint's inertia about
+// it, the armature's added; on a floating pair it moves the two apart and
+// leaves their momentum as it was.
+test_response() {
+    a = pendulum()
+    articulation.articulation_step(a, 1.0 / 60.0, 1)
+    r = articulation.articulation_joint_response(a, 0)
+    close("response: 1 / I about the pivot", r.cx.x, 1.0 / pivot_inertia(), 1e-12)
+    articulation.articulation_set_joint_armature(a, 0, math.vec3(0.5, 0.0, 0.0))
+    articulation.articulation_step(a, 1.0 / 60.0, 1)
+    r = articulation.articulation_joint_response(a, 0)
+    close("response: the armature added", r.cx.x, 1.0 / (pivot_inertia() + 0.5), 1e-12)
+    v = articulation.articulation_get_joint_velocity(a, 0)
+    dq = articulation.articulation_propagate_joint_impulse(a, 0, math.vec3(2.0, 0.0, 0.0), true)
+    close("response: an impulse changes the rate by it", dq.x, 2.0 / (pivot_inertia() + 0.5), 1e-12)
+    close("response: and the joint takes it", articulation.articulation_get_joint_velocity(a, 0) - v, dq.x, 1e-12)
+    articulation.articulation_set_joint_armature(a, 0, math.vec3(0.0 - 1.0, 0.0, 0.0))
+    ensure("response: a negative armature ignored", articulation.articulation_get_joint_armature(a, 0).x == 0.5)
+    articulation.destroy_articulation(a)
+
+    // A floating root and a link on a revolute joint, no gravity.
+    f = articulation.create_articulation(2, true)
+    articulation.articulation_add_link(f, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3_zero()), 3.0, math.vec3_zero(), math.make_diagonal_matrix(0.3, 0.3, 0.3))
+    articulation.articulation_add_link(f, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.5, 0.0, 0.0)), 1.0, math.vec3(0.5, 0.0, 0.0), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_set_gravity(f, math.vec3_zero())
+    articulation.articulation_step(f, 1.0 / 60.0, 1)
+    before = articulation.articulation_linear_momentum(f)
+    dq = articulation.articulation_propagate_joint_impulse(f, 1, math.vec3(1.0, 0.0, 0.0), true)
+    articulation.articulation_update_kinematics(f)
+    after = articulation.articulation_linear_momentum(f)
+    ensure("response: a joint impulse turns the joint (${dq.x})", dq.x > 0.0)
+    close("response: and leaves the momentum", math.length(math.sub(after, before)), 0.0, 1e-12)
+    articulation.destroy_articulation(f)
+}
+
+// A joint impulse low in a chain moves the joints above it: on a double
+// pendulum of unit point masses on unit links, an impulse on the second
+// joint changes the rates by M^-1 (0, 1), M the mass matrix
+// [[3 + 2 cos q2, 1 + cos q2], [1 + cos q2, 1]].
+test_chain_response() {
+    a = articulation.create_articulation(2, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0, 0.0 - 1.0, 0.0)), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    articulation.articulation_set_joint_position(a, 1, 0.3)
+    articulation.articulation_step(a, 1.0 / 60.0, 1)
+    c = tyre.exact_cos(0.3)
+    m11 = 3.0 + 2.0 * c
+    m12 = 1.0 + c
+    det = m11 - m12 * m12
+    before0 = articulation.articulation_get_joint_velocity(a, 0)
+    before1 = articulation.articulation_get_joint_velocity(a, 1)
+    dq = articulation.articulation_propagate_joint_impulse(a, 1, math.vec3(1.0, 0.0, 0.0), true)
+    close("chain response: the joint's own", dq.x, m11 / det, 1e-9)
+    close("chain response: the joint above it", articulation.articulation_get_joint_velocity(a, 0) - before0, 0.0 - m12 / det, 1e-9)
+    close("chain response: the joint takes its own", articulation.articulation_get_joint_velocity(a, 1) - before1, m11 / det, 1e-9)
+    close("chain response: the response matrix says the same", articulation.articulation_joint_response(a, 1).cx.x, m11 / det, 1e-9)
+    articulation.destroy_articulation(a)
+}
+
+// Armature slows a pendulum as inertia about its pivot: a quarter period
+// of (pi / 2) sqrt((I + armature) / (m g L)).
+test_armature_period() {
+    a = pendulum()
+    articulation.articulation_set_joint_armature(a, 0, math.vec3(1.5, 0.0, 0.0))
+    articulation.articulation_set_joint_position(a, 0, 0.05)
+    quarter = first_crossing(a, 1.0 / 60.0, 8, 3.0)
+    expected = 0.5 * math.PI * math.sqrt_float((pivot_inertia() + 1.5) / (MASS * 10.0 * ARM))
+    close("armature: a quarter period", quarter, expected, 0.002 * expected)
+    ensure("armature: alone needs no rows", articulation.articulation_has_joint_rows(a) == false)
+    articulation.destroy_articulation(a)
+}
+
+// The most a pendulum let go at 1 rad gains over 3 s, and the highest it
+// swings back to after its first swing: semi-implicit Euler's own wobble.
+swing(limited: bool) -> Vec3 {
+    a = pendulum()
+    if limited { articulation.articulation_set_joint_limits(a, 0, 0.0 - 0.3, 1.2) }
+    articulation.articulation_set_joint_position(a, 0, 1.0)
+    start = energy(a)
+    most = 0.0 - math.MAX_FLOAT
+    least = 1.0
+    top = 0.0
+    step = 0
+    while step < 180 {
+        articulation.articulation_step(a, 1.0 / 60.0, 4)
+        q = articulation.articulation_get_joint_position(a, 0)
+        least = math.min_float(least, q)
+        if step > 20 { top = math.max_float(top, q) }
+        most = math.max_float(most, energy(a) - start)
+        step = step + 1
+    }
+    articulation.destroy_articulation(a)
+    return math.vec3(most, least, top)
+}
+
+// A pendulum let go at 1 rad against a stop at -0.3 rad: held there,
+// never past it by more than the soft limit's give, no energy gained past
+// the free swing's own wobble, none given back (it swings back lower).
+test_revolute_limit() {
+    free = swing(false)
+    held = swing(true)
+    ensure("limit: never past the stop by more than 5 mrad (${held.y})", held.y > 0.0 - 0.305)
+    ensure("limit: no more energy than the free swing's wobble (${held.x} J, free ${free.x} J)", held.x <= free.x)
+    ensure("limit: the stop takes energy, it swings back lower (${held.z}, free ${free.z})", held.z < 0.6 && free.z > 0.999)
+    a = pendulum()
+    articulation.articulation_set_joint_limits(a, 0, 0.0 - 0.3, 1.2)
+    ensure("limit: the range kept", articulation.articulation_get_joint_lower_limit(a, 0) == 0.0 - 0.3 && articulation.articulation_get_joint_upper_limit(a, 0) == 1.2)
+    articulation.articulation_set_joint_limits(a, 0, 1.0, 0.0)
+    ensure("limit: a range lower above upper ignored", articulation.articulation_get_joint_lower_limit(a, 0) == 0.0 - 0.3)
+    articulation.articulation_set_joint_position(a, 0, 0.0 - 0.29)
+    articulation.articulation_set_joint_velocity(a, 0, 0.0 - 3.0)
+    articulation.articulation_step(a, 1.0 / 240.0, 1)
+    ensure("limit: the lower stop pushes up (${articulation.articulation_get_joint_limit_impulse(a, 0)})", articulation.articulation_get_joint_limit_impulse(a, 0) > 0.0)
+    articulation.articulation_enable_joint_limit(a, 0, false)
+    articulation.articulation_set_joint_position(a, 0, 0.0 - 0.3)
+    articulation.articulation_set_joint_velocity(a, 0, 0.0 - 1.0)
+    articulation.articulation_step(a, 1.0 / 60.0, 4)
+    ensure("limit: off, the swing goes past it", articulation.articulation_get_joint_position(a, 0) < 0.0 - 0.31)
+    articulation.destroy_articulation(a)
+}
+
+// A violated limit is pushed out softly: no faster than the soft rate, back
+// within the range in a quarter of a second, and no further.
+test_limit_recovers() {
+    a = pendulum()
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    articulation.articulation_set_joint_limits(a, 0, 0.0 - 0.3, 0.3)
+    articulation.articulation_set_joint_position(a, 0, 0.0 - 0.6)
+    step = 0
+    while step < 15 {
+        articulation.articulation_step(a, 1.0 / 60.0, 4)
+        step = step + 1
+    }
+    q = articulation.articulation_get_joint_position(a, 0)
+    ensure("limit: pushed back within its range (${q})", q > 0.0 - 0.301 && q < 0.0 - 0.25)
+    ensure("limit: and left at rest (${articulation.articulation_get_joint_velocity(a, 0)})", math.abs_float(articulation.articulation_get_joint_velocity(a, 0)) < 0.05)
+    articulation.destroy_articulation(a)
+}
+
+// A block sliding down a 45 degree prismatic slope stops at its upper limit.
+test_prismatic_limit() {
+    a = articulation.create_articulation(1, false)
+    axis = math.normalize(math.vec3(1.0, 0.0 - 1.0, 0.0))
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_PRISMATIC, axis, at(math.vec3_zero()), 2.0, math.vec3_zero(), block_inertia())
+    articulation.articulation_set_joint_limits(a, 0, 0.0 - 1.0, 0.5)
+    step = 0
+    while step < 120 {
+        articulation.articulation_step(a, 1.0 / 60.0, 4)
+        step = step + 1
+    }
+    close("prismatic limit: at rest on its stop", articulation.articulation_get_joint_position(a, 0), 0.5, 0.002)
+    close("prismatic limit: still", articulation.articulation_get_joint_velocity(a, 0), 0.0, 1e-3)
+    // Holding m g sin 45 a second: an impulse of that a sub-step.
+    close("prismatic limit: the upper stop holding the slope's pull", articulation.articulation_get_joint_limit_impulse(a, 0), 0.0 - 2.0 * 10.0 * math.sqrt_float(0.5) / 240.0, 1e-3)
+    articulation.destroy_articulation(a)
+}
+
+// A link on a spherical joint, its mass 1 m along its z, falls from level
+// (the joint frame's z level too): the cone holds its z within 0.6 rad of
+// the frame's; a twist range holds its spin about its z.
+test_spherical_limits() {
+    a = articulation.create_articulation(1, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3_zero()), MASS, math.vec3(0.0, 0.0, ARM), block_inertia())
+    articulation.articulation_set_spherical_limits(a, 0, 0.6, 0.0 - 0.2, 0.2)
+    ensure("cone: kept", articulation.articulation_get_joint_cone_limit(a, 0) == 0.6)
+    articulation.articulation_set_spherical_limits(a, 0, 0.0 - 0.1, 0.0, 0.0)
+    ensure("cone: a negative one ignored", articulation.articulation_get_joint_cone_limit(a, 0) == 0.6)
+    start = energy(a)
+    most = 0.0
+    gained = 0.0 - math.MAX_FLOAT
+    step = 0
+    while step < 180 {
+        articulation.articulation_step(a, 1.0 / 60.0, 4)
+        most = math.max_float(most, math.get_swing_angle(articulation.articulation_get_joint_rotation(a, 0)))
+        gained = math.max_float(gained, energy(a) - start)
+        step = step + 1
+    }
+    ensure("cone: the swing held to 0.6 rad (${most})", most < 0.61)
+    ensure("cone: and it got there (${most})", most > 0.55)
+    ensure("cone: no energy gained (${gained} J)", gained < 1e-9)
+
+    // The twist: spun about its own z with no gravity.
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    articulation.articulation_set_joint_rotation(a, 0, math.quat_identity())
+    articulation.articulation_set_joint_angular_velocity(a, 0, math.vec3(0.0, 0.0, 3.0))
+    twist = 0.0
+    step = 0
+    while step < 60 {
+        articulation.articulation_step(a, 1.0 / 60.0, 4)
+        twist = math.max_float(twist, math.get_twist_angle(articulation.articulation_get_joint_rotation(a, 0)))
+        step = step + 1
+    }
+    ensure("twist: held to 0.2 rad (${twist})", twist < 0.205 && twist > 0.19)
+    articulation.destroy_articulation(a)
+}
+
+// A drive's spring against the damped oscillator's closed form, no
+// gravity: I q'' = -k q - c q', from 0.5 rad at rest. The drive is
+// implicit (PhysX's), first order: its error halves as the sub-steps double.
+test_drive_closed_form() {
+    coarse = drive_error(8)
+    fine = drive_error(16)
+    ensure("drive: follows the damped spring within 2 cm rad over 2 s (${coarse})", coarse < 0.02)
+    ensure("drive: first order, the error halved at twice the sub-steps (${coarse / fine})", coarse / fine > 1.9 && coarse / fine < 2.1)
+}
+
+drive_error(sub_steps: int) -> float {
+    a = pendulum()
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    k = 40.0
+    c = 2.0
+    articulation.articulation_set_joint_drive(a, 0, k, c, math.MAX_FLOAT, false)
+    articulation.articulation_set_joint_position(a, 0, 0.5)
+    inertia = pivot_inertia()
+    omega0 = math.sqrt_float(k / inertia)
+    zeta = c / (2.0 * math.sqrt_float(k * inertia))
+    wd = omega0 * math.sqrt_float(1.0 - zeta * zeta)
+    worst = 0.0
+    t = 0.0
+    step = 0
+    while step < 120 {
+        articulation.articulation_step(a, 1.0 / 60.0, sub_steps)
+        t = t + 1.0 / 60.0
+        expected = 0.5 * tyre.exact_exp(0.0 - zeta * omega0 * t) * (tyre.exact_cos(wd * t) + zeta * omega0 / wd * tyre.exact_sin(wd * t))
+        worst = math.max_float(worst, math.abs_float(articulation.articulation_get_joint_position(a, 0) - expected))
+        step = step + 1
+    }
+    articulation.destroy_articulation(a)
+    return worst
+}
+
+// A drive a thousand times stiffer than the step can follow explicitly
+// stays stable and lands on its target.
+test_drive_stiff() {
+    a = pendulum()
+    articulation.articulation_set_joint_drive(a, 0, 1e7, 1e4, math.MAX_FLOAT, false)
+    articulation.articulation_set_drive_target(a, 0, 0.7, math.vec3_zero())
+    peak = 0.0
+    step = 0
+    while step < 30 {
+        articulation.articulation_step(a, 1.0 / 60.0, 1)
+        peak = math.max_float(peak, articulation.articulation_get_joint_position(a, 0))
+        step = step + 1
+    }
+    ensure("stiff drive: no overshoot (${peak})", peak < 0.7 + 1e-3)
+    close("stiff drive: on its target, gravity's sag k-small", articulation.articulation_get_joint_position(a, 0), 0.7, 1e-4)
+    close("stiff drive: still", articulation.articulation_get_joint_velocity(a, 0), 0.0, 1e-3)
+    articulation.destroy_articulation(a)
+}
+
+// An acceleration drive moves a link the same whatever its inertia; a
+// force drive held to its force; a velocity drive holds a rate.
+test_drive_modes() {
+    light = pendulum()
+    heavy = articulation.create_articulation(1, false)
+    articulation.articulation_add_link(heavy, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 8.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.make_diagonal_matrix(1.0, 1.0, 1.0))
+    articulation.articulation_set_gravity(light, math.vec3_zero())
+    articulation.articulation_set_gravity(heavy, math.vec3_zero())
+    articulation.articulation_set_joint_drive(light, 0, 30.0, 3.0, math.MAX_FLOAT, true)
+    articulation.articulation_set_joint_drive(heavy, 0, 30.0, 3.0, math.MAX_FLOAT, true)
+    articulation.articulation_set_drive_target(light, 0, 1.0, math.vec3_zero())
+    articulation.articulation_set_drive_target(heavy, 0, 1.0, math.vec3_zero())
+    apart = 0.0
+    step = 0
+    while step < 60 {
+        articulation.articulation_step(light, 1.0 / 60.0, 4)
+        articulation.articulation_step(heavy, 1.0 / 60.0, 4)
+        apart = math.max_float(apart, math.abs_float(articulation.articulation_get_joint_position(light, 0) - articulation.articulation_get_joint_position(heavy, 0)))
+        step = step + 1
+    }
+    ensure("acceleration drive: the same motion at 4.5 and 9 kg m^2 (${apart})", apart < 1e-9)
+    ensure("acceleration drive: and it moved (${articulation.articulation_get_joint_position(light, 0)})", articulation.articulation_get_joint_position(light, 0) > 0.5)
+    articulation.destroy_articulation(heavy)
+    articulation.destroy_articulation(light)
+
+    // Capped at 2 N m, far from its target: 2 / I rad/s^2, a sub-step's
+    // impulse 2 h.
+    a = pendulum()
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    articulation.articulation_set_joint_drive(a, 0, 1e4, 100.0, 2.0, false)
+    articulation.articulation_set_drive_target(a, 0, 3.0, math.vec3_zero())
+    articulation.articulation_step(a, 0.25, 15)
+    close("capped drive: 2 / I rad/s^2 for a quarter second", articulation.articulation_get_joint_velocity(a, 0), 2.0 / pivot_inertia() * 0.25, 1e-9)
+    close("capped drive: its impulse 2 h", articulation.articulation_get_joint_drive_impulse(a, 0).x, 2.0 / 60.0, 1e-12)
+    articulation.articulation_set_joint_drive(a, 0, 0.0, 50.0, math.MAX_FLOAT, false)
+    articulation.articulation_set_drive_target(a, 0, 0.0, math.vec3(4.0, 0.0, 0.0))
+    articulation.articulation_step(a, 1.0, 60)
+    close("velocity drive: holds its rate", articulation.articulation_get_joint_velocity(a, 0), 4.0, 1e-3)
+    articulation.articulation_enable_joint_drive(a, 0, false)
+    articulation.articulation_set_joint_velocity(a, 0, 1.0)
+    articulation.articulation_step(a, 0.5, 30)
+    close("drive: off, the joint coasts", articulation.articulation_get_joint_velocity(a, 0), 1.0, 1e-12)
+    articulation.destroy_articulation(a)
+}
+
+// A spherical joint's drive turns it to its target rotation.
+test_spherical_drive() {
+    a = articulation.create_articulation(1, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3_zero()), MASS, math.vec3(0.0, 0.0 - ARM, 0.0), block_inertia())
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    target = math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 0.5, 0.2)), 1.1)
+    articulation.articulation_set_joint_drive(a, 0, 200.0, 40.0, math.MAX_FLOAT, false)
+    articulation.articulation_set_drive_target_rotation(a, 0, target)
+    articulation.articulation_step(a, 3.0, 720)
+    off = math.length(math.delta_quat_to_rotation(articulation.articulation_get_joint_rotation(a, 0), target))
+    ensure("spherical drive: at its target rotation (${off} rad off)", off < 1e-3)
+    articulation.destroy_articulation(a)
+}
+
+// Friction: a pendulum held level, gravity's torque m g L = 20 N m about
+// its pivot. A static effort of 25 N m holds it; of 15, it falls.
+test_friction() {
+    a = pendulum()
+    articulation.articulation_set_joint_position(a, 0, 0.5 * math.PI)
+    articulation.articulation_set_joint_friction(a, 0, 25.0, 10.0, 0.0)
+    articulation.articulation_step(a, 1.0, 60)
+    close("friction: static holds it level", articulation.articulation_get_joint_position(a, 0), 0.5 * math.PI, 1e-9)
+    close("friction: bearing gravity's torque", articulation.articulation_get_joint_friction_impulse(a, 0).x, MASS * 10.0 * ARM / 60.0, 1e-9)
+    articulation.articulation_set_joint_friction(a, 0, 15.0, 10.0, 0.0)
+    articulation.articulation_step(a, 0.1, 6)
+    ensure("friction: below the pull it breaks away", articulation.articulation_get_joint_position(a, 0) < 0.5 * math.PI - 1e-3)
+    articulation.destroy_articulation(a)
+
+    // A block down a 45 degree slope, 2 kg: dynamic friction of 4 N leaves
+    // g sin 45 - 2 m/s^2; a viscous 2 N s/m alone, a terminal rate of
+    // m g sin 45 / 2.
+    s = articulation.create_articulation(1, false)
+    axis = math.normalize(math.vec3(1.0, 0.0 - 1.0, 0.0))
+    articulation.articulation_add_link(s, 0 - 1, articulation.JOINT_PRISMATIC, axis, at(math.vec3_zero()), 2.0, math.vec3_zero(), block_inertia())
+    articulation.articulation_set_joint_friction(s, 0, 0.0, 4.0, 0.0)
+    articulation.articulation_step(s, 1.0, 60)
+    close("friction: dynamic effort slows the slide", articulation.articulation_get_joint_velocity(s, 0), 10.0 * math.sqrt_float(0.5) - 2.0, 1e-9)
+    articulation.articulation_set_joint_friction(s, 0, 0.0, 0.0, 2.0)
+    articulation.articulation_step(s, 10.0, 600)
+    close("friction: viscous, a terminal rate", articulation.articulation_get_joint_velocity(s, 0), 2.0 * 10.0 * math.sqrt_float(0.5) / 2.0, 1e-3)
+    articulation.articulation_set_joint_friction(s, 0, 0.0, 0.0, 0.0)
+    ensure("friction: off, no rows", articulation.articulation_has_joint_rows(s) == false)
+    articulation.destroy_articulation(s)
+}
+
+// Settings on a joint that takes none (a fixed or free one) or out of
+// range are ignored; iterations and limit tuning kept.
+test_settings() {
+    a = articulation.create_articulation(2, true)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_set_joint_limits(a, 0, 0.0, 1.0)
+    articulation.articulation_set_joint_drive(a, 5, 1.0, 1.0, 1.0, false)
+    ensure("settings: none on a free joint or past the links", articulation.articulation_has_joint_rows(a) == false)
+    ensure("settings: four iterations by default", articulation.articulation_get_joint_iterations(a) == 4)
+    articulation.articulation_set_joint_iterations(a, 0)
+    ensure("settings: iterations at least one", articulation.articulation_get_joint_iterations(a) == 4)
+    articulation.destroy_articulation(a)
+}
+
+main() {
+    before = basics.alloc_count()
+    test_response()
+    test_chain_response()
+    test_armature_period()
+    test_revolute_limit()
+    test_limit_recovers()
+    test_prismatic_limit()
+    test_spherical_limits()
+    test_drive_closed_form()
+    test_drive_stiff()
+    test_drive_modes()
+    test_spherical_drive()
+    test_friction()
+    test_settings()
+    ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
+    println("rows: ${checks} checks")
+    if failures == 0 {
+        println("rows: all checks passed")
+    } else {
+        println("rows: ${failures} failure(s)")
+        exit(1)
+    }
+}

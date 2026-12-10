@@ -46,7 +46,7 @@ the world's bookkeeping is one module, `dynamics`. From the bottom up:
 | | `material`, `files`, `mover` | material.h, file I/O, mover.c | surface materials; trees and height fields on disk; the character mover's plane solver |
 | collision | `broad_phase` | broad_phase.c | a tree per body type, the moved proxies, pair finding against the pair set |
 | | `mesh_contact` | mesh_contact.c | a convex shape against a mesh: the triangle cache, the ghost-collision rules, clusters |
-| | `articulation` | (PhysX's reduced-coordinate articulations; Featherstone) | trees of links in joint coordinates: the articulated-body algorithm, the explicit midpoint and implicit steps, a link's impulse response |
+| | `articulation` | (PhysX's reduced-coordinate articulations; Featherstone) | trees of links in joint coordinates: the articulated-body algorithm, the explicit midpoint and implicit steps, a link's impulse response, joint limits, drives, friction and armature |
 | world | `dynamics` | body.c, shape.c, contact.c, joint.c, island.c, solver_set.c, constraint_graph.c, sensor.c, world.c | worlds, bodies, shapes, contacts, joints, islands, solver sets, the constraint graph, sensors, events |
 | solving | `contact_solver` | contact_solver.c (scalar) | contact constraints one at a time: meshes and the overflow colour |
 | | `contact_solver_wide` | contact_solver.c (SIMD) | a colour's convex contacts eight at a time |
@@ -138,7 +138,11 @@ response, so every impulse moves both, and their responses are taken
 again after the sub-step's positions, before the relax pass. Their
 contact rows carry PhysX's link force mixing, and each step
 starts with every link held to the world's speeds and given its body's
-damping, as forces in the tree's articulated-body pass.
+damping, as forces in the tree's articulated-body pass. A tree's joint
+rows (limits, drives, friction) are solved after its contacts in each
+pass, in joint space: a joint impulse enters the articulated-body
+algorithm's backward pass at the joint, so it moves the tree and leaves
+its momentum.
 
 ## Precision
 

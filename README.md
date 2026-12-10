@@ -53,6 +53,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   through a tree, solved with the two links' coupled response. Links take
   their bodies' damping and are held to the world's speeds as bodies are,
   so even a tree started with its links inside each other settles.
+  Joints take PhysX's limits (a spherical joint's cone and twist), implicit
+  position and velocity drives, static, dynamic and viscous friction, and
+  armature.
 - **Tooling:** snapshots that load and step on bit for bit, recording and
   replay of every call with seeking, debug drawing, and host hooks for the
   allocator, the log and assertions.

@@ -767,6 +767,72 @@ The explicit step costs about 0.23 microseconds per link per sub-step on
 one thread (bench/articulation.ae: a 100-link chain takes 0.09 ms per step
 at 4 sub-steps).
 
+### Joint limits, drives, friction and armature
+
+A revolute, prismatic or spherical joint takes PhysX's joint rows
+(#252 part C), solved in the joint's own coordinates:
+
+```aether
+articulation.articulation_set_joint_limits(a, elbow, 0.0, 2.4)            // rad, or m on a slide
+articulation.articulation_set_spherical_limits(a, shoulder, 1.2, 0.0 - 0.6, 0.6)  // cone, twist range
+articulation.articulation_set_joint_drive(a, elbow, 400.0, 40.0, 150.0, false)    // k, c, max force, acceleration?
+articulation.articulation_set_drive_target(a, elbow, 1.1, math.vec3_zero())       // position, velocity
+articulation.articulation_set_drive_target_rotation(a, shoulder, pose)            // a spherical joint's
+articulation.articulation_set_joint_friction(a, knee, 5.0, 3.0, 0.2)              // static, dynamic, viscous
+articulation.articulation_set_joint_armature(a, elbow, math.vec3(0.02, 0.0, 0.0)) // added to the joint's inertia
+```
+
+- **Limits** push only, and are speculative while open: a joint may close
+  on its stop by the gap a sub-step and no further. A violated one is
+  pushed out softly with Box3D's joint softness (60 Hz, damping ratio 2,
+  `articulation_set_limit_tuning`), then relaxed without the push. A
+  spherical joint's cone holds the angle between the joint frame's z and
+  the child's; its twist range holds the turn about the child's z.
+- **Drives** are PhysX's implicit springs: the impulse that, with the rate
+  it leaves, meets `k (target - q) + c (target rate - rate)`, so a drive a
+  thousand times stiffer than the step could follow explicitly lands on
+  its target without overshoot. An acceleration drive scales by the
+  joint's response, the same motion whatever it carries. A force cap
+  holds the impulse to `max_force h`.
+- **Friction** is PhysX 5.13's: held still while the effort that would
+  stop the joint is within the static effort, otherwise held to the
+  dynamic effort plus the viscous coefficient times the rate.
+- **Armature** is added to the joint's inertia S^T I^A S, as a motor's
+  rotor reflected through its gearbox adds to a robot joint. It needs no
+  rows.
+
+A joint impulse is the articulated-body algorithm's generalised force:
+`articulation_propagate_joint_impulse` starts the backward pass at the
+joint, so its parent takes the equal and opposite impulse and the tree's
+momentum is unchanged; the joint's response comes from three such test
+impulses. Each joint's rows are solved one after another against that
+response, then sent through the tree as one impulse.
+
+Measured in tests/test_articulation_rows.ae:
+- A joint impulse matches the mass matrix's inverse on a double pendulum
+  to 1e-9, and leaves a floating pair's momentum to 1e-12.
+- Armature: a pendulum's quarter period within 0.2% of
+  (pi / 2) sqrt((I + armature) / m g L).
+- A pendulum let go at 1 rad against a stop at -0.3 rad never passes it
+  by 5 mrad, gains no more energy than the free swing's own semi-implicit
+  wobble, and swings back lower. A block sliding down a slope rests on its
+  stop within 2 mm, its impulse m g sin 45 a sub-step.
+- A spherical joint's 0.6 rad cone holds a falling link below 0.61 rad,
+  and its 0.2 rad twist range holds a spinning one below 0.205 rad.
+- A drive follows the damped spring's closed form to 14 mrad over 2 s at
+  8 sub-steps, halving at 16 (first order, as an implicit drive is); at
+  k = 1e7 it lands on its target with no overshoot.
+- Static friction holds a pendulum level against 20 N m and lets it go
+  at 15; dynamic and viscous friction give a slide's exact rate and its
+  terminal one.
+
+The standalone step solves the rows four times with their push and four
+without (`articulation_set_joint_iterations`). A powered ragdoll (25
+links, a drive, a cone and a twist on every joint) takes 0.55 ms per step
+at 4 sub-steps, against 0.03 ms unpowered: each joint's impulse goes
+through the whole tree, so a pass costs n^2. PhysX solves a pass in one
+sweep down the tree (#279).
+
 ### Articulations in a world
 
 `dynamics.add_articulation` puts an articulation in a world: each link
@@ -877,6 +943,14 @@ set a link's damping and held speeds (none by default; PhysX's link
 defaults are 0.05 and 100 m/s, 50 rad/s). The drag is taken at the
 velocities a sub-step begins with, as a body's damping: taken again at
 the explicit step's midpoint, a link held to 47 rad/s came out at 63.5.
+
+A world solves an articulation's joint rows with its articulated
+contacts: prepared once a step, warm-started each sub-step, then solved
+with their push and relaxed, the articulation's iterations each pass. A
+three-link arm on stiff drives holds its targets within 3 mrad under
+gravity, and friction holds it once the drives are off
+(tests/test_articulation_world.ae). In a world the powered ragdoll takes
+0.83 ms per step.
 
 Contacts and joints on links are solved in the solver's serial overflow,
 after the plain ones, so worlds without articulations step as before, bit
