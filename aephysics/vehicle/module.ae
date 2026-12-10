@@ -85,6 +85,7 @@ import aephysics.physics_world
 import aephysics.tyre
 
 extern memcpy(dst: ptr, src: ptr, n: int) -> ptr
+extern memcmp(a: ptr, b: ptr, n: int) -> int
 
 exports (
     Vehicle, VehicleDef, VehicleWheelDef, VehicleWheelState, MAX_WHEELS, MAX_CURVE_POINTS, MAX_GEARS, MAX_AERO_POINTS,
@@ -93,7 +94,8 @@ exports (
     set_input, set_handbrake, set_clutch, set_gear, get_gear, engine_rpm, engine_torque, wheel_count,
     get_wheel_state, wheel_local_transform, set_wheel_spin, set_engine_rpm, set_wheel_tyre, set_wheel_radius, chassis_of,
     aero_downforce, aero_drag, ride_height_front, ride_height_rear,
-    state_size, save_state, restore_vehicle, load_state
+    state_size, save_state, restore_vehicle, load_state,
+    TyreBinder, config_size, save_config, joint_of, anchor_of, replay_create, replay_restore, apply_config, replay_input, release_vehicle
 )
 
 const MAX_WHEELS = 8
@@ -311,6 +313,13 @@ struct Vehicle {
     rear_height: float
     downforce: float
     drag: float
+    // A recording's (#247): the config and state the last recorded step
+    // left, to find what the host changed before the next; a replay's
+    // tyres (MagicFormula[MAX_WHEELS]) and its host tyres' recorded keys.
+    recorded_config: ptr
+    recorded_state: ptr
+    tyre_store: ptr
+    tyre_keys: ptr
 }
 
 wheel_at(v: *Vehicle, i: int) -> *VehicleWheel { return (v.wheels + i * sizeof(VehicleWheel)) as *VehicleWheel }
@@ -422,20 +431,26 @@ new_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     v.engine_torque = 0.0
     v.clutch_impulse = 0.0
     v.functions = joint_solver.custom_joint_functions(prepare_vehicle, warm_start_vehicle, solve_vehicle)
+    v.recorded_config = null
+    v.recorded_state = null
+    v.tyre_store = null
+    v.tyre_keys = null
     return v
 }
 
-// A live world, not mid-step and not recording (a recording could not
-// replay the vehicle's callbacks, #247), and a live dynamic chassis in it.
+// A live world, not mid-step, and a live dynamic chassis in it.
 can_attach(world_id: WorldId, chassis: BodyId) -> bool {
-    if physics_world.world_of(world_id) == null || dynamics.recording_on(world_id.index1 - 1) { return false }
+    if physics_world.world_of(world_id) == null { return false }
     if dynamics.body_is_valid(chassis) == false || chassis.world0 != world_id.index1 - 1 { return false }
     return dynamics.body_get_type(chassis) == dynamics.BODY_DYNAMIC
 }
 
 // A vehicle on `def.chassis`, a dynamic body of the world. Null when the
-// chassis is not one, the def is out of range, or the world is mid-step
-// or records. The vehicle is the caller's: destroy_vehicle frees it.
+// chassis is not one, the def is out of range, or the world is mid-step.
+// The vehicle is the caller's: destroy_vehicle frees it. In a world that
+// records, the vehicle is recorded (#247): its making, and before each
+// step whatever the host changed in it (its inputs, its state, its def,
+// wheels, bars and Magic Formula tyres), so a replay drives it the same.
 create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     if can_attach(world_id, def.chassis) == false || valid_def(def) == false { return null }
     v = new_vehicle(world_id, def)
@@ -445,6 +460,10 @@ create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
         free_vehicle(v)
         return null
     }
+    physics_world.set_step_listener_recorder(world_id, v as ptr, record_vehicle)
+    // The anchor and joint are this call's: its one record makes them.
+    world0 = world_id.index1 - 1
+    held = dynamics.hold_recording(world0)
     anchor_def = dynamics.default_body_def()
     anchor_def.kind = dynamics.BODY_STATIC
     v.anchor = dynamics.create_body(world_id, &anchor_def)
@@ -456,9 +475,19 @@ create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     v.joint = dynamics.create_custom_joint(world_id, &jd)
     if dynamics.joint_is_valid(v.joint) == false {
         if dynamics.body_is_valid(v.anchor) { dynamics.destroy_body(v.anchor) }
+        dynamics.resume_recording(world0, held)
         physics_world.remove_step_listener(world_id, v as ptr)
         free_vehicle(v)
         return null
+    }
+    dynamics.resume_recording(world0, held)
+    if dynamics.recording_on(world0) {
+        recorder = dynamics.rec_begin(world0, dynamics.OP_CREATE_VEHICLE)
+        rec_config(recorder, v)
+        dynamics.rec_id(recorder, v.anchor.index1, v.anchor.generation)
+        dynamics.rec_id(recorder, v.joint.index1, v.joint.generation)
+        dynamics.rec_end(recorder)
+        note_recorded(v)
     }
     return v
 }
@@ -467,6 +496,10 @@ free_vehicle(v: *Vehicle) {
     if v.wheels != null { basics.free_bytes(v.wheels, MAX_WHEELS * sizeof(VehicleWheel)) }
     if v.bars != null { basics.free_bytes(v.bars, MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar)) }
     if v.cast_points != null { basics.free_bytes(v.cast_points, 2 * CYLINDER_SIDES * sizeof(Vec3)) }
+    if v.recorded_config != null { basics.free_bytes(v.recorded_config, max_config_size()) }
+    if v.recorded_state != null { basics.free_bytes(v.recorded_state, max_state_size()) }
+    if v.tyre_store != null { basics.free_bytes(v.tyre_store, MAX_WHEELS * sizeof(MagicFormula)) }
+    if v.tyre_keys != null { basics.free_bytes(v.tyre_keys, MAX_WHEELS * 8) }
     basics.free_bytes(v as ptr, sizeof(Vehicle))
 }
 
@@ -483,8 +516,17 @@ destroy_vehicle(v: *Vehicle) -> bool {
         // vehicle restored onto them owns them now.
         user = dynamics.custom_joint_user(v.joint)
         if dynamics.joint_is_valid(v.joint) && (user == (v as ptr) || (user == null && joins(v.joint, v.chassis, v.anchor))) {
+            // One record frees the anchor and joint with the vehicle.
+            world0 = v.world.index1 - 1
+            if dynamics.recording_on(world0) && user == (v as ptr) {
+                recorder = dynamics.rec_begin(world0, dynamics.OP_DESTROY_VEHICLE)
+                dynamics.rec_id(recorder, v.joint.index1, v.joint.generation)
+                dynamics.rec_end(recorder)
+            }
+            held = dynamics.hold_recording(world0)
             dynamics.destroy_joint(v.joint, false)
             if dynamics.body_is_valid(v.anchor) { dynamics.destroy_body(v.anchor) }
+            dynamics.resume_recording(world0, held)
         }
     }
     free_vehicle(v)
@@ -498,27 +540,7 @@ add_wheel(v: *Vehicle, def: VehicleWheelDef) -> int {
     if v.wheel_count >= MAX_WHEELS || valid_wheel_def(def) == false { return 0 - 1 }
     w = wheel_at(v, v.wheel_count)
     w.def = def
-    w.def.direction = math.normalize(def.direction)
-    w.def.forward = math.normalize(def.forward)
-    w.contact = false
-    w.length = def.max_length
-    w.grip = 1.0
-    w.material_id = 0 as long
-    w.spring_impulse = 0.0
-    w.bump_impulse = 0.0
-    w.bar_impulse = 0.0
-    w.settled_load = 0.0
-    w.omega = 0.0
-    w.angle = 0.0
-    w.steer = 0.0
-    w.kappa = 0.0
-    w.tan_alpha = 0.0
-    w.fx = 0.0
-    w.fy = 0.0
-    w.fz = 0.0
-    w.mz = 0.0
-    w.slide_x = 0.0
-    w.slide_y = 0.0
+    init_wheel(w)
     v.wheel_count = v.wheel_count + 1
     return v.wheel_count - 1
 }
@@ -682,7 +704,7 @@ cast_ray_down(v: *Vehicle, world_id: WorldId, from: Vec3, translation: Vec3) -> 
     cast = WheelCast { chassis: v.chassis.index1, up: math.vec3_zero(), min_cos: 0.0 - 2.0,
             result: physics_world.RayResult { shape_id: ShapeId { index1: 0, world0: 0, generation: 0 }, point: math.vec3_zero(),
             normal: math.vec3_zero(), user_material_id: 0 as long, fraction: 0.0, triangle_index: 0, child_index: 0, node_visits: 0, leaf_visits: 0, hit: false } }
-    physics_world.cast_ray(world_id, from, translation, shape.default_query_filter(), wheel_ray_visitor, (&cast) as ptr)
+    physics_world.cast_ray_internal(world_id, from, translation, shape.default_query_filter(), wheel_ray_visitor, (&cast) as ptr)
     return cast.result
 }
 
@@ -699,13 +721,13 @@ cast_wheel(v: *Vehicle, w: *VehicleWheel, world_id: WorldId, from: Vec3, dir: Ve
             normal: math.vec3_zero(), user_material_id: 0 as long, fraction: 0.0, triangle_index: 0, child_index: 0, node_visits: 0, leaf_visits: 0, hit: false } }
     filter = shape.default_query_filter()
     if w.def.cast == WHEEL_CAST_RAY {
-        physics_world.cast_ray(world_id, from, translation, filter, wheel_ray_visitor, (&cast) as ptr)
+        physics_world.cast_ray_internal(world_id, from, translation, filter, wheel_ray_visitor, (&cast) as ptr)
         return cast.result
     }
     if w.def.cast == WHEEL_CAST_SPHERE {
         points = v.cast_points as Vec3[]
         points[0] = math.vec3_zero()
-        physics_world.cast_shape(world_id, from, distance.shape_proxy(v.cast_points, 1, w.def.radius), translation, filter, wheel_ray_visitor, (&cast) as ptr)
+        physics_world.cast_shape_internal(world_id, from, distance.shape_proxy(v.cast_points, 1, w.def.radius), translation, filter, wheel_ray_visitor, (&cast) as ptr)
         return cast.result
     }
     // The rim's two circles, the axle across the travel and the rolling
@@ -722,7 +744,7 @@ cast_wheel(v: *Vehicle, w: *VehicleWheel, world_id: WorldId, from: Vec3, dir: Ve
         points[2 * k + 1] = math.sub(rim, half)
         k = k + 1
     }
-    physics_world.cast_shape(world_id, from, distance.shape_proxy(v.cast_points, 2 * CYLINDER_SIDES, 0.0), translation, filter, wheel_ray_visitor, (&cast) as ptr)
+    physics_world.cast_shape_internal(world_id, from, distance.shape_proxy(v.cast_points, 2 * CYLINDER_SIDES, 0.0), translation, filter, wheel_ray_visitor, (&cast) as ptr)
     return cast.result
 }
 
@@ -1767,6 +1789,14 @@ joins(joint: JointId, chassis: BodyId, anchor: BodyId) -> bool {
 // the saved anchor and be bound to no other vehicle. (A world restored in
 // place keeps its vehicles: load_state on each binds it again.)
 restore_vehicle(world_id: WorldId, def: VehicleDef, block: ptr, size: int) -> *Vehicle {
+    if state_fits(block, size, -1) == false || dynamics.recording_on(world_id.index1 - 1) { return null }
+    v = rebind_vehicle(world_id, def, block, size)
+    if v != null { physics_world.set_step_listener_recorder(world_id, v as ptr, record_vehicle) }
+    return v
+}
+
+// restore_vehicle's work, also a replay's (which records nothing).
+rebind_vehicle(world_id: WorldId, def: VehicleDef, block: ptr, size: int) -> *Vehicle {
     if state_fits(block, size, -1) == false { return null }
     if can_attach(world_id, def.chassis) == false || valid_def(def) == false { return null }
     world0 = world_id.index1 - 1
@@ -1843,4 +1873,603 @@ load_state(v: *Vehicle, block: ptr, size: int) -> bool {
         i = i + 1
     }
     return true
+}
+
+// --- recordings (#247) -------------------------------------------------------------------------------
+
+// A vehicle in a recording is its records: OP_CREATE_VEHICLE (the config
+// as made, the anchor's and joint's ids), and before each step what the
+// host changed since the last: OP_VEHICLE_CONFIG (the def, wheels, bars
+// and tyres, whole), OP_VEHICLE_STATE (save_state's block) or, when only
+// the controls changed, OP_VEHICLE_INPUT; OP_RESTORE_VEHICLE (config and
+// state) for one the world holds when a recording begins, and
+// OP_DESTROY_VEHICLE. A Magic Formula tyre is recorded with its
+// coefficients (a change in place is found too); a host's own model is its
+// code, recorded by its address only: the replay asks the host's binder
+// for the model when that address changes.
+
+const CONFIG_FORMAT = 247001.0            // a config block's first double: its issue, 247, and format 1
+const CONFIG_HEAD = 5                     // the format, the wheel and bar counts, the chassis's index and generation
+const DEF_DOUBLES = 107
+const WHEEL_DEF_DOUBLES = 24
+const TYRE_HEAD = 3                       // the tyre's kind (1 Magic Formula, 0 the host's), its model's address in two halves
+const BAR_DOUBLES = 3
+const INPUT_FIRST = 6                     // the state's controls: throttle, brake, steer, handbrake, clutch, gear, shift timer
+const INPUT_COUNT = 7
+
+struct Pack {
+    block: ptr
+    at: int
+}
+
+pk(p: *Pack, x: float) {
+    put(p.block, p.at, x)
+    p.at = p.at + 1
+}
+
+tk(p: *Pack) -> float {
+    x = take(p.block, p.at)
+    p.at = p.at + 1
+    return x
+}
+
+pk_vec3(p: *Pack, a: Vec3) {
+    pk(p, a.x)
+    pk(p, a.y)
+    pk(p, a.z)
+}
+
+tk_vec3(p: *Pack) -> Vec3 {
+    x = tk(p)
+    y = tk(p)
+    z = tk(p)
+    return math.vec3(x, y, z)
+}
+
+pack_def(p: *Pack, d: *VehicleDef) {
+    pk(p, d.curve_count as float)
+    i = 0
+    while i < 16 {
+        pk(p, d.curve_rpm[i])
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        pk(p, d.curve_torque[i])
+        i = i + 1
+    }
+    pk(p, d.idle_rpm)
+    pk(p, d.max_rpm)
+    pk(p, d.engine_inertia)
+    pk(p, d.engine_friction)
+    pk(p, d.engine_friction_slope)
+    pk(p, d.clutch_strength)
+    pk(p, d.launch_rpm)
+    pk(p, d.gear_count as float)
+    i = 0
+    while i < 8 {
+        pk(p, d.gear_ratios[i])
+        i = i + 1
+    }
+    pk(p, d.reverse_ratio)
+    pk(p, d.final_drive)
+    pk(p, d.efficiency)
+    pk(p, flag(d.automatic))
+    pk(p, d.shift_up_rpm)
+    pk(p, d.shift_down_rpm)
+    pk(p, d.shift_time)
+    pk(p, d.differential as float)
+    pk(p, d.lsd_preload)
+    pk(p, d.lsd_ramp)
+    pk(p, d.ackermann_wheelbase)
+    pk(p, d.ackermann)
+    pk(p, d.low_speed)
+    pk(p, d.reference_friction)
+    pk(p, d.max_slope)
+    pk(p, d.air_density)
+    pk(p, d.aero_count as float)
+    i = 0
+    while i < 8 {
+        pk(p, d.aero_height[i])
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        pk(p, d.front_lift_area[i])
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        pk(p, d.rear_lift_area[i])
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        pk(p, d.drag_area[i])
+        i = i + 1
+    }
+    pk_vec3(p, d.front_aero_point)
+    pk_vec3(p, d.rear_aero_point)
+    pk_vec3(p, d.drag_point)
+}
+
+unpack_def(p: *Pack, d: *VehicleDef) {
+    d.curve_count = tk(p) as int
+    i = 0
+    while i < 16 {
+        d.curve_rpm[i] = tk(p)
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        d.curve_torque[i] = tk(p)
+        i = i + 1
+    }
+    d.idle_rpm = tk(p)
+    d.max_rpm = tk(p)
+    d.engine_inertia = tk(p)
+    d.engine_friction = tk(p)
+    d.engine_friction_slope = tk(p)
+    d.clutch_strength = tk(p)
+    d.launch_rpm = tk(p)
+    d.gear_count = tk(p) as int
+    i = 0
+    while i < 8 {
+        d.gear_ratios[i] = tk(p)
+        i = i + 1
+    }
+    d.reverse_ratio = tk(p)
+    d.final_drive = tk(p)
+    d.efficiency = tk(p)
+    d.automatic = tk(p) != 0.0
+    d.shift_up_rpm = tk(p)
+    d.shift_down_rpm = tk(p)
+    d.shift_time = tk(p)
+    d.differential = tk(p) as int
+    d.lsd_preload = tk(p)
+    d.lsd_ramp = tk(p)
+    d.ackermann_wheelbase = tk(p)
+    d.ackermann = tk(p)
+    d.low_speed = tk(p)
+    d.reference_friction = tk(p)
+    d.max_slope = tk(p)
+    d.air_density = tk(p)
+    d.aero_count = tk(p) as int
+    i = 0
+    while i < 8 {
+        d.aero_height[i] = tk(p)
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        d.front_lift_area[i] = tk(p)
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        d.rear_lift_area[i] = tk(p)
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        d.drag_area[i] = tk(p)
+        i = i + 1
+    }
+    d.front_aero_point = tk_vec3(p)
+    d.rear_aero_point = tk_vec3(p)
+    d.drag_point = tk_vec3(p)
+}
+
+pack_wheel_def(p: *Pack, d: *VehicleWheelDef) {
+    pk_vec3(p, d.position)
+    pk_vec3(p, d.direction)
+    pk_vec3(p, d.forward)
+    pk(p, d.radius)
+    pk(p, d.inertia)
+    pk(p, d.min_length)
+    pk(p, d.max_length)
+    pk(p, d.spring_rate)
+    pk(p, d.damping)
+    pk(p, d.preload)
+    pk(p, d.max_steer)
+    pk(p, d.max_brake_torque)
+    pk(p, d.max_handbrake_torque)
+    pk(p, flag(d.driven))
+    pk(p, d.camber)
+    pk(p, flag(d.mirrored))
+    pk(p, d.cast as float)
+    pk(p, d.width)
+}
+
+unpack_wheel_def(p: *Pack, d: *VehicleWheelDef) {
+    d.position = tk_vec3(p)
+    d.direction = tk_vec3(p)
+    d.forward = tk_vec3(p)
+    d.radius = tk(p)
+    d.inertia = tk(p)
+    d.min_length = tk(p)
+    d.max_length = tk(p)
+    d.spring_rate = tk(p)
+    d.damping = tk(p)
+    d.preload = tk(p)
+    d.max_steer = tk(p)
+    d.max_brake_torque = tk(p)
+    d.max_handbrake_torque = tk(p)
+    d.driven = tk(p) != 0.0
+    d.camber = tk(p)
+    d.mirrored = tk(p) != 0.0
+    d.cast = tk(p) as int
+    d.width = tk(p)
+}
+
+wheel_config_doubles() -> int { return WHEEL_DEF_DOUBLES + TYRE_HEAD + tyre.magic_formula_doubles() }
+
+// The bytes save_config writes: the def, each wheel and its tyre, each bar.
+config_size(v: *Vehicle) -> int { return (CONFIG_HEAD + DEF_DOUBLES + v.wheel_count * wheel_config_doubles() + v.bar_count * BAR_DOUBLES) * 8 }
+max_config_size() -> int { return (CONFIG_HEAD + DEF_DOUBLES + MAX_WHEELS * wheel_config_doubles() + MAX_ANTI_ROLL_BARS * BAR_DOUBLES) * 8 }
+max_state_size() -> int { return (STATE_HEAD + STATE_PER_WHEEL * MAX_WHEELS) * 8 }
+
+// A long in two exact 32-bit halves.
+pk_long(p: *Pack, x: long) {
+    pk(p, ((x >> 32) & 0xFFFFFFFF) as float)
+    pk(p, (x & 0xFFFFFFFF) as float)
+}
+
+tk_long(p: *Pack) -> long {
+    high = tk(p) as long
+    low = tk(p) as long
+    return (high << 32) | low
+}
+
+// The vehicle's host data into `block` (config_size bytes).
+save_config(v: *Vehicle, block: ptr) {
+    p = Pack { block: block, at: 0 }
+    pk(&p, CONFIG_FORMAT)
+    pk(&p, v.wheel_count as float)
+    pk(&p, v.bar_count as float)
+    pk(&p, v.chassis.index1 as float)
+    pk(&p, v.chassis.generation as float)
+    pack_def(&p, &v.def)
+    i = 0
+    while i < v.wheel_count {
+        w = wheel_at(v, i)
+        pack_wheel_def(&p, &w.def)
+        if tyre.is_magic_formula(&w.def.tyre) {
+            pk(&p, 1.0)
+            pk_long(&p, 0 as long)
+            tyre.magic_formula_save(w.def.tyre.model as *MagicFormula, p.block + p.at * 8)
+        } else {
+            pk(&p, 0.0)
+            address = 0 as long
+            model = w.def.tyre.model
+            memcpy((&address) as ptr, (&model) as ptr, 8)
+            pk_long(&p, address)
+            k = 0
+            while k < tyre.magic_formula_doubles() {
+                put(p.block, p.at + k, 0.0)
+                k = k + 1
+            }
+        }
+        p.at = p.at + tyre.magic_formula_doubles()
+        i = i + 1
+    }
+    i = 0
+    while i < v.bar_count {
+        b = bar_at(v, i)
+        pk(&p, b.left as float)
+        pk(&p, b.right as float)
+        pk(&p, b.stiffness)
+        i = i + 1
+    }
+}
+
+// A wheel given its def made ready to roll, as add_wheel makes one.
+init_wheel(w: *VehicleWheel) {
+    w.def.direction = math.normalize(w.def.direction)
+    w.def.forward = math.normalize(w.def.forward)
+    w.contact = false
+    w.length = w.def.max_length
+    w.grip = 1.0
+    w.material_id = 0 as long
+    w.spring_impulse = 0.0
+    w.bump_impulse = 0.0
+    w.bar_impulse = 0.0
+    w.settled_load = 0.0
+    w.omega = 0.0
+    w.angle = 0.0
+    w.steer = 0.0
+    w.kappa = 0.0
+    w.tan_alpha = 0.0
+    w.fx = 0.0
+    w.fy = 0.0
+    w.fz = 0.0
+    w.mz = 0.0
+    w.slide_x = 0.0
+    w.slide_y = 0.0
+}
+
+// A config block that is one, whole and finite, for this chassis.
+config_fits(block: ptr, size: int) -> bool {
+    if block == null || size < (CONFIG_HEAD + DEF_DOUBLES) * 8 || take(block, 0) != CONFIG_FORMAT { return false }
+    wheels = take(block, 1)
+    bars = take(block, 2)
+    if finite(wheels) == false || wheels < 0.0 || wheels > (MAX_WHEELS as float) || wheels != ((wheels as int) as float) { return false }
+    if finite(bars) == false || bars < 0.0 || bars > (MAX_ANTI_ROLL_BARS as float) || bars != ((bars as int) as float) { return false }
+    n = CONFIG_HEAD + DEF_DOUBLES + (wheels as int) * wheel_config_doubles() + (bars as int) * BAR_DOUBLES
+    if size != n * 8 { return false }
+    i = 1
+    while i < n {
+        if finite(take(block, i)) == false { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// A replay's host tyres: the binder gives a wheel's model, by the
+// chassis and the wheel's index, when its recorded address changes.
+struct TyreBinder {
+    bind: fn(ptr, BodyId, int, *TyreModel) -> bool
+    context: ptr
+}
+
+// The config set on a replay's vehicle: its def, wheels (made or dropped
+// to the count), bars and tyres. False, nothing changed, when the block is
+// not one, a value is out of range, or a host tyre has no binder's model.
+apply_config(v: *Vehicle, block: ptr, size: int, binder: *TyreBinder) -> bool {
+    if config_fits(block, size) == false { return false }
+    wheels = take(block, 1) as int
+    bars = take(block, 2) as int
+    p = Pack { block: block, at: CONFIG_HEAD }
+    def = v.def
+    unpack_def(&p, &def)
+    def.chassis = v.chassis
+    if valid_def(def) == false { return false }
+    if v.tyre_store == null { v.tyre_store = basics.alloc(MAX_WHEELS * sizeof(MagicFormula)) }
+    if v.tyre_keys == null {
+        v.tyre_keys = basics.alloc(MAX_WHEELS * 8)
+        if v.tyre_keys == null { return false }
+        zero = v.tyre_keys as long[]
+        k = 0
+        while k < MAX_WHEELS {
+            zero[k] = 0 as long
+            k = k + 1
+        }
+    }
+    if v.tyre_store == null { return false }
+    // Every wheel read and checked before any is changed.
+    defs = basics.alloc(MAX_WHEELS * sizeof(VehicleWheelDef))
+    staged = basics.alloc(MAX_WHEELS * sizeof(MagicFormula))
+    staged_keys = basics.alloc(MAX_WHEELS * 8)
+    keys = v.tyre_keys as long[]
+    new_keys = staged_keys as long[]
+    ok = defs != null && staged != null && staged_keys != null
+    i = 0
+    while ok && i < wheels {
+        d = (defs + i * sizeof(VehicleWheelDef)) as *VehicleWheelDef
+        d.tyre = TyreModel { forces: null, relaxation: null, model: null }
+        unpack_wheel_def(&p, d)
+        kind = tk(&p)
+        key = tk_long(&p)
+        new_keys[i] = key
+        mf = (staged + i * sizeof(MagicFormula)) as *MagicFormula
+        if kind == 1.0 {
+            if tyre.magic_formula_load(mf, p.block + p.at * 8) == false { ok = false }
+            d.tyre = tyre.magic_formula_model(((v.tyre_store + i * sizeof(MagicFormula)) as *MagicFormula))
+        } else if kind == 0.0 {
+            held = i < v.wheel_count && keys[i] == key && tyre.is_magic_formula(&wheel_at(v, i).def.tyre) == false
+            if held {
+                d.tyre = wheel_at(v, i).def.tyre
+            } else if binder == null || binder.bind == null {
+                ok = false
+            } else {
+                model = TyreModel { forces: null, relaxation: null, model: null }
+                if binder.bind(binder.context, v.chassis, i, &model) == false { ok = false }
+                d.tyre = model
+            }
+        } else {
+            ok = false
+        }
+        p.at = p.at + tyre.magic_formula_doubles()
+        if ok && valid_wheel_def(d[0]) == false { ok = false }
+        i = i + 1
+    }
+    bar_at_p = p.at
+    i = 0
+    while ok && i < bars {
+        left = take(block, bar_at_p + 3 * i)
+        right = take(block, bar_at_p + 3 * i + 1)
+        stiffness = take(block, bar_at_p + 3 * i + 2)
+        if left < 0.0 || right < 0.0 || left >= (wheels as float) || right >= (wheels as float) || left == right || stiffness < 0.0 { ok = false }
+        if left != ((left as int) as float) || right != ((right as int) as float) { ok = false }
+        i = i + 1
+    }
+    if ok {
+        v.def = def
+        i = 0
+        while i < wheels {
+            d = (defs + i * sizeof(VehicleWheelDef)) as *VehicleWheelDef
+            if tyre.is_magic_formula(&d.tyre) { memcpy(v.tyre_store + i * sizeof(MagicFormula), staged + i * sizeof(MagicFormula), sizeof(MagicFormula)) }
+            keys[i] = new_keys[i]
+            if i < v.wheel_count {
+                w = wheel_at(v, i)
+                w.def = d[0]
+                w.def.direction = math.normalize(d.direction)
+                w.def.forward = math.normalize(d.forward)
+            } else {
+                w = wheel_at(v, i)
+                w.def = d[0]
+                init_wheel(w)
+            }
+            i = i + 1
+        }
+        v.wheel_count = wheels
+        i = 0
+        while i < bars {
+            b = bar_at(v, i)
+            b.left = take(block, bar_at_p + 3 * i) as int
+            b.right = take(block, bar_at_p + 3 * i + 1) as int
+            b.stiffness = take(block, bar_at_p + 3 * i + 2)
+            i = i + 1
+        }
+        v.bar_count = bars
+    }
+    if defs != null { basics.free_bytes(defs, MAX_WHEELS * sizeof(VehicleWheelDef)) }
+    if staged != null { basics.free_bytes(staged, MAX_WHEELS * sizeof(MagicFormula)) }
+    if staged_keys != null { basics.free_bytes(staged_keys, MAX_WHEELS * 8) }
+    return ok
+}
+
+// The config and state now kept, for the next step's comparison.
+note_recorded(v: *Vehicle) {
+    if v.recorded_config == null { v.recorded_config = basics.alloc(max_config_size()) }
+    if v.recorded_state == null { v.recorded_state = basics.alloc(max_state_size()) }
+    save_config(v, v.recorded_config)
+    save_state(v, v.recorded_state, max_state_size())
+}
+
+rec_config(r: *Recording, v: *Vehicle) {
+    bytes = config_size(v)
+    block = basics.alloc(bytes)
+    save_config(v, block)
+    dynamics.rec_int(r, bytes)
+    dynamics.rec_raw(r, block, bytes)
+    basics.free_bytes(block, bytes)
+}
+
+rec_state(r: *Recording, v: *Vehicle) {
+    bytes = state_size(v)
+    block = basics.alloc(bytes)
+    save_state(v, block, bytes)
+    dynamics.rec_int(r, bytes)
+    dynamics.rec_raw(r, block, bytes)
+    basics.free_bytes(block, bytes)
+}
+
+// The vehicle's step-listener recorder: whole when a recording begins;
+// before each step's record, what the host changed since the step before
+// (config first, then the state or only its controls); after each step,
+// the config and state it left.
+record_vehicle(world_id: WorldId, phase: int, context: ptr) {
+    v = context as *Vehicle
+    world0 = world_id.index1 - 1
+    if phase == physics_world.LISTENER_RECORD_AFTER {
+        note_recorded(v)
+        return
+    }
+    if phase == physics_world.LISTENER_RECORD_START {
+        recorder = dynamics.rec_begin(world0, dynamics.OP_RESTORE_VEHICLE)
+        rec_config(recorder, v)
+        rec_state(recorder, v)
+        dynamics.rec_end(recorder)
+        note_recorded(v)
+        return
+    }
+    if phase != physics_world.LISTENER_RECORD_BEFORE { return }
+    bytes = config_size(v)
+    block = basics.alloc(bytes)
+    save_config(v, block)
+    // The counts lead both blocks, so equal bytes mean the same config.
+    if v.recorded_config == null || memcmp(block, v.recorded_config, bytes) != 0 {
+        recorder = dynamics.rec_begin(world0, dynamics.OP_VEHICLE_CONFIG)
+        dynamics.rec_id(recorder, v.joint.index1, v.joint.generation)
+        dynamics.rec_int(recorder, bytes)
+        dynamics.rec_raw(recorder, block, bytes)
+        dynamics.rec_end(recorder)
+    }
+    basics.free_bytes(block, bytes)
+    bytes = state_size(v)
+    block = basics.alloc(bytes)
+    save_state(v, block, bytes)
+    before = v.recorded_state
+    tail = (INPUT_FIRST + INPUT_COUNT) * 8
+    whole = before == null || take(before, 1) != take(block, 1)
+    if whole == false && memcmp(block, before, INPUT_FIRST * 8) != 0 { whole = true }
+    if whole == false && memcmp(block + tail, before + tail, bytes - tail) != 0 { whole = true }
+    if whole {
+        recorder = dynamics.rec_begin(world0, dynamics.OP_VEHICLE_STATE)
+        dynamics.rec_id(recorder, v.joint.index1, v.joint.generation)
+        dynamics.rec_int(recorder, bytes)
+        dynamics.rec_raw(recorder, block, bytes)
+        dynamics.rec_end(recorder)
+    } else if memcmp(block + INPUT_FIRST * 8, before + INPUT_FIRST * 8, INPUT_COUNT * 8) != 0 {
+        recorder = dynamics.rec_begin(world0, dynamics.OP_VEHICLE_INPUT)
+        dynamics.rec_id(recorder, v.joint.index1, v.joint.generation)
+        i = 0
+        while i < INPUT_COUNT {
+            dynamics.rec_float(recorder, take(block, INPUT_FIRST + i))
+            i = i + 1
+        }
+        dynamics.rec_end(recorder)
+    }
+    basics.free_bytes(block, bytes)
+}
+
+// --- a replay's vehicles (aephysics.recording) ----------------------------------------------------
+
+joint_of(v: *Vehicle) -> JointId { return v.joint }
+anchor_of(v: *Vehicle) -> BodyId { return v.anchor }
+
+// A config block's def, for the chassis it names in `world_id`.
+config_def(world_id: WorldId, block: ptr, size: int) -> VehicleDef {
+    def = default_vehicle_def()
+    if config_fits(block, size) == false { return def }
+    p = Pack { block: block, at: CONFIG_HEAD }
+    unpack_def(&p, &def)
+    def.chassis = BodyId { index1: take(block, 3) as int, world0: world_id.index1 - 1, generation: take(block, 4) as int }
+    return def
+}
+
+// OP_CREATE_VEHICLE played: the vehicle made as the recording's was, with
+// its config. Null when it cannot be.
+replay_create(world_id: WorldId, block: ptr, size: int, binder: *TyreBinder) -> *Vehicle {
+    if config_fits(block, size) == false { return null }
+    v = create_vehicle(world_id, config_def(world_id, block, size))
+    if v == null { return null }
+    if apply_config(v, block, size, binder) == false {
+        destroy_vehicle(v)
+        return null
+    }
+    return v
+}
+
+// OP_RESTORE_VEHICLE played, or a keyframe's vehicle: bound again to its
+// unbound joint and anchor in the world, with the config and the state.
+replay_restore(world_id: WorldId, config: ptr, config_bytes: int, state: ptr, state_bytes: int, binder: *TyreBinder) -> *Vehicle {
+    if config_fits(config, config_bytes) == false { return null }
+    v = rebind_vehicle(world_id, config_def(world_id, config, config_bytes), state, state_bytes)
+    if v == null { return null }
+    if apply_config(v, config, config_bytes, binder) == false || load_state(v, state, state_bytes) == false {
+        // Unbound again: the world's joint and anchor stay, as they were.
+        dynamics.custom_joint_unbind(v.joint)
+        physics_world.remove_step_listener(world_id, v as ptr)
+        free_vehicle(v)
+        return null
+    }
+    return v
+}
+
+// OP_VEHICLE_INPUT played: the controls as recorded (already in range).
+replay_input(v: *Vehicle, values: ptr) -> bool {
+    i = 0
+    while i < INPUT_COUNT {
+        if finite(take(values, i)) == false { return false }
+        i = i + 1
+    }
+    gear = take(values, 5)
+    if gear < -1.0 || gear > (v.def.gear_count as float) || gear != ((gear as int) as float) { return false }
+    v.throttle = take(values, 0)
+    v.brake = take(values, 1)
+    v.steer = take(values, 2)
+    v.handbrake = take(values, 3)
+    v.clutch_input = take(values, 4)
+    v.gear = gear as int
+    v.shift_timer = take(values, 6)
+    return true
+}
+
+// A replay's vehicle let go without touching the world (a snapshot is
+// about to be restored over it): its listener removed, then freed.
+release_vehicle(v: *Vehicle) {
+    if physics_world.is_valid(v.world) && physics_world.world_of(v.world) != null { physics_world.remove_step_listener(v.world, v as ptr) }
+    free_vehicle(v)
 }
