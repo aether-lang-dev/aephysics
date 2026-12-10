@@ -729,9 +729,17 @@ What it gives today (#252 part A), measured in tests/test_articulation.ae:
   (pi / 2) sqrt(I / m g L).
 - The joints of a 40-link chain holding 100 kg stay exactly where their
   frames put them.
-- Energy and momentum drift as the integrator's first order: semi-implicit
-  Euler in joint space, as PhysX's. Four times the sub-steps leave a
-  quarter of it.
+- The explicit step is semi-implicit Euler taken to the implicit midpoint:
+  the accelerations again at the mean of the old and new rates. Euler's
+  step alone gains energy on any fast spin, by (h w)^2 / 2 a sub-step; at
+  the midpoint five links spinning at 10 rad/s keep their energy to
+  0.006% over a second, against +1.7%. The second pass reuses the
+  articulated inertias, which depend on the poses alone, and passes the
+  velocity terms only.
+- A floating root moves in the world frame, its centre of mass by its
+  velocity and its orientation by its angular velocity, as a body does,
+  and the tree's linear momentum is held each sub-step to what gravity,
+  the applied forces and the impulses gave it (to 1e-12).
 
 **Heavy on light (#259).** A heavy weight on light links is stiff: a light
 link's own rotation under the weight's pull is faster than an explicit
@@ -747,13 +755,53 @@ sub-steps, gains energy without end. Two answers, as PhysX gives:
   the articulated-body algorithm. The heavy chain at 4 sub-steps holds for
   10 s with its energy never above where it started, and every joint where
   its frame puts it. It costs 2 n + 1 accelerations and an n x n solve per
-  sub-step for n degrees of freedom. The 40-link heavy chain takes 2.1 ms
-  per step, and a 25-link tree (78 degrees of freedom) 3.3 ms, against
-  0.02 to 0.08 ms explicit. Use it for the rigs that need it.
+  sub-step for n degrees of freedom, n + 1 of them the velocity terms
+  alone. The 40-link heavy chain takes 1.6 ms per step, and a 25-link
+  tree (78 degrees of freedom) 2.7 ms, against 0.03 to 0.09 ms explicit.
+  Use it for the rigs that need it. Its position stiffness is taken at
+  rest: the velocity terms' change with position is centrifugal, which
+  the implicit step turns into a growth of 1 / (1 - (h w)^2), and a tree
+  whose legs struck the ground at a run blew up through it.
 
-The explicit step costs about 0.2 microseconds per link per sub-step on
-one thread (bench/articulation.ae: a 100-link chain takes 0.07 ms per step
+The explicit step costs about 0.23 microseconds per link per sub-step on
+one thread (bench/articulation.ae: a 100-link chain takes 0.09 ms per step
 at 4 sub-steps).
+
+### Articulations in a world
+
+`dynamics.add_articulation` puts an articulation in a world: each link
+becomes a dynamic body, which takes shapes, collides, carries contacts and
+takes impulses as any body does (#252 part B).
+
+```aether
+index = dynamics.add_articulation(world_id, a)
+torso = dynamics.articulation_link_body(world_id, index, 0)
+dynamics.create_hull_shape(torso, &shape_def, box)
+physics_world.step(world_id, 1.0 / 60.0, 4)
+dynamics.remove_articulation(world_id, index)
+```
+
+The articulation steps inside the world's sub-steps: its velocities after
+the bodies' velocities, its poses after theirs, and the links' bodies
+written from it each time. A contact on a link is solved against the
+link's response in the tree, the 6x6 world-frame response to an impulse
+there that Featherstone's propagation gives, so a ball striking a link
+moves the whole tree and keeps the momentum, and an elastic ball
+rebounds off a hinged rod by its effective mass, I / d^2. The impulse goes
+into the tree at once, and every link's body follows. A link's mass,
+gravity scale and forces come from its body at each step, and an impulse
+on its body (`body_apply_linear_impulse` and the rest) goes into the tree.
+
+Contacts on links are solved in the solver's serial overflow, after the
+plain ones, so worlds without articulations step as before, bit for bit.
+
+What is not there yet:
+- Links of one articulation pass through each other (no self-collision),
+  as PhysX's default (#267).
+- Joints on link bodies are refused (#268).
+- Links never sleep (#269).
+- A world holding an articulation is not saved by snapshots, and a
+  recording world refuses one (#270).
 
 ## Snapshots, recording and replay
 

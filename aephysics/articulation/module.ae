@@ -35,7 +35,7 @@ import aephysics.basics
 import aephysics.tyre
 
 exports (
-    Articulation, ArticulationLink, SpatialVector, SpatialMatrix, Plucker,
+    Articulation, ArticulationLink, SpatialVector, SpatialMatrix, Plucker, LinkResponse,
     JOINT_FIXED, JOINT_REVOLUTE, JOINT_PRISMATIC, JOINT_SPHERICAL, JOINT_FREE,
     create_articulation, destroy_articulation, articulation_add_link, articulation_link, articulation_link_count,
     articulation_set_gravity, articulation_set_joint_position, articulation_get_joint_position,
@@ -45,7 +45,10 @@ exports (
     articulation_get_root_pose, articulation_set_root_velocity, articulation_get_root_velocity,
     articulation_set_joint_damping, articulation_get_joint_damping, articulation_set_max_joint_velocity, articulation_get_max_joint_velocity,
     articulation_enable_implicit, articulation_is_implicit, articulation_dof_count,
+    articulation_set_link_gravity_scale, articulation_set_link_external, articulation_get_link_mass, articulation_set_link_mass,
+    articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
+    articulation_integrate_velocities, articulation_integrate_positions,
     articulation_link_transform, articulation_link_com, articulation_link_velocity,
     articulation_kinetic_energy, articulation_potential_energy, articulation_linear_momentum, articulation_angular_momentum,
     spatial_motion_cross, spatial_force_cross, spatial_dot, spatial_apply, plucker_apply_motion, plucker_apply_force_transpose,
@@ -108,6 +111,8 @@ struct ArticulationLink {
     v: SpatialVector
     c: SpatialVector
     ia: SpatialMatrix
+    ia_passed: SpatialMatrix       // IA - U D^-1 U^T: what the parent takes on
+    applied: SpatialVector         // gravity and the external force, in the link's frame
     pa: SpatialVector
     u0: SpatialVector              // U = IA S, by column
     u1: SpatialVector
@@ -115,6 +120,33 @@ struct ArticulationLink {
     d_inv: Matrix3                 // (S^T IA S)^-1, padded with the identity past `dofs`
     u: Vec3                        // tau - S^T pA
     a: SpatialVector
+    // What acts on the link besides its joint: gravity scaled by
+    // gravity_scale (1 by default), and a force through its centre of mass
+    // and a torque about it, both in world space (a world's body's, #252
+    // part B).
+    gravity_scale: float
+    external_force: Vec3
+    external_torque: Vec3
+    // An impulse's propagation (propagate_impulse): the bias passed up,
+    // the joint's share, the link's change of velocity, and the stamp of
+    // the last propagation whose path to the root it was on.
+    impulse_bias: SpatialVector
+    impulse_u: Vec3
+    delta_v: SpatialVector
+    impulse_mark: int
+}
+
+// A link's response to an impulse on it, in world space about its centre
+// of mass: an impulse `p` through the centre and an angular impulse `l`
+// change its velocity by linear_from_force p + linear_from_torque l and
+// its angular velocity by angular_from_force p + angular_from_torque l.
+// For a free body these are 1/m, 0, 0 and the inverse inertia; a link
+// carries the rest of the tree with it.
+struct LinkResponse {
+    linear_from_force: Matrix3
+    linear_from_torque: Matrix3
+    angular_from_force: Matrix3
+    angular_from_torque: Matrix3
 }
 
 struct Articulation {
@@ -139,6 +171,11 @@ struct Articulation {
     implicit: bool
     scratch: ptr
     scratch_bytes: int
+    // A floating tree's linear momentum due at the end of the sub-step
+    // under way (conserve_momentum): what it began with, the external
+    // forces' share, the impulses applied since; in `linear`.
+    held_momentum: SpatialVector
+    impulse_stamp: int             // propagate_impulse's count, its links' marks
 }
 
 // A link's joint position, saved while the implicit step probes.
@@ -247,6 +284,8 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.implicit = false
     a.scratch = null
     a.scratch_bytes = 0
+    a.held_momentum = spatial_zero()
+    a.impulse_stamp = 0
     return a
 }
 
@@ -296,6 +335,10 @@ articulation_add_link(a: *Articulation, parent: int, kind: int, axis: Vec3, join
     link.velocity = math.vec3_zero()
     link.acceleration = math.vec3_zero()
     link.force = math.vec3_zero()
+    link.gravity_scale = 1.0
+    link.external_force = math.vec3_zero()
+    link.external_torque = math.vec3_zero()
+    link.impulse_mark = 0
     a.count = a.count + 1
     articulation_update_kinematics(a)
     return index
@@ -326,6 +369,23 @@ articulation_get_joint_rotation(a: *Articulation, index: int) -> Quat { return a
 articulation_set_joint_angular_velocity(a: *Articulation, index: int, w: Vec3) { articulation_link(a, index).velocity = w }
 articulation_get_joint_angular_velocity(a: *Articulation, index: int) -> Vec3 { return articulation_link(a, index).velocity }
 articulation_set_joint_force(a: *Articulation, index: int, force: Vec3) { articulation_link(a, index).force = force }
+// What else acts on a link (#252 part B): its share of gravity, and a
+// force through its centre of mass and a torque about it in world space,
+// held until set again.
+articulation_set_link_gravity_scale(a: *Articulation, index: int, scale: float) { articulation_link(a, index).gravity_scale = scale }
+articulation_set_link_external(a: *Articulation, index: int, force: Vec3, torque: Vec3) {
+    link = articulation_link(a, index)
+    link.external_force = force
+    link.external_torque = torque
+}
+articulation_get_link_mass(a: *Articulation, index: int) -> float { return articulation_link(a, index).mass }
+// A link's mass, centre of mass (in its frame) and inertia about that.
+articulation_set_link_mass(a: *Articulation, index: int, mass: float, com: Vec3, inertia: Matrix3) {
+    link = articulation_link(a, index)
+    link.mass = mass
+    link.com = com
+    link.inertia = inertia
+}
 articulation_set_root_pose(a: *Articulation, pose: Transform) { a.root_pose = pose }
 articulation_get_root_pose(a: *Articulation) -> Transform { return a.root_pose }
 // The floating root's velocity in its own frame: angular, and the velocity
@@ -402,15 +462,21 @@ articulation_update_kinematics(a: *Articulation) {
 // gravity and the velocities: the articulated-body algorithm.
 articulation_compute_accelerations(a: *Articulation) {
     articulation_update_kinematics(a)
+    accelerations(a)
+}
+
+// The same on the kinematics as they are.
+accelerations(a: *Articulation) {
     // The rigid inertias and the bias forces: v x* I v less gravity.
     i = 0
     while i < a.count {
         link = articulation_link(a, i)
         inertia = rigid_spatial_inertia(link.mass, link.com, link.inertia)
         link.ia = inertia
-        weight = math.mul_sv(link.mass, math.inv_rotate_vector(link.world.q, a.gravity))
-        gravity = SpatialVector { angular: math.cross(link.com, weight), linear: weight }
-        link.pa = spatial_sub(spatial_force_cross(link.v, spatial_apply(inertia, link.v)), gravity)
+        weight = math.mul_sv(link.mass * link.gravity_scale, math.inv_rotate_vector(link.world.q, a.gravity))
+        applied = world_force_in_link(link, link.external_force, link.external_torque)
+        link.applied = spatial_add(applied, SpatialVector { angular: math.cross(link.com, weight), linear: weight })
+        link.pa = bias_force(link)
         i = i + 1
     }
     // Backward: each link's articulated inertia and bias passed to its parent.
@@ -425,7 +491,6 @@ articulation_compute_accelerations(a: *Articulation) {
             link.u2 = spatial_zero()
             d = math.mat3_identity()
             d.cx.x = spatial_dot(link.u0, subspace(link, 0))
-            u = math.vec3(link.force.x - spatial_dot(link.pa, subspace(link, 0)), 0.0, 0.0)
             if link.dofs == 3 {
                 link.u1 = spatial_apply(link.ia, subspace(link, 1))
                 link.u2 = spatial_apply(link.ia, subspace(link, 2))
@@ -435,17 +500,13 @@ articulation_compute_accelerations(a: *Articulation) {
                 d = Matrix3 { cx: math.vec3(spatial_dot(link.u0, s0), spatial_dot(link.u0, s1), spatial_dot(link.u0, s2)),
                                    cy: math.vec3(spatial_dot(link.u1, s0), spatial_dot(link.u1, s1), spatial_dot(link.u1, s2)),
                                    cz: math.vec3(spatial_dot(link.u2, s0), spatial_dot(link.u2, s1), spatial_dot(link.u2, s2)) }
-                u = math.sub(link.force, math.vec3(spatial_dot(link.pa, s0), spatial_dot(link.pa, s1), spatial_dot(link.pa, s2)))
             }
             link.d_inv = math.invert_matrix(d)
-            link.u = u
-            // IA - U D^-1 U^T, pA + IA c + U D^-1 u.
-            k = math.mul_mv(link.d_inv, u)
+            // IA - U D^-1 U^T.
             ia = spatial_matrix_sub(ia, projection(link))
-            pa = spatial_add(spatial_add(pa, spatial_apply(ia, link.c)), spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
-        } else {
-            pa = spatial_add(pa, spatial_apply(ia, link.c))
         }
+        link.ia_passed = ia
+        pa = passed_bias(link)
         if link.parent >= 0 {
             parent = articulation_link(a, link.parent)
             parent.ia = spatial_matrix_add(parent.ia, plucker_transform_inertia(link.x_up, ia))
@@ -453,7 +514,59 @@ articulation_compute_accelerations(a: *Articulation) {
         }
         i = i - 1
     }
-    // Forward: the accelerations, root first.
+    forward_accelerations(a)
+}
+
+// The accelerations again at new velocities, the poses held (the
+// midpoint's pass): the articulated inertias, U and D^-1 depend on the
+// poses alone, so only the bias forces are passed up again, with no 6x6
+// product, transform or inverse.
+bias_accelerations(a: *Articulation) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        link.pa = bias_force(link)
+        i = i + 1
+    }
+    i = a.count - 1
+    while i >= 0 {
+        link = articulation_link(a, i)
+        pa = passed_bias(link)
+        if link.parent >= 0 {
+            parent = articulation_link(a, link.parent)
+            parent.pa = spatial_add(parent.pa, plucker_apply_force_transpose(link.x_up, pa))
+        }
+        i = i - 1
+    }
+    forward_accelerations(a)
+}
+
+// A link's own bias force: v x* I v less gravity and what is applied (the
+// pose's, kept from the full pass). I v, its momentum about its origin,
+// without the 6x6: m v_c through its centre (v_c = v + w x c), and
+// I_c w + c x m v_c.
+bias_force(link: *ArticulationLink) -> SpatialVector {
+    linear = math.mul_sv(link.mass, math.add(link.v.linear, math.cross(link.v.angular, link.com)))
+    momentum = SpatialVector { angular: math.add(math.mul_mv(link.inertia, link.v.angular), math.cross(link.com, linear)), linear: linear }
+    return spatial_sub(spatial_force_cross(link.v, momentum), link.applied)
+}
+
+// The bias a link passes its parent, its children's already in pA:
+// u = tau - S^T pA, then pA + Ia c + U D^-1 u.
+passed_bias(link: *ArticulationLink) -> SpatialVector {
+    pa = spatial_add(link.pa, spatial_apply(link.ia_passed, link.c))
+    if link.dofs == 0 || link.kind == JOINT_FREE { return pa }
+    u = math.vec3(link.force.x - spatial_dot(link.pa, subspace(link, 0)), 0.0, 0.0)
+    if link.dofs == 3 {
+        u = math.sub(link.force, math.vec3(spatial_dot(link.pa, subspace(link, 0)), spatial_dot(link.pa, subspace(link, 1)), spatial_dot(link.pa, subspace(link, 2))))
+    }
+    link.u = u
+    k = math.mul_mv(link.d_inv, u)
+    return spatial_add(pa, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+}
+
+// Forward: the accelerations, root first.
+forward_accelerations(a: *Articulation) {
     i = 0
     while i < a.count {
         link = articulation_link(a, i)
@@ -505,17 +618,291 @@ articulation_step(a: *Articulation, dt: float, sub_steps: int) {
     h = dt / (n as float)
     step = 0
     while step < n {
-        if a.implicit && articulation_dof_count(a) > 0 {
-            implicit_velocities(a, h)
-        } else {
-            articulation_compute_accelerations(a)
-            explicit_velocities(a, h)
-        }
-        guard_velocities(a, h)
-        advance_positions(a, h)
+        // A floating tree's projection leaves the kinematics current.
+        new_velocities(a, h, step > 0 && is_floating(a))
+        moved_positions(a, h)
         step = step + 1
     }
     articulation_update_kinematics(a)
+}
+
+// The positions on, a floating tree's momentum brought to what the sub-step
+// owes it.
+moved_positions(a: *Articulation, h: float) {
+    advance_positions(a, h)
+    if is_floating(a) { conserve_momentum(a, a.held_momentum) }
+}
+
+// A sub-step's two halves, for a world that solves its contacts between
+// them (#252 part B). The velocities: explicit or implicit, then the
+// guards; the links' velocities follow.
+articulation_integrate_velocities(a: *Articulation, h: float) {
+    new_velocities(a, h, false)
+    update_velocities(a)
+}
+
+// The velocities' half: a floating tree's momentum due noted from the
+// kinematics the accelerations are taken on, the velocities, the guards.
+new_velocities(a: *Articulation, h: float, current: bool) {
+    before = a.root_velocity
+    floating = is_floating(a)
+    implicit = a.implicit && articulation_dof_count(a) > 0
+    if current == false { articulation_update_kinematics(a) }
+    if implicit == false { accelerations(a) }
+    if floating { a.held_momentum = SpatialVector { angular: math.vec3_zero(), linear: math.add(articulation_linear_momentum(a), math.mul_sv(h, external_force(a))) } }
+    if implicit { implicit_velocities(a, h) } else { explicit_velocities(a, h); midpoint_velocities(a, h) }
+    if floating { classical_root(a, before, h) }
+    guard_velocities(a, h)
+}
+
+// The links' velocities from the joints' rates, their poses as they are.
+update_velocities(a: *Articulation) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.parent < 0 {
+            if link.kind == JOINT_FREE { link.v = a.root_velocity } else { link.v = joint_motion(link) }
+        } else {
+            motion = joint_motion(link)
+            link.v = spatial_add(plucker_apply_motion(link.x_up, articulation_link(a, link.parent).v), motion)
+            link.c = spatial_motion_cross(link.v, motion)
+        }
+        i = i + 1
+    }
+}
+
+// The positions from the velocities, the links' poses from them, and the
+// articulated inertias at the new poses, which the impulses of the rest of
+// the sub-step propagate through.
+articulation_integrate_positions(a: *Articulation, h: float) {
+    moved_positions(a, h)
+    articulation_compute_accelerations(a)
+}
+
+// --- momentum (#252 part B) ---------------------------------------------------------------------
+
+is_floating(a: *Articulation) -> bool { return a.count > 0 && articulation_link(a, 0).kind == JOINT_FREE }
+
+// The sum of gravity and the links' applied forces.
+external_force(a: *Articulation) -> Vec3 {
+    force = math.vec3_zero()
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        force = math.add(force, math.add(math.mul_sv(link.mass * link.gravity_scale, a.gravity), link.external_force))
+        i = i + 1
+    }
+    return force
+}
+
+// A floating tree's linear momentum brought to `target` by a uniform
+// velocity shift of the whole tree, its joints' rates untouched.
+//
+// In joint coordinates a sub-step does not keep momentum: its positions
+// move with the joints' rates held, and the momentum those rates carry
+// turns with the links (a ball striking a light chain's tip, the tip
+// spinning at h w = 0.2 a sub-step, swung the tree's momentum by a fifth
+// and left 10% of it gained). Momentum changes only by the external forces
+// and impulses, so each sub-step ends projected back onto it (Hairer,
+// Lubich and Wanner, "Geometric Numerical Integration", IV.4): onto the
+// momentum it began with, plus h times the external forces, plus the
+// impulses applied in it. Each half alone moves the momentum (by the
+// velocity products, and by the turn), which cancel only together:
+// projecting the halves apart threw energy in. The least change of
+// velocity that does it (in the mass metric) is a shift dP / M of every
+// link. The angular momentum is left to the integrator: its least change is
+// a twist by I_c^-1 dL, and a tree of thin rods has an I_c near singular
+// about their line, where a 0.09 error took a 28 rad/s spin and fed on it.
+conserve_momentum(a: *Articulation, target: SpatialVector) {
+    articulation_update_kinematics(a)
+    total = 0.0
+    i = 0
+    while i < a.count {
+        total = total + articulation_link(a, i).mass
+        i = i + 1
+    }
+    if total <= 0.0 { return }
+    du = math.mul_sv(1.0 / total, math.sub(target.linear, articulation_linear_momentum(a)))
+    a.root_velocity = SpatialVector { angular: a.root_velocity.angular, linear: math.add(a.root_velocity.linear, math.inv_rotate_vector(a.root_pose.q, du)) }
+    // Every link's origin takes du, in its own frame; the velocity products
+    // follow, so the kinematics stay current.
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        link.v = SpatialVector { angular: link.v.angular, linear: math.add(link.v.linear, math.inv_rotate_vector(link.world.q, du)) }
+        if link.parent >= 0 { link.c = spatial_motion_cross(link.v, joint_motion(link)) }
+        i = i + 1
+    }
+}
+
+// --- impulses (#252 part B) ---------------------------------------------------------------------
+
+// A world force through the link's centre of mass and a world torque about
+// it, as a force in the link's frame about its origin.
+world_force_in_link(link: *ArticulationLink, force: Vec3, torque: Vec3) -> SpatialVector {
+    f = math.inv_rotate_vector(link.world.q, force)
+    t = math.inv_rotate_vector(link.world.q, torque)
+    return SpatialVector { angular: math.add(t, math.cross(link.com, f)), linear: f }
+}
+
+// A motion in the link's frame as a world angular velocity and the world
+// velocity of the link's centre of mass.
+link_motion_in_world(link: *ArticulationLink, m: SpatialVector) -> SpatialVector {
+    v = math.add(m.linear, math.cross(m.angular, link.com))
+    return SpatialVector { angular: math.rotate_vector(link.world.q, m.angular), linear: math.rotate_vector(link.world.q, v) }
+}
+
+// Every link's change of velocity, from the root to `last`, from an
+// impulse on link `index` (a spatial impulse in its frame, about its
+// origin): the articulated-body algorithm with no velocity and no force
+// but the impulse (Featherstone's test impulse; PhysX's
+// getImpulseResponse), on the articulated inertias of the last
+// articulation_compute_accelerations. The backward pass runs up the link's
+// path to the root alone, the only links the impulse reaches, each
+// stamped; the forward one from the root to `last`, over the path alone
+// for a response. With `apply` the joints' velocities (a floating root's)
+// and every link's change by it.
+propagate_impulse(a: *Articulation, index: int, impulse: SpatialVector, last: int, apply: bool) {
+    a.impulse_stamp = a.impulse_stamp + 1
+    stamp = a.impulse_stamp
+    if apply && is_floating(a) {
+        // The impulse's share of the momentum the sub-step owes.
+        pose = articulation_link(a, index).world
+        a.held_momentum = SpatialVector { angular: math.vec3_zero(), linear: math.add(a.held_momentum.linear, math.rotate_vector(pose.q, impulse.linear)) }
+    }
+    // Backward: u = -S^T p, and p + U D^-1 u passed to the parent.
+    bias = spatial_scale(0.0 - 1.0, impulse)
+    i = index
+    while i >= 0 {
+        link = articulation_link(a, i)
+        link.impulse_mark = stamp
+        link.impulse_bias = bias
+        link.impulse_u = math.vec3_zero()
+        if link.dofs > 0 && link.kind != JOINT_FREE {
+            u = math.vec3(0.0 - spatial_dot(bias, subspace(link, 0)), 0.0, 0.0)
+            if link.dofs == 3 { u = math.vec3(u.x, 0.0 - spatial_dot(bias, subspace(link, 1)), 0.0 - spatial_dot(bias, subspace(link, 2))) }
+            link.impulse_u = u
+            k = math.mul_mv(link.d_inv, u)
+            bias = spatial_add(bias, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+        }
+        if link.parent >= 0 { bias = plucker_apply_force_transpose(link.x_up, bias) }
+        i = link.parent
+    }
+    // Forward: each joint's change of rate, D^-1 (u - U^T X dv_parent).
+    i = 0
+    while i <= last {
+        link = articulation_link(a, i)
+        on_path = link.impulse_mark == stamp
+        if apply == false && on_path == false {
+            i = i + 1
+            continue
+        }
+        base = spatial_zero()
+        if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).delta_v) }
+        if link.kind == JOINT_FREE {
+            base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+            if apply { a.root_velocity = spatial_add(a.root_velocity, base) }
+        } else if link.dofs > 0 {
+            u = math.vec3_zero()
+            if on_path { u = link.impulse_u }
+            dq = math.mul_mv(link.d_inv, math.sub(u, math.vec3(spatial_dot(link.u0, base), spatial_dot(link.u1, base), spatial_dot(link.u2, base))))
+            if link.dofs == 1 { dq = math.vec3(dq.x, 0.0, 0.0) }
+            base = spatial_add(base, spatial_scale(dq.x, subspace(link, 0)))
+            if link.dofs == 3 { base = spatial_add(base, spatial_add(spatial_scale(dq.y, subspace(link, 1)), spatial_scale(dq.z, subspace(link, 2)))) }
+            if apply { link.velocity = math.add(link.velocity, dq) }
+        }
+        link.delta_v = base
+        if apply { link.v = spatial_add(link.v, base) }
+        i = i + 1
+    }
+}
+
+// An impulse on a link, a spatial impulse in its frame about its origin:
+// every joint's rate (a floating root's) and every link's velocity change.
+articulation_apply_impulse(a: *Articulation, index: int, impulse: SpatialVector) {
+    if index < 0 || index >= a.count { return }
+    propagate_impulse(a, index, impulse, a.count - 1, true)
+}
+
+// The same from an impulse through the link's centre of mass and an
+// angular impulse about it, in world space.
+articulation_apply_world_impulse(a: *Articulation, index: int, impulse: Vec3, angular_impulse: Vec3) {
+    if index < 0 || index >= a.count { return }
+    propagate_impulse(a, index, world_force_in_link(articulation_link(a, index), impulse, angular_impulse), a.count - 1, true)
+}
+
+// The link's response (LinkResponse), by six test impulses, each along the
+// link's path to the root, O(depth):
+// what a contact on it reckons its effective mass by.
+articulation_link_response(a: *Articulation, index: int) -> LinkResponse {
+    link = articulation_link(a, index)
+    lf = math.mat3_zero()
+    lt = math.mat3_zero()
+    af = math.mat3_zero()
+    at = math.mat3_zero()
+    k = 0
+    while k < 6 {
+        unit = math.vec3_axis_x()
+        if k == 1 || k == 4 { unit = math.vec3_axis_y() }
+        if k == 2 || k == 5 { unit = math.vec3_axis_z() }
+        force = math.vec3_zero()
+        torque = math.vec3_zero()
+        if k < 3 { force = unit } else { torque = unit }
+        propagate_impulse(a, index, world_force_in_link(link, force, torque), index, false)
+        dv = link_motion_in_world(link, link.delta_v)
+        if k == 0 { lf.cx = dv.linear; af.cx = dv.angular }
+        if k == 1 { lf.cy = dv.linear; af.cy = dv.angular }
+        if k == 2 { lf.cz = dv.linear; af.cz = dv.angular }
+        if k == 3 { lt.cx = dv.linear; at.cx = dv.angular }
+        if k == 4 { lt.cy = dv.linear; at.cy = dv.angular }
+        if k == 5 { lt.cz = dv.linear; at.cz = dv.angular }
+        k = k + 1
+    }
+    return LinkResponse { linear_from_force: lf, linear_from_torque: lt, angular_from_force: af, angular_from_torque: at }
+}
+
+// The explicit step taken to the implicit midpoint (#252 part B): the
+// accelerations again at the mean of the old and new rates, and the new
+// rates from those. Euler's step from the old rates alone gains energy on
+// any fast spin, by (h w)^2 / 2 a sub-step: a ragdoll's feet, spinning at
+// 60 rad/s on the ground at h w = 0.25, gained 3% a sub-step and blew the
+// tree up; at the midpoint a spinning body keeps its energy (the
+// midpoint rule holds a quadratic invariant). One fixed-point pass
+// does it (a second changed a five-link tree's energy at 10 rad/s by
+// 1e-7 of it); it costs the bias forces' pass alone, the poses held
+// (bias_accelerations), no sines and no 6x6 products. Five links at
+// 10 rad/s: +1.7% of their energy in a second by Euler's step, +0.006% at
+// the midpoint.
+midpoint_velocities(a: *Articulation, h: float) {
+    n = articulation_dof_count(a)
+    if n == 0 { return }
+    block = implicit_scratch(a, n)
+    v0 = (block + n * n * 8) as float[]
+    f = (block + (n * n + n) * 8) as float[]
+    mid = (block + (n * n + 2 * n) * 8) as float[]
+    // v0 back from v1 = v0 + h a0.
+    gather(a, mid, false)
+    gather(a, f, true)
+    k = 0
+    while k < n {
+        v0[k] = mid[k] - h * f[k]
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        mid[k] = 0.5 * (v0[k] + mid[k])
+        k = k + 1
+    }
+    scatter_velocities(a, mid)
+    update_velocities(a)
+    bias_accelerations(a)
+    gather(a, f, true)
+    k = 0
+    while k < n {
+        mid[k] = v0[k] + h * f[k]
+        k = k + 1
+    }
+    scatter_velocities(a, mid)
 }
 
 explicit_velocities(a: *Articulation, h: float) {
@@ -531,6 +918,20 @@ explicit_velocities(a: *Articulation, h: float) {
         }
         i = i + 1
     }
+}
+
+// The floating root's velocity taken on as its centre of mass's (#252 part
+// B), as a body's is: its spatial velocity's linear part is the velocity of
+// the point at its origin, whose rate in its own frame carries -w x v, so a
+// free body spinning at w, its rates frozen in its frame while its pose
+// turns, gained speed by (h w)^2 / 2 a sub-step (a 10 rad/s spin, 23% of
+// its momentum in a second). The centre's classical acceleration is the
+// spatial one plus w x v_c: added, a free body's centre keeps its
+// velocity exactly, as a body's does.
+classical_root(a: *Articulation, before: SpatialVector, h: float) {
+    c = articulation_link(a, 0).com
+    v_center = math.add(before.linear, math.cross(before.angular, c))
+    a.root_velocity = SpatialVector { angular: a.root_velocity.angular, linear: math.add(a.root_velocity.linear, math.mul_sv(h, math.cross(before.angular, v_center))) }
 }
 
 // The joint damping and the speed cap; the floating root is not a joint.
@@ -560,10 +961,19 @@ advance_positions(a: *Articulation, h: float) {
     while i < a.count {
         link = articulation_link(a, i)
         if link.kind == JOINT_FREE {
+            // As a body moves: its centre by its world velocity, its
+            // rotation by its world angular velocity, both held through the
+            // turn and taken back into the new frame.
             v = a.root_velocity
             pose = a.root_pose
+            c = link.com
             w = math.rotate_vector(pose.q, v.angular)
-            a.root_pose = Transform { p: math.add(pose.p, math.mul_sv(h, math.rotate_vector(pose.q, v.linear))), q: math.integrate_rotation(pose.q, math.mul_sv(h, w)) }
+            v_center = math.rotate_vector(pose.q, math.add(v.linear, math.cross(v.angular, c)))
+            center = math.add(math.transform_point(pose, c), math.mul_sv(h, v_center))
+            q = math.integrate_rotation(pose.q, math.mul_sv(h, w))
+            a.root_pose = Transform { p: math.sub(center, math.rotate_vector(q, c)), q: q }
+            w_local = math.inv_rotate_vector(q, w)
+            a.root_velocity = SpatialVector { angular: w_local, linear: math.sub(math.inv_rotate_vector(q, v_center), math.cross(w_local, c)) }
         } else if link.dofs == 1 {
             link.position = link.position + h * link.velocity.x
         } else if link.dofs == 3 {
@@ -660,10 +1070,10 @@ restore_positions(a: *Articulation, poses: ptr, root: Transform) {
     a.root_pose = root
 }
 
-// The scratch for `n` degrees of freedom: the n x n matrix, four vectors
+// The scratch for `n` degrees of freedom: the n x n matrix, five vectors
 // of n and the saved poses.
 implicit_scratch(a: *Articulation, n: int) -> ptr {
-    bytes = (n * n + 4 * n) * 8 + a.count * sizeof(LinkPose)
+    bytes = (n * n + 5 * n) * 8 + a.count * sizeof(LinkPose)
     if a.scratch_bytes != bytes {
         if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
         a.scratch = basics.alloc(bytes)
@@ -680,6 +1090,13 @@ implicit_scratch(a: *Articulation, n: int) -> ptr {
 // slide, a turn in the child's frame, the root's pose in its own frame).
 // Stiff modes (a light link whipping under a heavy one's pull) are damped
 // rather than blown up; energy is lost, not gained.
+//
+// dF/dq is the stiffness of the forces of position alone (gravity, the
+// joint forces), taken at rest: the velocity products' change with
+// position is centrifugal, a stiffness of -w^2 that I - h^2 dF/dq divides
+// by 1 - (h w)^2, so a tree whose legs struck the ground at a run had its
+// joints' rates grow from 11 to 257 rad/s over four sub-steps (#252 part
+// B). Their change with velocity stays, in dF/dv.
 implicit_velocities(a: *Articulation, h: float) {
     n = articulation_dof_count(a)
     block = implicit_scratch(a, n)
@@ -688,7 +1105,8 @@ implicit_velocities(a: *Articulation, h: float) {
     f0 = (block + (n * n + n) * 8) as float[]
     probe = (block + (n * n + 2 * n) * 8) as float[]
     rhs = (block + (n * n + 3 * n) * 8) as float[]
-    poses = block + (n * n + 4 * n) * 8
+    rest = (block + (n * n + 4 * n) * 8) as float[]
+    poses = block + (n * n + 5 * n) * 8
     eps = 0.000001
     articulation_compute_accelerations(a)
     gather(a, v0, false)
@@ -700,6 +1118,8 @@ implicit_velocities(a: *Articulation, h: float) {
         rhs[k] = v0[k] + h * f0[k]
         k = k + 1
     }
+    // The poses held, these probes and the pass at rest below take the
+    // bias forces alone (bias_accelerations) on f0's articulated inertias.
     k = 0
     while k < n {
         j = 0
@@ -709,7 +1129,8 @@ implicit_velocities(a: *Articulation, h: float) {
         }
         probe[k] = v0[k] + eps
         scatter_velocities(a, probe)
-        articulation_compute_accelerations(a)
+        update_velocities(a)
+        bias_accelerations(a)
         gather(a, probe, true)
         j = 0
         while j < n {
@@ -720,8 +1141,19 @@ implicit_velocities(a: *Articulation, h: float) {
         }
         k = k + 1
     }
-    // The columns of dF/dq: each position nudged along its tangent by eps
-    // (the velocities set to the unit tangent and the positions advanced).
+    // The columns of dF/dq at rest: each position nudged along its tangent
+    // by eps (the velocities set to the unit tangent and the positions
+    // advanced), the accelerations taken with no velocity, against those
+    // at the pose as it is with none.
+    k = 0
+    while k < n {
+        rest[k] = 0.0
+        k = k + 1
+    }
+    scatter_velocities(a, rest)
+    update_velocities(a)
+    bias_accelerations(a)
+    gather(a, rest, true)
     k = 0
     while k < n {
         j = 0
@@ -732,12 +1164,13 @@ implicit_velocities(a: *Articulation, h: float) {
         probe[k] = 1.0
         scatter_velocities(a, probe)
         advance_positions(a, eps)
-        scatter_velocities(a, v0)
+        probe[k] = 0.0
+        scatter_velocities(a, probe)
         articulation_compute_accelerations(a)
         gather(a, probe, true)
         j = 0
         while j < n {
-            m[j * n + k] = m[j * n + k] - h * h * (probe[j] - f0[j]) / eps
+            m[j * n + k] = m[j * n + k] - h * h * (probe[j] - rest[j]) / eps
             j = j + 1
         }
         restore_positions(a, poses, root)

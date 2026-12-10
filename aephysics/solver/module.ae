@@ -38,6 +38,7 @@ import aephysics.contact_solver_wide
 // eight lanes to a register where the CPU has AVX2 and anywhere else.
 @target("avx2") import aephysics.contact_solver_wide as contact_solver_wide8
 import aephysics.joint_solver
+import aephysics.articulation
 
 exports (
     solve, integrate_velocities, integrate_positions, finalize_bodies, solve_continuous, set_wide_contacts, wide_contacts_enabled,
@@ -577,7 +578,7 @@ finalize_range(start: int, end: int, worker: int, context: ptr) {
         if enable_sleep == false || (body.flags & dynamics.ENABLE_SLEEP) == 0 || sleep_velocity > body.sleep_threshold {
             body.sleep_time = 0.0
             max_motion = math.max_float(max_delta_position, max_velocity * time_step)
-            if body.kind == dynamics.BODY_DYNAMIC && enable_continuous && max_motion > body.safety_factor * sim.min_extent {
+            if body.kind == dynamics.BODY_DYNAMIC && enable_continuous && max_motion > body.safety_factor * sim.min_extent && (sim.flags & dynamics.IS_ARTICULATION_LINK) == 0 {
                 sim.flags = sim.flags | dynamics.IS_FAST
                 if (sim.flags & dynamics.IS_BULLET) != 0 {
                     bullets[native.atomic_add((&task.bullet_count) as ptr, 1)] = sim_index
@@ -1065,6 +1066,50 @@ solver_task(context: ptr) {
     }
 }
 
+// --- articulations (#252 part B) ------------------------------------------------------------------
+
+// Each articulation in the world at the step's start: its links' masses,
+// gravity and applied forces from their bodies, its articulated inertias
+// at its pose (the contacts' responses are taken from them).
+prepare_articulations(w: *World) {
+    i = 0
+    while i < dynamics.world_articulation_count(w) {
+        wa = dynamics.world_articulation_at(w, i)
+        if wa.in_use {
+            dynamics.sync_articulation_bodies(w, wa)
+            articulation.compute_accelerations(wa.articulation)
+        }
+        i = i + 1
+    }
+}
+
+// A sub-step's half for every articulation, on the main thread after the
+// body stage of the same half: the velocities (gravity, joint forces, the
+// guards) onto the links' bodies, or the positions, the bodies' changes
+// following. The body stages integrate the links' bodies as any others
+// (a branch there cost every body), and what they make of them is
+// overwritten here whole: v and w, dp and dq. (No lock or speed cap
+// touches a link's body: it has none, and is let rotate fast.)
+integrate_articulations(w: *World, h: float, positions: bool) {
+    i = 0
+    while i < dynamics.world_articulation_count(w) {
+        wa = dynamics.world_articulation_at(w, i)
+        if wa.in_use {
+            if positions {
+                articulation.integrate_positions(wa.articulation, h)
+                dynamics.write_articulation_poses(w, wa)
+                // A floating tree's momentum projection moved its links'
+                // velocities too: the relax pass must see them.
+                dynamics.write_articulation_velocities(w, wa)
+            } else {
+                articulation.integrate_velocities(wa.articulation, h)
+                dynamics.write_articulation_velocities(w, wa)
+            }
+        }
+        i = i + 1
+    }
+}
+
 orchestrate(sc: *SolverContext) {
     ctx = sc.ctx
     w = ctx.world
@@ -1090,7 +1135,11 @@ orchestrate(sc: *SolverContext) {
     stage_index = stage_index + 1
     contact_sync = contact_sync + 1
     joint_solver.prepare_joints(ctx, overflow)
+    prepare_articulations(w)
     contact_solver.prepare_contacts(ctx, overflow, true)
+    // The contacts on articulations' links, moved to the overflow's end.
+    linked = contact_solver.prepare_articulated_contacts(ctx, overflow.contact_constraints, overflow.contact_constraint_count)
+    overflow_count = overflow.contact_constraint_count
 
     sub = 0
     while sub < ctx.sub_step_count {
@@ -1100,9 +1149,12 @@ orchestrate(sc: *SolverContext) {
         execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(body_sync, iteration_stage))
         iteration_stage = iteration_stage + 1
         body_sync = body_sync + 1
+        integrate_articulations(w, ctx.h, false)
+        if sub > 0 { contact_solver.refresh_articulated_contacts(ctx, overflow.contact_constraints, linked, overflow_count) }
         // Warm start: the overflow, then each colour.
         joint_solver.warm_start_joints(ctx, overflow)
-        contact_solver.warm_start_contacts(ctx, overflow.contact_constraints, overflow.contact_constraint_count)
+        contact_solver.warm_start_contacts(ctx, overflow.contact_constraints, linked)
+        contact_solver.warm_start_articulated_contacts(ctx, overflow.contact_constraints, linked, overflow_count)
         c = 0
         while c < active {
             execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(graph_sync, iteration_stage))
@@ -1112,7 +1164,8 @@ orchestrate(sc: *SolverContext) {
         graph_sync = graph_sync + 1
         // Solve with bias.
         solve_joints_flagging_range(ctx, overflow, 0, overflow.joint_sims.count, true, &tc0.joint_state_bits)
-        contact_solver.solve_contacts(ctx, overflow.contact_constraints, overflow.contact_constraint_count, true)
+        contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, true)
+        contact_solver.solve_articulated_contacts(ctx, overflow.contact_constraints, linked, overflow_count, true)
         c = 0
         while c < active {
             execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(graph_sync, iteration_stage))
@@ -1123,9 +1176,11 @@ orchestrate(sc: *SolverContext) {
         execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(body_sync, iteration_stage))
         iteration_stage = iteration_stage + 1
         body_sync = body_sync + 1
+        integrate_articulations(w, ctx.h, true)
         // Relax.
         solve_joints_flagging_range(ctx, overflow, 0, overflow.joint_sims.count, false, &tc0.joint_state_bits)
-        contact_solver.solve_contacts(ctx, overflow.contact_constraints, overflow.contact_constraint_count, false)
+        contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, false)
+        contact_solver.solve_articulated_contacts(ctx, overflow.contact_constraints, linked, overflow_count, false)
         c = 0
         while c < active {
             execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(graph_sync, iteration_stage))
@@ -1146,7 +1201,8 @@ orchestrate(sc: *SolverContext) {
     }
     iteration = 0
     while iteration < restitution_passes {
-        contact_solver.apply_restitution(ctx, overflow.contact_constraints, overflow.contact_constraint_count)
+        contact_solver.apply_restitution(ctx, overflow.contact_constraints, linked)
+        contact_solver.apply_articulated_restitution(ctx, overflow.contact_constraints, linked, overflow_count)
         c = 0
         while c < active {
             execute_main_stage(stage_at(stages, stage_index + c), sc, sync_bits(graph_sync, stage_index + c))

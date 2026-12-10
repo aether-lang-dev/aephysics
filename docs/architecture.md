@@ -46,6 +46,7 @@ the world's bookkeeping is one module, `dynamics`. From the bottom up:
 | | `material`, `files`, `mover` | material.h, file I/O, mover.c | surface materials; trees and height fields on disk; the character mover's plane solver |
 | collision | `broad_phase` | broad_phase.c | a tree per body type, the moved proxies, pair finding against the pair set |
 | | `mesh_contact` | mesh_contact.c | a convex shape against a mesh: the triangle cache, the ghost-collision rules, clusters |
+| | `articulation` | (PhysX's reduced-coordinate articulations; Featherstone) | trees of links in joint coordinates: the articulated-body algorithm, the explicit midpoint and implicit steps, a link's impulse response |
 | world | `dynamics` | body.c, shape.c, contact.c, joint.c, island.c, solver_set.c, constraint_graph.c, sensor.c, world.c | worlds, bodies, shapes, contacts, joints, islands, solver sets, the constraint graph, sensors, events |
 | solving | `contact_solver` | contact_solver.c (scalar) | contact constraints one at a time: meshes and the overflow colour |
 | | `contact_solver_wide` | contact_solver.c (SIMD) | a colour's convex contacts eight at a time |
@@ -122,6 +123,13 @@ Within the solve, joints come before contacts in each colour and the
 overflow colour comes first. The wide stages take a colour's convex
 contacts eight at a time; mesh contacts and the overflow are solved by the
 scalar `contact_solver`.
+
+An articulation in a world steps inside the sub-steps: its velocities
+after the bodies' velocities are integrated, its poses after theirs, and
+its links' bodies written from it. Contacts that touch a link go to the
+overflow colour and are moved to its tail, so the plain passes run over
+the same contacts as before; the tail is solved against each link's 6x6
+response in the tree, and an impulse there goes into the tree at once.
 
 ## Precision
 
