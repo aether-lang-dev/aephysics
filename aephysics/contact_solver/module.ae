@@ -23,12 +23,14 @@ import aephysics.math
 import aephysics.basics
 import aephysics.native
 import aephysics.dynamics
+import aephysics.articulation
 
 exports (
     StepContext, ManifoldConstraintPoint, ManifoldConstraint, ContactConstraint,
     MIN_FRICTION_WEIGHT,
     default_step_context, compliant_softness, contact_constraint_at, manifold_constraint_at, constraint_point_at, state_at, sim_at, dummy_state, note_restitution,
     prepare_contact, prepare_contacts, prepare_contacts_range, warm_start_contacts, solve_contacts, apply_restitution, store_impulses,
+    prepare_articulated_contacts, refresh_articulated_contacts, warm_start_articulated_contacts, solve_articulated_contacts, apply_articulated_restitution,
     color_constraint_counts, count_color_constraints
 )
 
@@ -744,4 +746,418 @@ store_impulses(ctx: *StepContext, constraints: ptr, count: int, hit_bits: *BitSe
         index = index + 1
     }
     return has_hits
+}
+
+// --- contacts on articulations' links (#252 part B) ----------------------------------------------------
+//
+// A contact on a link is solved as any other, with each side's response in
+// place of its inverse mass and inertia: a link's moves the whole tree, so
+// its effective masses are the articulation's (PhysX's
+// getImpulseResponse), and what the contact puts on the link is propagated
+// through the articulation at the contact's end, every link's body
+// following. The world puts such contacts in the overflow, solved serially;
+// their prepare moves them to the end of its constraints, the k-th of them
+// beside the world's k-th ArticulatedContact, so the passes over the rest
+// are the plain ones, untouched.
+
+// A plain body's response: its inverse mass, no coupling, its inverse inertia.
+plain_side(inv_mass: float, inv_inertia: Matrix3) -> ContactSide {
+    return ContactSide { linear_from_force: math.mul_sm(inv_mass, math.mat3_identity()), linear_from_torque: math.mat3_zero(),
+                         angular_from_force: math.mat3_zero(), angular_from_torque: inv_inertia,
+                         articulation: NULL_INDEX, link: NULL_INDEX, impulse: math.vec3_zero(), angular_impulse: math.vec3_zero() }
+}
+
+contact_side(w: *World, link: BodyLink, inv_mass: float, inv_inertia: Matrix3) -> ContactSide {
+    if link.articulation == NULL_INDEX { return plain_side(inv_mass, inv_inertia) }
+    wa = dynamics.world_articulation_at(w, link.articulation)
+    r = articulation.link_response(wa.articulation, link.link)
+    return ContactSide { linear_from_force: r.linear_from_force, linear_from_torque: r.linear_from_torque,
+                         angular_from_force: r.angular_from_force, angular_from_torque: r.angular_from_torque,
+                         articulation: link.articulation, link: link.link, impulse: math.vec3_zero(), angular_impulse: math.vec3_zero() }
+}
+
+// The velocity along d1 of the side's point at r from a unit impulse along
+// d2 there.
+side_mass(s: *ContactSide, r: Vec3, d1: Vec3, d2: Vec3) -> float {
+    r2 = math.cross(r, d2)
+    dv = math.add(math.mul_mv(s.linear_from_force, d2), math.mul_mv(s.linear_from_torque, r2))
+    dw = math.add(math.mul_mv(s.angular_from_force, d2), math.mul_mv(s.angular_from_torque, r2))
+    return math.dot(d1, dv) + math.dot(math.cross(r, d1), dw)
+}
+
+// An impulse p at r on the side (its negative for side a): its velocities
+// change by the response, and the impulse is kept for the articulation.
+push_side(s: *ContactSide, p: Vec3, r: Vec3, v: *Vec3, w: *Vec3) {
+    t = math.cross(r, p)
+    v[0] = math.add(v[0], math.add(math.mul_mv(s.linear_from_force, p), math.mul_mv(s.linear_from_torque, t)))
+    w[0] = math.add(w[0], math.add(math.mul_mv(s.angular_from_force, p), math.mul_mv(s.angular_from_torque, t)))
+    s.impulse = math.add(s.impulse, p)
+    s.angular_impulse = math.add(s.angular_impulse, t)
+}
+
+// An angular impulse on the side.
+twist_side(s: *ContactSide, t: Vec3, v: *Vec3, w: *Vec3) {
+    v[0] = math.add(v[0], math.mul_mv(s.linear_from_torque, t))
+    w[0] = math.add(w[0], math.mul_mv(s.angular_from_torque, t))
+    s.angular_impulse = math.add(s.angular_impulse, t)
+}
+
+// The pass's velocities kept: a link's through its articulation (every
+// link's body follows), a dynamic body's into its state.
+finish_side(ctx: *StepContext, s: *ContactSide, state: *BodyState, v: Vec3, w: Vec3) {
+    if s.articulation != NULL_INDEX {
+        wa = dynamics.world_articulation_at(ctx.world, s.articulation)
+        articulation.apply_world_impulse(wa.articulation, s.link, s.impulse, s.angular_impulse)
+        dynamics.write_articulation_velocities(ctx.world, wa)
+    } else if (state.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        state.v = math.narrow3(v)
+        state.w = math.narrow3(w)
+    }
+    s.impulse = math.vec3_zero()
+    s.angular_impulse = math.vec3_zero()
+}
+
+// The overflow's contacts on links given their sides and their masses by
+// the sides' responses, after prepare_contacts made them as plain bodies'.
+// Returns where they start: `count` when there are none.
+prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) -> int {
+    w = ctx.world
+    basics.buffer_clear(&w.articulated_contacts)
+    if w.articulations.count == 0 { return count }
+    // To the end, by swaps from the back.
+    end = count
+    index = 0
+    while index < end {
+        cc = contact_constraint_at(constraints, index)
+        if on_link(w, cc) {
+            end = end - 1
+            last = contact_constraint_at(constraints, end)
+            held = cc[0]
+            cc[0] = last[0]
+            last[0] = held
+        } else {
+            index = index + 1
+        }
+    }
+    index = end
+    while index < count {
+        cc = contact_constraint_at(constraints, index)
+        c = cc.contact
+        link_a = dynamics.body_link(w, c.edge_a.body_id)
+        link_b = dynamics.body_link(w, c.edge_b.body_id)
+        ac = dynamics.articulated_contact_at(w, basics.buffer_push(&w.articulated_contacts))
+        ac.a = contact_side(w, link_a, cc.inv_mass_a, cc.inv_inertia_a)
+        ac.b = contact_side(w, link_b, cc.inv_mass_b, cc.inv_inertia_b)
+        prepare_articulated_masses(ctx, cc, ac, true)
+        index = index + 1
+    }
+    return end
+}
+
+// Each sub-step, the sides' responses and the masses taken again at the
+// tree's pose: a link's response is the whole tree's, and a tree that
+// moves turns it within a step (a body's inverse inertia only turns with
+// the body; held from the step's start, a ragdoll's feet spinning at
+// 60 rad/s on the ground were struck with impulses sized for another pose,
+// and the tree flared up, #252 part B).
+refresh_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int) {
+    w = ctx.world
+    index = start
+    while index < count {
+        cc = contact_constraint_at(constraints, index)
+        ac = dynamics.articulated_contact_at(w, index - start)
+        refresh_side(w, &ac.a)
+        refresh_side(w, &ac.b)
+        prepare_articulated_masses(ctx, cc, ac, false)
+        index = index + 1
+    }
+}
+
+refresh_side(w: *World, s: *ContactSide) {
+    if s.articulation == NULL_INDEX { return }
+    r = articulation.link_response(dynamics.world_articulation_at(w, s.articulation).articulation, s.link)
+    s.linear_from_force = r.linear_from_force
+    s.linear_from_torque = r.linear_from_torque
+    s.angular_from_force = r.angular_from_force
+    s.angular_from_torque = r.angular_from_torque
+}
+
+on_link(w: *World, cc: *ContactConstraint) -> bool {
+    c = cc.contact
+    return dynamics.body_link(w, c.edge_a.body_id).articulation != NULL_INDEX || dynamics.body_link(w, c.edge_b.body_id).articulation != NULL_INDEX
+}
+
+// The passes over the constraints [start, count) that prepare_articulated_contacts moved to the end.
+warm_start_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int) {
+    index = start
+    while index < count {
+        warm_start_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - start))
+        index = index + 1
+    }
+}
+
+solve_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int, use_bias: bool) {
+    index = start
+    while index < count {
+        solve_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - start), use_bias)
+        index = index + 1
+    }
+}
+
+apply_articulated_restitution(ctx: *StepContext, constraints: ptr, start: int, count: int) {
+    propagate = ctx.world.enable_restitution_propagation
+    index = start
+    while index < count {
+        cc = contact_constraint_at(constraints, index)
+        if propagate || cc.restitution != 0.0 { restitution_articulated(ctx, cc, dynamics.articulated_contact_at(ctx.world, index - start)) }
+        index = index + 1
+    }
+}
+
+// With `loads`, the points' load stiffness too, which is taken once a step.
+prepare_articulated_masses(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact, loads: bool) {
+    sa = &ac.a
+    sb = &ac.b
+    turn = math.add_mm(sa.angular_from_torque, sb.angular_from_torque)
+    if cc.rolling_resistance > 0.0 { cc.rolling_mass = math.invert_matrix(turn) }
+    manifold_index = 0
+    while manifold_index < cc.manifold_count {
+        constraint = manifold_constraint_at(cc.constraints, manifold_index)
+        normal = constraint.normal
+        j = 0
+        while j < constraint.point_count {
+            cp = constraint_point_at(constraint, j)
+            k = side_mass(sa, cp.r_a, normal, normal) + side_mass(sb, cp.r_b, normal, normal)
+            cp.normal_mass = 0.0
+            if k > 0.0 { cp.normal_mass = 1.0 / k }
+            if loads {
+                cp.load_stiffness = 0.0
+                if ctx.load_scale > 0.0 && (cc.inv_mass_a == 0.0 || cc.inv_mass_b == 0.0) && cp.normal_mass > 0.0 && cc.softness.impulse_scale > 0.0 {
+                    carried = cp.normal_impulse * ctx.load_scale / cp.normal_mass
+                    if carried > 1.0 { cp.load_stiffness = carried * cc.softness.mass_scale / cc.softness.impulse_scale }
+                }
+            }
+            j = j + 1
+        }
+        t1 = constraint.tangent1
+        t2 = constraint.tangent2
+        c_a = constraint.center_a
+        c_b = constraint.center_b
+        kxx = side_mass(sa, c_a, t1, t1) + side_mass(sb, c_b, t1, t1)
+        kyy = side_mass(sa, c_a, t2, t2) + side_mass(sb, c_b, t2, t2)
+        kxy = 0.5 * (side_mass(sa, c_a, t1, t2) + side_mass(sb, c_b, t1, t2) + side_mass(sa, c_a, t2, t1) + side_mass(sb, c_b, t2, t1))
+        constraint.tangent_mass = math.invert2(Matrix2 { cx: Vec2 { x: kxx, y: kxy }, cy: Vec2 { x: kxy, y: kyy } })
+        k_twist = math.dot(normal, math.mul_mv(turn, normal))
+        constraint.twist_mass = 0.0
+        if k_twist > 0.0 { constraint.twist_mass = 1.0 / k_twist }
+        manifold_index = manifold_index + 1
+    }
+}
+
+warm_start_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact) {
+    sa = &ac.a
+    sb = &ac.b
+    dummy = dummy_state()
+    state_a = dummy
+    if cc.index_a != NULL_INDEX { state_a = state_at(ctx.states, cc.index_a) }
+    state_b = dummy
+    if cc.index_b != NULL_INDEX { state_b = state_at(ctx.states, cc.index_b) }
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    manifold_index = 0
+    while manifold_index < cc.manifold_count {
+        constraint = manifold_constraint_at(cc.constraints, manifold_index)
+        normal = constraint.normal
+        j = 0
+        while j < constraint.point_count {
+            cp = constraint_point_at(constraint, j)
+            p = math.mul_sv(cp.normal_impulse, normal)
+            push_side(sa, math.neg(p), cp.r_a, &v_a, &w_a)
+            push_side(sb, p, cp.r_b, &v_b, &w_b)
+            j = j + 1
+        }
+        friction = math.blend2(constraint.friction_impulse.x, constraint.tangent1, constraint.friction_impulse.y, constraint.tangent2)
+        push_side(sa, math.neg(friction), constraint.center_a, &v_a, &w_a)
+        push_side(sb, friction, constraint.center_b, &v_b, &w_b)
+        turn = math.add(math.mul_sv(constraint.twist_impulse, normal), constraint.rolling_impulse)
+        twist_side(sa, math.neg(turn), &v_a, &w_a)
+        twist_side(sb, turn, &v_b, &w_b)
+        manifold_index = manifold_index + 1
+    }
+    finish_side(ctx, sa, state_a, v_a, w_a)
+    finish_side(ctx, sb, state_b, v_b, w_b)
+}
+
+// solve_contacts's pass for a contact on a link: the same biases, limits
+// and order, each impulse through the sides' responses.
+solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact, use_bias: bool) {
+    sa = &ac.a
+    sb = &ac.b
+    inv_h = ctx.inv_h
+    contact_speed = ctx.world.contact_speed
+    dummy = dummy_state()
+    state_a = dummy
+    if cc.index_a != NULL_INDEX { state_a = state_at(ctx.states, cc.index_a) }
+    state_b = dummy
+    if cc.index_b != NULL_INDEX { state_b = state_at(ctx.states, cc.index_b) }
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    dq_a = math.widen_quat(state_a.dq)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    dq_b = math.widen_quat(state_b.dq)
+    dp = math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp))
+    softness = cc.softness
+    friction = cc.friction
+    manifold_index = 0
+    while manifold_index < cc.manifold_count {
+        constraint = manifold_constraint_at(cc.constraints, manifold_index)
+        normal = constraint.normal
+        total_normal_impulse = 0.0
+        total_twist_limit = 0.0
+        j = 0
+        while j < constraint.point_count {
+            cp = constraint_point_at(constraint, j)
+            r_a = cp.r_a
+            r_b = cp.r_b
+            ds = math.add(dp, math.sub(math.rotate_vector(dq_b, r_b), math.rotate_vector(dq_a, r_a)))
+            s = math.dot(ds, normal) + cp.base_separation
+            velocity_bias = 0.0
+            mass_scale = 1.0
+            impulse_scale = 0.0
+            if s > 0.0 {
+                velocity_bias = s * inv_h
+            } else if cc.compliant {
+                velocity_bias = softness.mass_scale * softness.bias_rate * s
+                mass_scale = softness.mass_scale
+                impulse_scale = softness.impulse_scale
+            } else if use_bias {
+                velocity_bias = math.max_float(softness.mass_scale * softness.bias_rate * s, 0.0 - contact_speed)
+                mass_scale = softness.mass_scale
+                impulse_scale = softness.impulse_scale
+                if cp.load_stiffness > 0.0 {
+                    mass_scale = cp.load_stiffness / (1.0 + cp.load_stiffness)
+                    impulse_scale = 1.0 / (1.0 + cp.load_stiffness)
+                    velocity_bias = math.max_float(mass_scale * softness.bias_rate * s, 0.0 - contact_speed)
+                }
+            }
+            vn = math.dot(math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))), normal)
+            delta = 0.0 - cp.normal_mass * (mass_scale * vn + velocity_bias) - impulse_scale * cp.normal_impulse
+            new_impulse = math.max_float(cp.normal_impulse + delta, 0.0)
+            delta = new_impulse - cp.normal_impulse
+            cp.normal_impulse = new_impulse
+            if use_bias == false { cp.total_normal_impulse = cp.total_normal_impulse + new_impulse }
+            total_normal_impulse = total_normal_impulse + new_impulse
+            total_twist_limit = total_twist_limit + cp.lever_arm * cp.normal_impulse
+            p = math.mul_sv(delta, normal)
+            push_side(sa, math.neg(p), r_a, &v_a, &w_a)
+            push_side(sb, p, r_b, &v_b, &w_b)
+            j = j + 1
+        }
+        if use_bias == false {
+            twist_speed = math.dot(normal, math.sub(w_b, w_a))
+            max_twist = friction * total_twist_limit
+            old_twist = constraint.twist_impulse
+            constraint.twist_impulse = math.clamp_float(old_twist - constraint.twist_mass * twist_speed, 0.0 - max_twist, max_twist)
+            turn = math.mul_sv(constraint.twist_impulse - old_twist, normal)
+            twist_side(sa, math.neg(turn), &v_a, &w_a)
+            twist_side(sb, turn, &v_b, &w_b)
+            if cc.rolling_resistance > 0.0 {
+                old_rolling = constraint.rolling_impulse
+                constraint.rolling_impulse = math.sub(old_rolling, math.mul_mv(cc.rolling_mass, math.sub(w_b, w_a)))
+                max_rolling = cc.rolling_resistance * total_normal_impulse
+                mag_sqr = math.dot(constraint.rolling_impulse, constraint.rolling_impulse)
+                if mag_sqr > max_rolling * max_rolling + math.EPSILON {
+                    constraint.rolling_impulse = math.mul_sv(max_rolling / math.sqrt_float(mag_sqr), constraint.rolling_impulse)
+                }
+                rolling = math.sub(constraint.rolling_impulse, old_rolling)
+                twist_side(sa, math.neg(rolling), &v_a, &w_a)
+                twist_side(sb, rolling, &v_b, &w_b)
+            }
+            tangent1 = constraint.tangent1
+            tangent2 = constraint.tangent2
+            c_a = constraint.center_a
+            c_b = constraint.center_b
+            vr = math.sub(math.add(v_b, math.cross(w_b, c_b)), math.add(v_a, math.cross(w_a, c_a)))
+            vt = Vec2 { x: math.dot(vr, tangent1) - constraint.tangent_velocity1, y: math.dot(vr, tangent2) - constraint.tangent_velocity2 }
+            tm = math.mul_mv2(constraint.tangent_mass, vt)
+            new_friction = Vec2 { x: constraint.friction_impulse.x - tm.x, y: constraint.friction_impulse.y - tm.y }
+            max_friction = friction * total_normal_impulse
+            length_squared = math.dot2(new_friction, new_friction)
+            if length_squared > max_friction * max_friction {
+                new_friction = math.mul_sv2(max_friction / math.sqrt_float(length_squared), new_friction)
+            }
+            delta_friction = math.sub2(new_friction, constraint.friction_impulse)
+            constraint.friction_impulse = new_friction
+            p = math.blend2(delta_friction.x, tangent1, delta_friction.y, tangent2)
+            push_side(sa, math.neg(p), c_a, &v_a, &w_a)
+            push_side(sb, p, c_b, &v_b, &w_b)
+        }
+        manifold_index = manifold_index + 1
+    }
+    finish_side(ctx, sa, state_a, v_a, w_a)
+    finish_side(ctx, sb, state_b, v_b, w_b)
+}
+
+// apply_restitution's pass for a contact on a link.
+restitution_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact) {
+    sa = &ac.a
+    sb = &ac.b
+    threshold = ctx.restitution_threshold
+    inv_h = ctx.inv_h
+    restitution = cc.restitution
+    dummy = dummy_state()
+    state_a = dummy
+    if cc.index_a != NULL_INDEX { state_a = state_at(ctx.states, cc.index_a) }
+    state_b = dummy
+    if cc.index_b != NULL_INDEX { state_b = state_at(ctx.states, cc.index_b) }
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    dq_a = math.widen_quat(state_a.dq)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    dq_b = math.widen_quat(state_b.dq)
+    dp = math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp))
+    manifold_index = 0
+    while manifold_index < cc.manifold_count {
+        constraint = manifold_constraint_at(cc.constraints, manifold_index)
+        normal = constraint.normal
+        j = 0
+        while j < constraint.point_count {
+            cp = constraint_point_at(constraint, j)
+            r_a = cp.r_a
+            r_b = cp.r_b
+            compression = cp.total_normal_impulse - cp.restitution_impulse
+            armed = restitution > 0.0 && cp.relative_velocity < 0.0 - threshold && compression > 0.0
+            velocity_bias = 0.0
+            if armed {
+                velocity_bias = restitution * cp.relative_velocity
+            } else {
+                ds = math.add(dp, math.sub(math.rotate_vector(dq_b, r_b), math.rotate_vector(dq_a, r_a)))
+                s = math.dot(ds, normal) + cp.base_separation
+                if s > 0.0 { velocity_bias = s * inv_h }
+            }
+            vn = math.dot(math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))), normal)
+            impulse = 0.0 - cp.normal_mass * (vn + velocity_bias)
+            new_impulse = math.max_float(cp.normal_impulse + impulse, 0.0)
+            impulse = new_impulse - cp.normal_impulse
+            approach = math.min_float(math.max_float(0.0 - cp.normal_mass * vn, 0.0), math.max_float(impulse, 0.0))
+            if armed {
+                allowance = restitution * (compression + approach) - cp.restitution_impulse
+                impulse = math.min_float(impulse, approach + math.max_float(allowance, 0.0))
+            }
+            cp.normal_impulse = cp.normal_impulse + impulse
+            cp.restitution_impulse = cp.restitution_impulse + impulse - approach
+            cp.total_normal_impulse = cp.total_normal_impulse + impulse
+            p = math.mul_sv(impulse, normal)
+            push_side(sa, math.neg(p), r_a, &v_a, &w_a)
+            push_side(sb, p, r_b, &v_b, &w_b)
+            j = j + 1
+        }
+        manifold_index = manifold_index + 1
+    }
+    finish_side(ctx, sa, state_a, v_a, w_a)
+    finish_side(ctx, sb, state_b, v_b, w_b)
 }

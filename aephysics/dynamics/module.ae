@@ -54,10 +54,14 @@ import aephysics.compound
 import aephysics.shape
 import aephysics.broad_phase
 import aephysics.mesh_contact
+import aephysics.articulation
 
 exports (
     reserve_scratch, mesh_cache_of, convex_cache_of, ConvexCache, CONTACT_CACHE_WORDS,
     WorldDef, BodyDef, ShapeDef, MotionLocks, WorldId, BodyId, ShapeId,
+    WorldArticulation, BodyLink, ContactSide, ArticulatedContact, IS_ARTICULATION_LINK, add_articulation, articulated_contact_at,
+    write_articulation_velocities, write_articulation_poses, sync_articulation_bodies, remove_articulation, articulation_link_body,
+    world_articulation_at, world_articulation_count, world_has_articulations, body_link, body_is_articulation_link,
     World, Body, BodySim, BodyState, WorldShape, Contact, ContactEdge, Joint, JointEdge,
     SolverSet, Island, IslandSim, ContactLink, JointLink,
     NULL_INDEX, MAX_WORLDS, STATIC_SET, DISABLED_SET, AWAKE_SET, FIRST_SLEEPING_SET, SPECULATIVE_DISTANCE, MAX_RESTITUTION_ITERATIONS,
@@ -243,6 +247,9 @@ const DYNAMIC_FLAG = 0x00001000
 const ENABLE_SLEEP = 0x00002000
 const ENABLE_CONTACT_RECYCLING = 0x00004000
 const DIRTY_MASS = 0x00008000
+// A link of an articulation in the world (#252 part B): its motion is the
+// articulation's, its contacts are solved with the articulation's response.
+const IS_ARTICULATION_LINK = 0x00010000
 const ALL_LOCKS = 0x0000003F
 const FIXED_ROTATION = 0x00000038
 const BODY_TRANSIENT_FLAGS = 0x00000340
@@ -441,6 +448,202 @@ default_world_def() -> WorldDef {
                       enable_sleep: true, enable_continuous: true, static_body_count: 0, dynamic_body_count: 0,
                       static_shape_count: 0, dynamic_shape_count: 0, contact_count: 0, worker_count: 1, scheduler: null, user_data: null,
                       create_debug_shape: no_debug_shape, destroy_debug_shape: drop_debug_shape, user_debug_shape_context: null }
+}
+
+// --- articulations in the world (#252 part B) -----------------------------------------------------
+
+world_articulation_at(w: *World, index: int) -> *WorldArticulation { return (w.articulations.data + index * sizeof(WorldArticulation)) as *WorldArticulation }
+world_articulation_count(w: *World) -> int { return w.articulations.count }
+
+world_has_articulations(w: *World) -> bool {
+    i = 0
+    while i < w.articulations.count {
+        if world_articulation_at(w, i).in_use { return true }
+        i = i + 1
+    }
+    return false
+}
+
+body_link(w: *World, body_id: int) -> BodyLink {
+    if body_id < 0 || body_id >= w.body_links.count { return BodyLink { articulation: NULL_INDEX, link: NULL_INDEX } }
+    return ((w.body_links.data + body_id * sizeof(BodyLink)) as *BodyLink)[0]
+}
+
+set_body_link(w: *World, body_id: int, articulation_index: int, link: int) {
+    while w.body_links.count <= body_id {
+        fresh = basics.buffer_push(&w.body_links)
+        entry = (w.body_links.data + fresh * sizeof(BodyLink)) as *BodyLink
+        entry.articulation = NULL_INDEX
+        entry.link = NULL_INDEX
+    }
+    entry = (w.body_links.data + body_id * sizeof(BodyLink)) as *BodyLink
+    entry.articulation = articulation_index
+    entry.link = link
+}
+
+body_is_articulation_link(id: BodyId) -> bool {
+    if body_is_valid(id) == false { return false }
+    return (get_body_full_id(body_world(id), id).flags & IS_ARTICULATION_LINK) != 0
+}
+
+// The links of `a` made bodies of the world: each a dynamic body at its
+// link's pose and velocity with its link's mass, never sleeping, its motion
+// the articulation's. Shapes go on a link's body (articulation_link_body)
+// as on any body, and from then on a link's mass is its body's: from its
+// shapes as any body's, or body_set_mass_data. The body's gravity scale and
+// the forces and torques applied to it act on the articulation; a velocity
+// or a pose set on it is overwritten. Contacts on links are solved with
+// the articulation's own response, in the serial overflow. Links of one
+// articulation do not collide with each other, and joints on links are
+// refused; both come later. The world holds `a` but does not own it:
+// remove it before destroying it. A world that holds one is not saved or
+// recorded until its state is in a snapshot (#252 part E). Returns its
+// index in the world, or -1 (a locked or recording world, an empty
+// articulation).
+add_articulation(world_id: WorldId, a: *Articulation) -> int {
+    if world_is_valid(world_id) == false || a == null || a.count == 0 { return NULL_INDEX }
+    if recording_on(world_id.index1 - 1) { return NULL_INDEX }
+    w = get_world_from_id(world_id)
+    if w.locked { return NULL_INDEX }
+    index = NULL_INDEX
+    i = 0
+    while i < w.articulations.count && index == NULL_INDEX {
+        if world_articulation_at(w, i).in_use == false { index = i }
+        i = i + 1
+    }
+    if index == NULL_INDEX { index = basics.buffer_push(&w.articulations) }
+    wa = world_articulation_at(w, index)
+    wa.articulation = a
+    wa.count = a.count
+    wa.bodies = basics.alloc(a.count * 4)
+    wa.in_use = true
+    ids = wa.bodies as int[]
+    articulation.update_kinematics(a)
+    k = 0
+    while k < a.count {
+        link = articulation.link(a, k)
+        velocity = articulation.link_velocity(a, k)
+        def = default_body_def()
+        def.kind = BODY_DYNAMIC
+        def.position = link.world.p
+        def.rotation = link.world.q
+        def.linear_velocity = velocity.linear
+        def.angular_velocity = velocity.angular
+        def.enable_sleep = false
+        def.allow_fast_rotation = true
+        id = create_body_internal(world_id, &def)
+        body = get_body_full_id(w, id)
+        ids[k] = body.id
+        set_body_link(w, body.id, index, k)
+        body.flags = body.flags | IS_ARTICULATION_LINK
+        sync_body_flags(w, body)
+        body_set_mass_data(id, MassData { mass: link.mass, center: link.com, inertia: link.inertia })
+        k = k + 1
+    }
+    return index
+}
+
+// The articulation's links taken out of the world, their bodies destroyed
+// (with their shapes, contacts and joints); the articulation is the host's
+// again, as it was.
+remove_articulation(world_id: WorldId, index: int) {
+    if world_is_valid(world_id) == false { return }
+    w = get_world_from_id(world_id)
+    if w.locked || index < 0 || index >= w.articulations.count { return }
+    wa = world_articulation_at(w, index)
+    if wa.in_use == false { return }
+    ids = wa.bodies as int[]
+    k = 0
+    while k < wa.count {
+        set_body_link(w, ids[k], NULL_INDEX, NULL_INDEX)
+        destroy_body(make_body_id(w, ids[k]))
+        k = k + 1
+    }
+    basics.free_bytes(wa.bodies, wa.count * 4)
+    wa.bodies = null
+    wa.articulation = null
+    wa.count = 0
+    wa.in_use = false
+}
+
+articulated_contact_at(w: *World, index: int) -> *ArticulatedContact { return (w.articulated_contacts.data + index * sizeof(ArticulatedContact)) as *ArticulatedContact }
+
+// The links' velocities onto their bodies' states (the awake ones).
+write_articulation_velocities(w: *World, wa: *WorldArticulation) {
+    awake = solver_set_at(w, AWAKE_SET)
+    ids = wa.bodies as int[]
+    k = 0
+    while k < wa.count {
+        body = body_at(w, ids[k])
+        if body.set_index == AWAKE_SET {
+            state = body_state_at(awake, body.local_index)
+            velocity = articulation.link_velocity(wa.articulation, k)
+            state.v = math.narrow3(velocity.linear)
+            state.w = math.narrow3(velocity.angular)
+        }
+        k = k + 1
+    }
+}
+
+// The links' motion since the step began onto their bodies' states: the
+// change of the centre of mass and of the rotation, so the solve reads the
+// separations the articulation has made and finalize lands each body on
+// its link's pose.
+write_articulation_poses(w: *World, wa: *WorldArticulation) {
+    awake = solver_set_at(w, AWAKE_SET)
+    ids = wa.bodies as int[]
+    k = 0
+    while k < wa.count {
+        body = body_at(w, ids[k])
+        if body.set_index == AWAKE_SET {
+            state = body_state_at(awake, body.local_index)
+            sim = body_sim_at(awake, body.local_index)
+            pose = articulation.link_transform(wa.articulation, k)
+            state.dp = math.narrow3(math.sub(articulation.link_com(wa.articulation, k), sim.center))
+            state.dq = math.narrow_quat(math.mul_quat(pose.q, math.conjugate(sim.transform.q)))
+        }
+        k = k + 1
+    }
+}
+
+// Each link's mass, gravity scale and applied force and torque from its
+// body, at a step's start: the body holds what the host sets, the
+// articulation the motion.
+sync_articulation_bodies(w: *World, wa: *WorldArticulation) {
+    a = wa.articulation
+    articulation.set_gravity(a, w.gravity)
+    ids = wa.bodies as int[]
+    k = 0
+    while k < wa.count {
+        body = body_at(w, ids[k])
+        sim = get_body_sim(w, body)
+        if body.mass > 0.0 { articulation.set_link_mass(a, k, body.mass, math.widen3(sim.local_center), body.inertia) }
+        articulation.set_link_gravity_scale(a, k, sim.gravity_scale)
+        articulation.set_link_external(a, k, math.widen3(sim.force), math.widen3(sim.torque))
+        k = k + 1
+    }
+}
+
+// An impulse on a link's body (through its centre of mass, and an angular
+// one about it, in world space) given to its articulation: the whole tree
+// takes it, every link's body following.
+apply_link_impulse(w: *World, body: *Body, impulse: Vec3, angular_impulse: Vec3) {
+    link = body_link(w, body.id)
+    wa = world_articulation_at(w, link.articulation)
+    sync_articulation_bodies(w, wa)
+    articulation.compute_accelerations(wa.articulation)
+    articulation.apply_world_impulse(wa.articulation, link.link, impulse, angular_impulse)
+    write_articulation_velocities(w, wa)
+}
+
+// The body of link `link` of the world's articulation `index`.
+articulation_link_body(world_id: WorldId, index: int, link: int) -> BodyId {
+    if world_is_valid(world_id) == false { return null_body_id() }
+    w = get_world_from_id(world_id)
+    if index < 0 || index >= w.articulations.count { return null_body_id() }
+    wa = world_articulation_at(w, index)
+    if wa.in_use == false || link < 0 || link >= wa.count { return null_body_id() }
+    return make_body_id(w, (wa.bodies as int[])[link])
 }
 
 default_body_def() -> BodyDef {
@@ -1515,6 +1718,46 @@ struct World {
     debug_island_set: BitSet
     manifold_counts: int[8]        // the last collide pass's contacts by manifold count, every worker's
     task_count: int                // the tasks the last step ran on the scheduler
+    // The articulations whose links are bodies here (#252 part B), and each
+    // body's link (BodyLink by body id; past its end, none).
+    articulations: Buffer          // WorldArticulation
+    body_links: Buffer             // BodyLink
+    articulated_contacts: Buffer   // ArticulatedContact: the step's, for the overflow's contacts on links
+}
+
+// One side of a contact on an articulation's link (#252 part B): its
+// response (articulation.LinkResponse's; a plain body's is its inverse
+// mass and inertia), its link, and what the contact put on the link in the
+// pass under way, through its centre of mass and about it, in world space.
+struct ContactSide {
+    linear_from_force: Matrix3
+    linear_from_torque: Matrix3
+    angular_from_force: Matrix3
+    angular_from_torque: Matrix3
+    articulation: int              // the world's articulation, or -1 for a plain body
+    link: int
+    impulse: Vec3
+    angular_impulse: Vec3
+}
+
+struct ArticulatedContact {
+    a: ContactSide
+    b: ContactSide
+}
+
+// An articulation in a world: the host's articulation (the world holds it,
+// the host owns it) and its links' bodies.
+struct WorldArticulation {
+    articulation: *Articulation
+    bodies: ptr                    // int[count]: each link's body id
+    count: int
+    in_use: bool
+}
+
+// The link a body is, or articulation -1.
+struct BodyLink {
+    articulation: int
+    link: int
 }
 
 // The buckets of the contacts' manifold counts (the reference's
@@ -1762,6 +2005,9 @@ init_world_contents(w: *World, def: *WorldDef) {
     w.body_move_events = basics.buffer_create(sizeof(BodyMoveEvent), math.max_int(16, def.dynamic_body_count))
     w.contact_hit_events = basics.buffer_create(sizeof(ContactHitEvent), 4)
     w.joint_events = basics.buffer_create(sizeof(JointEvent), 4)
+    w.articulations = basics.buffer_create(sizeof(WorldArticulation), 0)
+    w.body_links = basics.buffer_create(sizeof(BodyLink), 0)
+    w.articulated_contacts = basics.buffer_create(sizeof(ArticulatedContact), 0)
     w.joint_state_bits = basics.bitset_create(64)
     w.hit_event_bits = basics.bitset_create(64)
     w.awake_island_bits = basics.bitset_create(64)
@@ -1868,6 +2114,15 @@ free_world_contents(w: *World) {
     basics.buffer_destroy(&w.body_move_events)
     basics.buffer_destroy(&w.contact_hit_events)
     basics.buffer_destroy(&w.joint_events)
+    i = 0
+    while i < w.articulations.count {
+        wa = world_articulation_at(w, i)
+        if wa.in_use { basics.free_bytes(wa.bodies, wa.count * 4) }
+        i = i + 1
+    }
+    basics.buffer_destroy(&w.articulations)
+    basics.buffer_destroy(&w.body_links)
+    basics.buffer_destroy(&w.articulated_contacts)
     basics.bitset_destroy(&w.joint_state_bits)
     basics.bitset_destroy(&w.hit_event_bits)
     basics.bitset_destroy(&w.awake_island_bits)
@@ -4311,6 +4566,10 @@ body_apply_linear_impulse(id: BodyId, impulse: Vec3, point: Vec3, wake: bool) {
     body = get_body_full_id(w, id)
     if awake_for_apply(w, body, wake) == false { return }
     sim = get_body_sim(w, body)
+    if (body.flags & IS_ARTICULATION_LINK) != 0 {
+        apply_link_impulse(w, body, impulse, math.cross(math.sub(point, sim.center), impulse))
+        return
+    }
     state = get_body_state(w, body)
     state.v = math.narrow3(capped_linear_velocity(w, math.mul_add(math.widen3(state.v), sim.inv_mass, impulse)))
     delta = math.mul_mv(math.widen_mat3(sim.inv_inertia_world), math.cross(math.sub(point, sim.center), impulse))
@@ -4323,6 +4582,10 @@ body_apply_linear_impulse_to_center(id: BodyId, impulse: Vec3, wake: bool) {
     w = body_world(id)
     body = get_body_full_id(w, id)
     if awake_for_apply(w, body, wake) == false { return }
+    if (body.flags & IS_ARTICULATION_LINK) != 0 {
+        apply_link_impulse(w, body, impulse, math.vec3_zero())
+        return
+    }
     sim = get_body_sim(w, body)
     state = get_body_state(w, body)
     state.v = math.narrow3(capped_linear_velocity(w, math.mul_add(math.widen3(state.v), sim.inv_mass, impulse)))
@@ -4335,6 +4598,10 @@ body_apply_angular_impulse(id: BodyId, impulse: Vec3, wake: bool) {
     w = body_world(id)
     body = get_body_full_id(w, id)
     if awake_for_apply(w, body, wake) == false { return }
+    if (body.flags & IS_ARTICULATION_LINK) != 0 {
+        apply_link_impulse(w, body, math.vec3_zero(), impulse)
+        return
+    }
     sim = get_body_sim(w, body)
     state = get_body_state(w, body)
     local_impulse = math.inv_rotate_vector(sim.transform.q, impulse)
@@ -4959,6 +5226,10 @@ assign_wanted_color(g: *ConstraintGraph, body_id_a: int, body_id_b: int, kind_a:
 add_contact_to_graph(w: *World, c: *Contact) {
     body_a = body_at(w, c.edge_a.body_id)
     body_b = body_at(w, c.edge_b.body_id)
+    if ((body_a.flags | body_b.flags) & IS_ARTICULATION_LINK) != 0 {
+        place_contact_in_color(w, c, OVERFLOW_INDEX)
+        return
+    }
     place_contact_in_color(w, c, assign_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind))
 }
 
@@ -6126,7 +6397,9 @@ touch_restored_contact(w: *World, c: *Contact, wanted: int) {
     old_local_index = c.local_index
     body_a = body_at(w, c.edge_a.body_id)
     body_b = body_at(w, c.edge_b.body_id)
-    place_contact_in_color(w, c, assign_wanted_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind, wanted))
+    color_index = OVERFLOW_INDEX
+    if ((body_a.flags | body_b.flags) & IS_ARTICULATION_LINK) == 0 { color_index = assign_wanted_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind, wanted) }
+    place_contact_in_color(w, c, color_index)
     remove_non_touching_contact(w, AWAKE_SET, old_local_index)
 }
 
@@ -7344,6 +7617,8 @@ joint_world(world_id: WorldId, def: *JointDef) -> *World {
     if body_is_valid(def.body_id_a) == false || body_is_valid(def.body_id_b) == false { return null }
     if def.body_id_a.world0 != w.world_id || def.body_id_b.world0 != w.world_id { return null }
     if def.body_id_a.index1 == def.body_id_b.index1 { return null }
+    // A joint on an articulation's link comes later (#252).
+    if ((get_body_full_id(w, def.body_id_a).flags | get_body_full_id(w, def.body_id_b).flags) & IS_ARTICULATION_LINK) != 0 { return null }
     if math.is_valid_transform(def.local_frame_a) == false || math.is_valid_transform(def.local_frame_b) == false { return null }
     if valid_nonnegative(def.force_threshold) == false || valid_nonnegative(def.torque_threshold) == false { return null }
     if valid_nonnegative(def.constraint_hertz) == false || valid_nonnegative(def.constraint_damping_ratio) == false { return null }
@@ -8389,6 +8664,9 @@ wheel_angular_separation(wheel: *WheelJoint, q_a: Quat, q_b: Quat, rel_q: Quat) 
 // between them may forbid it (the shorter joint list is walked).
 should_bodies_collide(w: *World, body_a: *Body, body_b: *Body) -> bool {
     if body_a.kind != BODY_DYNAMIC && body_b.kind != BODY_DYNAMIC { return false }
+    // Links of one articulation pass through each other (self-collision
+    // comes later, #252).
+    if (body_a.flags & body_b.flags & IS_ARTICULATION_LINK) != 0 && body_link(w, body_a.id).articulation == body_link(w, body_b.id).articulation { return false }
     key = body_b.head_joint_key
     other_id = body_a.id
     if body_a.joint_count < body_b.joint_count {
