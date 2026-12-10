@@ -31,10 +31,11 @@ case, and a test or sample written against Box3D reads the same here:
 10. [Threads](#threads)
 11. [Determinism](#determinism)
 12. [Ragdolls](#ragdolls)
-13. [Snapshots, recording and replay](#snapshots-recording-and-replay)
-14. [Debug drawing](#debug-drawing)
-15. [Fitting into a host engine](#fitting-into-a-host-engine)
-16. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
+13. [Articulations](#articulations)
+14. [Snapshots, recording and replay](#snapshots-recording-and-replay)
+15. [Debug drawing](#debug-drawing)
+16. [Fitting into a host engine](#fitting-into-a-host-engine)
+17. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
 
 ## Modules a program imports
 
@@ -53,6 +54,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.material` | `SurfaceMaterial` and `material.default_surface_material` |
 | `aephysics.joint_solver` | each joint kind's accessors: limits, springs, motors, angles, forces |
 | `aephysics.human` | the ragdoll |
+| `aephysics.articulation` | trees of links in joint coordinates (Featherstone) |
 | `aephysics.vehicle`, `aephysics.tyre` | wheeled vehicles; tyre models and the Magic Formula |
 | `aephysics.snapshot`, `aephysics.recording` | saving and loading worlds; recording and replaying them |
 | `aephysics.debug_draw` | the callbacks a renderer draws a world with |
@@ -693,6 +695,53 @@ human.destroy_human(&figure)
   frames turn onto it, so the rest angle is kept, and the axis takes the
   old one's sign, so the range still bends the bone the same way. A
   twisting hinge bends about the same axis.
+
+## Articulations
+
+`aephysics.articulation` holds a tree of links in joint coordinates, as
+PhysX's reduced-coordinate articulations: each joint's angle (or slide,
+or rotation) and its rate are the state, and the links' poses follow
+from them, so a chain cannot stretch or drift at any mass ratio. The
+accelerations are Featherstone's articulated-body algorithm, O(links).
+
+```aether
+a = articulation.create_articulation(2, false)           // fixed to the world
+up = Transform { p: math.vec3_zero(), q: math.quat_identity() }
+articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), up,
+                                   1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+articulation.articulation_set_joint_position(a, 0, 0.5)
+articulation.articulation_step(a, 1.0 / 60.0, 4)
+angle = articulation.articulation_get_joint_position(a, 0)
+```
+
+A link's frame is its joint's frame on the child side. Its mass, centre of
+mass and inertia are given in that frame, and its joint frame is given in
+its parent's frame. The joints are revolute, prismatic, spherical and
+fixed. A floating articulation's first link is free: its pose and
+velocity are the root's (`articulation_set_root_pose`,
+`articulation_set_root_velocity`). Joint forces are
+`articulation_set_joint_force`.
+
+What it gives today (#252 part A), measured in tests/test_articulation.ae:
+- The accelerations match a double pendulum's closed-form equations to
+  1e-9.
+- A compound pendulum's quarter period is within 0.2% of
+  (pi / 2) sqrt(I / m g L).
+- The joints of a 40-link chain holding 100 kg stay exactly where their
+  frames put them.
+- Energy and momentum drift as the integrator's first order: semi-implicit
+  Euler in joint space, as PhysX's. Four times the sub-steps leave a
+  quarter of it.
+
+**The limit today (#259).** A heavy weight on light links diverges at 4
+sub-steps: a 100 kg weight on 0.1 kg links blows up within seconds, and
+holds at 16. A light link's own rotation under the weight's pull is faster
+than the sub-step can follow. The fix is an implicit step before links
+join a world as bodies (#252 part B, contacts and joints on links).
+
+The cost is about 0.2 microseconds per link per sub-step on one thread
+(bench/articulation.ae: a 100-link chain takes 0.08 ms per step at 4
+sub-steps).
 
 ## Snapshots, recording and replay
 
