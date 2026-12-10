@@ -823,7 +823,8 @@ prepare_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
     sim = dynamics.get_body_sim(w_, dynamics.body_at(w_, base.body_id_a))
     xf = sim.transform
     center = sim.center
-    inv_i = math.widen_mat3(base.inv_inertia_a)
+    // The chassis's response: a body's mass, or a link's in its tree (#277).
+    p = joint_solver.custom_pair(base, ctx)
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
@@ -836,8 +837,7 @@ prepare_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
         if w.contact {
             w.r = math.sub(w.point, center)
             w.cos_tilt = math.max_float(0.1, math.dot(up, w.normal))
-            rn = math.cross(w.r, w.normal)
-            k = base.inv_mass_a + math.dot(rn, math.mul_mv(inv_i, rn))
+            k = joint_solver.custom_pair_mass(&p, w.r, math.vec3_zero(), w.normal)
             w.spring_mass = 0.0
             if k > 0.0 { w.spring_mass = 1.0 / k }
             rate = w.def.spring_rate / w.cos_tilt
@@ -863,58 +863,56 @@ prepare_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
 // the rotation so far.
 turned(state: *BodyState, r: Vec3) -> Vec3 { return math.rotate_vector(math.widen_quat(state.dq), r) }
 
-apply_impulse(state: *BodyState, base: *JointSim, r: Vec3, impulse: Vec3) {
-    if (state.flags & dynamics.DYNAMIC_FLAG) == 0 { return }
-    state.v = math.narrow3(math.mul_add(math.widen3(state.v), base.inv_mass_a, impulse))
-    state.w = math.narrow3(math.add(math.widen3(state.w), math.mul_mv(math.widen_mat3(base.inv_inertia_a), math.cross(r, impulse))))
-}
+// The chassis is the pair's side A, the static anchor its B: an impulse
+// on the chassis is the pair's on A, through the chassis's response (a
+// body's mass, or a link's in its tree), kept by custom_pair_finish.
+apply_impulse(p: *CustomPair, r: Vec3, impulse: Vec3) { joint_solver.custom_pair_push(p, math.neg(impulse), r, math.vec3_zero()) }
 
-apply_angular_impulse(state: *BodyState, base: *JointSim, impulse: Vec3) {
-    if (state.flags & dynamics.DYNAMIC_FLAG) == 0 { return }
-    state.w = math.narrow3(math.add(math.widen3(state.w), math.mul_mv(math.widen_mat3(base.inv_inertia_a), impulse)))
-}
+apply_angular_impulse(p: *CustomPair, impulse: Vec3) { joint_solver.custom_pair_twist(p, math.neg(impulse)) }
 
-point_velocity(state: *BodyState, r: Vec3) -> Vec3 { return math.add(math.widen3(state.v), math.cross(math.widen3(state.w), r)) }
+point_velocity(p: *CustomPair, r: Vec3) -> Vec3 { return math.add(p.v_a, math.cross(p.w_a, r)) }
 
 warm_start_vehicle(base: *JointSim, ctx: *StepContext, user: ptr) {
     v = user as *Vehicle
-    c = dynamics.custom_joint_of(base)
-    state = joint_solver.state_of(ctx, c.index_a)
+    p = joint_solver.custom_pair(base, ctx)
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
         if w.contact {
-            apply_impulse(state, base, turned(state, w.r), math.mul_sv(w.spring_impulse + w.bump_impulse, w.normal))
+            apply_impulse(&p, turned(p.state_a, w.r), math.mul_sv(w.spring_impulse + w.bump_impulse, w.normal))
         }
         i = i + 1
     }
+    joint_solver.custom_pair_finish(ctx, &p)
 }
 
 // The suspension's length now: the cast's, moved by the top's travel
 // along the normal over the strut's tilt.
-current_length(w: *VehicleWheel, state: *BodyState) -> float {
+current_length(w: *VehicleWheel, p: *CustomPair) -> float {
+    state = p.state_a
     moved = math.add(math.widen3(state.dp), math.sub(turned(state, w.r_top), w.r_top))
     return w.length + math.dot(w.normal, moved) / w.cos_tilt
 }
 
 solve_vehicle(base: *JointSim, ctx: *StepContext, user: ptr, use_bias: bool) {
     v = user as *Vehicle
-    c = dynamics.custom_joint_of(base)
-    state = joint_solver.state_of(ctx, c.index_a)
+    p = joint_solver.custom_pair(base, ctx)
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
-        if w.contact { solve_suspension(w, base, ctx, state, use_bias) }
+        if w.contact { solve_suspension(w, base, ctx, &p, use_bias) }
         i = i + 1
     }
     // The bars, the tyres, the drivetrain and the aero once a sub-step,
     // in the biased pass.
     if use_bias {
-        solve_bars(v, base, ctx, state)
-        solve_drive(v, base, ctx, state)
-        solve_aero(v, base, ctx, state)
+        solve_bars(v, ctx, &p)
+        solve_drive(v, ctx, &p)
+        solve_aero(v, base, ctx, &p)
+        joint_solver.custom_pair_finish(ctx, &p)
         return
     }
+    joint_solver.custom_pair_finish(ctx, &p)
     // The relax pass, the sub-step's last: the springs have now answered
     // the tyres', bars' and aero's impulses too, so their total is the
     // wheel's whole load. The tyres read it the next sub-step (read in the
@@ -928,22 +926,22 @@ solve_vehicle(base: *JointSim, ctx: *StepContext, user: ptr, use_bias: bool) {
     }
 }
 
-solve_suspension(w: *VehicleWheel, base: *JointSim, ctx: *StepContext, state: *BodyState, use_bias: bool) {
-    r = turned(state, w.r)
-    length = current_length(w, state)
-    cdot = math.dot(w.normal, point_velocity(state, r))
+solve_suspension(w: *VehicleWheel, base: *JointSim, ctx: *StepContext, p: *CustomPair, use_bias: bool) {
+    r = turned(p.state_a, w.r)
+    length = current_length(w, p)
+    cdot = math.dot(w.normal, point_velocity(p, r))
     // The spring, a real one, in both passes; it only pushes.
     soft = w.spring_softness
     impulse = 0.0 - soft.mass_scale * w.spring_mass * (cdot + soft.bias_rate * (length - w.free_length)) - soft.impulse_scale * w.spring_impulse
     total = math.max_float(w.spring_impulse + impulse, 0.0)
     impulse = total - w.spring_impulse
     w.spring_impulse = total
-    apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
+    apply_impulse(p, r, math.mul_sv(impulse, w.normal))
     // The bump stop, rigid, at the shortest length: solved always, as
     // Box3D's limits are, speculatively while open (it acts only if the
     // wheel would close the gap within the sub-step).
     separation = length - w.def.min_length
-    cdot = math.dot(w.normal, point_velocity(state, r))
+    cdot = math.dot(w.normal, point_velocity(p, r))
     bias = 0.0
     mass_scale = 1.0
     impulse_scale = 0.0
@@ -958,12 +956,12 @@ solve_suspension(w: *VehicleWheel, base: *JointSim, ctx: *StepContext, state: *B
     total = math.max_float(w.bump_impulse + impulse, 0.0)
     impulse = total - w.bump_impulse
     w.bump_impulse = total
-    apply_impulse(state, base, r, math.mul_sv(impulse, w.normal))
+    apply_impulse(p, r, math.mul_sv(impulse, w.normal))
 }
 
 // Each bar pushes its compressed wheel up and pulls the other down by
 // stiffness times their difference in length, never past a wheel's load.
-solve_bars(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
+solve_bars(v: *Vehicle, ctx: *StepContext, p: *CustomPair) {
     i = 0
     while i < v.wheel_count {
         wheel_at(v, i).bar_impulse = 0.0
@@ -975,7 +973,7 @@ solve_bars(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
         left = wheel_at(v, b.left)
         right = wheel_at(v, b.right)
         if left.contact && right.contact {
-            push = b.stiffness * (current_length(right, state) - current_length(left, state)) * ctx.h
+            push = b.stiffness * (current_length(right, p) - current_length(left, p)) * ctx.h
             push = math.max_float(push, 0.0 - (left.spring_impulse + left.bump_impulse + left.bar_impulse))
             push = math.min_float(push, right.spring_impulse + right.bump_impulse + right.bar_impulse)
             left.bar_impulse = left.bar_impulse + push
@@ -986,17 +984,17 @@ solve_bars(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
     i = 0
     while i < v.wheel_count {
         w = wheel_at(v, i)
-        if w.contact && w.bar_impulse != 0.0 { apply_impulse(state, base, turned(state, w.r), math.mul_sv(w.bar_impulse, w.normal)) }
+        if w.contact && w.bar_impulse != 0.0 { apply_impulse(p, turned(p.state_a, w.r), math.mul_sv(w.bar_impulse, w.normal)) }
         i = i + 1
     }
 }
 
 // The tyres' slip and the drivetrain over a sub-step.
-solve_drive(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
+solve_drive(v: *Vehicle, ctx: *StepContext, p: *CustomPair) {
     h = ctx.h
     i = 0
     while i < v.wheel_count {
-        spin_response(v, wheel_at(v, i), state, h)
+        spin_response(v, wheel_at(v, i), p, h)
         i = i + 1
     }
     engine = v.engine_omega
@@ -1036,8 +1034,8 @@ solve_drive(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) 
     while i < v.wheel_count {
         w = wheel_at(v, i)
         if w.contact {
-            apply_impulse(state, base, w.patch, w.impulse)
-            apply_angular_impulse(state, base, math.mul_sv(h * w.mz, w.normal))
+            apply_impulse(p, w.patch, w.impulse)
+            apply_angular_impulse(p, math.mul_sv(h * w.mz, w.normal))
         }
         i = i + 1
     }
@@ -1054,7 +1052,7 @@ solve_drive(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) 
 // so the wheel and the chassis exchange equal and opposite momentum: a
 // slope from elsewhere (the stiffness at no slip, say) would let a tyre
 // past its peak take torque off the driveline the road never sees.
-spin_response(v: *Vehicle, w: *VehicleWheel, state: *BodyState, h: float) {
+spin_response(v: *Vehicle, w: *VehicleWheel, p: *CustomPair, h: float) {
     inertia = w.def.inertia
     w.torque_impulse = 0.0
     w.brake_impulse = 0.0
@@ -1066,13 +1064,13 @@ spin_response(v: *Vehicle, w: *VehicleWheel, state: *BodyState, h: float) {
         w.spin_response = 1.0 / inertia
         return
     }
-    r = turned(state, w.r)
+    r = turned(p.state_a, w.r)
     n = w.normal
-    fwd = turned(state, w.forward)
+    fwd = turned(p.state_a, w.forward)
     w.longitudinal = math.normalize(math.sub(fwd, math.mul_sv(math.dot(n, fwd), n)))
     w.lateral = math.cross(n, w.longitudinal)
     w.patch = r
-    vp = point_velocity(state, r)
+    vp = point_velocity(p, r)
     w.vx = math.dot(vp, w.longitudinal)
     w.vsy = math.dot(vp, w.lateral)
     w.speed = math.max_float(math.abs_float(w.vx), v.def.low_speed)
@@ -1313,14 +1311,14 @@ tyre_forces(w: *VehicleWheel, kappa: float, tan_alpha: float, load: float, out: 
 // Downforce at the front and rear points along the chassis's down, drag
 // at its point against the velocity there; q = 0.5 rho |v|^2 of the
 // chassis's centre.
-solve_aero(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
+solve_aero(v: *Vehicle, base: *JointSim, ctx: *StepContext, p: *CustomPair) {
     d = &v.def
     v.downforce = 0.0
     v.drag = 0.0
     if d.aero_count == 0 { return }
-    sim_q = math.mul_quat(math.widen_quat(state.dq), body_rotation(v, base, ctx))
+    sim_q = math.mul_quat(math.widen_quat(p.state_a.dq), body_rotation(v, base, ctx))
     center = body_center(v, base, ctx)
-    velocity = math.widen3(state.v)
+    velocity = p.v_a
     speed2 = math.dot(velocity, velocity)
     if speed2 <= 0.0 { return }
     q = 0.5 * d.air_density * speed2
@@ -1332,9 +1330,9 @@ solve_aero(v: *Vehicle, base: *JointSim, ctx: *StepContext, state: *BodyState) {
     v.downforce = front + rear
     v.drag = drag
     h = ctx.h
-    apply_impulse(state, base, local_offset(v, sim_q, center, d.front_aero_point), math.mul_sv(h * front, down))
-    apply_impulse(state, base, local_offset(v, sim_q, center, d.rear_aero_point), math.mul_sv(h * rear, down))
-    apply_impulse(state, base, local_offset(v, sim_q, center, d.drag_point), math.mul_sv(0.0 - h * drag / math.sqrt_float(speed2), velocity))
+    apply_impulse(p, local_offset(v, sim_q, center, d.front_aero_point), math.mul_sv(h * front, down))
+    apply_impulse(p, local_offset(v, sim_q, center, d.rear_aero_point), math.mul_sv(h * rear, down))
+    apply_impulse(p, local_offset(v, sim_q, center, d.drag_point), math.mul_sv(0.0 - h * drag / math.sqrt_float(speed2), velocity))
 }
 
 body_rotation(v: *Vehicle, base: *JointSim, ctx: *StepContext) -> Quat {

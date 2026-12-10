@@ -31,6 +31,7 @@ import aephysics.physics_world
 import aephysics.articulation
 import aephysics.snapshot
 import aephysics.tyre
+import aephysics.joint_solver
 
 var failures = 0
 var checks = 0
@@ -618,8 +619,7 @@ test_box_on_arm() {
     hull.destroy_hull(cube)
 }
 
-// Two links of one articulation laid over each other do not push apart, and
-// a custom joint on a link is refused.
+// Two links of one articulation laid over each other do not push apart.
 test_no_self_collision_no_joints() {
     world_id = zero_gravity_world()
     a = articulation.create_articulation(2, true)
@@ -636,18 +636,6 @@ test_no_self_collision_no_joints() {
         i = i + 1
     }
     ensure("overlapping links stay still", articulation.kinetic_energy(a) < 1e-12)
-    bdef = dynamics.default_body_def()
-    bdef.kind = dynamics.BODY_DYNAMIC
-    other = dynamics.create_body(world_id, &bdef)
-    // A custom joint's callbacks move its bodies by their masses, which a
-    // link does not have alone: refused (never called, so any functions do).
-    jdef = dynamics.default_custom_joint_def()
-    jdef.base.body_id_a = dynamics.articulation_link_body(world_id, index, 1)
-    jdef.base.body_id_b = other
-    jdef.functions = basics.alloc(64)
-    joint = dynamics.create_custom_joint(world_id, &jdef)
-    basics.free_bytes(jdef.functions, 64)
-    ensure("a custom joint on a link is refused", dynamics.joint_is_valid(joint) == false)
     dynamics.remove_articulation(world_id, index)
     ensure("its bodies are gone", dynamics.body_is_valid(dynamics.articulation_link_body(world_id, index, 0)) == false)
     physics_world.step(world_id, 1.0 / 60.0, 4)
@@ -660,6 +648,161 @@ test_no_self_collision_no_joints() {
 }
 
 // --- joints on links (#268) --------------------------------------------------------------------
+
+// A ball joint written as a custom joint with the pair operations (#277):
+// its anchors' offsets from the bodies' centres at the step's start, turned
+// with them each sub-step, held together by a soft point block.
+struct CustomBall {
+    functions: CustomJointFunctions
+    r_a: Vec3
+    r_b: Vec3
+    c_a: Vec3
+    c_b: Vec3
+    impulse: Vec3
+}
+
+ball_anchor(w: *World, body_id: int, frame: Transform, r: *Vec3, c: *Vec3) {
+    sim = dynamics.get_body_sim(w, dynamics.body_at(w, body_id))
+    c[0] = sim.center
+    r[0] = math.sub(math.transform_point(sim.transform, frame.p), sim.center)
+}
+
+ball_prepare(base: *JointSim, ctx: *StepContext, user: ptr) {
+    b = user as *CustomBall
+    ball_anchor(ctx.world, base.body_id_a, base.local_frame_a, &b.r_a, &b.c_a)
+    ball_anchor(ctx.world, base.body_id_b, base.local_frame_b, &b.r_b, &b.c_b)
+}
+
+turned_by(state: *BodyState, r: Vec3) -> Vec3 { return math.rotate_vector(math.widen_quat(state.dq), r) }
+
+ball_warm_start(base: *JointSim, ctx: *StepContext, user: ptr) {
+    b = user as *CustomBall
+    p = joint_solver.custom_pair(base, ctx)
+    joint_solver.custom_pair_push(&p, b.impulse, turned_by(p.state_a, b.r_a), turned_by(p.state_b, b.r_b))
+    joint_solver.custom_pair_finish(ctx, &p)
+}
+
+ball_solve(base: *JointSim, ctx: *StepContext, user: ptr, use_bias: bool) {
+    b = user as *CustomBall
+    p = joint_solver.custom_pair(base, ctx)
+    r_a = turned_by(p.state_a, b.r_a)
+    r_b = turned_by(p.state_b, b.r_b)
+    gap = math.sub(math.add(math.add(b.c_b, math.widen3(p.state_b.dp)), r_b), math.add(math.add(b.c_a, math.widen3(p.state_a.dp)), r_a))
+    cdot = math.sub(math.add(p.v_b, math.cross(p.w_b, r_b)), math.add(p.v_a, math.cross(p.w_a, r_a)))
+    bias = math.vec3_zero()
+    mass_scale = 1.0
+    impulse_scale = 0.0
+    if use_bias {
+        bias = math.mul_sv(base.constraint_softness.bias_rate, gap)
+        mass_scale = base.constraint_softness.mass_scale
+        impulse_scale = base.constraint_softness.impulse_scale
+    }
+    k = joint_solver.custom_pair_point_matrix(&p, r_a, r_b)
+    impulse = math.sub(math.mul_sv(0.0 - mass_scale, math.mul_mv(math.semidefinite_inverse(k), math.add(cdot, bias))), math.mul_sv(impulse_scale, b.impulse))
+    b.impulse = math.add(b.impulse, impulse)
+    joint_solver.custom_pair_push(&p, impulse, r_a, r_b)
+    joint_solver.custom_pair_finish(ctx, &p)
+}
+
+custom_ball(world_id: WorldId, body_a: BodyId, frame_a: Vec3, body_b: BodyId, frame_b: Vec3, ball: *CustomBall) -> JointId {
+    ball.functions = joint_solver.custom_joint_functions(ball_prepare, ball_warm_start, ball_solve)
+    ball.impulse = math.vec3_zero()
+    jdef = dynamics.default_custom_joint_def()
+    jdef.base.body_id_a = body_a
+    jdef.base.body_id_b = body_b
+    jdef.base.local_frame_a = at(frame_a)
+    jdef.base.local_frame_b = at(frame_b)
+    jdef.functions = (&ball.functions) as ptr
+    jdef.user = ball as ptr
+    return dynamics.create_custom_joint(world_id, &jdef)
+}
+
+// One custom joint written with the pair operations moves a lone link as
+// it moves a plain body (#277): a box hung by it from a static point swings
+// alike as a body and as a one-link tree, and holds a five-link chain by
+// its tip, the chain hanging from it, every impulse through the tree.
+test_custom_joint_on_link() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    cube = hull.make_box_hull(0.2, 0.2, 0.2)
+    sdef = dynamics.default_shape_def()
+    sdef.filter.group_index = 0 - 1
+    sdef.density = 1.0 / 0.064
+    pin_def = dynamics.default_body_def()
+    pin = dynamics.create_body(world_id, &pin_def)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0 - 4.0 + 0.8, 3.0, 0.0)
+    plain = dynamics.create_body(world_id, &bdef)
+    dynamics.create_hull_shape(plain, &sdef, cube)
+    inertia = math.box_inertia(1.0, math.vec3(0.0 - 0.2, 0.0 - 0.2, 0.0 - 0.2), math.vec3(0.2, 0.2, 0.2))
+    a = articulation.create_articulation(1, true)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3(4.0 + 0.8, 3.0, 0.0)), 1.0, math.vec3_zero(), inertia)
+    index = dynamics.add_articulation(world_id, a)
+    link_body = dynamics.articulation_link_body(world_id, index, 0)
+    dynamics.create_hull_shape(link_body, &sdef, cube)
+    plain_ball = basics.alloc(sizeof(CustomBall)) as *CustomBall
+    link_ball = basics.alloc(sizeof(CustomBall)) as *CustomBall
+    j_plain = custom_ball(world_id, plain, math.vec3(0.0 - 0.8, 0.0, 0.0), pin, math.vec3(0.0 - 4.0, 3.0, 0.0), plain_ball)
+    j_link = custom_ball(world_id, link_body, math.vec3(0.0 - 0.8, 0.0, 0.0), pin, math.vec3(4.0, 3.0, 0.0), link_ball)
+    ensure("a custom joint on a link is made", dynamics.joint_is_valid(j_link))
+    worst = 0.0
+    held = 0.0
+    lowest = 3.0
+    i = 0
+    while i < 120 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        dp = dynamics.body_get_position(plain)
+        dl = dynamics.body_get_position(link_body)
+        worst = math.max_float(worst, math.length(math.sub(math.sub(dl, math.vec3(8.0, 0.0, 0.0)), dp)))
+        held = math.max_float(held, anchor_gap(j_link, link_body, math.vec3(0.0 - 0.8, 0.0, 0.0), pin, math.vec3(4.0, 3.0, 0.0)))
+        lowest = math.min_float(lowest, dl.y)
+        if i % 10 == 0 { println("DBG ${i} plain gap ${anchor_gap(j_plain, plain, math.vec3(0.0 - 0.8, 0.0, 0.0), pin, math.vec3(0.0 - 4.0, 3.0, 0.0))} link gap ${anchor_gap(j_link, link_body, math.vec3(0.0 - 0.8, 0.0, 0.0), pin, math.vec3(4.0, 3.0, 0.0))} py ${dp.y} ly ${dl.y}") }
+        i = i + 1
+    }
+    ensure("the lone link swings as the body does (${worst} m apart at worst)", worst < 1e-3)
+    ensure("the custom joint holds the link (${held} m at worst)", held < 0.01)
+    ensure("and it swung (${lowest} m low)", lowest < 2.5)
+
+    // A chain held by its tip: laid out level from the pin, it falls and
+    // swings down below it, its root at the far end of the swing.
+    chain = articulation.create_articulation(5, true)
+    level = Transform { p: math.vec3(2.5, 1.5, 3.0), q: math.make_quat_from_axis_angle(math.vec3_axis_z(), 0.0 - 0.5 * math.PI) }
+    articulation.add_link(chain, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_z(), level, 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+    k = 1
+    while k < 5 {
+        articulation.add_link(chain, k - 1, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3(0.0, 0.0 - 0.5, 0.0)), 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+        k = k + 1
+    }
+    tree = dynamics.add_articulation(world_id, chain)
+    tip = dynamics.articulation_link_body(world_id, tree, 4)
+    tip_ball = basics.alloc(sizeof(CustomBall)) as *CustomBall
+    j_tip = custom_ball(world_id, tip, math.vec3(0.0, 0.0 - 0.5, 0.0), pin, math.vec3(0.0, 1.5, 3.0), tip_ball)
+    ensure("a custom joint on a chain's tip is made", dynamics.joint_is_valid(j_tip))
+    tip_gap = 0.0
+    root_y = 1.5
+    i = 0
+    while i < 180 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        tip_gap = math.max_float(tip_gap, anchor_gap(j_tip, tip, math.vec3(0.0, 0.0 - 0.5, 0.0), pin, math.vec3(0.0, 1.5, 3.0)))
+        root_y = math.min_float(root_y, articulation.link_transform(chain, 0).p.y)
+        i = i + 1
+    }
+    ensure("the custom joint holds the chain's tip (${tip_gap} m at worst)", tip_gap < 0.01)
+    ensure("the chain swings down from its tip, the root below it (${root_y} m at its lowest)", root_y < 0.0 - 0.5)
+    dynamics.destroy_joint(j_tip, false)
+    dynamics.destroy_joint(j_plain, false)
+    dynamics.destroy_joint(j_link, false)
+    dynamics.remove_articulation(world_id, tree)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(chain)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+    basics.free_bytes(plain_ball, sizeof(CustomBall))
+    basics.free_bytes(link_ball, sizeof(CustomBall))
+    basics.free_bytes(tip_ball, sizeof(CustomBall))
+    hull.destroy_hull(cube)
+}
 
 // The anchors' distance apart, in world space.
 anchor_gap(joint: JointId, link_body: BodyId, frame_a: Vec3, body: BodyId, frame_b: Vec3) -> float {
@@ -1378,6 +1521,7 @@ main() {
     test_box_on_arm()
     test_no_self_collision_no_joints()
     test_weld_bob()
+    test_custom_joint_on_link()
     joined_like_plain(dynamics.JOINT_REVOLUTE)
     joined_like_plain(dynamics.JOINT_SPHERICAL)
     joined_like_plain(dynamics.JOINT_MOTOR)
