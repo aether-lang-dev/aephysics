@@ -57,7 +57,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   position and velocity drives, static, dynamic and viscous friction, and
   armature, solved in one exact sweep down the tree per pass. Inverse
   dynamics for motion control: the mass matrix, gravity and Coriolis
-  compensation, Jacobians and the centroidal momentum matrix.
+  compensation, Jacobians and the centroidal momentum matrix. A tree at
+  rest sleeps whole and costs nothing until a contact, a joint or one of
+  its setters wakes it.
 - **Tooling:** snapshots that load and step on bit for bit, recording and
   replay of every call with seeking, debug drawing, and host hooks for the
   allocator, the log and assertions.

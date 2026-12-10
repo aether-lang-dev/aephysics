@@ -63,6 +63,7 @@ exports (
     write_articulation_velocities, write_articulation_poses, sync_articulation_bodies, remove_articulation, articulation_link_body,
     articulation_set_self_collision, articulation_self_collision,
     world_articulation_at, world_articulation_count, world_has_articulations, body_link, body_is_articulation_link,
+    articulation_is_awake, wake_articulation, wake_requested_articulations, clear_articulation_wake_requests, articulation_tree_root,
     World, Body, BodySim, BodyState, WorldShape, Contact, ContactEdge, Joint, JointEdge,
     SolverSet, Island, IslandSim, ContactLink, JointLink,
     NULL_INDEX, MAX_WORLDS, STATIC_SET, DISABLED_SET, AWAKE_SET, FIRST_SLEEPING_SET, SPECULATIVE_DISTANCE, MAX_RESTITUTION_ITERATIONS,
@@ -465,6 +466,67 @@ world_has_articulations(w: *World) -> bool {
     return false
 }
 
+// --- a tree's sleep (#269) ------------------------------------------------------------------------
+
+// The body of a link body's tree's root link.
+articulation_tree_root(w: *World, body: *Body) -> *Body {
+    link = body_link(w, body.id)
+    return body_at(w, (world_articulation_at(w, link.articulation).bodies as int[])[0])
+}
+
+// Whether the tree steps: its links' bodies are in the awake set (they
+// sleep and wake as one island).
+articulation_is_awake(w: *World, wa: *WorldArticulation) -> bool {
+    return body_at(w, (wa.bodies as int[])[0]).set_index == AWAKE_SET
+}
+
+// A link body's island joined to its tree's: nothing in the constraint
+// graph links a tree's links to each other, so a tree is kept one island
+// by hand, and a sleeping half is woken to join.
+join_tree_island(w: *World, body: *Body) {
+    if (body.flags & IS_ARTICULATION_LINK) == 0 || body.island_id == NULL_INDEX { return }
+    root = articulation_tree_root(w, body)
+    if root.island_id == NULL_INDEX || root.island_id == body.island_id { return }
+    if root.set_index >= FIRST_SLEEPING_SET { wake_solver_set(w, root.set_index) }
+    if body.set_index >= FIRST_SLEEPING_SET { wake_solver_set(w, body.set_index) }
+    if root.set_index != AWAKE_SET || body.set_index != AWAKE_SET { return }
+    merge_islands(w, root.island_id, body.island_id)
+}
+
+// The world's articulation `index` woken now, whole, if it sleeps.
+wake_articulation(world_id: WorldId, index: int) {
+    if world_is_valid(world_id) == false { return }
+    w = get_world_from_id(world_id)
+    if w.locked || index < 0 || index >= w.articulations.count { return }
+    wa = world_articulation_at(w, index)
+    if wa.in_use == false { return }
+    w.locked = true
+    wake_body(w, body_at(w, (wa.bodies as int[])[0]))
+    w.locked = false
+}
+
+// At a step's start: every sleeping tree whose articulation a setter has
+// changed since the last step woken (PhysX's autowake).
+wake_requested_articulations(w: *World) {
+    i = 0
+    while i < w.articulations.count {
+        wa = world_articulation_at(w, i)
+        if wa.in_use && articulation.wake_requested(wa.articulation) { wake_body(w, body_at(w, (wa.bodies as int[])[0])) }
+        i = i + 1
+    }
+}
+
+// At a step's end: what the step itself set (the bodies' forces each step,
+// the contacts' impulses) asks nothing of the next.
+clear_articulation_wake_requests(w: *World) {
+    i = 0
+    while i < w.articulations.count {
+        wa = world_articulation_at(w, i)
+        if wa.in_use { articulation.clear_wake_request(wa.articulation) }
+        i = i + 1
+    }
+}
+
 body_link(w: *World, body_id: int) -> BodyLink {
     if body_id < 0 || body_id >= w.body_links.count { return BodyLink { articulation: NULL_INDEX, link: NULL_INDEX } }
     return ((w.body_links.data + body_id * sizeof(BodyLink)) as *BodyLink)[0]
@@ -533,7 +595,6 @@ add_articulation(world_id: WorldId, a: *Articulation) -> int {
         def.rotation = link.world.q
         def.linear_velocity = velocity.linear
         def.angular_velocity = velocity.angular
-        def.enable_sleep = false
         def.allow_fast_rotation = true
         id = create_body_internal(world_id, &def)
         body = get_body_full_id(w, id)
@@ -542,8 +603,11 @@ add_articulation(world_id: WorldId, a: *Articulation) -> int {
         body.flags = body.flags | IS_ARTICULATION_LINK
         sync_body_flags(w, body)
         body_set_mass_data(id, MassData { mass: link.mass, center: link.com, inertia: link.inertia })
+        // One island for the tree (#269): it sleeps and wakes whole.
+        join_tree_island(w, body)
         k = k + 1
     }
+    articulation.clear_wake_request(a)
     return index
 }
 
@@ -6242,6 +6306,17 @@ split_island(w: *World, base_id: int) -> int {
         if index_a != NULL_INDEX && index_b != NULL_INDEX { island_union(parents, ranks, index_a, index_b) }
         i = i + 1
     }
+    // A tree's links stay with its root (#269): no constraint of the graph
+    // joins them.
+    i = 0
+    while i < body_count {
+        body = body_at(w, basics.ints_get(&base.bodies, i))
+        if (body.flags & IS_ARTICULATION_LINK) != 0 {
+            tree_root = articulation_tree_root(w, body)
+            if tree_root.island_id == base_id { island_union(parents, ranks, i, tree_root.island_index) }
+        }
+        i = i + 1
+    }
     basics.stack_free(&w.stack, ranks_block)
     component_count = 0
     i = 0
@@ -6566,6 +6641,10 @@ try_sleep_island(w: *World, island_id: int) -> bool {
         basics.buffer_remove_swap(&awake.body_states, awake_index)
         body.set_index = sleep_set_id
         body.local_index = sleep_index
+        // A tree falls asleep at rest (#269), its rates zero.
+        if (body.flags & IS_ARTICULATION_LINK) != 0 && body_link(w, body_id).link == 0 {
+            articulation.settle(world_articulation_at(w, body_link(w, body_id).articulation).articulation)
+        }
         // This step's move event says the body fell asleep (b3TrySleepIsland):
         // from the next step on it has none.
         if body.body_move_index != NULL_INDEX && body.body_move_index < w.body_move_events.count {
@@ -8966,6 +9045,7 @@ body_set_type(id: BodyId, kind: int) {
     transfer_body(w, target_set, solver_set_at(w, body.set_index), body)
     if original == BODY_STATIC {
         create_island_for_body(w, AWAKE_SET, body)
+        join_tree_island(w, body)
     } else if kind == BODY_STATIC {
         remove_body_from_island(w, body)
     }
@@ -9071,7 +9151,10 @@ body_enable(id: BodyId) {
         shape_id = s.next_shape_id
         create_shape_proxy(w, s, body.kind, t, true)
     }
-    if set_id != STATIC_SET { create_island_for_body(w, set_id, body) }
+    if set_id != STATIC_SET {
+        create_island_for_body(w, set_id, body)
+        join_tree_island(w, body)
+    }
     key = body.head_joint_key
     while key != NULL_INDEX {
         j = joint_at(w, key >> 1)
