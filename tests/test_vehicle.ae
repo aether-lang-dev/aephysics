@@ -69,6 +69,7 @@ var g_tyre: ptr = null
 var g_split_left: ptr = null
 var g_split_right: ptr = null
 var g_held = 0.0
+var g_cast = 0               // the wheels' cast (#249): vehicle.WHEEL_CAST_RAY unless a test sets it
 
 check(ok: bool, what: string) {
     g_checks = g_checks + 1
@@ -133,6 +134,8 @@ wheel_def(x: float, z: float, front: bool, model: TyreModel) -> VehicleWheelDef 
     // The spring's free length puts the static length at STATIC_LENGTH.
     d.preload = d.spring_rate * (STATIC_LENGTH + GRAVITY / (omega * omega) - MAX_LENGTH)
     d.tyre = model
+    d.cast = g_cast
+    d.width = 0.235
     if front {
         d.inertia = 0.7 * 17.0 * RADIUS * RADIUS
         d.max_steer = MAX_STEER
@@ -891,6 +894,7 @@ main() {
     refusals()
     stays_awake()
     surfaces()
+    wheel_casts()
     on_a_platform()
     on_a_flatbed()
     on_a_pallet()
@@ -1326,6 +1330,154 @@ surfaces() {
     check(math.abs_float(wet.decel / wet_box.decel - 1.0) < 0.001, "surfaces: the wet strip stops the car as a ground of its friction")
     check(wet.decel < 0.5 * dry.decel, "surfaces: the wet strip grips less")
     check(dry.loaded_id == (99 as long), "surfaces: a state block carries the material id")
+}
+
+// The wheels found by the tyre's shape (#249). A cast of a sphere or a
+// cylinder of the tyre's radius (and width) meets a kerb at the tyre's
+// edge, before the hub is over it, as a tyre does: from a height h below
+// the hub's level the edge is touched sqrt(R^2 - (R - h)^2) ahead, 0.175 m
+// for a 5 cm kerb under a 0.33 m wheel. A ray meets it only with the hub
+// over the face, and the wheel's length jumps by the kerb's height in one
+// step. The car rolling at 1 m/s onto the kerb: where the front left
+// wheel's contact is first on it (the hub that far before the face, as
+// the step's cast saw it), the wheel's largest change of length in a
+// step, and the chassis's sharpest vertical acceleration climbing it.
+struct Kerb {
+    ahead: float
+    jump: float
+    peak: float
+    rest: float
+    height: float
+}
+
+kerb_climb(cast: int) -> Kerb {
+    g_cast = cast
+    height = 0.05
+    face = 1.0
+    world_id = make_world(0.0)
+    kdef = dynamics.default_body_def()
+    kdef.position = math.vec3(0.0, 0.5 * height, face + 5.0)
+    kerb = dynamics.create_body(world_id, &kdef)
+    box = hull.make_box_hull(5.0, 0.5 * height, 5.0)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(kerb, &sdef, box)
+    hull.destroy_hull(box)
+    v = make_car(world_id, 0.0)
+    run(world_id, 1.0)
+    rest = vehicle.get_wheel_state(v, 0).suspension_length
+    height = dynamics.body_get_position(v.chassis).y
+    dynamics.body_set_linear_velocity(v.chassis, math.vec3(0.0, 0.0, 1.0))
+    i = 0
+    while i < 4 {
+        vehicle.set_wheel_spin(v, i, 1.0 / RADIUS)
+        i = i + 1
+    }
+    ahead = 0.0
+    found = false
+    peak = 0.0
+    jump = 0.0
+    length = rest
+    previous = dynamics.body_get_linear_velocity(v.chassis).y
+    k = 0
+    while k < 120 {
+        // The hub where the step's cast (its first act) finds it.
+        hub = math.transform_point(dynamics.body_get_transform(v.chassis), math.vec3(0.9, RADIUS + STATIC_LENGTH, 0.0))
+        physics_world.step(world_id, TIME_STEP, SUB_STEPS)
+        now = dynamics.body_get_linear_velocity(v.chassis).y
+        peak = math.max_float(peak, math.abs_float(now - previous) / TIME_STEP)
+        previous = now
+        s = vehicle.get_wheel_state(v, 0)
+        jump = math.max_float(jump, math.abs_float(s.suspension_length - length))
+        length = s.suspension_length
+        if found == false && s.contact && s.point.y > 0.5 * height {
+            ahead = face - hub.z
+            found = true
+        }
+        k = k + 1
+    }
+    vehicle.destroy_vehicle(v)
+    dynamics.destroy_world(world_id)
+    g_cast = vehicle.WHEEL_CAST_RAY
+    return Kerb { ahead: ahead, jump: jump, peak: peak, rest: rest, height: height }
+}
+
+// The car dropped from 0.4 m onto flat ground: its chassis's lowest
+// (its origin, on the ground at rest), the springs bottoming on their
+// stops. A tyre's shape is cast from a radius above the suspension's top,
+// as the ray reaches, so a wheel on its stop still finds the ground.
+drop_low(cast: int) -> float {
+    g_cast = cast
+    world_id = make_world(0.0)
+    v = make_car(world_id, 0.0)
+    dynamics.body_set_transform(v.chassis, math.vec3(0.0, 0.4, 0.0), dynamics.body_get_rotation(v.chassis))
+    low = 1.0
+    k = 0
+    while k < 90 {
+        physics_world.step(world_id, TIME_STEP, SUB_STEPS)
+        low = math.min_float(low, dynamics.body_get_position(v.chassis).y)
+        k = k + 1
+    }
+    vehicle.destroy_vehicle(v)
+    dynamics.destroy_world(world_id)
+    g_cast = vehicle.WHEEL_CAST_RAY
+    return low
+}
+
+// The front left wheel's ground normal's height (its cosine to up) over
+// a wedge whose face rises at 60 degrees under it, with the car's
+// max_slope: 80 degrees (the default) stands on the face; 45 sees past it
+// to the floor, as a too steep face (a wall, a kerb's side) is no ground.
+wedge_normal(max_slope: float) -> float {
+    world_id = make_world(0.0)
+    points = calloc(6, sizeof(Vec3))
+    p = points as Vec3[]
+    // A prism along z under the left wheels, its face rising toward +x.
+    rise = tyre.exact_tan(math.PI / 3.0)
+    p[0] = math.vec3(0.85, 0.0, -1.0)
+    p[1] = math.vec3(0.95, 0.1 * rise, -1.0)
+    p[2] = math.vec3(0.95, 0.0, -1.0)
+    p[3] = math.vec3(0.85, 0.0, 1.0)
+    p[4] = math.vec3(0.95, 0.1 * rise, 1.0)
+    p[5] = math.vec3(0.95, 0.0, 1.0)
+    wedge = hull.create_hull(p, 6, 16)
+    free(points)
+    wdef = dynamics.default_body_def()
+    body = dynamics.create_body(world_id, &wdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(body, &sdef, wedge)
+    def = car_def(world_id, 0.0)
+    def.max_slope = max_slope
+    v = build_car(world_id, def, 0.0)
+    physics_world.step(world_id, TIME_STEP, SUB_STEPS)
+    n = vehicle.get_wheel_state(v, 0).normal.y
+    vehicle.destroy_vehicle(v)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(wedge)
+    return n
+}
+
+wheel_casts() {
+    ray = kerb_climb(vehicle.WHEEL_CAST_RAY)
+    sphere = kerb_climb(vehicle.WHEEL_CAST_SPHERE)
+    cylinder = kerb_climb(vehicle.WHEEL_CAST_CYLINDER)
+    edge = math.sqrt_float(RADIUS * RADIUS - (RADIUS - 0.05) * (RADIUS - 0.05))
+    println("wheel casts: on a 5 cm kerb at 1 m/s the wheel meets it with the hub ${ray.ahead} m before the face by a ray, ${sphere.ahead} by a sphere, ${cylinder.ahead} by a cylinder (the tyre's edge: ${edge}); its length jumps ${ray.jump}, ${sphere.jump}, ${cylinder.jump} m in a step at most, the chassis at most ${ray.peak}, ${sphere.peak}, ${cylinder.peak} m/s^2 up; at rest ${ray.rest}, ${sphere.rest}, ${cylinder.rest} m long")
+    check(ray.ahead <= 0.0 && ray.ahead > 0.0 - 0.02, "wheel casts: a ray meets the kerb with the hub over its face")
+    // A step's travel (1.7 cm at 1 m/s) of slack: the first step past the touch.
+    check(sphere.ahead <= edge && sphere.ahead > edge - 0.02, "wheel casts: a sphere meets the kerb at the tyre's edge")
+    check(cylinder.ahead <= edge && cylinder.ahead > edge - 0.02, "wheel casts: a cylinder meets the kerb at the tyre's edge")
+    check(cylinder.jump < 0.25 * ray.jump && sphere.jump < 0.25 * ray.jump, "wheel casts: the tyre's shape takes the kerb without the ray's jump")
+    check(math.abs_float(sphere.rest - ray.rest) < 0.0001 && math.abs_float(cylinder.rest - ray.rest) < 0.0001, "wheel casts: on flat ground each rests at the ray's length")
+    println("wheel casts: the chassis at rest ${ray.height}, ${sphere.height}, ${cylinder.height} m up")
+    check(math.abs_float(sphere.height - ray.height) < 0.0001 && math.abs_float(cylinder.height - ray.height) < 0.0001, "wheel casts: on flat ground each rides at the ray's height")
+    drops = math.vec3(drop_low(vehicle.WHEEL_CAST_RAY), drop_low(vehicle.WHEEL_CAST_SPHERE), drop_low(vehicle.WHEEL_CAST_CYLINDER))
+    println("wheel casts: dropped from 0.4 m the chassis at its lowest ${drops.x}, ${drops.y}, ${drops.z} m")
+    check(math.abs_float(drops.y - drops.x) < 0.001 && math.abs_float(drops.z - drops.x) < 0.001, "wheel casts: a wheel on its bump stop finds its ground as the ray does")
+    steep = wedge_normal(1.3962634015954636)
+    past = wedge_normal(0.25 * math.PI)
+    println("wheel casts: over a 60 degree face the wheel's ground normal ${steep} up with max_slope 80 degrees, ${past} with 45")
+    check(math.abs_float(steep - 0.5) < 0.01, "wheel casts: a face within max_slope is ground")
+    check(past > 0.999, "wheel casts: a face past max_slope is not: the floor under it is")
 }
 
 // The block's doubles, one changed: a copy for the refusals.

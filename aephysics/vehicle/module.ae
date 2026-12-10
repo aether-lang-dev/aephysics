@@ -1,5 +1,6 @@
 // aephysics.vehicle -- a wheeled vehicle on a rigid chassis (#245): wheels
-// that find the ground by a ray each step, suspension as a soft spring
+// that find the ground by a ray or the tyre's shape (#249) each step,
+// suspension as a soft spring
 // along the contact normal, anti-roll bars, tyre forces from a tyre model
 // (the Magic Formula, aephysics.tyre) at the slip each sub-step, an engine
 // through a clutch, a gearbox and a differential (open or limited slip)
@@ -71,11 +72,12 @@
 // articulation's link the impulses go through the tree's response, as a
 // contact's on a link (PhysX's getImpulseResponse): the whole tree takes
 // them (#297).
-// Not yet: a shape cast for kerbs (#249) and the vehicle in a world
-// recording (#247: refused while the world records).
+// Not yet: the vehicle in a world recording (#247: refused while the
+// world records).
 import aephysics.math
 import aephysics.basics
 import aephysics.shape
+import aephysics.distance
 import aephysics.dynamics
 import aephysics.contact_solver
 import aephysics.joint_solver
@@ -86,7 +88,7 @@ extern memcpy(dst: ptr, src: ptr, n: int) -> ptr
 
 exports (
     Vehicle, VehicleDef, VehicleWheelDef, VehicleWheelState, MAX_WHEELS, MAX_CURVE_POINTS, MAX_GEARS, MAX_AERO_POINTS,
-    MAX_ANTI_ROLL_BARS, DIFFERENTIAL_OPEN, DIFFERENTIAL_LIMITED_SLIP, CLUTCH_AUTOMATIC,
+    MAX_ANTI_ROLL_BARS, DIFFERENTIAL_OPEN, DIFFERENTIAL_LIMITED_SLIP, CLUTCH_AUTOMATIC, WHEEL_CAST_RAY, WHEEL_CAST_SPHERE, WHEEL_CAST_CYLINDER,
     default_vehicle_def, default_wheel_def, create_vehicle, destroy_vehicle, add_wheel, add_anti_roll_bar,
     set_input, set_handbrake, set_clutch, set_gear, get_gear, engine_rpm, engine_torque, wheel_count,
     get_wheel_state, wheel_local_transform, set_wheel_spin, set_engine_rpm, set_wheel_tyre, set_wheel_radius, chassis_of,
@@ -102,6 +104,14 @@ const MAX_ANTI_ROLL_BARS = 4
 const DIFFERENTIAL_OPEN = 0
 const DIFFERENTIAL_LIMITED_SLIP = 1
 const CLUTCH_AUTOMATIC = -1.0
+// How a wheel finds the ground (#249, Jolt's vehicle collision testers): a
+// ray down the suspension from its top, or the tyre's own shape swept
+// down it, a sphere of its radius or a cylinder of its radius and width,
+// which meets a kerb or a step at the tyre's edge, ahead of the hub.
+const WHEEL_CAST_RAY = 0
+const WHEEL_CAST_SPHERE = 1
+const WHEEL_CAST_CYLINDER = 2
+const CYLINDER_SIDES = 48                 // the cast cylinder's rim: a corner straight down the suspension, 0.07 % of the radius off at most between
 const RPM_PER_RAD_S = 9.549296585513721   // 60 / (2 pi)
 const MIN_RELAXATION = 0.01               // metres: a relaxation length's floor
 const DRIVELINE_ITERATIONS = 8
@@ -132,6 +142,8 @@ struct VehicleWheelDef {
                             // lateral force and camber mirrored (Adams' negative USE_MODE), so
                             // ply steer and conicity pull the same way on both sides
     tyre: TyreModel         // the model and its data, the host's, outliving the vehicle
+    cast: int               // WHEEL_CAST_RAY, WHEEL_CAST_SPHERE or WHEEL_CAST_CYLINDER (#249)
+    width: float            // the tyre's width, metres: the cast cylinder's
 }
 
 // The chassis, the engine, the drivetrain and the aero; the wheels and
@@ -164,6 +176,7 @@ struct VehicleDef {
     ackermann: float                    // 0 parallel .. 1 full Ackermann geometry
     low_speed: float                    // m/s: the tyres' relaxation holds |V_x| at least this
     reference_friction: float           // the ground friction that is the tyres' measured grip
+    max_slope: float                    // radians: a hit steeper to the suspension than this is not ground (a wall the tyre's side touches; Jolt's 80 degrees)
     // Aero: lift (downforce, positive) areas at the front and rear points
     // by the ride height there, and the drag area by the mean ride height,
     // linear between the table's rows (rising heights); q = 0.5 rho |v|^2.
@@ -280,6 +293,7 @@ struct Vehicle {
     def: VehicleDef
     wheels: ptr
     wheel_count: int
+    cast_points: ptr        // Vec3[2 CYLINDER_SIDES]: a cylinder cast's proxy
     bars: ptr
     bar_count: int
     throttle: float
@@ -308,7 +322,7 @@ default_wheel_def() -> VehicleWheelDef {
         radius: 0.33, inertia: 1.2, min_length: 0.0, max_length: 0.1,
         spring_rate: 100000.0, damping: 5000.0, preload: 0.0,
         max_steer: 0.0, max_brake_torque: 2000.0, max_handbrake_torque: 0.0, driven: false, camber: 0.0, mirrored: false,
-        tyre: TyreModel { forces: null, relaxation: null, model: null }
+        tyre: TyreModel { forces: null, relaxation: null, model: null }, cast: WHEEL_CAST_RAY, width: 0.2
     }
 }
 
@@ -322,7 +336,7 @@ default_vehicle_def() -> VehicleDef {
         automatic: false, shift_up_rpm: 6000.0, shift_down_rpm: 2500.0, shift_time: 0.1,
         differential: DIFFERENTIAL_OPEN, lsd_preload: 0.0, lsd_ramp: 0.0,
         ackermann_wheelbase: 0.0, ackermann: 0.0,
-        low_speed: 1.0, reference_friction: 0.6,
+        low_speed: 1.0, reference_friction: 0.6, max_slope: 1.3962634015954636,
         air_density: 1.225, aero_count: 0, aero_height: [0.0], front_lift_area: [0.0], rear_lift_area: [0.0], drag_area: [0.0],
         front_aero_point: math.vec3_zero(), rear_aero_point: math.vec3_zero(), drag_point: math.vec3_zero()
     }
@@ -340,6 +354,7 @@ valid_def(def: VehicleDef) -> bool {
     if (finite(def.clutch_strength) && finite(def.launch_rpm) && finite(def.reverse_ratio) && finite(def.final_drive) && finite(def.efficiency)) == false { return false }
     if (finite(def.shift_up_rpm) && finite(def.shift_down_rpm) && finite(def.shift_time) && finite(def.lsd_preload) && finite(def.lsd_ramp)) == false { return false }
     if (finite(def.ackermann_wheelbase) && finite(def.ackermann) && finite(def.low_speed) && finite(def.reference_friction) && finite(def.air_density)) == false { return false }
+    if finite(def.max_slope) == false || def.max_slope <= 0.0 || def.max_slope > 0.5 * math.PI { return false }
     if (math.is_valid_vec3(def.front_aero_point) && math.is_valid_vec3(def.rear_aero_point) && math.is_valid_vec3(def.drag_point)) == false { return false }
     i = 0
     while i < def.curve_count {
@@ -371,6 +386,8 @@ valid_wheel_def(def: VehicleWheelDef) -> bool {
     if def.radius <= 0.0 || def.inertia <= 0.0 || def.min_length < 0.0 || def.max_length < def.min_length { return false }
     if def.spring_rate <= 0.0 || def.damping < 0.0 || def.preload < 0.0 { return false }
     if def.max_brake_torque < 0.0 || def.max_handbrake_torque < 0.0 || def.tyre.forces == null { return false }
+    if def.cast != WHEEL_CAST_RAY && def.cast != WHEEL_CAST_SPHERE && def.cast != WHEEL_CAST_CYLINDER { return false }
+    if finite(def.width) == false || (def.cast == WHEEL_CAST_CYLINDER && def.width <= 0.0) { return false }
     d = math.length(def.direction)
     f = math.length(def.forward)
     if d <= 0.0 || f <= 0.0 { return false }
@@ -384,7 +401,8 @@ new_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
     if v == null { return null }
     v.wheels = basics.alloc(MAX_WHEELS * sizeof(VehicleWheel))
     v.bars = basics.alloc(MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar))
-    if v.wheels == null || v.bars == null {
+    v.cast_points = basics.alloc(2 * CYLINDER_SIDES * sizeof(Vec3))
+    if v.wheels == null || v.bars == null || v.cast_points == null {
         free_vehicle(v)
         return null
     }
@@ -448,6 +466,7 @@ create_vehicle(world_id: WorldId, def: VehicleDef) -> *Vehicle {
 free_vehicle(v: *Vehicle) {
     if v.wheels != null { basics.free_bytes(v.wheels, MAX_WHEELS * sizeof(VehicleWheel)) }
     if v.bars != null { basics.free_bytes(v.bars, MAX_ANTI_ROLL_BARS * sizeof(AntiRollBar)) }
+    if v.cast_points != null { basics.free_bytes(v.cast_points, 2 * CYLINDER_SIDES * sizeof(Vec3)) }
     basics.free_bytes(v as ptr, sizeof(Vehicle))
 }
 
@@ -633,6 +652,8 @@ wheel_local_transform(v: *Vehicle, index: int) -> Transform {
 // chassis's own shapes; the gearbox's shifts.
 struct WheelCast {
     chassis: int
+    up: Vec3                // against the suspension's travel
+    min_cos: float          // cos(max_slope): a hit's normal must lean no further from up
     result: RayResult
 }
 
@@ -642,6 +663,9 @@ wheel_ray_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float,
     if body.index1 == c.chassis { return 0.0 - 1.0 }
     if dynamics.shape_is_sensor(shape_id) { return 0.0 - 1.0 }
     if fraction == 0.0 { return 0.0 - 1.0 }
+    // Too steep to stand on: a wall beside the tyre, the far face of a
+    // kerb (Jolt's max slope angle). The cast goes on past it.
+    if math.dot(normal, c.up) < c.min_cos { return 0.0 - 1.0 }
     c.result.shape_id = shape_id
     c.result.point = point
     c.result.normal = normal
@@ -653,11 +677,71 @@ wheel_ray_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float,
     return fraction
 }
 
+// A ray down from `from` past the chassis, any surface (the ride height's).
 cast_ray_down(v: *Vehicle, world_id: WorldId, from: Vec3, translation: Vec3) -> RayResult {
-    cast = WheelCast { chassis: v.chassis.index1, result: physics_world.RayResult { shape_id: ShapeId { index1: 0, world0: 0, generation: 0 }, point: math.vec3_zero(),
+    cast = WheelCast { chassis: v.chassis.index1, up: math.vec3_zero(), min_cos: 0.0 - 2.0,
+            result: physics_world.RayResult { shape_id: ShapeId { index1: 0, world0: 0, generation: 0 }, point: math.vec3_zero(),
             normal: math.vec3_zero(), user_material_id: 0 as long, fraction: 0.0, triangle_index: 0, child_index: 0, node_visits: 0, leaf_visits: 0, hit: false } }
     physics_world.cast_ray(world_id, from, translation, shape.default_query_filter(), wheel_ray_visitor, (&cast) as ptr)
     return cast.result
+}
+
+// The wheel's cast from `from` along `translation` (the suspension's
+// travel and a tyre radius more): a ray, or the tyre's shape (a sphere,
+// or a cylinder about the axle `axle` with a corner straight down
+// `translation`, the rolling direction `forward` across it), the hub at
+// `from`. The closest hit that is ground.
+cast_wheel(v: *Vehicle, w: *VehicleWheel, world_id: WorldId, from: Vec3, translation: Vec3, forward: Vec3) -> RayResult {
+    dir = math.normalize(translation)
+    cast = WheelCast { chassis: v.chassis.index1, up: math.neg(dir), min_cos: tyre.exact_cos(v.def.max_slope),
+            result: physics_world.RayResult { shape_id: ShapeId { index1: 0, world0: 0, generation: 0 }, point: math.vec3_zero(),
+            normal: math.vec3_zero(), user_material_id: 0 as long, fraction: 0.0, triangle_index: 0, child_index: 0, node_visits: 0, leaf_visits: 0, hit: false } }
+    filter = shape.default_query_filter()
+    if w.def.cast == WHEEL_CAST_RAY {
+        physics_world.cast_ray(world_id, from, translation, filter, wheel_ray_visitor, (&cast) as ptr)
+        return cast.result
+    }
+    if w.def.cast == WHEEL_CAST_SPHERE {
+        points = v.cast_points as Vec3[]
+        points[0] = math.vec3_zero()
+        physics_world.cast_shape(world_id, from, distance.shape_proxy(v.cast_points, 1, w.def.radius), translation, filter, wheel_ray_visitor, (&cast) as ptr)
+        return cast.result
+    }
+    // The rim's two circles, the axle across the travel and the rolling
+    // direction (both made square to the travel).
+    along = math.normalize(math.sub(forward, math.mul_sv(math.dot(forward, dir), dir)))
+    axle = math.cross(dir, along)
+    half = math.mul_sv(0.5 * w.def.width, axle)
+    points = v.cast_points as Vec3[]
+    k = 0
+    while k < CYLINDER_SIDES {
+        angle = 2.0 * math.PI * (k as float) / (CYLINDER_SIDES as float)
+        rim = math.add(math.mul_sv(w.def.radius * tyre.exact_cos(angle), dir), math.mul_sv(w.def.radius * tyre.exact_sin(angle), along))
+        points[2 * k] = math.add(rim, half)
+        points[2 * k + 1] = math.sub(rim, half)
+        k = k + 1
+    }
+    physics_world.cast_shape(world_id, from, distance.shape_proxy(v.cast_points, 2 * CYLINDER_SIDES, 0.0), translation, filter, wheel_ray_visitor, (&cast) as ptr)
+    return cast.result
+}
+
+// The suspension's length at which the tyre's shape passes through the
+// hit point p: its hub down the travel from the top until the point is a
+// radius from it, in the wheel's plane for a cylinder (the width along
+// the axle takes no part), in space for a sphere. The cast itself stops a
+// slop short of the touch (a zero-radius rim) or a slop into it (a
+// sphere's radius): the point it finds is the ground's, exact.
+shape_length(w: *VehicleWheel, top: Vec3, dir: Vec3, forward: Vec3, p: Vec3) -> float {
+    q = math.sub(p, top)
+    t = math.dot(q, dir)
+    side = math.sub(q, math.mul_sv(t, dir))
+    if w.def.cast == WHEEL_CAST_CYLINDER {
+        along = math.normalize(math.sub(forward, math.mul_sv(math.dot(forward, dir), dir)))
+        side = math.mul_sv(math.dot(side, along), along)
+    }
+    reach2 = w.def.radius * w.def.radius - math.dot(side, side)
+    t = t - math.sqrt_float(math.max_float(reach2, 0.0))
+    return math.clamp_float(t, 0.0, w.def.max_length)
 }
 
 // Ackermann: the wheel on the inside of the turn steers more, so both
@@ -688,13 +772,33 @@ cast_wheels(world_id: WorldId, time_step: float, context: ptr) {
         top = math.transform_point(xf, w.def.position)
         dir = math.rotate_vector(xf.q, w.def.direction)
         reach = w.def.max_length + w.def.radius
-        hit = cast_ray_down(v, world_id, top, math.mul_sv(reach, dir))
+        // A ray from the top; a shape with its hub a tyre radius above the
+        // top, so both reach as far and meet the ground at the same
+        // length, and a wheel bottomed on its stop still finds it.
+        from = top
+        if w.def.cast != WHEEL_CAST_RAY { from = math.sub(top, math.mul_sv(w.def.radius, dir)) }
+        cs = math.compute_cos_sin(w.steer)
+        local_up = math.neg(w.def.direction)
+        steered = math.add(math.mul_sv(cs.cosine, w.def.forward), math.mul_sv(cs.sine, math.cross(local_up, w.def.forward)))
+        forward = math.rotate_vector(xf.q, steered)
+        hit = cast_wheel(v, w, world_id, from, math.mul_sv(reach, dir), forward)
         was = w.contact
         w.contact = hit.hit
         if w.contact {
             w.point = hit.point
             w.normal = hit.normal
             w.length = math.max_float(hit.fraction * reach - w.def.radius, 0.0)
+            if w.def.cast != WHEEL_CAST_RAY {
+                // A cylinder's flat bottom touches flat ground along its
+                // width and the cast gives an end of it: the contact is
+                // taken in the wheel's middle plane, where the ray's is,
+                // so the spring's lever arm does not hop across the tyre.
+                if w.def.cast == WHEEL_CAST_CYLINDER {
+                    axle = math.normalize(math.cross(dir, forward))
+                    w.point = math.sub(hit.point, math.mul_sv(math.dot(math.sub(hit.point, top), axle), axle))
+                }
+                w.length = shape_length(w, top, dir, forward, w.point)
+            }
             // The friction of the material under the tyre: a track mesh's
             // or height field's triangle's (asphalt, kerb, grass), a
             // compound child's, a convex shape's own (#250).
