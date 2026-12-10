@@ -628,6 +628,27 @@ saving process's addresses. Until `restore_vehicle` or `load_state`
 binds them again, the joint does nothing. Either way the vehicle runs on
 to the same bits.
 
+**Moving ground (#248).** A wheel stands on whatever its ray finds
+except the chassis: static, kinematic or dynamic. Every velocity the
+wheel reads (the suspension's closing speed, the tyre's slip) is the
+chassis point's over the ground point's, as PhysX's vehicle takes the
+road's velocity from the hit actor, so a lift or a moving platform
+carries the car. On a dynamic body the wheel's impulses also go on that
+body, equal and opposite at the contact, and its velocity is read live in
+the solve, as Jolt's wheels are two-body constraints: a car pushes a
+trolley back as it drives off it, and loads a crate it stands on. The
+vehicle's joint is then solved serially (in the overflow colour, which
+runs on one thread before the colours and may touch a third body; see
+`joint_set_solve_serially`), and the car and the body under it sleep and
+wake together. On static and kinematic ground the joint keeps its colour
+and every existing car gives the same bits. Measured
+(tests/test_vehicle.ae): a parked car on a kinematic platform moving at
+3 m/s moves with it, 0.27 mm along the deck after 3 s; a car driving off
+on a free 2 t flatbed on a frictionless floor pushes the flatbed back,
+the two keeping their momentum to 4e-6 of the car's, and the floor
+carries both their weights to 0.1 %. A wheel on an articulation's link
+reads the link's velocity but does not push it yet (#297).
+
 The car keeps its chassis awake while it has throttle, a shift under way,
 the engine above idle or a wheel turning, as Jolt's does. Below
 `low_speed` the tyre is a damper with no static friction, so a car held
