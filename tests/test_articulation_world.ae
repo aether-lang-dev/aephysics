@@ -6,8 +6,14 @@
 // mass, a ragdoll-like tree dropped on its legs lands and comes to rest
 // (explicit and implicit), an impulse on a link's body moves the tree, a
 // fixed arm holds a box up, links of one articulation pass through each
-// other, joints on links are refused, a world holding one is not saved,
-// and an articulation leaves the world cleanly.
+// other, a world holding one is not saved, and an articulation leaves the
+// world cleanly. Then joints on links (#268): a bob welded to a hinged rod
+// swings as one rod, a hinge or ball joint on a free link moves as on a
+// plain body, a box hung from an arm by a ball, distance or prismatic
+// joint is held with its anchors moving together after the relax pass, a
+// jointed ball keeps a floating chain's momentum, a tree holding a welded
+// ball lands without flaring, and the kinds not solved on links yet and
+// loops closed in one tree are refused.
 
 extern exit(code: int)
 
@@ -304,7 +310,7 @@ test_elastic_strike() {
 // here: the momentum projection's velocities unseen by the relax pass, and
 // the implicit step's centrifugal stiffness growing the legs' rates to the
 // cap.
-tree_lands(implicit: bool) {
+tree_lands(implicit: bool, holds_ball: bool) {
     def = dynamics.default_world_def()
     world_id = dynamics.create_world(&def)
     box = ground(world_id)
@@ -336,6 +342,30 @@ tree_lands(implicit: bool) {
         dynamics.create_capsule_shape(dynamics.articulation_link_body(world_id, index, k), &sdef, manifold.capsule(math.vec3(0.0, 0.0 - 0.05, 0.0), math.vec3(0.0, 0.0 - 0.15, 0.0), 0.05))
         k = k + 1
     }
+    // Holding a 2 kg ball welded to a foot (a ragdoll holding a prop): the
+    // weld is solved against the foot's response, refreshed each sub-step
+    // (taken once a step, the explicit tree went to NaN on landing). It
+    // does not come to rest: landing with the ball leaves a leg's capsules
+    // rolling on the ground (w r = v to the digit) and the legs' first
+    // links spinning about their own axes at 10 rad/s, motion no
+    // frictionless joint or capsule takes out (joint friction is #252 part
+    // C); it lands with no flare and stays on the ground.
+    if holds_ball {
+        wb = dynamics.default_body_def()
+        wb.kind = dynamics.BODY_DYNAMIC
+        foot = articulation.link_transform(a, 6)
+        wb.position = math.transform_point(foot, math.vec3(0.0, 0.0 - 0.3, 0.0))
+        wb.rotation = foot.q
+        ball = dynamics.create_body(world_id, &wb)
+        bs = dynamics.default_shape_def()
+        bs.density = 2.0 / (4.0 / 3.0 * math.PI * 0.001)
+        dynamics.create_sphere_shape(ball, &bs, manifold.sphere(math.vec3_zero(), 0.1))
+        wj = dynamics.default_weld_joint_def()
+        wj.base.body_id_a = dynamics.articulation_link_body(world_id, index, 6)
+        wj.base.body_id_b = ball
+        wj.base.local_frame_a = at(math.vec3(0.0, 0.0 - 0.3, 0.0))
+        dynamics.create_weld_joint(world_id, &wj)
+    }
     // Landed by step 40 (2/3 s): from then on its energy only drains, as
     // the legs fold and settle.
     landed = 0.0
@@ -349,8 +379,9 @@ tree_lands(implicit: bool) {
     }
     name = "explicit"
     if implicit { name = "implicit" }
+    if holds_ball { name = "${name}, holding a ball" }
     ensure("${name}: no flare after landing (${highest} J at most, ${landed} J landed)", landed > 0.0 && highest < landed)
-    ensure("${name}: at rest (${articulation.kinetic_energy(a)} J)", articulation.kinetic_energy(a) < 0.1)
+    if holds_ball == false { ensure("${name}: at rest (${articulation.kinetic_energy(a)} J)", articulation.kinetic_energy(a) < 0.1) }
     lowest = 100.0
     k = 0
     while k < 25 {
@@ -428,7 +459,7 @@ test_box_on_arm() {
 }
 
 // Two links of one articulation laid over each other do not push apart, and
-// a joint on a link is refused.
+// a joint of a kind not solved against a link's response yet is refused.
 test_no_self_collision_no_joints() {
     world_id = zero_gravity_world()
     a = articulation.create_articulation(2, true)
@@ -448,11 +479,15 @@ test_no_self_collision_no_joints() {
     bdef = dynamics.default_body_def()
     bdef.kind = dynamics.BODY_DYNAMIC
     other = dynamics.create_body(world_id, &bdef)
-    jdef = dynamics.default_revolute_joint_def()
+    jdef = dynamics.default_wheel_joint_def()
     jdef.base.body_id_a = dynamics.articulation_link_body(world_id, index, 1)
     jdef.base.body_id_b = other
-    joint = dynamics.create_revolute_joint(world_id, &jdef)
-    ensure("a joint on a link is refused", dynamics.joint_is_valid(joint) == false)
+    joint = dynamics.create_wheel_joint(world_id, &jdef)
+    ensure("a wheel joint on a link is refused (#268)", dynamics.joint_is_valid(joint) == false)
+    ldef = dynamics.default_spherical_joint_def()
+    ldef.base.body_id_a = dynamics.articulation_link_body(world_id, index, 0)
+    ldef.base.body_id_b = dynamics.articulation_link_body(world_id, index, 1)
+    ensure("a joint closing a loop in one tree is refused (#267)", dynamics.joint_is_valid(dynamics.create_spherical_joint(world_id, &ldef)) == false)
     // Not saved while it holds one (its state is not in a snapshot yet).
     held, held_count = snapshot.save_world(world_id)
     ensure("a world holding an articulation is not saved", held == null && held_count == 0)
@@ -465,6 +500,264 @@ test_no_self_collision_no_joints() {
     articulation.destroy_articulation(a)
     dynamics.destroy_world(world_id)
     hull.destroy_hull(cube)
+}
+
+// --- joints on links (#268) --------------------------------------------------------------------
+
+// The anchors' distance apart, in world space.
+anchor_gap(joint: JointId, link_body: BodyId, frame_a: Vec3, body: BodyId, frame_b: Vec3) -> float {
+    pa = math.transform_point(dynamics.body_get_transform(link_body), frame_a)
+    pb = math.transform_point(dynamics.body_get_transform(body), frame_b)
+    return math.length(math.sub(pa, pb))
+}
+
+// A 1 kg bob welded to the tip of a hinged 1 m rod swings as one rod
+// carrying both masses: the weld solved against the link's response in its
+// tree (the hinge's I / d^2 along the swing, the link's own mass along the
+// rod), not against the link's free body.
+test_weld_bob() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = articulation.create_articulation(1, false)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 0.5, 0.0), rod_inertia(1.0, 1.0))
+    articulation.set_joint_position(a, 0, 0.6)
+    index = dynamics.add_articulation(world_id, a)
+    rod = dynamics.articulation_link_body(world_id, index, 0)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    tilt = math.make_quat_from_axis_angle(math.vec3_axis_z(), 0.6)
+    bdef.position = math.rotate_vector(tilt, math.vec3(0.0, 0.0 - 1.0, 0.0))
+    bdef.rotation = tilt
+    bob = dynamics.create_body(world_id, &bdef)
+    small = math.make_diagonal_matrix(0.0001, 0.0001, 0.0001)
+    dynamics.body_set_mass_data(bob, MassData { mass: 1.0, center: math.vec3_zero(), inertia: small })
+    wdef = dynamics.default_weld_joint_def()
+    wdef.base.body_id_a = rod
+    wdef.base.body_id_b = bob
+    wdef.base.local_frame_a = at(math.vec3(0.0, 0.0 - 1.0, 0.0))
+    joint = dynamics.create_weld_joint(world_id, &wdef)
+    ensure("a weld on a link is made", dynamics.joint_is_valid(joint))
+    // The one rod: 2 kg, its centre at 0.75 m, its inertia about it the
+    // rod's and the bob's moved there.
+    both = articulation.create_articulation(1, false)
+    across = 1.0 / 12.0 + 0.25 * 0.25 + 0.0001 + 0.25 * 0.25
+    articulation.add_link(both, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 2.0, math.vec3(0.0, 0.0 - 0.75, 0.0),
+                          math.make_diagonal_matrix(across, 0.001 + 0.0001, across))
+    articulation.set_joint_position(both, 0, 0.6)
+    worst = 0.0
+    gap = 0.0
+    slip = 0.0
+    i = 0
+    while i < 120 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        articulation.step(both, 1.0 / 60.0, 4)
+        worst = math.max_float(worst, math.abs_float(articulation.get_joint_position(a, 0) - articulation.get_joint_position(both, 0)))
+        gap = math.max_float(gap, anchor_gap(joint, rod, math.vec3(0.0, 0.0 - 1.0, 0.0), bob, math.vec3_zero()))
+        // The weld's point block is its last: after the rigid relax pass
+        // the two ends' points move together (their spins differ by what
+        // the point's impulse turned the rod after the rotation's block,
+        // as a plain weld's do).
+        tip = dynamics.body_get_position(bob)
+        slip = math.max_float(slip, math.length(math.sub(dynamics.body_get_world_point_velocity(rod, tip), dynamics.body_get_linear_velocity(bob))))
+        i = i + 1
+    }
+    ensure("swings as the one rod does (${worst} rad apart at worst)", worst < 0.01)
+    ensure("the weld holds (${gap} m apart at worst)", gap < 0.002)
+    ensure("its ends' points move together (${slip} m/s apart at worst)", slip < 1e-3)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    articulation.destroy_articulation(both)
+    dynamics.destroy_world(world_id)
+}
+
+// A body hinged (or ball-jointed) to a floating one-link articulation, in
+// zero gravity, moves as it does hinged to the same plain body: a free
+// link's response is its body's.
+joined_like_plain(spherical: bool) {
+    world_id = zero_gravity_world()
+    inertia = math.make_diagonal_matrix(0.2, 0.3, 0.4)
+    a = articulation.create_articulation(1, true)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3(0.0, 0.0, 0.0)), 2.0, math.vec3_zero(), inertia)
+    articulation.set_root_velocity(a, SpatialVector { angular: math.vec3(0.0, 0.0, 1.5), linear: math.vec3(0.3, 0.0, 0.0) })
+    index = dynamics.add_articulation(world_id, a)
+    link_body = dynamics.articulation_link_body(world_id, index, 0)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 0.0, 5.0)
+    bdef.angular_velocity = math.vec3(0.0, 0.0, 1.5)
+    bdef.linear_velocity = math.vec3(0.3, 0.0, 0.0)
+    plain = dynamics.create_body(world_id, &bdef)
+    dynamics.body_set_mass_data(plain, MassData { mass: 2.0, center: math.vec3_zero(), inertia: inertia })
+    rdef = dynamics.default_body_def()
+    rdef.kind = dynamics.BODY_DYNAMIC
+    rdef.position = math.vec3(1.0, 0.0, 0.0)
+    rdef.linear_velocity = math.vec3(0.0, 2.0, 0.0)
+    rider = dynamics.create_body(world_id, &rdef)
+    dynamics.body_set_mass_data(rider, MassData { mass: 1.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.05, 0.05, 0.05) })
+    rdef.position = math.vec3(1.0, 0.0, 5.0)
+    twin = dynamics.create_body(world_id, &rdef)
+    dynamics.body_set_mass_data(twin, MassData { mass: 1.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.05, 0.05, 0.05) })
+    if spherical {
+        sdef = dynamics.default_spherical_joint_def()
+        sdef.base.local_frame_a = at(math.vec3(0.5, 0.0, 0.0))
+        sdef.base.local_frame_b = at(math.vec3(0.0 - 0.5, 0.0, 0.0))
+        sdef.base.body_id_a = link_body
+        sdef.base.body_id_b = rider
+        ensure("a ball joint on a link is made", dynamics.joint_is_valid(dynamics.create_spherical_joint(world_id, &sdef)))
+        sdef.base.body_id_a = plain
+        sdef.base.body_id_b = twin
+        dynamics.create_spherical_joint(world_id, &sdef)
+    } else {
+        hdef = dynamics.default_revolute_joint_def()
+        hdef.base.local_frame_a = at(math.vec3(0.5, 0.0, 0.0))
+        hdef.base.local_frame_b = at(math.vec3(0.0 - 0.5, 0.0, 0.0))
+        hdef.base.body_id_a = link_body
+        hdef.base.body_id_b = rider
+        ensure("a hinge on a link is made", dynamics.joint_is_valid(dynamics.create_revolute_joint(world_id, &hdef)))
+        hdef.base.body_id_a = plain
+        hdef.base.body_id_b = twin
+        dynamics.create_revolute_joint(world_id, &hdef)
+    }
+    worst = 0.0
+    i = 0
+    while i < 120 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        offset = math.vec3(0.0, 0.0, 5.0)
+        worst = math.max_float(worst, math.length(math.sub(math.add(dynamics.body_get_position(rider), offset), dynamics.body_get_position(twin))))
+        worst = math.max_float(worst, math.length(math.sub(math.add(dynamics.body_get_position(link_body), offset), dynamics.body_get_position(plain))))
+        i = i + 1
+    }
+    name = "hinge"
+    if spherical { name = "ball joint" }
+    ensure("${name}: moves as on a plain body (${worst} m apart at worst)", worst < 2e-4)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+// A 10 kg box hung from the tip of an arm held level by a stiff drive, by
+// a ball joint, a rigid 0.5 m distance joint or a prismatic joint sliding
+// along the arm on a spring: the joint holds the box at the tip, and the
+// arm bends by the box's weight on its spring.
+box_hangs_from_arm(kind: int) {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = articulation.create_articulation(1, false)
+    beam_inertia = math.make_diagonal_matrix(0.01, 4.0 * 4.0 / 12.0, 4.0 * 4.0 / 12.0)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 4.0, math.vec3(1.0, 0.0, 0.0), beam_inertia)
+    index = dynamics.add_articulation(world_id, a)
+    arm = dynamics.articulation_link_body(world_id, index, 0)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(2.0, 0.0 - 0.5, 0.0)
+    box = dynamics.create_body(world_id, &bdef)
+    dynamics.body_set_mass_data(box, MassData { mass: 10.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.5, 0.5, 0.5) })
+    name = "ball joint"
+    hang = 0.0
+    joint = dynamics.null_joint_id()
+    if kind == dynamics.JOINT_SPHERICAL {
+        sdef = dynamics.default_spherical_joint_def()
+        sdef.base.body_id_a = arm
+        sdef.base.body_id_b = box
+        sdef.base.local_frame_a = at(math.vec3(2.0, 0.0, 0.0))
+        sdef.base.local_frame_b = at(math.vec3(0.0, 0.5, 0.0))
+        joint = dynamics.create_spherical_joint(world_id, &sdef)
+    } else if kind == dynamics.JOINT_DISTANCE {
+        name = "distance joint"
+        hang = 0.5
+        bdef.position = math.vec3(2.0, 0.0 - 1.0, 0.0)
+        dynamics.body_set_transform(box, bdef.position, math.quat_identity())
+        ddef = dynamics.default_distance_joint_def()
+        ddef.base.body_id_a = arm
+        ddef.base.body_id_b = box
+        ddef.base.local_frame_a = at(math.vec3(2.0, 0.0, 0.0))
+        ddef.base.local_frame_b = at(math.vec3(0.0, 0.5, 0.0))
+        ddef.length = 0.5
+        joint = dynamics.create_distance_joint(world_id, &ddef)
+    } else {
+        name = "prismatic joint"
+        pdef = dynamics.default_prismatic_joint_def()
+        pdef.base.body_id_a = arm
+        pdef.base.body_id_b = box
+        pdef.base.local_frame_a = at(math.vec3(2.0, 0.0, 0.0))
+        pdef.base.local_frame_b = at(math.vec3(0.0, 0.5, 0.0))
+        pdef.enable_spring = true
+        pdef.hertz = 5.0
+        pdef.damping_ratio = 1.0
+        joint = dynamics.create_prismatic_joint(world_id, &pdef)
+    }
+    ensure("${name}: made on a link", dynamics.joint_is_valid(joint))
+    gap = 0.0
+    slip = 0.0
+    i = 0
+    while i < 240 {
+        q = articulation.get_joint_position(a, 0)
+        qd = articulation.get_joint_velocity(a, 0)
+        articulation.set_joint_force(a, 0, math.vec3(0.0 - 8000.0 * q - 400.0 * qd, 0.0, 0.0))
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        // The step ends on the rigid relax pass: against the arm's response
+        // at its tip, one pass leaves the anchors moving together along the
+        // joint's last block: the ball's point; the rope; across the slide,
+        // where the prismatic joint holds B's anchor on A's line.
+        tip = math.transform_point(dynamics.body_get_transform(arm), math.vec3(2.0, 0.0, 0.0))
+        held = math.transform_point(dynamics.body_get_transform(box), math.vec3(0.0, 0.5, 0.0))
+        along = math.rotate_vector(dynamics.body_get_rotation(arm), math.vec3_axis_x())
+        offset = math.length(math.sub(held, tip)) - hang
+        relative = math.sub(dynamics.body_get_world_point_velocity(box, held), dynamics.body_get_world_point_velocity(arm, tip))
+        if kind == dynamics.JOINT_DISTANCE {
+            relative = math.mul_sv(math.dot(relative, math.normalize(math.sub(held, tip))), math.vec3_axis_x())
+        } else if kind == dynamics.JOINT_PRISMATIC {
+            off_line = math.sub(held, tip)
+            offset = math.length(math.sub(off_line, math.mul_sv(math.dot(off_line, along), along)))
+            relative = math.sub(dynamics.body_get_world_point_velocity(box, held), dynamics.body_get_world_point_velocity(arm, held))
+            relative = math.sub(relative, math.mul_sv(math.dot(relative, along), along))
+        }
+        if i > 120 { gap = math.max_float(gap, math.abs_float(offset)) }
+        slip = math.max_float(slip, math.length(relative))
+        i = i + 1
+    }
+    sag = (4.0 * 10.0 * 1.0 + 10.0 * 10.0 * 2.0) / 8000.0
+    close("${name}: the arm bends by the box's weight", articulation.get_joint_position(a, 0), 0.0 - sag, 0.05 * sag)
+    ensure("${name}: holds the box at the tip (${gap} m off)", gap < 0.001)
+    ensure("${name}: the anchors move together (${slip} m/s apart at worst)", slip < 2e-5)
+    ensure("${name}: at rest", math.length(dynamics.body_get_linear_velocity(box)) < 0.01)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+// A ball joined to the tip of a floating chain in zero gravity, thrown
+// sideways: the joint's impulses are equal and opposite, so the momentum
+// of ball and chain holds.
+test_jointed_ball_momentum() {
+    world_id = zero_gravity_world()
+    a = chain(4, 0.5, true, false, math.vec3_zero())
+    index = dynamics.add_articulation(world_id, a)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 0.0 - 2.2, 0.0)
+    bdef.linear_velocity = math.vec3(3.0, 0.0, 1.0)
+    ball = dynamics.create_body(world_id, &bdef)
+    dynamics.body_set_mass_data(ball, MassData { mass: 2.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.02, 0.02, 0.02) })
+    sdef = dynamics.default_spherical_joint_def()
+    sdef.base.body_id_a = dynamics.articulation_link_body(world_id, index, 3)
+    sdef.base.body_id_b = ball
+    sdef.base.local_frame_a = at(math.vec3(0.0, 0.0 - 0.5, 0.0))
+    sdef.base.local_frame_b = at(math.vec3(0.0, 0.2, 0.0))
+    dynamics.create_spherical_joint(world_id, &sdef)
+    p0 = math.add(articulation.linear_momentum(a), math.mul_sv(2.0, dynamics.body_get_linear_velocity(ball)))
+    i = 0
+    while i < 120 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        i = i + 1
+    }
+    p1 = math.add(articulation.linear_momentum(a), math.mul_sv(2.0, dynamics.body_get_linear_velocity(ball)))
+    ensure("the chain was pulled along (${articulation.linear_momentum(a).x})", articulation.linear_momentum(a).x > 1.0)
+    drift = math.length(math.sub(p1, p0)) / math.length(p0)
+    ensure("momentum holds (${drift} of it drifted)", drift < 1e-5)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
 }
 
 // A world with a box on the ground stepped and destroyed: what the first
@@ -494,11 +787,20 @@ main() {
     test_chain_on_ground()
     test_ball_strikes_chain()
     test_elastic_strike()
-    tree_lands(false)
-    tree_lands(true)
+    tree_lands(false, false)
+    tree_lands(true, false)
+    tree_lands(false, true)
+    tree_lands(true, true)
     test_impulse_on_link_body()
     test_box_on_arm()
     test_no_self_collision_no_joints()
+    test_weld_bob()
+    joined_like_plain(false)
+    joined_like_plain(true)
+    box_hangs_from_arm(dynamics.JOINT_SPHERICAL)
+    box_hangs_from_arm(dynamics.JOINT_DISTANCE)
+    box_hangs_from_arm(dynamics.JOINT_PRISMATIC)
+    test_jointed_ball_momentum()
     ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
     if failures > 0 {
         println("articulation_world: ${failures} of ${checks} checks failed")

@@ -59,7 +59,7 @@ import aephysics.articulation
 exports (
     reserve_scratch, mesh_cache_of, convex_cache_of, ConvexCache, CONTACT_CACHE_WORDS,
     WorldDef, BodyDef, ShapeDef, MotionLocks, WorldId, BodyId, ShapeId,
-    WorldArticulation, BodyLink, ContactSide, ArticulatedContact, IS_ARTICULATION_LINK, add_articulation, articulated_contact_at,
+    WorldArticulation, BodyLink, ContactSide, ArticulatedContact, ArticulatedJoint, IS_ARTICULATION_LINK, add_articulation, articulated_contact_at, articulated_joint_at, joint_on_link, kind_on_links,
     write_articulation_velocities, write_articulation_poses, sync_articulation_bodies, remove_articulation, articulation_link_body,
     world_articulation_at, world_articulation_count, world_has_articulations, body_link, body_is_articulation_link,
     World, Body, BodySim, BodyState, WorldShape, Contact, ContactEdge, Joint, JointEdge,
@@ -567,6 +567,18 @@ remove_articulation(world_id: WorldId, index: int) {
 }
 
 articulated_contact_at(w: *World, index: int) -> *ArticulatedContact { return (w.articulated_contacts.data + index * sizeof(ArticulatedContact)) as *ArticulatedContact }
+articulated_joint_at(w: *World, index: int) -> *ArticulatedJoint { return (w.articulated_joints.data + index * sizeof(ArticulatedJoint)) as *ArticulatedJoint }
+
+// Whether a joint sim's bodies include an articulation's link.
+joint_on_link(w: *World, base: *JointSim) -> bool {
+    return body_link(w, base.body_id_a).articulation != NULL_INDEX || body_link(w, base.body_id_b).articulation != NULL_INDEX
+}
+
+// The joint kinds a link's body takes (#268): those whose blocks the
+// articulated tail solves against the link's response.
+kind_on_links(kind: int) -> bool {
+    return kind == JOINT_DISTANCE || kind == JOINT_FILTER || kind == JOINT_PRISMATIC || kind == JOINT_REVOLUTE || kind == JOINT_SPHERICAL || kind == JOINT_WELD
+}
 
 // The links' velocities onto their bodies' states (the awake ones).
 write_articulation_velocities(w: *World, wa: *WorldArticulation) {
@@ -1723,6 +1735,7 @@ struct World {
     articulations: Buffer          // WorldArticulation
     body_links: Buffer             // BodyLink
     articulated_contacts: Buffer   // ArticulatedContact: the step's, for the overflow's contacts on links
+    articulated_joints: Buffer     // ArticulatedJoint: the step's, for the overflow's joints on links
 }
 
 // One side of a contact on an articulation's link (#252 part B): its
@@ -1741,6 +1754,12 @@ struct ContactSide {
 }
 
 struct ArticulatedContact {
+    a: ContactSide
+    b: ContactSide
+}
+
+// A joint on a link: its sides' responses, as a contact's (#268).
+struct ArticulatedJoint {
     a: ContactSide
     b: ContactSide
 }
@@ -2008,6 +2027,7 @@ init_world_contents(w: *World, def: *WorldDef) {
     w.articulations = basics.buffer_create(sizeof(WorldArticulation), 0)
     w.body_links = basics.buffer_create(sizeof(BodyLink), 0)
     w.articulated_contacts = basics.buffer_create(sizeof(ArticulatedContact), 0)
+    w.articulated_joints = basics.buffer_create(sizeof(ArticulatedJoint), 0)
     w.joint_state_bits = basics.bitset_create(64)
     w.hit_event_bits = basics.bitset_create(64)
     w.awake_island_bits = basics.bitset_create(64)
@@ -2123,6 +2143,7 @@ free_world_contents(w: *World) {
     basics.buffer_destroy(&w.articulations)
     basics.buffer_destroy(&w.body_links)
     basics.buffer_destroy(&w.articulated_contacts)
+    basics.buffer_destroy(&w.articulated_joints)
     basics.bitset_destroy(&w.joint_state_bits)
     basics.bitset_destroy(&w.hit_event_bits)
     basics.bitset_destroy(&w.awake_island_bits)
@@ -6338,6 +6359,11 @@ wake_solver_set(w: *World, set_index: int) {
 add_joint_to_graph(w: *World, sim: *JointSim, j: *Joint) {
     body_a = body_at(w, j.edge_a.body_id)
     body_b = body_at(w, j.edge_b.body_id)
+    // A joint on a link is solved serially, against the link's response (#268).
+    if ((body_a.flags | body_b.flags) & IS_ARTICULATION_LINK) != 0 {
+        place_joint_in_color(w, sim, j, OVERFLOW_INDEX)
+        return
+    }
     place_joint_in_color(w, sim, j, assign_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind))
 }
 
@@ -6379,7 +6405,9 @@ recolor_joints(w: *World, joint_ids: ptr, colors: ptr, count: int) {
             j = joint_at(w, ids[k])
             body_a = body_at(w, j.edge_a.body_id)
             body_b = body_at(w, j.edge_b.body_id)
-            place_joint_in_color(w, (held + k * sizeof(JointSim)) as *JointSim, j, assign_wanted_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind, wanted[k]))
+            color_index = OVERFLOW_INDEX
+            if ((body_a.flags | body_b.flags) & IS_ARTICULATION_LINK) == 0 { color_index = assign_wanted_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind, wanted[k]) }
+            place_joint_in_color(w, (held + k * sizeof(JointSim)) as *JointSim, j, color_index)
         }
         k = k + 1
     }
@@ -7405,7 +7433,7 @@ create_custom_joint(world_id: WorldId, def: *CustomJointDef) -> JointId {
     if def.functions == null { return null_joint_id() }
     // A recording could not replay the host's callbacks (#247).
     if world_id.index1 < 1 || recording_on(world_id.index1 - 1) { return null_joint_id() }
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_CUSTOM)
     if w == null { return null_joint_id() }
     w.locked = true
     pair = create_joint(w, &def.base, JOINT_CUSTOM)
@@ -7480,7 +7508,9 @@ name_joint_sim(sim: *JointSim, j: *Joint) {
 create_joint_in_graph(w: *World, j: *Joint) -> *JointSim {
     body_a = body_at(w, j.edge_a.body_id)
     body_b = body_at(w, j.edge_b.body_id)
-    color_index = assign_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind)
+    // A joint on a link is solved serially, against the link's response (#268).
+    color_index = OVERFLOW_INDEX
+    if ((body_a.flags | body_b.flags) & IS_ARTICULATION_LINK) == 0 { color_index = assign_color(&w.constraint_graph, body_a.id, body_b.id, body_a.kind, body_b.kind) }
     color = graph_color(w, color_index)
     index = basics.buffer_push(&color.joint_sims)
     sim = joint_sim_at(&color.joint_sims, index)
@@ -7610,15 +7640,20 @@ joint_edge_prev(w: *World, key: int) -> int {
 }
 
 // The world of a joint definition, unlocked; null when it is not usable.
-joint_world(world_id: WorldId, def: *JointDef) -> *World {
+joint_world(world_id: WorldId, def: *JointDef, kind: int) -> *World {
     if world_is_valid(world_id) == false { return null }
     w = get_world_from_id(world_id)
     if w.locked { return null }
     if body_is_valid(def.body_id_a) == false || body_is_valid(def.body_id_b) == false { return null }
     if def.body_id_a.world0 != w.world_id || def.body_id_b.world0 != w.world_id { return null }
     if def.body_id_a.index1 == def.body_id_b.index1 { return null }
-    // A joint on an articulation's link comes later (#252).
-    if ((get_body_full_id(w, def.body_id_a).flags | get_body_full_id(w, def.body_id_b).flags) & IS_ARTICULATION_LINK) != 0 { return null }
+    // A joint on an articulation's link, of the kinds solved against its
+    // response (#268); the rest later.
+    if ((get_body_full_id(w, def.body_id_a).flags | get_body_full_id(w, def.body_id_b).flags) & IS_ARTICULATION_LINK) != 0 && kind_on_links(kind) == false { return null }
+    // Not between two links of one tree: a loop closed through it needs
+    // the links' coupled response (#267), not each one's alone.
+    link_a = body_link(w, get_body_full_id(w, def.body_id_a).id)
+    if link_a.articulation != NULL_INDEX && link_a.articulation == body_link(w, get_body_full_id(w, def.body_id_b).id).articulation { return null }
     if math.is_valid_transform(def.local_frame_a) == false || math.is_valid_transform(def.local_frame_b) == false { return null }
     if valid_nonnegative(def.force_threshold) == false || valid_nonnegative(def.torque_threshold) == false { return null }
     if valid_nonnegative(def.constraint_hertz) == false || valid_nonnegative(def.constraint_damping_ratio) == false { return null }
@@ -7645,7 +7680,7 @@ create_distance_joint(world_id: WorldId, def: *DistanceJointDef) -> JointId {
 
 // create_distance_joint's work, unrecorded.
 create_distance_joint_internal(world_id: WorldId, def: *DistanceJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_DISTANCE)
     if w == null { return null_joint_id() }
     if math.is_valid_float(def.length) == false || def.length <= 0.0 || valid_range(def.lower_spring_force, def.upper_spring_force) == false { return null_joint_id() }
     if valid_spring(def.hertz, def.damping_ratio) == false || math.is_valid_float(def.min_length) == false || math.is_valid_float(def.max_length) == false { return null_joint_id() }
@@ -7682,7 +7717,7 @@ create_motor_joint(world_id: WorldId, def: *MotorJointDef) -> JointId {
 
 // create_motor_joint's work, unrecorded.
 create_motor_joint_internal(world_id: WorldId, def: *MotorJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_MOTOR)
     if w == null { return null_joint_id() }
     if math.is_valid_vec3(def.linear_velocity) == false || math.is_valid_vec3(def.angular_velocity) == false { return null_joint_id() }
     if valid_nonnegative(def.max_velocity_force) == false || valid_nonnegative(def.max_velocity_torque) == false { return null_joint_id() }
@@ -7718,7 +7753,7 @@ create_filter_joint(world_id: WorldId, def: *FilterJointDef) -> JointId {
 
 // create_filter_joint's work, unrecorded.
 create_filter_joint_internal(world_id: WorldId, def: *FilterJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_FILTER)
     if w == null { return null_joint_id() }
     w.locked = true
     pair = create_joint(w, &def.base, JOINT_FILTER)
@@ -7739,7 +7774,7 @@ create_parallel_joint(world_id: WorldId, def: *ParallelJointDef) -> JointId {
 
 // create_parallel_joint's work, unrecorded.
 create_parallel_joint_internal(world_id: WorldId, def: *ParallelJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_PARALLEL)
     if w == null { return null_joint_id() }
     if valid_spring(def.hertz, def.damping_ratio) == false || valid_nonnegative(def.max_torque) == false { return null_joint_id() }
     w.locked = true
@@ -7765,7 +7800,7 @@ create_prismatic_joint(world_id: WorldId, def: *PrismaticJointDef) -> JointId {
 
 // create_prismatic_joint's work, unrecorded.
 create_prismatic_joint_internal(world_id: WorldId, def: *PrismaticJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_PRISMATIC)
     if w == null { return null_joint_id() }
     if valid_range(def.lower_translation, def.upper_translation) == false || math.is_valid_float(def.target_translation) == false { return null_joint_id() }
     if valid_spring(def.hertz, def.damping_ratio) == false || valid_nonnegative(def.max_motor_force) == false || math.is_valid_float(def.motor_speed) == false { return null_joint_id() }
@@ -7799,7 +7834,7 @@ create_revolute_joint(world_id: WorldId, def: *RevoluteJointDef) -> JointId {
 
 // create_revolute_joint's work, unrecorded.
 create_revolute_joint_internal(world_id: WorldId, def: *RevoluteJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_REVOLUTE)
     if w == null { return null_joint_id() }
     if math.is_valid_float(def.lower_angle) == false || math.is_valid_float(def.upper_angle) == false || math.is_valid_float(def.target_angle) == false { return null_joint_id() }
     if valid_spring(def.hertz, def.damping_ratio) == false || valid_nonnegative(def.max_motor_torque) == false || math.is_valid_float(def.motor_speed) == false { return null_joint_id() }
@@ -7836,7 +7871,7 @@ create_spherical_joint(world_id: WorldId, def: *SphericalJointDef) -> JointId {
 
 // create_spherical_joint's work, unrecorded.
 create_spherical_joint_internal(world_id: WorldId, def: *SphericalJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_SPHERICAL)
     if w == null { return null_joint_id() }
     pi = math.PI
     if valid_nonnegative(def.cone_angle) == false || def.cone_angle > 0.99 * pi || math.is_valid_quat(def.target_rotation) == false { return null_joint_id() }
@@ -8097,7 +8132,7 @@ create_weld_joint(world_id: WorldId, def: *WeldJointDef) -> JointId {
 
 // create_weld_joint's work, unrecorded.
 create_weld_joint_internal(world_id: WorldId, def: *WeldJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_WELD)
     if w == null { return null_joint_id() }
     if valid_spring(def.angular_hertz, def.angular_damping_ratio) == false || valid_spring(def.linear_hertz, def.linear_damping_ratio) == false { return null_joint_id() }
     w.locked = true
@@ -8124,7 +8159,7 @@ create_wheel_joint(world_id: WorldId, def: *WheelJointDef) -> JointId {
 
 // create_wheel_joint's work, unrecorded.
 create_wheel_joint_internal(world_id: WorldId, def: *WheelJointDef) -> JointId {
-    w = joint_world(world_id, &def.base)
+    w = joint_world(world_id, &def.base, JOINT_WHEEL)
     if w == null { return null_joint_id() }
     if valid_range(def.lower_suspension_limit, def.upper_suspension_limit) == false { return null_joint_id() }
     // Reversed steering limits would push the wheel both ways at once.
