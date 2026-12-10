@@ -846,10 +846,35 @@ the response changes sharply, and an impulse sized for the sub-step's
 start over-relaxes: a ragdoll folding onto itself gained 1120 J after
 landing. Taken again, its total energy never rises.
 
-Hang a ragdoll's limbs clear of its torso when it collides with itself.
 Links hinged inside another link, or lying along each other, can never be
-pushed apart, and that diverges (#274); filter such pairs out with the
-shapes' filter groups.
+pushed apart. The bench's ragdoll first hung that way, colliding with
+itself, went to NaN by step 82: the push out of a contact a joint holds
+shut takes impulses without bound (6300 J in its first step) and the tree
+spun up to 415 m/s. Two of PhysX's guards on links bound it (#274), and it
+now settles within 3 s, explicit or implicit:
+- Constraint force mixing on contacts between two links of one tree:
+  0.025 of the links' largest response to a force is added to each such
+  row's (PhysX's `cfmScale`), so no impulse is past 40 times what a link's
+  own mass would take. PhysX has no term for it in the impulse, so it
+  under-relaxes the row and leaves its solution where it was; the
+  restitution pass takes the exact mass back. Its first step is 33 J.
+- Every link held to its world's speeds, as a body is: its centre to the
+  world's `maximum_linear_speed` (400 m/s) and its spin to a quarter turn
+  a step, by a force through the tree that brings it back within the
+  sub-step (PhysX's link caps, 100 m/s and 50 rad/s).
+Either alone is not enough: without the caps the tree still reaches NaN,
+without the mixing its first step is 4500 J. Hang limbs clear of the
+torso all the same, or filter such pairs with the shapes' filter groups:
+a contradictory start is flung once before it settles.
+
+A link takes its body's damping (`body_set_linear_damping`, the angular
+one) as a force through the tree, slowing a lone link as a body by
+1 / (1 + h c) a sub-step. On an articulation of its own,
+`articulation_set_link_damping` and `articulation_set_link_max_velocity`
+set a link's damping and held speeds (none by default; PhysX's link
+defaults are 0.05 and 100 m/s, 50 rad/s). The drag is taken at the
+velocities a sub-step begins with, as a body's damping: taken again at
+the explicit step's midpoint, a link held to 47 rad/s came out at 63.5.
 
 Contacts and joints on links are solved in the solver's serial overflow,
 after the plain ones, so worlds without articulations step as before, bit

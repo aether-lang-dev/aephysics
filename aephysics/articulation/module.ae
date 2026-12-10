@@ -46,6 +46,8 @@ exports (
     articulation_set_joint_damping, articulation_get_joint_damping, articulation_set_max_joint_velocity, articulation_get_max_joint_velocity,
     articulation_enable_implicit, articulation_is_implicit, articulation_dof_count,
     articulation_set_link_gravity_scale, articulation_set_link_external, articulation_get_link_mass, articulation_set_link_mass,
+    articulation_set_link_damping, articulation_get_link_linear_damping, articulation_get_link_angular_damping,
+    articulation_set_link_max_velocity, articulation_get_link_max_linear_velocity, articulation_get_link_max_angular_velocity,
     articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_integrate_velocities, articulation_integrate_positions,
@@ -176,6 +178,25 @@ struct Articulation {
     // forces' share, the impulses applied since; in `linear`.
     held_momentum: SpatialVector
     impulse_stamp: int             // propagate_impulse's count, its links' marks
+    // The links' drag (#274), LinkDrag[capacity], null until a link has
+    // any; and 1 / h of the sub-step under way, which the drag is for.
+    drag: ptr
+    inv_h: float
+}
+
+// A link's drag, PhysX's on an articulation link (#274): its damping (1/s,
+// linear on its centre's velocity, angular on its spin, as a body's) and
+// the speeds it is held to (m/s at its centre, rad/s), each a force in the
+// articulated-body pass. Kept apart from the links, which the steps walk.
+struct LinkDrag {
+    linear_damping: float
+    angular_damping: float
+    max_linear_velocity: float
+    max_angular_velocity: float
+    // The drag as a force, taken at the velocities the sub-step began with
+    // and held through it, as a body's damping is (the midpoint's pass,
+    // taking it again halfway, left a link at 63.5 rad/s of a 47 held).
+    force: SpatialVector
 }
 
 // A link's joint position, saved while the implicit step probes.
@@ -286,12 +307,15 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.scratch_bytes = 0
     a.held_momentum = spatial_zero()
     a.impulse_stamp = 0
+    a.drag = null
+    a.inv_h = 0.0
     return a
 }
 
 destroy_articulation(a: *Articulation) {
     if a == null { return }
     if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
+    if a.drag != null { basics.free_bytes(a.drag, a.capacity * sizeof(LinkDrag)) }
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
 }
@@ -373,6 +397,90 @@ articulation_set_joint_force(a: *Articulation, index: int, force: Vec3) { articu
 // force through its centre of mass and a torque about it in world space,
 // held until set again.
 articulation_set_link_gravity_scale(a: *Articulation, index: int, scale: float) { articulation_link(a, index).gravity_scale = scale }
+
+link_drag(a: *Articulation, index: int) -> *LinkDrag { return (a.drag + index * sizeof(LinkDrag)) as *LinkDrag }
+
+// The drag array made, every link with none: no damping, no speed held.
+ensure_drag(a: *Articulation) {
+    if a.drag != null { return }
+    a.drag = basics.alloc(a.capacity * sizeof(LinkDrag))
+    i = 0
+    while i < a.capacity {
+        d = link_drag(a, i)
+        d.linear_damping = 0.0
+        d.angular_damping = 0.0
+        d.max_linear_velocity = math.MAX_FLOAT
+        d.max_angular_velocity = math.MAX_FLOAT
+        d.force = spatial_zero()
+        i = i + 1
+    }
+}
+
+// A link's damping (1/s, 0 for none, PhysX's link default 0.05): its
+// centre's velocity and its spin slowed as a body's are, by 1 / (1 + h c)
+// a sub-step for the link alone, as a force through the tree. A world's
+// link takes its body's (body_set_linear_damping and the angular one).
+articulation_set_link_damping(a: *Articulation, index: int, linear: float, angular: float) {
+    if index < 0 || index >= a.count || (linear >= 0.0) == false || (angular >= 0.0) == false { return }
+    if a.drag == null && linear == 0.0 && angular == 0.0 { return }
+    ensure_drag(a)
+    d = link_drag(a, index)
+    d.linear_damping = linear
+    d.angular_damping = angular
+}
+
+articulation_get_link_linear_damping(a: *Articulation, index: int) -> float {
+    if a.drag == null || index < 0 || index >= a.count { return 0.0 }
+    return link_drag(a, index).linear_damping
+}
+
+articulation_get_link_angular_damping(a: *Articulation, index: int) -> float {
+    if a.drag == null || index < 0 || index >= a.count { return 0.0 }
+    return link_drag(a, index).angular_damping
+}
+
+// The speeds a link is held to: its centre's (m/s) and its spin (rad/s);
+// none by default (PhysX's link defaults are 100 m/s and 50 rad/s). A
+// link past one is brought back to it within the sub-step by a force
+// through the tree, as PhysX does, so the rest of the tree takes its
+// share: what bounds a tree whose links are driven apart without end
+// (#274).
+articulation_set_link_max_velocity(a: *Articulation, index: int, linear: float, angular: float) {
+    if index < 0 || index >= a.count || (linear > 0.0) == false || (angular > 0.0) == false { return }
+    ensure_drag(a)
+    d = link_drag(a, index)
+    d.max_linear_velocity = linear
+    d.max_angular_velocity = angular
+}
+
+articulation_get_link_max_linear_velocity(a: *Articulation, index: int) -> float {
+    if a.drag == null || index < 0 || index >= a.count { return math.MAX_FLOAT }
+    return link_drag(a, index).max_linear_velocity
+}
+
+articulation_get_link_max_angular_velocity(a: *Articulation, index: int) -> float {
+    if a.drag == null || index < 0 || index >= a.count { return math.MAX_FLOAT }
+    return link_drag(a, index).max_angular_velocity
+}
+
+// The link's drag as a force on it, in its frame about its origin: its
+// damping in a body's implicit form, c / (1 + h c), and, past a held
+// speed, what brings it back within the sub-step, (1 - max / speed) / h.
+drag_force(a: *Articulation, link: *ArticulationLink, index: int) -> SpatialVector {
+    d = link_drag(a, index)
+    h = 0.0
+    if a.inv_h > 0.0 { h = 1.0 / a.inv_h }
+    center = math.add(link.v.linear, math.cross(link.v.angular, link.com))
+    linear = d.linear_damping / (1.0 + h * d.linear_damping)
+    speed = math.length(center)
+    if speed > d.max_linear_velocity { linear = linear + (1.0 - d.max_linear_velocity / speed) * a.inv_h }
+    angular = d.angular_damping / (1.0 + h * d.angular_damping)
+    spin = math.length(link.v.angular)
+    if spin > d.max_angular_velocity { angular = angular + (1.0 - d.max_angular_velocity / spin) * a.inv_h }
+    f = math.mul_sv(0.0 - link.mass * linear, center)
+    torque = math.mul_sv(0.0 - angular, math.mul_mv(link.inertia, link.v.angular))
+    return SpatialVector { angular: math.add(torque, math.cross(link.com, f)), linear: f }
+}
 articulation_set_link_external(a: *Articulation, index: int, force: Vec3, torque: Vec3) {
     link = articulation_link(a, index)
     link.external_force = force
@@ -477,6 +585,11 @@ accelerations(a: *Articulation) {
         applied = world_force_in_link(link, link.external_force, link.external_torque)
         link.applied = spatial_add(applied, SpatialVector { angular: math.cross(link.com, weight), linear: weight })
         link.pa = bias_force(link)
+        if a.drag != null {
+            drag = link_drag(a, i)
+            drag.force = drag_force(a, link, i)
+            link.pa = spatial_sub(link.pa, drag.force)
+        }
         i = i + 1
     }
     // Backward: each link's articulated inertia and bias passed to its parent.
@@ -521,11 +634,20 @@ accelerations(a: *Articulation) {
 // midpoint's pass): the articulated inertias, U and D^-1 depend on the
 // poses alone, so only the bias forces are passed up again, with no 6x6
 // product, transform or inverse.
-bias_accelerations(a: *Articulation) {
+//
+// The explicit step's midpoint holds the drag taken at the start (`fresh`
+// false); the implicit step's probes take it at their velocities, so that
+// it is implicit as the rest.
+bias_accelerations(a: *Articulation, fresh: bool) {
     i = 0
     while i < a.count {
         link = articulation_link(a, i)
         link.pa = bias_force(link)
+        if a.drag != null {
+            drag = link_drag(a, i)
+            if fresh { drag.force = drag_force(a, link, i) }
+            link.pa = spatial_sub(link.pa, drag.force)
+        }
         i = i + 1
     }
     i = a.count - 1
@@ -644,6 +766,7 @@ articulation_integrate_velocities(a: *Articulation, h: float) {
 // The velocities' half: a floating tree's momentum due noted from the
 // kinematics the accelerations are taken on, the velocities, the guards.
 new_velocities(a: *Articulation, h: float, current: bool) {
+    a.inv_h = 1.0 / h
     before = a.root_velocity
     floating = is_floating(a)
     implicit = a.implicit && articulation_dof_count(a) > 0
@@ -683,13 +806,15 @@ articulation_integrate_positions(a: *Articulation, h: float) {
 
 is_floating(a: *Articulation) -> bool { return a.count > 0 && articulation_link(a, 0).kind == JOINT_FREE }
 
-// The sum of gravity and the links' applied forces.
+// The sum of gravity, the links' applied forces and their drag (taken at
+// the velocities as they are).
 external_force(a: *Articulation) -> Vec3 {
     force = math.vec3_zero()
     i = 0
     while i < a.count {
         link = articulation_link(a, i)
         force = math.add(force, math.add(math.mul_sv(link.mass * link.gravity_scale, a.gravity), link.external_force))
+        if a.drag != null { force = math.add(force, math.rotate_vector(link.world.q, link_drag(a, i).force.linear)) }
         i = i + 1
     }
     return force
@@ -943,7 +1068,7 @@ midpoint_velocities(a: *Articulation, h: float) {
     }
     scatter_velocities(a, mid)
     update_velocities(a)
-    bias_accelerations(a)
+    bias_accelerations(a, false)
     gather(a, f, true)
     k = 0
     while k < n {
@@ -1178,7 +1303,7 @@ implicit_velocities(a: *Articulation, h: float) {
         probe[k] = v0[k] + eps
         scatter_velocities(a, probe)
         update_velocities(a)
-        bias_accelerations(a)
+        bias_accelerations(a, true)
         gather(a, probe, true)
         j = 0
         while j < n {
@@ -1200,7 +1325,7 @@ implicit_velocities(a: *Articulation, h: float) {
     }
     scatter_velocities(a, rest)
     update_velocities(a)
-    bias_accelerations(a)
+    bias_accelerations(a, true)
     gather(a, rest, true)
     k = 0
     while k < n {
