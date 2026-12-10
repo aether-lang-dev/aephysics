@@ -225,6 +225,41 @@ What it says:
 run it with no arguments for PhysX's recommended setting, or
 `4 tgs 1 1` for aephysics's budget.
 
+### Contacts on links: deferred impulses and Omegas (2026-12-10, #271)
+
+Two changes from the table above, both PhysX's. First, a pass over the
+contacts on links gathers each impulse up its link's path to the root and
+flushes every tree once at the pass's end (PhysX's deferred Z). It had
+taken each impulse through the whole tree and rewritten every link body.
+Second, the contacts' and joints' responses come from every link's Omega,
+taken in one pass over the tree at each pose. Each side had taken six test
+impulses along its path every sub-step. Both reproduce the old values to
+1e-9 on trees of every joint kind (tests/test_articulation_dynamics.ae).
+The world scenes' tips after 600 steps agree with main's to within
+1e-6 m (the sums run in another order), except the new pile of boxes,
+which is chaotic and ends 0.4 mm apart.
+
+bench/articulation.ae, main (`3824a5e`) against the branch, best of six
+alternating runs, one sitting, ms per step:
+
+| scene | main | #271 | ratio |
+|---|---|---|---|
+| tree on the ground | 0.440 | 0.214 | 0.49 |
+| tree colliding with itself | 0.676 | 0.327 | 0.48 |
+| tree on the ground, driven and limited | 0.440 | 0.314 | 0.71 |
+| tree on the ground, sleeping (sleep on) | 0.191 | 0.092 | 0.48 |
+| tree under 64 boxes (new: many contacts a link) | 1.10 | 0.46 | 0.42 |
+| scenes without contacts | unchanged | unchanged | 1.0 |
+
+Against PhysX TGS at four sub-steps, in a second sitting (best of three):
+the tree on the ground 0.230 against 0.141 ms (1.6 times, from 2.7), the
+tree colliding with itself 0.324 against 0.203 (1.6 times, from 3.7), the
+driven tree on the ground 0.313 against 0.158 (2.0 times, from 2.7). What
+is left of the gap: each contact still reads its link's velocity down the
+path and the joints' rows still sweep the whole tree a pass, and the
+world's own step (the broad phase and the collide pass for 25 bodies) is
+in the time too.
+
 Not measured: Bullet (an older sequential-impulse design without sub-stepping, the
 collision library under GTA IV/V's RAGE -- Euphoria sat on it, but the
 solver is not where the field is today). Rapier is Rust and its idioms

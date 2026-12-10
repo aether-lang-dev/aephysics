@@ -129,7 +129,11 @@ after the bodies' velocities are integrated, its poses after theirs, and
 its links' bodies written from it. Contacts that touch a link go to the
 overflow colour and are moved to its tail, so the plain passes run over
 the same contacts as before; the tail is solved against each link's 6x6
-response in the tree, and an impulse there goes into the tree at once.
+response in the tree, from the tree's Omegas taken once per pose
+(`articulation_link_omegas`, stamped by `articulations_moved`). A
+contact's impulse is gathered up its link's path and every tree touched
+is flushed once at the end of each pass (#271, PhysX's deferred
+impulses); a joint's goes into the tree at once.
 Joints on links go to the overflow too, where they stay in place; its
 serial passes send each to its kind's articulated solve, the kind's own
 blocks against the sides' responses. When both sides are links of one

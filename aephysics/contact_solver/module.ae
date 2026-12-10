@@ -773,8 +773,7 @@ plain_side(inv_mass: float, inv_inertia: Matrix3) -> ContactSide {
 
 contact_side(w: *World, link: BodyLink, inv_mass: float, inv_inertia: Matrix3) -> ContactSide {
     if link.articulation == NULL_INDEX { return plain_side(inv_mass, inv_inertia) }
-    wa = dynamics.world_articulation_at(w, link.articulation)
-    r = articulation.link_response(wa.articulation, link.link)
+    r = link_side_response(w, link.articulation, link.link)
     return ContactSide { linear_from_force: r.linear_from_force, linear_from_torque: r.linear_from_torque,
                          angular_from_force: r.angular_from_force, angular_from_torque: r.angular_from_torque,
                          articulation: link.articulation, link: link.link, impulse: math.vec3_zero(), angular_impulse: math.vec3_zero(),
@@ -835,6 +834,25 @@ refresh_pair(w: *World, sa: *ContactSide, sb: *ContactSide) {
     if sa.coupled { couple_sides(w, sa, sb) }
 }
 
+// A link's response at its tree's present pose, from the tree's Omegas,
+// taken for all its links at the first contact or joint on the tree since
+// the trees last moved (#271; dynamics.articulations_moved): one O(links)
+// pass a tree a pose, shared by every contact and joint on it, where each
+// side took six test impulses along its link's path.
+link_side_response(w: *World, index: int, link: int) -> articulation.LinkResponse {
+    wa = dynamics.world_articulation_at(w, index)
+    a = wa.articulation
+    stride = w.link_omegas.stride
+    if wa.omega_stamp != w.omega_stamp {
+        wa.omega_stamp = w.omega_stamp
+        wa.omega_at = w.link_omegas.count
+        basics.buffer_reserve(&w.link_omegas, wa.omega_at + articulation.link_count(a))
+        w.link_omegas.count = wa.omega_at + articulation.link_count(a)
+        articulation.link_omegas(a, w.link_omegas.data + wa.omega_at * stride)
+    }
+    return articulation.response_from_omega(a, link, w.link_omegas.data + (wa.omega_at + link) * stride)
+}
+
 // The side's velocities changed by an impulse p and an angular impulse t
 // on the other side.
 push_other(s: *ContactSide, p: Vec3, t: Vec3, v: *Vec3, w: *Vec3) {
@@ -888,13 +906,45 @@ pair_turn(sa: *ContactSide, sb: *ContactSide) -> Matrix3 {
     return turn
 }
 
+// A link side's velocities while its tree gathers the pass's impulses
+// (#271): its body's state is the pass's start, the tree's own velocity
+// with the impulses so far is current. Narrowed as the state keeps them.
+side_velocity(ctx: *StepContext, s: *ContactSide, v: *Vec3, w: *Vec3) {
+    if s.articulation == NULL_INDEX { return }
+    wa = dynamics.world_articulation_at(ctx.world, s.articulation)
+    if wa.deferred == false { return }
+    velocity = articulation.deferred_link_velocity(wa.articulation, s.link)
+    v[0] = math.widen3(math.narrow3(velocity.linear))
+    w[0] = math.widen3(math.narrow3(velocity.angular))
+}
+
 // The pass's velocities kept: a link's through its articulation (every
-// link's body follows), a dynamic body's into its state.
+// link's body follows), a dynamic body's into its state. A joint's side
+// (joint_solver's passes read the link bodies' states between joints).
 finish_side(ctx: *StepContext, s: *ContactSide, state: *BodyState, v: Vec3, w: Vec3) {
     if s.articulation != NULL_INDEX {
         wa = dynamics.world_articulation_at(ctx.world, s.articulation)
         articulation.apply_world_impulse(wa.articulation, s.link, s.impulse, s.angular_impulse)
         dynamics.write_articulation_velocities(ctx.world, wa)
+    } else if (state.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        state.v = math.narrow3(v)
+        state.w = math.narrow3(w)
+    }
+    s.impulse = math.vec3_zero()
+    s.angular_impulse = math.vec3_zero()
+}
+
+// A contact's side kept: a link's impulse gathered on its tree, up the
+// link's path (#271; flushed into every joint and link body once at the
+// pass's end, flush_articulated), a dynamic body's into its state.
+defer_side(ctx: *StepContext, s: *ContactSide, state: *BodyState, v: Vec3, w: Vec3) {
+    if s.articulation != NULL_INDEX {
+        wa = dynamics.world_articulation_at(ctx.world, s.articulation)
+        if wa.deferred == false {
+            articulation.begin_deferred(wa.articulation)
+            wa.deferred = true
+        }
+        articulation.apply_deferred_world_impulse(wa.articulation, s.link, s.impulse, s.angular_impulse)
     } else if (state.flags & dynamics.DYNAMIC_FLAG) != 0 {
         state.v = math.narrow3(v)
         state.w = math.narrow3(w)
@@ -970,7 +1020,7 @@ refresh_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, co
 
 refresh_side(w: *World, s: *ContactSide) {
     if s.articulation == NULL_INDEX { return }
-    r = articulation.link_response(dynamics.world_articulation_at(w, s.articulation).articulation, s.link)
+    r = link_side_response(w, s.articulation, s.link)
     s.linear_from_force = r.linear_from_force
     s.linear_from_torque = r.linear_from_torque
     s.angular_from_force = r.angular_from_force
@@ -989,6 +1039,28 @@ warm_start_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int,
         warm_start_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - start))
         index = index + 1
     }
+    flush_articulated(ctx, count - start)
+}
+
+// The impulses each tree gathered in the pass through all its joints and
+// onto its links' bodies, once per tree (#271).
+flush_articulated(ctx: *StepContext, contacts: int) {
+    k = 0
+    while k < contacts {
+        ac = dynamics.articulated_contact_at(ctx.world, k)
+        flush_side(ctx, &ac.a)
+        flush_side(ctx, &ac.b)
+        k = k + 1
+    }
+}
+
+flush_side(ctx: *StepContext, s: *ContactSide) {
+    if s.articulation == NULL_INDEX { return }
+    wa = dynamics.world_articulation_at(ctx.world, s.articulation)
+    if wa.deferred == false { return }
+    articulation.flush_deferred(wa.articulation)
+    dynamics.write_articulation_velocities(ctx.world, wa)
+    wa.deferred = false
 }
 
 solve_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int, use_bias: bool) {
@@ -997,6 +1069,7 @@ solve_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, coun
         solve_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - start), use_bias)
         index = index + 1
     }
+    flush_articulated(ctx, count - start)
 }
 
 apply_articulated_restitution(ctx: *StepContext, constraints: ptr, start: int, count: int) {
@@ -1007,6 +1080,7 @@ apply_articulated_restitution(ctx: *StepContext, constraints: ptr, start: int, c
         if propagate || cc.restitution != 0.0 { restitution_articulated(ctx, cc, dynamics.articulated_contact_at(ctx.world, index - start)) }
         index = index + 1
     }
+    flush_articulated(ctx, count - start)
 }
 
 // With `loads`, the points' load stiffness too, which is taken once a step.
@@ -1083,8 +1157,10 @@ warm_start_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articulat
     if cc.index_b != NULL_INDEX { state_b = state_at(ctx.states, cc.index_b) }
     v_a = math.widen3(state_a.v)
     w_a = math.widen3(state_a.w)
+    side_velocity(ctx, sa, &v_a, &w_a)
     v_b = math.widen3(state_b.v)
     w_b = math.widen3(state_b.w)
+    side_velocity(ctx, sb, &v_b, &w_b)
     manifold_index = 0
     while manifold_index < cc.manifold_count {
         constraint = manifold_constraint_at(cc.constraints, manifold_index)
@@ -1102,8 +1178,8 @@ warm_start_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articulat
         twist_pair(sa, sb, turn, &v_a, &w_a, &v_b, &w_b)
         manifold_index = manifold_index + 1
     }
-    finish_side(ctx, sa, state_a, v_a, w_a)
-    finish_side(ctx, sb, state_b, v_b, w_b)
+    defer_side(ctx, sa, state_a, v_a, w_a)
+    defer_side(ctx, sb, state_b, v_b, w_b)
 }
 
 // solve_contacts's pass for a contact on a link: the same biases, limits
@@ -1120,9 +1196,11 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
     if cc.index_b != NULL_INDEX { state_b = state_at(ctx.states, cc.index_b) }
     v_a = math.widen3(state_a.v)
     w_a = math.widen3(state_a.w)
+    side_velocity(ctx, sa, &v_a, &w_a)
     dq_a = math.widen_quat(state_a.dq)
     v_b = math.widen3(state_b.v)
     w_b = math.widen3(state_b.w)
+    side_velocity(ctx, sb, &v_b, &w_b)
     dq_b = math.widen_quat(state_b.dq)
     dp = math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp))
     softness = cc.softness
@@ -1209,8 +1287,8 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
         }
         manifold_index = manifold_index + 1
     }
-    finish_side(ctx, sa, state_a, v_a, w_a)
-    finish_side(ctx, sb, state_b, v_b, w_b)
+    defer_side(ctx, sa, state_a, v_a, w_a)
+    defer_side(ctx, sb, state_b, v_b, w_b)
 }
 
 // apply_restitution's pass for a contact on a link.
@@ -1227,9 +1305,11 @@ restitution_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articula
     if cc.index_b != NULL_INDEX { state_b = state_at(ctx.states, cc.index_b) }
     v_a = math.widen3(state_a.v)
     w_a = math.widen3(state_a.w)
+    side_velocity(ctx, sa, &v_a, &w_a)
     dq_a = math.widen_quat(state_a.dq)
     v_b = math.widen3(state_b.v)
     w_b = math.widen3(state_b.w)
+    side_velocity(ctx, sb, &v_b, &w_b)
     dq_b = math.widen_quat(state_b.dq)
     dp = math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp))
     manifold_index = 0
@@ -1271,6 +1351,6 @@ restitution_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articula
         }
         manifold_index = manifold_index + 1
     }
-    finish_side(ctx, sa, state_a, v_a, w_a)
-    finish_side(ctx, sb, state_b, v_b, w_b)
+    defer_side(ctx, sa, state_a, v_a, w_a)
+    defer_side(ctx, sb, state_b, v_b, w_b)
 }

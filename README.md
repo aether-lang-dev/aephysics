@@ -196,9 +196,10 @@ and its TGS solver holds it only with four sub-steps, at 39 ms.
 Articulations were measured against PhysX's on the same trees
 ([bench/RESULTS.md](bench/RESULTS.md#articulations-against-physxs-2026-12-10-252)):
 a free tree or chain steps two to three times faster than PhysX's TGS at
-the same four sub-steps, a tree touching the ground about three times
-slower, and PhysX's recommended single step blows up on two ragdoll
-scenes that aephysics holds.
+the same four sub-steps, a tree touching the ground 1.6 to 2 times slower
+since PhysX's deferred impulses came in (#271, from about three times), and
+PhysX's recommended single step blows up on two ragdoll scenes that
+aephysics holds.
 
 ## Building and testing
 

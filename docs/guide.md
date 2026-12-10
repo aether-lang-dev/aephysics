@@ -768,9 +768,9 @@ one thread (bench/articulation.ae: a 100-link chain takes 0.09 ms per step
 at 4 sub-steps). Against PhysX 5.13's articulations on the same scenes
 ([bench/RESULTS.md](../bench/RESULTS.md#articulations-against-physxs-2026-12-10-252)),
 a free tree's sub-step costs a half to a third of PhysX's TGS sub-step,
-while a tree on the ground costs about three times PhysX's (#271), and
-PhysX's recommended single step blows up on the ragdolls that four
-sub-steps hold.
+while a tree on the ground cost about three times PhysX's until #271 made
+it 1.6 to 2 times, and PhysX's recommended single step blows up on the
+ragdolls that four sub-steps hold.
 
 ### Joint limits, drives, friction and armature
 
@@ -941,8 +941,18 @@ written from it each time. A contact on a link is solved against the
 link's response in the tree, the 6x6 world-frame response to an impulse
 there that Featherstone's propagation gives, so a ball striking a link
 moves the whole tree and keeps the momentum, and an elastic ball
-rebounds off a hinged rod by its effective mass, I / d^2. The impulse goes
-into the tree at once, and every link's body follows. A link's mass,
+rebounds off a hinged rod by its effective mass, I / d^2. A pass over the
+contacts on links gathers each impulse up its link's path to the root
+alone, reads a link's velocity down its path through what is gathered,
+and moves every joint and link body once at the pass's end, as PhysX's
+deferred impulses do (#271): the same velocities as applying each impulse
+through the whole tree at once, at O(depth) a contact where that was
+O(links). The responses come from every link's inverse operational-space
+inertia (Omega), taken in one pass over the tree at each pose and shared
+by all the contacts and joints on it, where each side took six test
+impulses along its path. Together they halved the cost of a tree in a
+world: 0.44 to 0.21 ms a step on the ground, 1.10 to 0.46 ms under a
+pile of 64 boxes (bench/articulation.ae). A link's mass,
 gravity scale and forces come from its body at each step, and an impulse
 on its body (`body_apply_linear_impulse` and the rest) goes into the tree.
 
