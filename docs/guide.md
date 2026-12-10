@@ -765,7 +765,12 @@ sub-steps, gains energy without end. Two answers, as PhysX gives:
 
 The explicit step costs about 0.23 microseconds per link per sub-step on
 one thread (bench/articulation.ae: a 100-link chain takes 0.09 ms per step
-at 4 sub-steps).
+at 4 sub-steps). Against PhysX 5.13's articulations on the same scenes
+([bench/RESULTS.md](../bench/RESULTS.md#articulations-against-physxs-2026-12-10-252)),
+a free tree's sub-step costs a half to a third of PhysX's TGS sub-step,
+while a tree on the ground costs about three times PhysX's (#271), and
+PhysX's recommended single step blows up on the ragdolls that four
+sub-steps hold.
 
 ### Joint limits, drives, friction and armature
 
