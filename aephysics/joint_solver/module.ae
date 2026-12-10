@@ -3523,6 +3523,16 @@ prepare_articulated_joint(base: *JointSim, aj: *ArticulatedJoint) {
     } else if kind == dynamics.JOINT_PRISMATIC {
         p = dynamics.prismatic_joint_of(base)
         p.rotation_mass = math.semidefinite_inverse(turn)
+    } else if kind == dynamics.JOINT_MOTOR {
+        m = dynamics.motor_joint_of(base)
+        m.angular_mass = math.semidefinite_inverse(turn)
+    } else if kind == dynamics.JOINT_WHEEL {
+        wj = dynamics.wheel_joint_of(base)
+        matrix_a = math.make_matrix_from_quat(wj.frame_a.q)
+        matrix_b = math.make_matrix_from_quat(wj.frame_b.q)
+        wj.suspension_mass = inverse_or_zero(pair_mass_along(aj, wj.frame_a.p, wj.frame_b.p, matrix_a.cx))
+        wj.spin_mass = axis_mass(turn, matrix_b.cz)
+        wj.steering_mass = axis_mass(turn, steering_axis(matrix_a, matrix_b))
     }
 }
 
@@ -3534,6 +3544,10 @@ warm_start_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *Articulate
     }
     if kind == dynamics.JOINT_PRISMATIC {
         warm_start_articulated_prismatic(base, ctx, aj)
+        return
+    }
+    if kind == dynamics.JOINT_WHEEL {
+        warm_start_articulated_wheel(base, ctx, aj)
         return
     }
     linear = math.vec3_zero()
@@ -3567,6 +3581,19 @@ warm_start_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *Articulate
         frame_b = s.frame_b.p
         index_a = s.index_a
         index_b = s.index_b
+    } else if kind == dynamics.JOINT_MOTOR {
+        m = dynamics.motor_joint_of(base)
+        linear = math.add(m.linear_velocity_impulse, m.linear_spring_impulse)
+        angular = math.add(m.angular_velocity_impulse, m.angular_spring_impulse)
+        frame_a = m.frame_a.p
+        frame_b = m.frame_b.p
+        index_a = m.index_a
+        index_b = m.index_b
+    } else if kind == dynamics.JOINT_PARALLEL {
+        pj = dynamics.parallel_joint_of(base)
+        angular = math.blend2(pj.perp_impulse.x, pj.perp_axis_x, pj.perp_impulse.y, pj.perp_axis_y)
+        index_a = pj.index_a
+        index_b = pj.index_b
     } else {
         return
     }
@@ -3630,6 +3657,9 @@ solve_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoin
     else if kind == dynamics.JOINT_WELD { solve_articulated_weld(base, ctx, aj, use_bias) }
     else if kind == dynamics.JOINT_REVOLUTE { solve_articulated_revolute(base, ctx, aj, use_bias) }
     else if kind == dynamics.JOINT_SPHERICAL { solve_articulated_spherical(base, ctx, aj, use_bias) }
+    else if kind == dynamics.JOINT_MOTOR { solve_articulated_motor(base, ctx, aj) }
+    else if kind == dynamics.JOINT_PARALLEL { solve_articulated_parallel(base, ctx, aj) }
+    else if kind == dynamics.JOINT_WHEEL { solve_articulated_wheel(base, ctx, aj, use_bias) }
 }
 
 // The point block of a weld, hinge or ball joint, softened as the
@@ -4424,6 +4454,314 @@ draw_wheel_joint(draw: *DebugDraw, sim: *JointSim, transform_a: Transform, trans
     segment(math.add(frame_b.p, math.mul_sv(0.0 - 0.5 * scale, matrix_b.cz)), math.add(frame_b.p, math.mul_sv(0.5 * scale, matrix_b.cz)), debug_draw.COLOR_MAGENTA, draw.context)
     point(frame_a.p, 5.0, debug_draw.COLOR_GRAY, draw.context)
     point(frame_b.p, 5.0, debug_draw.COLOR_DIM_GRAY, draw.context)
+}
+
+// --- motor, parallel and wheel joints on links (#268) ------------------------------------------
+
+// solve_motor_joint against the sides' responses: its angular spring and
+// velocity target against their summed angular responses, its linear ones
+// against the point block's.
+solve_articulated_motor(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
+    j = dynamics.motor_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+    if math.dot_quat(quat_a, quat_b) < 0.0 { quat_b = math.negate_quat(quat_b) }
+    rel_q = math.inv_mul_quat(quat_a, quat_b)
+    if j.max_spring_torque > 0.0 && j.angular_hertz > 0.0 {
+        delta_rotation = math.delta_quat_to_rotation(rel_q, math.quat_identity())
+        c = math.neg(math.rotate_vector(quat_a, delta_rotation))
+        bias = math.mul_sv(j.angular_spring.bias_rate, c)
+        cdot = math.sub(w_b, w_a)
+        max_impulse = ctx.h * j.max_spring_torque
+        old_impulse = j.angular_spring_impulse
+        impulse = math.mul_sub(math.mul_sv(0.0 - j.angular_spring.mass_scale, math.mul_mv(j.angular_mass, math.add(cdot, bias))), j.angular_spring.impulse_scale, old_impulse)
+        j.angular_spring_impulse = math.add(old_impulse, impulse)
+        if math.length_squared(j.angular_spring_impulse) > max_impulse * max_impulse {
+            j.angular_spring_impulse = math.mul_sv(max_impulse, math.normalize(j.angular_spring_impulse))
+        }
+        twist_pair(aj, math.sub(j.angular_spring_impulse, old_impulse), &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.max_velocity_torque > 0.0 {
+        cdot = math.sub(math.sub(w_b, w_a), j.angular_velocity)
+        impulse = math.neg(math.mul_mv(j.angular_mass, cdot))
+        max_impulse = ctx.h * j.max_velocity_torque
+        old_impulse = j.angular_velocity_impulse
+        j.angular_velocity_impulse = math.add(old_impulse, impulse)
+        if math.length_squared(j.angular_velocity_impulse) > max_impulse * max_impulse {
+            j.angular_velocity_impulse = math.mul_sv(max_impulse, math.normalize(j.angular_velocity_impulse))
+        }
+        twist_pair(aj, math.sub(j.angular_velocity_impulse, old_impulse), &v_a, &w_a, &v_b, &w_b)
+    }
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.frame_a.p)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.frame_b.p)
+    if j.max_spring_force > 0.0 && j.linear_hertz > 0.0 {
+        c = math.add(math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), math.sub(r_b, r_a)), j.delta_center)
+        bias = math.mul_sv(j.linear_spring.bias_rate, c)
+        cdot = math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a)))
+        b = math.semidefinite_solve(point_pair_matrix(aj, r_a, r_b), math.add(cdot, bias))
+        old_impulse = j.linear_spring_impulse
+        impulse = math.mul_sub(math.mul_sv(0.0 - j.linear_spring.mass_scale, b), j.linear_spring.impulse_scale, old_impulse)
+        max_impulse = ctx.h * j.max_spring_force
+        j.linear_spring_impulse = math.add(j.linear_spring_impulse, impulse)
+        if math.length_squared(j.linear_spring_impulse) > max_impulse * max_impulse {
+            j.linear_spring_impulse = math.mul_sv(max_impulse, math.normalize(j.linear_spring_impulse))
+        }
+        push_pair(aj, math.sub(j.linear_spring_impulse, old_impulse), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.max_velocity_force > 0.0 {
+        cdot = math.sub(math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))), j.linear_velocity)
+        impulse = math.neg(math.semidefinite_solve(point_pair_matrix(aj, r_a, r_b), cdot))
+        old_impulse = j.linear_velocity_impulse
+        max_impulse = ctx.h * j.max_velocity_force
+        j.linear_velocity_impulse = math.add(j.linear_velocity_impulse, impulse)
+        if math.length_squared(j.linear_velocity_impulse) > max_impulse * max_impulse {
+            j.linear_velocity_impulse = math.mul_sv(max_impulse, math.normalize(j.linear_velocity_impulse))
+        }
+        push_pair(aj, math.sub(j.linear_velocity_impulse, old_impulse), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// solve_parallel_joint against the sides' summed angular responses.
+solve_articulated_parallel(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
+    j = dynamics.parallel_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.quat_a)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.quat_b)
+    if math.dot_quat(quat_a, quat_b) < 0.0 { quat_b = math.negate_quat(quat_b) }
+    rel_q = math.inv_mul_quat(quat_a, quat_b)
+    if base.fixed_rotation == false && j.max_torque > 0.0 {
+        bias = Vec2 { x: j.softness.bias_rate * rel_q.x, y: j.softness.bias_rate * rel_q.y }
+        perp_x = perp_axis(quat_a, rel_q, math.vec3_axis_x())
+        perp_y = perp_axis(quat_a, rel_q, math.vec3_axis_y())
+        // As the plain solve: the impulse held carried into the turned axes.
+        old_impulse = j.perp_impulse
+        held = math.blend2(old_impulse.x, j.perp_axis_x, old_impulse.y, j.perp_axis_y)
+        turned = same_vec3(perp_x, j.perp_axis_x) == false || same_vec3(perp_y, j.perp_axis_y) == false
+        if turned {
+            gxy = math.dot(perp_x, perp_y)
+            gram = Matrix2 { cx: Vec2 { x: math.dot(perp_x, perp_x), y: gxy }, cy: Vec2 { x: gxy, y: math.dot(perp_y, perp_y) } }
+            old_impulse = math.solve2(gram, Vec2 { x: math.dot(perp_x, held), y: math.dot(perp_y, held) })
+        }
+        j.perp_axis_x = perp_x
+        j.perp_axis_y = perp_y
+        turn = side_turn(aj)
+        kxx = math.dot(perp_x, math.mul_mv(turn, perp_x))
+        kyy = math.dot(perp_y, math.mul_mv(turn, perp_y))
+        kxy = math.dot(perp_x, math.mul_mv(turn, perp_y))
+        k = Matrix2 { cx: Vec2 { x: kxx, y: kxy }, cy: Vec2 { x: kxy, y: kyy } }
+        w_rel = math.sub(w_b, w_a)
+        cdot = Vec2 { x: math.dot(w_rel, perp_x), y: math.dot(w_rel, perp_y) }
+        max_impulse = ctx.h * j.max_torque
+        sol = math.solve2(k, math.add2(cdot, bias))
+        delta = Vec2 { x: 0.0 - j.softness.mass_scale * sol.x - j.softness.impulse_scale * old_impulse.x,
+                       y: 0.0 - j.softness.mass_scale * sol.y - j.softness.impulse_scale * old_impulse.y }
+        j.perp_impulse = math.add2(old_impulse, delta)
+        applied = math.length(math.blend2(j.perp_impulse.x, perp_x, j.perp_impulse.y, perp_y))
+        if applied > max_impulse {
+            j.perp_impulse = math.mul_sv2(max_impulse / applied, j.perp_impulse)
+        }
+        delta = math.sub2(j.perp_impulse, old_impulse)
+        angular = math.blend2(delta.x, perp_x, delta.y, perp_y)
+        if turned { angular = math.sub(math.blend2(j.perp_impulse.x, perp_x, j.perp_impulse.y, perp_y), held) }
+        twist_pair(aj, angular, &v_a, &w_a, &v_b, &w_b)
+    }
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// The wheel's suspension, lateral and angular impulses where the bodies
+// are now, as warm_start_wheel_joint: the linear ones at A's point moved
+// to B's anchor.
+warm_start_articulated_wheel(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
+    j = dynamics.wheel_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.frame_a.p)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.frame_b.p)
+    d = math.add(math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), j.delta_center), math.sub(r_b, r_a))
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+    if math.dot_quat(quat_a, quat_b) < 0.0 { quat_b = math.negate_quat(quat_b) }
+    matrix_a = math.make_matrix_from_quat(quat_a)
+    matrix_b = math.make_matrix_from_quat(quat_b)
+    suspension = j.suspension_spring_impulse + j.lower_suspension_impulse - j.upper_suspension_impulse
+    linear = math.blend3(suspension, matrix_a.cx, j.linear_impulse.x, matrix_a.cy, j.linear_impulse.y, matrix_a.cz)
+    push_pair(aj, linear, math.add(d, r_a), r_b, &v_a, &w_a, &v_b, &w_b)
+    twist_pair(aj, wheel_angular_impulse(j, quat_a, quat_b, matrix_a, matrix_b), &v_a, &w_a, &v_b, &w_b)
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// One wheel row along A's suspension axis, at A's point on B's anchor:
+// the relative velocity there along it.
+wheel_axial_speed(axis: Vec3, r_a: Vec3, r_b: Vec3, v_a: Vec3, w_a: Vec3, v_b: Vec3, w_b: Vec3) -> float {
+    return math.dot(axis, math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))))
+}
+
+// solve_wheel_joint against the sides' responses: its angular rows against
+// their summed angular responses, its suspension rows and the point on the
+// line against their point responses at A's point on B's anchor.
+solve_articulated_wheel(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    j = dynamics.wheel_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    fixed_rotation = base.fixed_rotation
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.frame_a.p)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.frame_b.p)
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+    if math.dot_quat(quat_a, quat_b) < 0.0 { quat_b = math.negate_quat(quat_b) }
+    rel_q = math.inv_mul_quat(quat_a, quat_b)
+    matrix_a = math.make_matrix_from_quat(quat_a)
+    matrix_b = math.make_matrix_from_quat(quat_b)
+    d = math.add(math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), j.delta_center), math.sub(r_b, r_a))
+    // A's point is the one on B's anchor: A's rows act there.
+    p_a = math.add(d, r_a)
+    axis = matrix_a.cx
+    translation = math.dot(axis, d)
+    cs = math.dot(matrix_b.cz, matrix_a.cz)
+    ss = 0.0 - math.dot(matrix_b.cz, matrix_a.cy)
+    steer = steering_axis(matrix_a, matrix_b)
+    if j.enable_spin_motor && fixed_rotation == false {
+        spin_axis = matrix_b.cz
+        cdot = math.dot(math.sub(w_b, w_a), spin_axis) - j.spin_speed
+        impulse = 0.0 - j.spin_mass * cdot
+        old_impulse = j.spin_impulse
+        max_impulse = ctx.h * j.max_spin_torque
+        j.spin_impulse = math.clamp_float(j.spin_impulse + impulse, 0.0 - max_impulse, max_impulse)
+        twist_pair(aj, math.mul_sv(j.spin_impulse - old_impulse, spin_axis), &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_suspension_spring {
+        bias = j.suspension_softness.bias_rate * translation
+        cdot = wheel_axial_speed(axis, p_a, r_b, v_a, w_a, v_b, w_b)
+        impulse = 0.0 - j.suspension_softness.mass_scale * j.suspension_mass * (cdot + bias) - j.suspension_softness.impulse_scale * j.suspension_spring_impulse
+        j.suspension_spring_impulse = j.suspension_spring_impulse + impulse
+        push_pair(aj, math.mul_sv(impulse, axis), p_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_steering && fixed_rotation == false {
+        steering_angle = math.atan2_approx(ss, cs)
+        c = steering_angle - j.target_steering_angle
+        bias = j.steering_softness.bias_rate * c
+        cdot = math.dot(steer, math.sub(w_b, w_a))
+        old_impulse = j.steering_spring_impulse
+        impulse = 0.0 - j.steering_softness.mass_scale * j.steering_mass * (cdot + bias) - j.steering_softness.impulse_scale * old_impulse
+        max_impulse = ctx.h * j.max_steering_torque
+        j.steering_spring_impulse = math.clamp_float(old_impulse + impulse, 0.0 - max_impulse, max_impulse)
+        twist_pair(aj, math.mul_sv(j.steering_spring_impulse - old_impulse, steer), &v_a, &w_a, &v_b, &w_b)
+        if j.enable_steering_limit {
+            // Lower.
+            scales = limit_scales(base, ctx, steering_angle - j.lower_steering_limit, use_bias)
+            cdot = math.dot(steer, math.sub(w_b, w_a))
+            old_impulse = j.lower_steering_impulse
+            impulse = 0.0 - scales.mass_scale * j.steering_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+            j.lower_steering_impulse = math.max_float(old_impulse + impulse, 0.0)
+            twist_pair(aj, math.mul_sv(j.lower_steering_impulse - old_impulse, steer), &v_a, &w_a, &v_b, &w_b)
+            // Upper, the signs flipped.
+            scales = limit_scales(base, ctx, j.upper_steering_limit - steering_angle, use_bias)
+            cdot = math.dot(steer, math.sub(w_a, w_b))
+            old_impulse = j.upper_steering_impulse
+            impulse = 0.0 - scales.mass_scale * j.steering_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+            j.upper_steering_impulse = math.max_float(old_impulse + impulse, 0.0)
+            twist_pair(aj, math.mul_sv(old_impulse - j.upper_steering_impulse, steer), &v_a, &w_a, &v_b, &w_b)
+        }
+    }
+    if j.enable_suspension_limit {
+        // Lower.
+        scales = limit_scales(base, ctx, translation - j.lower_suspension_limit, use_bias)
+        cdot = wheel_axial_speed(axis, p_a, r_b, v_a, w_a, v_b, w_b)
+        old_impulse = j.lower_suspension_impulse
+        impulse = 0.0 - scales.mass_scale * j.suspension_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.lower_suspension_impulse = math.max_float(old_impulse + impulse, 0.0)
+        push_pair(aj, math.mul_sv(j.lower_suspension_impulse - old_impulse, axis), p_a, r_b, &v_a, &w_a, &v_b, &w_b)
+        // Upper, the signs flipped.
+        scales = limit_scales(base, ctx, j.upper_suspension_limit - translation, use_bias)
+        cdot = 0.0 - wheel_axial_speed(axis, p_a, r_b, v_a, w_a, v_b, w_b)
+        old_impulse = j.upper_suspension_impulse
+        impulse = 0.0 - scales.mass_scale * j.suspension_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.upper_suspension_impulse = math.max_float(old_impulse + impulse, 0.0)
+        push_pair(aj, math.mul_sv(old_impulse - j.upper_suspension_impulse, axis), p_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    if fixed_rotation == false {
+        turn = side_turn(aj)
+        if j.enable_steering {
+            bias = 0.0
+            mass_scale = 1.0
+            impulse_scale = 0.0
+            if use_bias {
+                bias = base.constraint_softness.bias_rate * math.dot(matrix_a.cx, matrix_b.cz)
+                mass_scale = base.constraint_softness.mass_scale
+                impulse_scale = base.constraint_softness.impulse_scale
+            }
+            u = math.cross(matrix_b.cz, matrix_a.cx)
+            cdot = math.dot(math.sub(w_b, w_a), u)
+            perp_mass = axis_mass(turn, u)
+            delta = 0.0 - mass_scale * perp_mass * (cdot + bias) - impulse_scale * j.angular_impulse.x
+            j.angular_impulse.x = j.angular_impulse.x + delta
+            twist_pair(aj, math.mul_sv(delta, u), &v_a, &w_a, &v_b, &w_b)
+        } else {
+            bias2 = Vec2 { x: 0.0, y: 0.0 }
+            mass_scale2 = 1.0
+            impulse_scale2 = 0.0
+            if use_bias {
+                bias2 = math.mul_sv2(base.constraint_softness.bias_rate, Vec2 { x: rel_q.x, y: rel_q.y })
+                mass_scale2 = base.constraint_softness.mass_scale
+                impulse_scale2 = base.constraint_softness.impulse_scale
+            }
+            perp_x = perp_axis(quat_a, rel_q, math.vec3_axis_x())
+            perp_y = perp_axis(quat_a, rel_q, math.vec3_axis_y())
+            kxx = math.dot(perp_x, math.mul_mv(turn, perp_x))
+            kyy = math.dot(perp_y, math.mul_mv(turn, perp_y))
+            kxy = math.dot(perp_x, math.mul_mv(turn, perp_y))
+            k2 = Matrix2 { cx: Vec2 { x: kxx, y: kxy }, cy: Vec2 { x: kxy, y: kyy } }
+            w_rel = math.sub(w_b, w_a)
+            cdot2 = Vec2 { x: math.dot(w_rel, perp_x), y: math.dot(w_rel, perp_y) }
+            old_angular = j.angular_impulse
+            sol = math.solve2(k2, math.add2(cdot2, bias2))
+            delta2 = Vec2 { x: 0.0 - mass_scale2 * sol.x - impulse_scale2 * old_angular.x, y: 0.0 - mass_scale2 * sol.y - impulse_scale2 * old_angular.y }
+            j.angular_impulse = math.add2(old_angular, delta2)
+            twist_pair(aj, math.blend2(delta2.x, perp_x, delta2.y, perp_y), &v_a, &w_a, &v_b, &w_b)
+        }
+    }
+    // The point on the line: two rows across A's suspension axis.
+    perp_y2 = matrix_a.cy
+    perp_z2 = matrix_a.cz
+    bias3 = Vec2 { x: 0.0, y: 0.0 }
+    mass_scale3 = 1.0
+    impulse_scale3 = 0.0
+    if use_bias {
+        bias3 = math.mul_sv2(base.constraint_softness.bias_rate, Vec2 { x: math.dot(perp_y2, d), y: math.dot(perp_z2, d) })
+        mass_scale3 = base.constraint_softness.mass_scale
+        impulse_scale3 = base.constraint_softness.impulse_scale
+    }
+    v_rel = math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, p_a)))
+    cdot3 = Vec2 { x: math.dot(perp_y2, v_rel), y: math.dot(perp_z2, v_rel) }
+    kp = point_pair_matrix(aj, p_a, r_b)
+    kyz3 = 0.5 * (math.dot(perp_y2, math.mul_mv(kp, perp_z2)) + math.dot(perp_z2, math.mul_mv(kp, perp_y2)))
+    k3 = Matrix2 { cx: Vec2 { x: math.dot(perp_y2, math.mul_mv(kp, perp_y2)), y: kyz3 }, cy: Vec2 { x: kyz3, y: math.dot(perp_z2, math.mul_mv(kp, perp_z2)) } }
+    old_linear = j.linear_impulse
+    sol3 = math.solve2(k3, math.add2(cdot3, bias3))
+    delta3 = Vec2 { x: 0.0 - mass_scale3 * sol3.x - impulse_scale3 * old_linear.x, y: 0.0 - mass_scale3 * sol3.y - impulse_scale3 * old_linear.y }
+    j.linear_impulse = math.add2(old_linear, delta3)
+    push_pair(aj, math.blend2(delta3.x, perp_y2, delta3.y, perp_z2), p_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
 }
 
 // Each impulse field of a kind, read into `values` or written from it (the
