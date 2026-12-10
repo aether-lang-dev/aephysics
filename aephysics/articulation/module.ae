@@ -60,6 +60,7 @@ exports (
     articulation_coriolis_compensation, articulation_generalized_external_force, articulation_joint_force_for,
     articulation_mass_matrix, articulation_jacobian, articulation_center_of_mass, articulation_centroidal_momentum_matrix,
     articulation_request_wake, articulation_wake_requested, articulation_clear_wake_request, articulation_settle,
+    articulation_state_size, articulation_save_state, articulation_load_state, articulation_state_equal,
     articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_integrate_velocities, articulation_integrate_positions,
@@ -68,6 +69,9 @@ exports (
     spatial_motion_cross, spatial_force_cross, spatial_dot, spatial_apply, plucker_apply_motion, plucker_apply_force_transpose,
     plucker_transform_inertia, rigid_spatial_inertia, spatial_solve
 )
+
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+extern memcmp(a: ptr, b: ptr, size: int) -> int
 
 const JOINT_FIXED = 0
 const JOINT_REVOLUTE = 1
@@ -409,6 +413,127 @@ destroy_articulation(a: *Articulation) {
     if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
+}
+
+// --- the state as bytes (#270) ------------------------------------------------------------------
+
+// The whole articulation as bytes, what a snapshot or a recording keeps:
+// a header (magic, capacity, count, which arrays it has), the struct with
+// its pointers cleared, then each link, and the drag and the joints' rows
+// and sweep when it has them, `count` of each. Loaded, it steps on bit for
+// bit as the one it was taken from. The implicit step's scratch is not in
+// it: it is made again on use.
+const STATE_MAGIC = 0x54524141    // "AART", little-endian
+const STATE_HAS_DRAG = 1
+const STATE_HAS_ROWS = 2
+const STATE_HEADER = 16
+
+articulation_state_size(a: *Articulation) -> int {
+    n = STATE_HEADER + sizeof(Articulation) + a.count * sizeof(ArticulationLink)
+    if a.drag != null { n = n + a.count * sizeof(LinkDrag) }
+    if a.rows != null { n = n + a.count * (sizeof(JointRow) + sizeof(SweepLink)) }
+    return n
+}
+
+// The state into `dst`, articulation_state_size(a) bytes.
+articulation_save_state(a: *Articulation, dst: ptr) {
+    flags = 0
+    if a.drag != null { flags = flags | STATE_HAS_DRAG }
+    if a.rows != null { flags = flags | STATE_HAS_ROWS }
+    header = dst as int[]
+    header[0] = STATE_MAGIC
+    header[1] = a.capacity
+    header[2] = a.count
+    header[3] = flags
+    at = STATE_HEADER
+    memcpy(dst + at, a as ptr, sizeof(Articulation))
+    copy = (dst + at) as *Articulation
+    copy.links = null
+    copy.scratch = null
+    copy.scratch_bytes = 0
+    copy.drag = null
+    copy.rows = null
+    copy.sweep = null
+    at = at + sizeof(Articulation)
+    memcpy(dst + at, a.links, a.count * sizeof(ArticulationLink))
+    at = at + a.count * sizeof(ArticulationLink)
+    if a.drag != null {
+        memcpy(dst + at, a.drag, a.count * sizeof(LinkDrag))
+        at = at + a.count * sizeof(LinkDrag)
+    }
+    if a.rows != null {
+        memcpy(dst + at, a.rows, a.count * sizeof(JointRow))
+        at = at + a.count * sizeof(JointRow)
+        memcpy(dst + at, a.sweep, a.count * sizeof(SweepLink))
+    }
+}
+
+// Whether two states' bytes are the same (a recording's test for what the
+// host changed between steps).
+articulation_state_equal(p: ptr, q: ptr, size: int) -> bool { return memcmp(p, q, size) == 0 }
+
+// The state in `size` bytes loaded into `into` (its arrays given back and
+// made again at the state's capacity), or into a new articulation when
+// `into` is null; null, and `into` untouched, when the bytes are not a
+// whole state of this layout or its tree is not one add_link could make.
+articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulation {
+    if src == null || size < STATE_HEADER + sizeof(Articulation) { return null }
+    header = src as int[]
+    capacity = header[1]
+    count = header[2]
+    flags = header[3]
+    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 3 { return null }
+    expected = STATE_HEADER + sizeof(Articulation) + count * sizeof(ArticulationLink)
+    if (flags & STATE_HAS_DRAG) != 0 { expected = expected + count * sizeof(LinkDrag) }
+    if (flags & STATE_HAS_ROWS) != 0 { expected = expected + count * (sizeof(JointRow) + sizeof(SweepLink)) }
+    if size != expected { return null }
+    saved = (src + STATE_HEADER) as *Articulation
+    links = src + STATE_HEADER + sizeof(Articulation)
+    i = 0
+    while i < count {
+        link = (links + i * sizeof(ArticulationLink)) as *ArticulationLink
+        if link.kind < JOINT_FIXED || link.kind > JOINT_FREE { return null }
+        if link.kind != JOINT_FREE && link.dofs != joint_dofs(link.kind) { return null }
+        if i == 0 && link.parent != 0 - 1 { return null }
+        if i > 0 && (link.parent < 0 || link.parent >= i) { return null }
+        if link.kind == JOINT_FREE && (i != 0 || saved.floating == false) { return null }
+        i = i + 1
+    }
+    if saved.floating && (links as *ArticulationLink).kind != JOINT_FREE { return null }
+    a = into
+    if a == null {
+        a = basics.alloc(sizeof(Articulation)) as *Articulation
+    } else {
+        if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
+        if a.drag != null { basics.free_bytes(a.drag, a.capacity * sizeof(LinkDrag)) }
+        if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
+        if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
+        basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
+    }
+    memcpy(a as ptr, saved as ptr, sizeof(Articulation))
+    a.capacity = capacity
+    a.count = count
+    a.scratch = null
+    a.scratch_bytes = 0
+    a.links = basics.alloc(capacity * sizeof(ArticulationLink))
+    memcpy(a.links, links, count * sizeof(ArticulationLink))
+    at = STATE_HEADER + sizeof(Articulation) + count * sizeof(ArticulationLink)
+    a.drag = null
+    if (flags & STATE_HAS_DRAG) != 0 {
+        a.drag = basics.alloc(capacity * sizeof(LinkDrag))
+        memcpy(a.drag, src + at, count * sizeof(LinkDrag))
+        at = at + count * sizeof(LinkDrag)
+    }
+    a.rows = null
+    a.sweep = null
+    if (flags & STATE_HAS_ROWS) != 0 {
+        a.rows = basics.alloc(capacity * sizeof(JointRow))
+        memcpy(a.rows, src + at, count * sizeof(JointRow))
+        at = at + count * sizeof(JointRow)
+        a.sweep = basics.alloc(capacity * sizeof(SweepLink))
+        memcpy(a.sweep, src + at, count * sizeof(SweepLink))
+    }
+    return a
 }
 
 articulation_link(a: *Articulation, index: int) -> *ArticulationLink { return (a.links + index * sizeof(ArticulationLink)) as *ArticulationLink }

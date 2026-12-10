@@ -4,7 +4,11 @@
 // with their sims, the bodies, the shapes with their geometry (each block
 // once, however many shapes share it), the fat boxes, the contacts with
 // their manifolds and mesh caches, the joints, the sensors, the islands,
-// the three trees and the pair set, and the constraint graph's colours.
+// the three trees and the pair set, the constraint graph's colours, and
+// the articulations: each one's links' bodies and its whole state (#270).
+// A loaded world owns the articulations it makes (dynamics.world_articulation
+// reaches them); a world restored in place refills the ones it held, slot
+// by slot, so a host's pointers to them stay good.
 // What a step builds fresh each time (its events, its scratch, the
 // solver's constraints) is not kept, nor is what the host wires in (user
 // data, callbacks, the worker count), which the caller's WorldDef gives
@@ -33,6 +37,7 @@ import aephysics.shape
 import aephysics.broad_phase
 import aephysics.mesh_contact
 import aephysics.dynamics
+import aephysics.articulation
 import aephysics.joint_solver
 
 exports (
@@ -44,7 +49,7 @@ extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 extern memset(block: ptr, value: int, size: int) -> ptr
 
 const SNAPSHOT_MAGIC = 0x4E535041    // "APSN", little-endian
-const SNAPSHOT_VERSION = 15    // 14: materials and contacts carry the contact spring (#253); 15: a spherical joint its spring per axis (#232)
+const SNAPSHOT_VERSION = 16    // 14: materials and contacts carry the contact spring (#253); 15: a spherical joint its spring per axis (#232); 16: articulations (#270)
 const NULL_INDEX = 0 - 1
 
 // --- the bytes written -------------------------------------------------------------------------------
@@ -365,10 +370,6 @@ save_world(world_id: WorldId) -> (ptr, int) {
     if dynamics.world_is_valid(world_id) == false { return null, 0 }
     w = dynamics.get_world(world_id.index1 - 1)
     if w.locked { return null, 0 }
-    // An articulation's state is the host's, not yet in a snapshot (#252
-    // part E): its links would come back as loose bodies, so a world that
-    // holds one is not saved (nor, so, recorded).
-    if dynamics.world_has_articulations(w) { return null, 0 }
     wr = SnapWriter { data: null, size: 0, capacity: 0 }
     w_int(&wr, SNAPSHOT_MAGIC)
     w_int(&wr, SNAPSHOT_VERSION)
@@ -593,6 +594,26 @@ save_world(world_id: WorldId) -> (ptr, int) {
         k = k + 1
     }
 
+    // The articulations' slots (#270): a free one is its flag alone; a
+    // tree its self-collision, its links' bodies and its state.
+    w_int(&wr, w.articulations.count)
+    i = 0
+    while i < w.articulations.count {
+        wa = dynamics.world_articulation_at(w, i)
+        w_bool(&wr, wa.in_use)
+        if wa.in_use {
+            w_bool(&wr, wa.self_collision)
+            w_int(&wr, wa.count)
+            w_bytes(&wr, wa.bodies, wa.count * 4)
+            bytes = articulation.state_size(wa.articulation)
+            w_int(&wr, bytes)
+            writer_grow(&wr, bytes)
+            articulation.save_state(wa.articulation, wr.data + wr.size)
+            wr.size = wr.size + bytes
+        }
+        i = i + 1
+    }
+
     // The block trimmed to its length, so the caller frees what it holds.
     exact = basics.alloc(wr.size)
     memcpy(exact, wr.data, wr.size)
@@ -621,7 +642,7 @@ load_world(def: *WorldDef, data: ptr, size: int) -> WorldId {
     world_id = dynamics.create_world(def)
     if dynamics.world_is_valid(world_id) == false { return null_id }
     w = dynamics.get_world(world_id.index1 - 1)
-    if fill_world(w, &rd) == false || rd.at != rd.size || world_valid(w) == false {
+    if fill_world(w, &rd, null, null, 0) == false || rd.at != rd.size || world_valid(w) == false {
         dynamics.destroy_world(world_id)
         return null_id
     }
@@ -662,11 +683,39 @@ restore_world(world_id: WorldId, def: *WorldDef, data: ptr, size: int) -> bool {
         }
         i = i + 1
     }
+    // The articulations it holds, taken out of their slots first so the
+    // reset keeps them: the snapshot's go back into them, slot by slot.
+    held_count = w.articulations.count
+    held_block = basics.alloc(math.max_int(held_count, 1) * 8)
+    held = held_block as ptr[]
+    held_owned_block = basics.alloc(math.max_int(held_count, 1) * 4)
+    held_owned = held_owned_block as int[]
+    i = 0
+    while i < held_count {
+        wa = dynamics.world_articulation_at(w, i)
+        held[i] = null
+        held_owned[i] = 0
+        if wa.in_use {
+            held[i] = wa.articulation as ptr
+            if wa.owned { held_owned[i] = 1 }
+            wa.owned = false
+        }
+        i = i + 1
+    }
     restored = dynamics.reset_world(world_id, def)
-    if restored && (fill_world(w, &rd) == false || rd.at != rd.size || world_valid(w) == false) {
+    if restored && (fill_world(w, &rd, held_block, held_owned_block, held_count) == false || rd.at != rd.size || world_valid(w) == false) {
         dynamics.reset_world(world_id, def)
         restored = false
     }
+    // Those the snapshot did not refill: the world's own destroyed, the
+    // host's left to it.
+    i = 0
+    while i < held_count {
+        if held[i] != null && held_owned[i] == 1 { articulation.destroy_articulation(held[i] as *Articulation) }
+        i = i + 1
+    }
+    basics.free_bytes(held_block, math.max_int(held_count, 1) * 8)
+    basics.free_bytes(held_owned_block, math.max_int(held_count, 1) * 4)
     i = 0
     while i < kept_count {
         if restored && i < w.shapes.count && kept[i] != null {
@@ -698,7 +747,7 @@ world_valid(w: *World) -> bool {
 // Every section into the fresh world. The world stays one destroy_world can
 // free at every point: a container is replaced only by a whole one, and a
 // record's pointers are cleared before it joins its container.
-fill_world(w: *World, rd: *SnapReader) -> bool {
+fill_world(w: *World, rd: *SnapReader, held: ptr, held_owned: ptr, held_count: int) -> bool {
     w.gravity = r_vec3(rd)
     w.hit_event_threshold = r_float(rd)
     w.restitution_threshold = r_float(rd)
@@ -1036,6 +1085,57 @@ fill_world(w: *World, rd: *SnapReader) -> bool {
         basics.buffer_destroy(&color.contacts)
         color.contacts = specs
         k = k + 1
+    }
+    if rd.ok == false { return false }
+    return fill_articulations(w, rd, held, held_owned, held_count)
+}
+
+// The articulations' slots, each tree into the articulation the world held
+// in that slot when `held` has one (taken: its entry cleared), else into a
+// new one the world owns. Then every link body must be in a tree.
+fill_articulations(w: *World, rd: *SnapReader, held: ptr, held_owned: ptr, held_count: int) -> bool {
+    slots = r_count(rd, 4)
+    if rd.ok == false { return false }
+    dynamics.grow_articulation_slots(w, slots)
+    i = 0
+    while i < slots {
+        if r_bool(rd) {
+            self_collision = r_bool(rd)
+            count = r_count(rd, 4)
+            if rd.ok == false || count < 1 { return false }
+            ids_block = basics.alloc(count * 4)
+            r_bytes(rd, ids_block, count * 4)
+            bytes = r_int(rd)
+            if r_need(rd, bytes) == false {
+                basics.free_bytes(ids_block, count * 4)
+                return false
+            }
+            into = null as *Articulation
+            owned = true
+            if held != null && i < held_count && (held as ptr[])[i] != null {
+                into = (held as ptr[])[i] as *Articulation
+                owned = (held_owned as int[])[i] == 1
+            }
+            a = articulation.load_state(into, rd.data + rd.at, bytes)
+            rd.at = rd.at + bytes
+            if a == null {
+                basics.free_bytes(ids_block, count * 4)
+                return false
+            }
+            if into != null { (held as ptr[])[i] = null }
+            placed = dynamics.place_loaded_articulation(w, i, a, ids_block, count, self_collision, owned)
+            basics.free_bytes(ids_block, count * 4)
+            if placed == false || articulation.link_count(a) != count { return false }
+        } else if rd.ok == false {
+            return false
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < w.bodies.count {
+        body = dynamics.body_at(w, i)
+        if body.id == i && (body.flags & dynamics.IS_ARTICULATION_LINK) != 0 && dynamics.body_link(w, i).articulation == NULL_INDEX { return false }
+        i = i + 1
     }
     return rd.ok
 }

@@ -1065,8 +1065,8 @@ target every frame lets its arm sleep once it is there. A world with
 What is not there yet:
 - Custom joints on link bodies are refused (#277): their callbacks move their
   bodies by their masses, which a link alone does not have.
-- A world holding an articulation is not saved by snapshots, and a
-  recording world refuses one (#270).
+- `save_body_set` refuses a set holding an articulation's links (#284):
+  save the whole world instead.
 
 ## Snapshots, recording and replay
 
@@ -1082,6 +1082,25 @@ snapshot.free_snapshot(data, size)
 ```
 
 A snapshot of another layout, or one damaged in any byte, loads no world.
+
+A world holding articulations saves them too (#270): each tree's links'
+bodies and its whole state (joint positions, rates and forces, the root's
+pose and velocity, its settings, its limits, drives and friction with
+their warm starts, its links' drag), and the loaded world steps on bit for
+bit. A loaded world makes its trees itself and destroys them with itself;
+reach one by its index:
+
+```aether
+copy = snapshot.load_world(&world_def, data, size)
+tree = dynamics.world_articulation(copy, index)
+```
+
+`restore_world` into the world that was saved refills the articulations
+it holds, slot by slot, so the host's pointers stay good: a tree added
+after the save is taken out (the host's own is left to it), and one
+removed since comes back as one the world owns. `articulation.save_state`
+and `articulation.load_state` give one articulation's state as bytes on
+its own, checked as a snapshot's are.
 
 A snapshot only fits a world built the same way. For a peer that joins a
 networked game late, `save_body_set` takes one set of bodies (a ragdoll's)
@@ -1121,6 +1140,14 @@ every keyed one, by its own id. A sleeping set is saved asleep and goes back to 
 
 A recording keeps every call that changes a world, field by field, with a
 state hash after each step and every query with its answers.
+
+Articulations are recorded too (#270): `add_articulation` with the whole
+articulation as the call found it (the replay makes one of its own, which
+its world owns), `remove_articulation`, self-collision and
+`wake_articulation`. An articulation's setters cannot see the world, so
+before each step the world compares each tree's state with what the last
+step left and records it whole when the host changed anything; the
+replay sets the same bytes.
 
 ```aether
 rec = recording.create_recording()

@@ -155,6 +155,15 @@ articulation's setters cannot see the world, so a change through one sets
 a wake request that the step reads at its start (PhysX's autowake), and
 the step clears what its own passes set at its end.
 
+An articulation's state is its struct and its arrays (links, drag, rows
+and sweep) as bytes, pointers cleared (#270). A snapshot keeps each
+tree's slot, its links' body ids and that state; a load makes trees the
+world owns (`WorldArticulation.owned`), and a restore in place refills the
+articulations the world held. A recording keeps add, remove,
+self-collision and wake as calls, and the state of a tree the host
+changed between steps (compared against the copy the last step left)
+before the step's own record.
+
 ## Precision
 
 Positions are double: a body's transform and centre of mass, the geometry,

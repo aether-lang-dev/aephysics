@@ -1,0 +1,322 @@
+// Worlds with articulations saved, loaded, restored and recorded (#270).
+// A loaded world steps on bit for bit as the one it was saved from, its
+// trees made by the world and reached through dynamics.world_articulation;
+// a world restored in place refills the host's own articulation (the
+// pointer stays good) and steps on as before, a tree added after the save
+// is gone and one removed comes back, and one the world made is destroyed
+// when a restore has no place for it; bytes that are not a whole state are
+// refused with nothing left behind. A recording of a world whose host
+// changes its trees between steps (a drive target, a joint rate), adds and
+// removes one, turns self-collision on and wakes one replays without
+// diverging, the replay's trees ending on the recorded bits, and again
+// after seeking back.
+
+extern exit(code: int)
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.articulation
+import aephysics.snapshot
+import aephysics.recording
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("articulation_snapshot: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+at(p: Vec3) -> Transform { return Transform { p: p, q: math.quat_identity() } }
+
+rod_inertia(mass: float, length: float) -> Matrix3 {
+    across = mass * length * length / 12.0
+    return math.make_diagonal_matrix(across, 0.001 * mass, across)
+}
+
+// A floating chain of `count` 0.5 m rods by ball joints, each joint driven
+// to its rest pose and held within a cone and a twist range.
+chain(count: int, root: Vec3) -> *Articulation {
+    a = articulation.create_articulation(count, true)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_z(), Transform { p: root, q: math.make_quat_from_axis_angle(math.vec3_axis_z(), 1.2) }, 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+    k = 1
+    while k < count {
+        articulation.add_link(a, k - 1, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3(0.0, 0.0 - 0.5, 0.0)), 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+        articulation.set_joint_drive(a, k, 30.0, 3.0, 100.0, false)
+        articulation.set_spherical_limits(a, k, 0.8, 0.0 - 0.4, 0.4)
+        articulation.set_joint_angular_velocity(a, k, math.vec3(0.5 * (k as float), 0.2, 0.0 - 0.3))
+        k = k + 1
+    }
+    return a
+}
+
+ground(world_id: WorldId) -> *HullData {
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    body = dynamics.create_body(world_id, &gdef)
+    box = hull.make_box_hull(50.0, 1.0, 50.0)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(body, &sdef, box)
+    return box
+}
+
+// The tree into the world with a capsule on every link and damping on its
+// bodies (the links' drag goes into its state too).
+add_tree(world_id: WorldId, a: *Articulation) -> int {
+    index = dynamics.add_articulation(world_id, a)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 500.0
+    k = 0
+    while k < articulation.link_count(a) {
+        body = dynamics.articulation_link_body(world_id, index, k)
+        dynamics.create_capsule_shape(body, &sdef, manifold.capsule(math.vec3(0.0, 0.0 - 0.08, 0.0), math.vec3(0.0, 0.0 - 0.42, 0.0), 0.08))
+        dynamics.body_set_angular_damping(body, 0.1)
+        k = k + 1
+    }
+    return index
+}
+
+steps(world_id: WorldId, count: int) {
+    i = 0
+    while i < count {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        i = i + 1
+    }
+}
+
+same_transform(p: Transform, q: Transform) -> bool {
+    return p.p.x == q.p.x && p.p.y == q.p.y && p.p.z == q.p.z && p.q.x == q.q.x && p.q.y == q.q.y && p.q.z == q.q.z && p.q.w == q.q.w
+}
+
+// Whether two trees are on the same bits: every link's pose, joint state
+// and rate.
+same_tree(a: *Articulation, b: *Articulation) -> bool {
+    if articulation.link_count(a) != articulation.link_count(b) { return false }
+    k = 0
+    while k < articulation.link_count(a) {
+        if same_transform(articulation.link_transform(a, k), articulation.link_transform(b, k)) == false { return false }
+        ra = articulation.get_joint_rotation(a, k)
+        rb = articulation.get_joint_rotation(b, k)
+        if ra.x != rb.x || ra.y != rb.y || ra.z != rb.z || ra.w != rb.w { return false }
+        va = articulation.get_joint_angular_velocity(a, k)
+        vb = articulation.get_joint_angular_velocity(b, k)
+        if va.x != vb.x || va.y != vb.y || va.z != vb.z { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// Whether every link body of two worlds' trees `index` is on the same bits.
+same_bodies(wa: WorldId, wb: WorldId, index: int, count: int) -> bool {
+    k = 0
+    while k < count {
+        ta = dynamics.body_get_transform(dynamics.articulation_link_body(wa, index, k))
+        tb = dynamics.body_get_transform(dynamics.articulation_link_body(wb, index, k))
+        if same_transform(ta, tb) == false { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// --- snapshots ----------------------------------------------------------------------------------
+
+test_load() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    box = ground(world_id)
+    a = chain(5, math.vec3(0.0, 2.0, 0.0))
+    index = add_tree(world_id, a)
+    dynamics.articulation_set_self_collision(world_id, index, true)
+    steps(world_id, 40)
+    data, size = snapshot.save_world(world_id)
+    ensure("a world holding an articulation saves", data != null && size > 0)
+    copy = snapshot.load_world(&def, data, size)
+    ensure("and loads", dynamics.world_is_valid(copy))
+    b = dynamics.world_articulation(copy, index)
+    ensure("the loaded world has the tree", b != null && b != a)
+    ensure("on the same bits", same_tree(a, b))
+    ensure("self-collision kept", dynamics.articulation_self_collision(copy, index))
+    ensure("its joints' rows kept", articulation.get_joint_cone_limit(b, 2) == 0.8 && articulation.has_joint_rows(b))
+    steps(world_id, 90)
+    steps(copy, 90)
+    ensure("and it steps on bit for bit (the tree)", same_tree(a, b))
+    ensure("and the links' bodies", same_bodies(world_id, copy, index, 5))
+    // A state cut short or marked wrong loads no world.
+    bad = basics.alloc(size)
+    memcpy(bad, data, size)
+    broken = snapshot.load_world(&def, bad, size - 4)
+    ensure("cut short: no world", dynamics.world_is_valid(broken) == false)
+    basics.free_bytes(bad, size)
+    snapshot.free_snapshot(data, size)
+    dynamics.destroy_world(copy)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(box)
+}
+
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+
+// The articulation's state alone: saved and loaded it is the same bytes;
+// a wrong magic, a parent after its child or a short block is refused and
+// the target untouched.
+test_state_bytes() {
+    a = chain(4, math.vec3(0.0, 2.0, 0.0))
+    articulation.step(a, 1.0 / 60.0, 4)
+    size = articulation.state_size(a)
+    block = basics.alloc(size)
+    articulation.save_state(a, block)
+    b = articulation.load_state(null, block, size)
+    ensure("state: loads", b != null)
+    again = basics.alloc(size)
+    articulation.save_state(b, again)
+    ensure("state: the same bytes again", articulation.state_size(b) == size && articulation.state_equal(block, again, size))
+    articulation.step(a, 1.0 / 60.0, 4)
+    articulation.step(b, 1.0 / 60.0, 4)
+    ensure("state: steps on bit for bit", same_tree(a, b))
+    ensure("state: short refused", articulation.load_state(b, block, size - 1) == null)
+    (block as int[])[0] = 0
+    ensure("state: wrong magic refused", articulation.load_state(b, block, size) == null)
+    (block as int[])[0] = 0x54524141
+    // Link 2's parent made 3: not a tree add_link could make.
+    link2 = (block + 16 + sizeof(Articulation) + 2 * sizeof(ArticulationLink)) as *ArticulationLink
+    link2.parent = 3
+    ensure("state: a parent after its child refused", articulation.load_state(b, block, size) == null)
+    ensure("state: the target untouched", same_tree(a, b))
+    basics.free_bytes(block, size)
+    basics.free_bytes(again, size)
+    articulation.destroy_articulation(a)
+    articulation.destroy_articulation(b)
+}
+
+// Restored in place, the host's own articulation takes the saved state
+// (its pointer stays good) and the world steps on as it did from the save;
+// a tree added after the save is gone, one removed comes back.
+test_restore() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    box = ground(world_id)
+    bare, bare_size = snapshot.save_world(world_id)
+    a = chain(5, math.vec3(0.0, 2.0, 0.0))
+    index = add_tree(world_id, a)
+    steps(world_id, 30)
+    data, size = snapshot.save_world(world_id)
+    steps(world_id, 60)
+    // The run from the save, kept in a loaded copy.
+    reference = snapshot.load_world(&def, data, size)
+    steps(reference, 60)
+    later = chain(3, math.vec3(5.0, 2.0, 0.0))
+    later_index = add_tree(world_id, later)
+    ok = snapshot.restore_world(world_id, &def, data, size)
+    ensure("restored", ok)
+    ensure("the host's articulation is the world's again", dynamics.world_articulation(world_id, index) == a)
+    ensure("the tree added after the save is gone", dynamics.world_articulation(world_id, later_index) == null)
+    steps(world_id, 60)
+    ensure("and it steps on as from the save (the tree)", same_tree(a, dynamics.world_articulation(reference, index)))
+    ensure("and the links' bodies", same_bodies(world_id, reference, index, 5))
+    // Removed, then restored: the world makes it again, its own.
+    dynamics.remove_articulation(world_id, index)
+    ok = snapshot.restore_world(world_id, &def, data, size)
+    back = dynamics.world_articulation(world_id, index)
+    ensure("a removed tree comes back", ok && back != null && back != a)
+    steps(world_id, 60)
+    ensure("and steps as before", same_tree(back, dynamics.world_articulation(reference, index)))
+    // Restored to before it was added, the world's own tree is destroyed
+    // (the allocation count at the end says so) and the host's is not touched.
+    ok = snapshot.restore_world(world_id, &def, bare, bare_size)
+    ensure("restored to before the tree: none", ok && dynamics.world_articulation(world_id, index) == null)
+    snapshot.free_snapshot(bare, bare_size)
+    snapshot.free_snapshot(data, size)
+    dynamics.destroy_world(reference)
+    dynamics.destroy_world(world_id)
+    articulation.destroy_articulation(a)
+    articulation.destroy_articulation(later)
+    hull.destroy_hull(box)
+}
+
+// --- recording ----------------------------------------------------------------------------------
+
+test_recording() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    box = ground(world_id)
+    a = chain(5, math.vec3(0.0, 2.0, 0.0))
+    index = add_tree(world_id, a)
+    steps(world_id, 10)
+    r = recording.create_recording()
+    ensure("recording a world that holds one starts", recording.start_recording(world_id, r))
+    steps(world_id, 20)
+    // The host's changes between steps.
+    articulation.set_drive_target(a, 2, 0.3, math.vec3_zero())
+    articulation.set_joint_angular_velocity(a, 4, math.vec3(2.0, 0.0, 0.0))
+    steps(world_id, 20)
+    b = chain(3, math.vec3(3.0, 2.0, 0.0))
+    added = add_tree(world_id, b)
+    ensure("added while recording", added != 0 - 1)
+    dynamics.articulation_set_self_collision(world_id, index, true)
+    steps(world_id, 30)
+    articulation.set_drive_target_rotation(b, 1, math.make_quat_from_axis_angle(math.vec3_axis_x(), 0.4))
+    steps(world_id, 30)
+    dynamics.wake_articulation(world_id, added)
+    dynamics.remove_articulation(world_id, added)
+    steps(world_id, 20)
+    recording.stop_recording(world_id)
+    ensure("the recording replays without diverging", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 1))
+    p = recording.create_player(recording.recording_data(r), recording.recording_size(r), 1)
+    while recording.player_step_frame(p) {}
+    replayed = dynamics.world_articulation(recording.player_world(p), index)
+    ensure("the replay ends on the recorded bits", replayed != null && same_tree(a, replayed))
+    ensure("no divergence, no failure", recording.player_has_diverged(p) == false && recording.player_failed(p) == false)
+    ensure("the removed tree is gone in the replay", dynamics.world_articulation(recording.player_world(p), added) == null)
+    recording.player_seek_frame(p, 25)
+    while recording.player_step_frame(p) {}
+    replayed = dynamics.world_articulation(recording.player_world(p), index)
+    ensure("sought back and played again, the same bits", replayed != null && same_tree(a, replayed) && recording.player_has_diverged(p) == false)
+    recording.destroy_player(p)
+    recording.destroy_recording(r)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    articulation.destroy_articulation(b)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(box)
+}
+
+// The world's one-time allocations made before counting.
+warm_up() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    box = ground(world_id)
+    cube = hull.make_box_hull(0.5, 0.5, 0.5)
+    sdef = dynamics.default_shape_def()
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 0.4, 0.0)
+    dynamics.create_hull_shape(dynamics.create_body(world_id, &bdef), &sdef, cube)
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(box)
+    hull.destroy_hull(cube)
+}
+
+main() {
+    warm_up()
+    before = basics.alloc_count()
+    test_state_bytes()
+    test_load()
+    test_restore()
+    test_recording()
+    ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
+    if failures > 0 {
+        println("articulation_snapshot: ${failures} of ${checks} checks failed")
+        exit(1)
+    }
+    println("articulation_snapshot: ${checks} checks passed")
+}
