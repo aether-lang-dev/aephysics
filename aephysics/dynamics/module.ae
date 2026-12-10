@@ -61,6 +61,7 @@ exports (
     WorldDef, BodyDef, ShapeDef, MotionLocks, WorldId, BodyId, ShapeId,
     WorldArticulation, BodyLink, ContactSide, ArticulatedContact, ArticulatedJoint, IS_ARTICULATION_LINK, add_articulation, articulated_contact_at, articulated_joint_at, joint_on_link, kind_on_links,
     write_articulation_velocities, write_articulation_poses, sync_articulation_bodies, remove_articulation, articulation_link_body,
+    articulation_set_self_collision, articulation_self_collision,
     world_articulation_at, world_articulation_count, world_has_articulations, body_link, body_is_articulation_link,
     World, Body, BodySim, BodyState, WorldShape, Contact, ContactEdge, Joint, JointEdge,
     SolverSet, Island, IslandSim, ContactLink, JointLink,
@@ -494,8 +495,10 @@ body_is_articulation_link(id: BodyId) -> bool {
 // the forces and torques applied to it act on the articulation; a velocity
 // or a pose set on it is overwritten. Contacts on links are solved with
 // the articulation's own response, in the serial overflow. Links of one
-// articulation do not collide with each other, and joints on links are
-// refused; both come later. The world holds `a` but does not own it:
+// articulation collide with each other only when it is turned on
+// (articulation_set_self_collision). Joints on links take the kinds of
+// kind_on_links, also between two links of one tree (a loop, solved with
+// the links' coupled response). The world holds `a` but does not own it:
 // remove it before destroying it. A world that holds one is not saved or
 // recorded until its state is in a snapshot (#252 part E). Returns its
 // index in the world, or -1 (a locked or recording world, an empty
@@ -517,6 +520,7 @@ add_articulation(world_id: WorldId, a: *Articulation) -> int {
     wa.count = a.count
     wa.bodies = basics.alloc(a.count * 4)
     wa.in_use = true
+    wa.self_collision = false
     ids = wa.bodies as int[]
     articulation.update_kinematics(a)
     k = 0
@@ -564,6 +568,49 @@ remove_articulation(world_id: WorldId, index: int) {
     wa.articulation = null
     wa.count = 0
     wa.in_use = false
+}
+
+// Whether the links of the world's articulation `index` collide with each
+// other (#267; off when added, PhysX's default too). A link and its parent
+// never do. Turning it on asks the broad phase for the links' pairs again,
+// turning it off destroys the contacts between them. Contacts between two
+// links of one tree are solved with the links' coupled response: each
+// link's impulse moves the other.
+articulation_set_self_collision(world_id: WorldId, index: int, enabled: bool) {
+    if world_is_valid(world_id) == false { return }
+    w = get_world_from_id(world_id)
+    if w.locked || index < 0 || index >= w.articulations.count { return }
+    wa = world_articulation_at(w, index)
+    if wa.in_use == false || wa.self_collision == enabled { return }
+    wa.self_collision = enabled
+    ids = wa.bodies as int[]
+    k = 0
+    while k < wa.count {
+        body = body_at(w, ids[k])
+        if enabled {
+            shape_id = body.head_shape_id
+            while shape_id != NULL_INDEX {
+                shape = world_shape_at(w, shape_id)
+                if shape.proxy_key != NULL_INDEX { broad_phase.mark_proxy_moved_serial(&w.broad_phase, shape.proxy_key) }
+                shape_id = shape.next_shape_id
+            }
+        } else {
+            m = k + 1
+            while m < wa.count {
+                destroy_contacts_between_bodies(w, body, body_at(w, ids[m]))
+                m = m + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+articulation_self_collision(world_id: WorldId, index: int) -> bool {
+    if world_is_valid(world_id) == false { return false }
+    w = get_world_from_id(world_id)
+    if index < 0 || index >= w.articulations.count { return false }
+    wa = world_articulation_at(w, index)
+    return wa.in_use && wa.self_collision
 }
 
 articulated_contact_at(w: *World, index: int) -> *ArticulatedContact { return (w.articulated_contacts.data + index * sizeof(ArticulatedContact)) as *ArticulatedContact }
@@ -1751,6 +1798,14 @@ struct ContactSide {
     link: int
     impulse: Vec3
     angular_impulse: Vec3
+    // When both sides are links of one articulation (#267), each moves the
+    // other: this side's change of velocity from an impulse through the
+    // other's centre of mass and an angular impulse about it.
+    coupled: bool
+    linear_from_other_force: Matrix3
+    linear_from_other_torque: Matrix3
+    angular_from_other_force: Matrix3
+    angular_from_other_torque: Matrix3
 }
 
 struct ArticulatedContact {
@@ -1771,6 +1826,7 @@ struct WorldArticulation {
     bodies: ptr                    // int[count]: each link's body id
     count: int
     in_use: bool
+    self_collision: bool           // its links collide with each other but parent and child (#267)
 }
 
 // The link a body is, or articulation -1.
@@ -7650,10 +7706,6 @@ joint_world(world_id: WorldId, def: *JointDef, kind: int) -> *World {
     // A joint on an articulation's link, of the kinds solved against its
     // response (#268); the rest later.
     if ((get_body_full_id(w, def.body_id_a).flags | get_body_full_id(w, def.body_id_b).flags) & IS_ARTICULATION_LINK) != 0 && kind_on_links(kind) == false { return null }
-    // Not between two links of one tree: a loop closed through it needs
-    // the links' coupled response (#267), not each one's alone.
-    link_a = body_link(w, get_body_full_id(w, def.body_id_a).id)
-    if link_a.articulation != NULL_INDEX && link_a.articulation == body_link(w, get_body_full_id(w, def.body_id_b).id).articulation { return null }
     if math.is_valid_transform(def.local_frame_a) == false || math.is_valid_transform(def.local_frame_b) == false { return null }
     if valid_nonnegative(def.force_threshold) == false || valid_nonnegative(def.torque_threshold) == false { return null }
     if valid_nonnegative(def.constraint_hertz) == false || valid_nonnegative(def.constraint_damping_ratio) == false { return null }
@@ -8699,9 +8751,18 @@ wheel_angular_separation(wheel: *WheelJoint, q_a: Quat, q_b: Quat, rel_q: Quat) 
 // between them may forbid it (the shorter joint list is walked).
 should_bodies_collide(w: *World, body_a: *Body, body_b: *Body) -> bool {
     if body_a.kind != BODY_DYNAMIC && body_b.kind != BODY_DYNAMIC { return false }
-    // Links of one articulation pass through each other (self-collision
-    // comes later, #252).
-    if (body_a.flags & body_b.flags & IS_ARTICULATION_LINK) != 0 && body_link(w, body_a.id).articulation == body_link(w, body_b.id).articulation { return false }
+    // Links of one articulation pass through each other unless it collides
+    // with itself (#267), and a link never touches its parent: they meet
+    // at the joint (PhysX's filtering of a link's parent).
+    if (body_a.flags & body_b.flags & IS_ARTICULATION_LINK) != 0 {
+        link_a = body_link(w, body_a.id)
+        link_b = body_link(w, body_b.id)
+        if link_a.articulation == link_b.articulation {
+            wa = world_articulation_at(w, link_a.articulation)
+            if wa.self_collision == false { return false }
+            if articulation.link(wa.articulation, link_a.link).parent == link_b.link || articulation.link(wa.articulation, link_b.link).parent == link_a.link { return false }
+        }
+    }
     key = body_b.head_joint_key
     other_id = body_a.id
     if body_a.joint_count < body_b.joint_count {

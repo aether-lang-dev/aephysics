@@ -815,16 +815,49 @@ where the link's free-body mass left 6e-4. The responses are taken again
 each sub-step: taken once a step, a tree holding a welded ball went to NaN
 on landing.
 
+**Self-collision and loops (#267).** Links of one articulation pass
+through each other until it is turned on, as in PhysX:
+
+```aether
+dynamics.articulation_set_self_collision(world_id, index, true)
+```
+
+A link never collides with its parent, as in PhysX: they meet at the
+joint. Other pairs of links collide, each contact between two links of the
+tree solved with their coupled response. An impulse on one link moves the
+other through the tree (its cross response, one propagation over both
+links' paths to the root; the way back is its transpose), so the
+contact's mass is J R J^T over both, less what each impulse does to the
+other side. An elastic arm striking its own root reverses its approach at
+once and keeps the tree's energy to 1% at 60 Hz. Each side's response alone
+loses 29%. Turning it off destroys the contacts between the links.
+
+The same coupling lets a joint close a loop through one tree: a ball joint
+from the last of three hinged rods back to the first holds a rigid
+triangle, hung or spinning afloat. A loop leaves directions neither side
+can move along (a planar loop's out of its plane), so a block that loses
+rank is solved within its range: Cholesky with complete pivoting, the
+directions it drops given no impulse.
+
+Two links of one tree in a contact or a loop have their responses taken
+again after each sub-step's positions, the pose their relax impulses go
+through. Near a jammed pose (legs straight along the contact's normal)
+the response changes sharply, and an impulse sized for the sub-step's
+start over-relaxes: a ragdoll folding onto itself gained 1120 J after
+landing. Taken again, its total energy never rises.
+
+Hang a ragdoll's limbs clear of its torso when it collides with itself.
+Links hinged inside another link, or lying along each other, can never be
+pushed apart, and that diverges (#274); filter such pairs out with the
+shapes' filter groups.
+
 Contacts and joints on links are solved in the solver's serial overflow,
 after the plain ones, so worlds without articulations step as before, bit
 for bit.
 
 What is not there yet:
-- Links of one articulation pass through each other (no self-collision),
-  as PhysX's default (#267).
 - Wheel, motor, parallel and custom joints on link bodies are refused
-  (#268), and so is a joint between two links of one articulation, which
-  would close a loop through the tree (#267).
+  (#268).
 - Links never sleep (#269).
 - A world holding an articulation is not saved by snapshots, and a
   recording world refuses one (#270).

@@ -132,7 +132,10 @@ the same contacts as before; the tail is solved against each link's 6x6
 response in the tree, and an impulse there goes into the tree at once.
 Joints on links go to the overflow too, where they stay in place; its
 serial passes send each to its kind's articulated solve, the kind's own
-blocks against the sides' responses.
+blocks against the sides' responses. When both sides are links of one
+tree (self-collision, a loop), each side also carries the other's cross
+response, so every impulse moves both, and their responses are taken
+again after the sub-step's positions, before the relax pass.
 
 ## Precision
 
