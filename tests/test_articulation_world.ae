@@ -619,7 +619,7 @@ test_box_on_arm() {
 }
 
 // Two links of one articulation laid over each other do not push apart, and
-// a joint of a kind not solved against a link's response yet is refused.
+// a custom joint on a link is refused.
 test_no_self_collision_no_joints() {
     world_id = zero_gravity_world()
     a = articulation.create_articulation(2, true)
@@ -639,11 +639,15 @@ test_no_self_collision_no_joints() {
     bdef = dynamics.default_body_def()
     bdef.kind = dynamics.BODY_DYNAMIC
     other = dynamics.create_body(world_id, &bdef)
-    jdef = dynamics.default_wheel_joint_def()
+    // A custom joint's callbacks move its bodies by their masses, which a
+    // link does not have alone: refused (never called, so any functions do).
+    jdef = dynamics.default_custom_joint_def()
     jdef.base.body_id_a = dynamics.articulation_link_body(world_id, index, 1)
     jdef.base.body_id_b = other
-    joint = dynamics.create_wheel_joint(world_id, &jdef)
-    ensure("a wheel joint on a link is refused (#268)", dynamics.joint_is_valid(joint) == false)
+    jdef.functions = basics.alloc(64)
+    joint = dynamics.create_custom_joint(world_id, &jdef)
+    basics.free_bytes(jdef.functions, 64)
+    ensure("a custom joint on a link is refused", dynamics.joint_is_valid(joint) == false)
     // Not saved while it holds one (its state is not in a snapshot yet).
     held, held_count = snapshot.save_world(world_id)
     ensure("a world holding an articulation is not saved", held == null && held_count == 0)
@@ -729,9 +733,137 @@ test_weld_bob() {
 // A body hinged (or ball-jointed) to a floating one-link articulation, in
 // zero gravity, moves as it does hinged to the same plain body: a free
 // link's response is its body's.
-joined_like_plain(spherical: bool) {
+// A motor joint's spring pulling the tip of a hanging chain of three
+// hinged rods to a point off to the side (a ragdoll's hand driven to a
+// target, ae3d's pose drive): from 2 s on the tip is held there
+// against gravity, 1.7 mm off by the 15 Hz spring. Three hinges with the tip
+// held leave one swing free, which the joints' damping takes out.
+test_motor_pulls_chain_tip() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = articulation.create_articulation(3, false)
+    parent = articulation.add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+    parent = articulation.add_link(a, parent, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0, 0.0 - 0.5, 0.0)), 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+    articulation.add_link(a, parent, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0, 0.0 - 0.5, 0.0)), 1.0, math.vec3(0.0, 0.0 - 0.25, 0.0), rod_inertia(1.0, 0.5))
+    articulation.set_joint_damping(a, 1.0)
+    index = dynamics.add_articulation(world_id, a)
+    tip_body = dynamics.articulation_link_body(world_id, index, 2)
+    target = math.vec3(0.6, 0.0 - 1.0, 0.0)
+    adef = dynamics.default_body_def()
+    adef.position = target
+    anchor = dynamics.create_body(world_id, &adef)
+    mdef = dynamics.default_motor_joint_def()
+    mdef.base.body_id_a = anchor
+    mdef.base.body_id_b = tip_body
+    mdef.base.local_frame_b = at(math.vec3(0.0, 0.0 - 0.5, 0.0))
+    mdef.linear_hertz = 15.0
+    mdef.linear_damping_ratio = 1.0
+    mdef.max_spring_force = 500.0
+    joint = dynamics.create_motor_joint(world_id, &mdef)
+    ensure("a motor joint on a link is made", dynamics.joint_is_valid(joint))
+    worst = 0.0
+    i = 0
+    while i < 600 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        tip = math.transform_point(dynamics.body_get_transform(tip_body), math.vec3(0.0, 0.0 - 0.5, 0.0))
+        if i >= 120 { worst = math.max_float(worst, math.length(math.sub(tip, target))) }
+        i = i + 1
+    }
+    // The free swing moves the tip on the soft spring a few millimetres as
+    // it dies out.
+    ensure("motor: the chain's tip pulled to the target and held (${worst} m off at worst)", worst < 0.01)
+    tip = math.transform_point(dynamics.body_get_transform(tip_body), math.vec3(0.0, 0.0 - 0.5, 0.0))
+    reach = math.length(math.sub(tip, target))
+    ensure("motor: at rest, the spring's sag off (${reach} m)", reach < 0.002)
+    ensure("motor: and held there at rest (${articulation.kinetic_energy(a)} J)", articulation.kinetic_energy(a) < 1e-4)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+joint_name(kind: int) -> string {
+    if kind == dynamics.JOINT_REVOLUTE { return "hinge" }
+    if kind == dynamics.JOINT_SPHERICAL { return "ball joint" }
+    if kind == dynamics.JOINT_MOTOR { return "motor joint" }
+    if kind == dynamics.JOINT_PARALLEL { return "parallel joint" }
+    return "wheel joint"
+}
+
+// A joint of `kind` from A's +x end to B's -x end, its motors and springs on.
+join(world_id: WorldId, kind: int, body_a: BodyId, body_b: BodyId) -> JointId {
+    frame_a = at(math.vec3(0.5, 0.0, 0.0))
+    frame_b = at(math.vec3(0.0 - 0.5, 0.0, 0.0))
+    if kind == dynamics.JOINT_SPHERICAL {
+        sdef = dynamics.default_spherical_joint_def()
+        sdef.base.local_frame_a = frame_a
+        sdef.base.local_frame_b = frame_b
+        sdef.base.body_id_a = body_a
+        sdef.base.body_id_b = body_b
+        return dynamics.create_spherical_joint(world_id, &sdef)
+    }
+    if kind == dynamics.JOINT_MOTOR {
+        mdef = dynamics.default_motor_joint_def()
+        mdef.base.local_frame_a = frame_a
+        mdef.base.local_frame_b = frame_b
+        mdef.base.body_id_a = body_a
+        mdef.base.body_id_b = body_b
+        mdef.linear_velocity = math.vec3(0.0, 0.0 - 0.5, 0.0)
+        mdef.max_velocity_force = 0.5
+        mdef.angular_velocity = math.vec3(0.0, 0.0, 1.0)
+        mdef.max_velocity_torque = 0.2
+        mdef.linear_hertz = 2.0
+        mdef.linear_damping_ratio = 0.7
+        mdef.max_spring_force = 20.0
+        mdef.angular_hertz = 3.0
+        mdef.angular_damping_ratio = 0.5
+        mdef.max_spring_torque = 5.0
+        return dynamics.create_motor_joint(world_id, &mdef)
+    }
+    if kind == dynamics.JOINT_PARALLEL {
+        pdef = dynamics.default_parallel_joint_def()
+        pdef.base.local_frame_a = frame_a
+        pdef.base.local_frame_b = frame_b
+        pdef.base.body_id_a = body_a
+        pdef.base.body_id_b = body_b
+        pdef.hertz = 4.0
+        pdef.damping_ratio = 0.5
+        pdef.max_torque = 2.0
+        return dynamics.create_parallel_joint(world_id, &pdef)
+    }
+    if kind == dynamics.JOINT_WHEEL {
+        wdef = dynamics.default_wheel_joint_def()
+        wdef.base.local_frame_a = frame_a
+        wdef.base.local_frame_b = frame_b
+        wdef.base.body_id_a = body_a
+        wdef.base.body_id_b = body_b
+        wdef.enable_suspension_spring = true
+        wdef.suspension_hertz = 3.0
+        wdef.suspension_damping_ratio = 0.7
+        wdef.enable_suspension_limit = true
+        wdef.lower_suspension_limit = 0.0 - 0.1
+        wdef.upper_suspension_limit = 0.1
+        wdef.enable_spin_motor = true
+        wdef.max_spin_torque = 1.0
+        wdef.spin_speed = 4.0
+        return dynamics.create_wheel_joint(world_id, &wdef)
+    }
+    hdef = dynamics.default_revolute_joint_def()
+    hdef.base.local_frame_a = frame_a
+    hdef.base.local_frame_b = frame_b
+    hdef.base.body_id_a = body_a
+    hdef.base.body_id_b = body_b
+    return dynamics.create_revolute_joint(world_id, &hdef)
+}
+
+joined_like_plain(kind: int) {
     world_id = zero_gravity_world()
     inertia = math.make_diagonal_matrix(0.2, 0.3, 0.4)
+    // A plain body's world inertia is held through the step (Box3D's), a
+    // link's response taken again each sub-step: spinning at 1.5 rad/s
+    // with an uneven inertia they part by 1e-3 rad over 2 s under the
+    // angular springs of the motor, parallel and wheel joints, so those
+    // are given an even one.
+    if kind == dynamics.JOINT_MOTOR || kind == dynamics.JOINT_PARALLEL || kind == dynamics.JOINT_WHEEL { inertia = math.make_diagonal_matrix(0.3, 0.3, 0.3) }
     a = articulation.create_articulation(1, true)
     articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3(0.0, 0.0, 0.0)), 2.0, math.vec3_zero(), inertia)
     articulation.set_root_velocity(a, SpatialVector { angular: math.vec3(0.0, 0.0, 1.5), linear: math.vec3(0.3, 0.0, 0.0) })
@@ -748,44 +880,36 @@ joined_like_plain(spherical: bool) {
     rdef.kind = dynamics.BODY_DYNAMIC
     rdef.position = math.vec3(1.0, 0.0, 0.0)
     rdef.linear_velocity = math.vec3(0.0, 2.0, 0.0)
+    // The motor, parallel and wheel joints given a tumble to work against.
+    if kind == dynamics.JOINT_MOTOR || kind == dynamics.JOINT_PARALLEL || kind == dynamics.JOINT_WHEEL { rdef.angular_velocity = math.vec3(1.0, 0.5, 0.0) }
     rider = dynamics.create_body(world_id, &rdef)
     dynamics.body_set_mass_data(rider, MassData { mass: 1.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.05, 0.05, 0.05) })
     rdef.position = math.vec3(1.0, 0.0, 5.0)
     twin = dynamics.create_body(world_id, &rdef)
     dynamics.body_set_mass_data(twin, MassData { mass: 1.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.05, 0.05, 0.05) })
-    if spherical {
-        sdef = dynamics.default_spherical_joint_def()
-        sdef.base.local_frame_a = at(math.vec3(0.5, 0.0, 0.0))
-        sdef.base.local_frame_b = at(math.vec3(0.0 - 0.5, 0.0, 0.0))
-        sdef.base.body_id_a = link_body
-        sdef.base.body_id_b = rider
-        ensure("a ball joint on a link is made", dynamics.joint_is_valid(dynamics.create_spherical_joint(world_id, &sdef)))
-        sdef.base.body_id_a = plain
-        sdef.base.body_id_b = twin
-        dynamics.create_spherical_joint(world_id, &sdef)
-    } else {
-        hdef = dynamics.default_revolute_joint_def()
-        hdef.base.local_frame_a = at(math.vec3(0.5, 0.0, 0.0))
-        hdef.base.local_frame_b = at(math.vec3(0.0 - 0.5, 0.0, 0.0))
-        hdef.base.body_id_a = link_body
-        hdef.base.body_id_b = rider
-        ensure("a hinge on a link is made", dynamics.joint_is_valid(dynamics.create_revolute_joint(world_id, &hdef)))
-        hdef.base.body_id_a = plain
-        hdef.base.body_id_b = twin
-        dynamics.create_revolute_joint(world_id, &hdef)
-    }
+    ensure("${joint_name(kind)} on a link is made", dynamics.joint_is_valid(join(world_id, kind, link_body, rider)))
+    join(world_id, kind, plain, twin)
+    // The wheel's spin motor at its cap whirls the pair: the link's double
+    // precision and the plain body's single part by round-off that grows
+    // (1e-6 rad/s apart at step 30, 1e-4 at step 60, 0.3 mm at step 120),
+    // so it is held to the first second.
     worst = 0.0
+    turned = 0.0
+    steps = 120
+    if kind == dynamics.JOINT_WHEEL { steps = 60 }
     i = 0
-    while i < 120 {
+    while i < steps {
         physics_world.step(world_id, 1.0 / 60.0, 4)
         offset = math.vec3(0.0, 0.0, 5.0)
         worst = math.max_float(worst, math.length(math.sub(math.add(dynamics.body_get_position(rider), offset), dynamics.body_get_position(twin))))
         worst = math.max_float(worst, math.length(math.sub(math.add(dynamics.body_get_position(link_body), offset), dynamics.body_get_position(plain))))
+        // And turns as on one: the angle between the rider's rotation and its twin's.
+        between = math.inv_mul_quat(dynamics.body_get_rotation(rider), dynamics.body_get_rotation(twin))
+        turned = math.max_float(turned, 2.0 * math.length(math.vec3(between.x, between.y, between.z)))
         i = i + 1
     }
-    name = "hinge"
-    if spherical { name = "ball joint" }
-    ensure("${name}: moves as on a plain body (${worst} m apart at worst)", worst < 2e-4)
+    ensure("${joint_name(kind)}: moves as on a plain body (${worst} m apart at worst)", worst < 2e-4)
+    ensure("${joint_name(kind)}: and turns as on one (${turned} rad apart at worst)", turned < 2e-4)
     dynamics.remove_articulation(world_id, index)
     articulation.destroy_articulation(a)
     dynamics.destroy_world(world_id)
@@ -1185,8 +1309,12 @@ main() {
     test_box_on_arm()
     test_no_self_collision_no_joints()
     test_weld_bob()
-    joined_like_plain(false)
-    joined_like_plain(true)
+    joined_like_plain(dynamics.JOINT_REVOLUTE)
+    joined_like_plain(dynamics.JOINT_SPHERICAL)
+    joined_like_plain(dynamics.JOINT_MOTOR)
+    joined_like_plain(dynamics.JOINT_PARALLEL)
+    joined_like_plain(dynamics.JOINT_WHEEL)
+    test_motor_pulls_chain_tip()
     box_hangs_from_arm(dynamics.JOINT_SPHERICAL)
     box_hangs_from_arm(dynamics.JOINT_DISTANCE)
     box_hangs_from_arm(dynamics.JOINT_PRISMATIC)

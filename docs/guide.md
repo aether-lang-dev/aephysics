@@ -793,9 +793,11 @@ gravity scale and forces come from its body at each step, and an impulse
 on its body (`body_apply_linear_impulse` and the rest) goes into the tree.
 
 A link's body takes joints to other bodies: weld, revolute, spherical,
-prismatic, distance and filter joints, with their limits, springs and
-motors (#268). A prop welded to a hand, a box hung from an arm, a door
-hinged to a robot's link:
+prismatic, distance, motor, parallel, wheel and filter joints, with their
+limits, springs and motors (#268); a joint on a lone link moves as on a
+plain body, to 0.2 mm and 2e-4 rad over 1 to 2 s. A prop welded to a hand, a
+box hung from an arm, a door hinged to a robot's link, a hand pulled to a
+target by a motor joint's spring:
 
 ```aether
 weld = dynamics.default_weld_joint_def()
@@ -881,8 +883,8 @@ after the plain ones, so worlds without articulations step as before, bit
 for bit.
 
 What is not there yet:
-- Wheel, motor, parallel and custom joints on link bodies are refused
-  (#268).
+- Custom joints on link bodies are refused (#277): their callbacks move their
+  bodies by their masses, which a link alone does not have.
 - Links never sleep (#269).
 - A world holding an articulation is not saved by snapshots, and a
   recording world refuses one (#270).
