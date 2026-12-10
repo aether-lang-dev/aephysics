@@ -1,0 +1,346 @@
+// bench/articulation.ae's scenes on PhysX 5.13's reduced-coordinate
+// articulations (CPU, single thread), link for link: the 100-link revolute
+// chain, the 25-link tree of ball joints on a floating root, the heavy
+// 40-link chain, the tree with capsule links on the ground (alone, and
+// spread and colliding with itself), the tree driven and limited alone and
+// on the ground, the chain with every joint limited, and the inverse
+// dynamics on the tree. Each scene 600 steps of 1/60 s; the time per step
+// and per link and sub-step, and the tip's height as the checksum (the
+// scenes are chaotic: heights agree in kind, not in digits).
+//
+//   articulation_physx [sub-steps] [pgs|tgs] [position iterations] [velocity iterations]
+//
+// The default is PhysX's recommended setting for articulations: TGS, one
+// simulate() a frame, 4 position and 1 velocity iterations. Given
+// "4 tgs 1 1" it takes the budget aephysics takes: four sub-steps of
+// 1/240 s, one iteration each.
+//
+// The models: PhysX's joint axis is the joint frame's x (twist), so each
+// joint frame is turned to put x on the aephysics joint's axis (its z for a
+// ball joint's cone and twist). A fixed tree's root joint is to the world
+// in aephysics; PhysX has none, so a fixed chain gets a root link fixed at
+// the anchor (not counted in the link count) and its first joint under it.
+// Masses and inertias are set as in aephysics (a link's centre of mass in
+// its frame and its diagonal inertia); on the ground, from the shapes'
+// densities, as aephysics's link bodies take them. Sleeping is off, and a
+// link's damping and speed caps (PhysX's defaults, none in aephysics) too.
+// A scene whose tree blows up prints the step it left 1e6 m or went NaN.
+//
+// PhysX is built with MSVC, aephysics with GCC: compare ratios with that
+// in mind.
+#include "PxPhysicsAPI.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using namespace physx;
+
+static double now_ms()
+{
+	using namespace std::chrono;
+	return duration<double, std::milli>( steady_clock::now().time_since_epoch() ).count();
+}
+
+static const int STEPS = 600;
+static PxDefaultAllocator g_allocator;
+static PxDefaultErrorCallback g_error;
+static PxPhysics* g_physics = nullptr;
+static PxDefaultCpuDispatcher* g_dispatcher = nullptr;
+static PxMaterial* g_material = nullptr;
+static bool g_tgs = true;
+static int g_substeps = 1;
+static PxU32 g_position_iterations = 4;
+static PxU32 g_velocity_iterations = 1;
+
+// The rotation that takes x to z: a ball joint's twist on the aephysics z.
+static PxQuat x_to_z() { return PxQuat( -PxHalfPi, PxVec3( 0.0f, 1.0f, 0.0f ) ); }
+
+static PxScene* make_scene()
+{
+	PxSceneDesc desc( g_physics->getTolerancesScale() );
+	desc.gravity = PxVec3( 0.0f, -10.0f, 0.0f );
+	desc.cpuDispatcher = g_dispatcher;
+	desc.filterShader = PxDefaultSimulationFilterShader;
+	desc.solverType = g_tgs ? PxSolverType::eTGS : PxSolverType::ePGS;
+	return g_physics->createScene( desc );
+}
+
+static void ground( PxScene* scene )
+{
+	PxRigidStatic* body = g_physics->createRigidStatic( PxTransform( PxVec3( 0.0f, -1.0f, 0.0f ) ) );
+	PxRigidActorExt::createExclusiveShape( *body, PxBoxGeometry( 50.0f, 1.0f, 50.0f ), *g_material );
+	scene->addActor( *body );
+}
+
+// A box's inertia about its centre, half extents h.
+static PxVec3 box_inertia( float mass, PxVec3 h )
+{
+	return PxVec3( mass / 3.0f * ( h.y * h.y + h.z * h.z ), mass / 3.0f * ( h.x * h.x + h.z * h.z ), mass / 3.0f * ( h.x * h.x + h.y * h.y ) );
+}
+
+static void set_mass( PxArticulationLink* link, float mass, PxVec3 com, PxVec3 inertia )
+{
+	link->setMass( mass );
+	link->setCMassLocalPose( PxTransform( com ) );
+	link->setMassSpaceInertiaTensor( inertia );
+}
+
+static PxArticulationReducedCoordinate* new_articulation( bool fixed )
+{
+	PxArticulationReducedCoordinate* a = g_physics->createArticulationReducedCoordinate();
+	a->setArticulationFlag( PxArticulationFlag::eFIX_BASE, fixed );
+	a->setArticulationFlag( PxArticulationFlag::eDISABLE_SELF_COLLISION, true );
+	a->setSolverIterationCounts( g_position_iterations, g_velocity_iterations );
+	a->setSleepThreshold( 0.0f );
+	return a;
+}
+
+// bench/articulation.ae's chain: `count` revolute links 0.25 m apart about
+// z and x in turn, 0.1 kg each but the tip, its first joint at 1.2 rad.
+// Returns the articulation; the tip is its last link.
+struct Model
+{
+	PxArticulationReducedCoordinate* articulation;
+	std::vector<PxArticulationLink*> links;   // the aephysics links, in order
+};
+
+static Model chain( PxScene* scene, int count, float tip, bool limited )
+{
+	Model m;
+	m.articulation = new_articulation( true );
+	PxArticulationLink* parent = m.articulation->createLink( nullptr, PxTransform( PxIdentity ) );
+	set_mass( parent, 1.0f, PxVec3( 0.0f ), PxVec3( 0.01f ) );
+	PxVec3 half( 0.02f, 0.125f, 0.02f );
+	PxVec3 at( 0.0f );
+	for ( int i = 0; i < count; ++i )
+	{
+		PxQuat axis = ( i % 2 == 1 ) ? PxQuat( PxIdentity ) : x_to_z();
+		PxVec3 offset = i == 0 ? PxVec3( 0.0f ) : PxVec3( 0.0f, -0.25f, 0.0f );
+		at += offset;
+		PxArticulationLink* link = m.articulation->createLink( parent, PxTransform( at ) );
+		float mass = i == count - 1 ? tip : 0.1f;
+		set_mass( link, mass, PxVec3( 0.0f, -0.125f, 0.0f ), box_inertia( mass, half ) );
+		PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
+		joint->setJointType( PxArticulationJointType::eREVOLUTE );
+		joint->setParentPose( PxTransform( offset, axis ) );
+		joint->setChildPose( PxTransform( PxVec3( 0.0f ), axis ) );
+		if ( limited )
+		{
+			joint->setMotion( PxArticulationAxis::eTWIST, PxArticulationMotion::eLIMITED );
+			joint->setLimitParams( PxArticulationAxis::eTWIST, PxArticulationLimit( -0.4f, 0.4f ) );
+		}
+		else
+			joint->setMotion( PxArticulationAxis::eTWIST, PxArticulationMotion::eFREE );
+		m.links.push_back( link );
+		parent = link;
+	}
+	scene->addArticulation( *m.articulation );
+	m.links[0]->getInboundJoint()->setJointPosition( PxArticulationAxis::eTWIST, 1.2f );
+	m.articulation->updateKinematic( PxArticulationKinematicFlag::ePOSITION );
+	return m;
+}
+
+// bench/articulation.ae's tree: a 10 kg floating torso with four limbs of
+// six 2 kg links on ball joints, each joint turning at first; `spread`
+// hangs the limbs from the torso's corners, clear of it. With `shapes`, a
+// box on the torso and a capsule on each limb link, the masses from their
+// densities; `driven` drives every joint to rest and limits it.
+static Model tree( PxScene* scene, bool spread, bool shapes, bool driven, bool self_collision )
+{
+	Model m;
+	m.articulation = new_articulation( false );
+	m.articulation->setArticulationFlag( PxArticulationFlag::eDISABLE_SELF_COLLISION, !self_collision );
+	PxArticulationLink* root = m.articulation->createLink( nullptr, PxTransform( PxVec3( 0.0f, 2.0f, 0.0f ) ) );
+	if ( shapes )
+	{
+		PxRigidActorExt::createExclusiveShape( *root, PxBoxGeometry( 0.2f, 0.3f, 0.1f ), *g_material );
+		PxRigidBodyExt::updateMassAndInertia( *root, 10.0f / ( 0.4f * 0.6f * 0.2f ) );
+	}
+	else
+		set_mass( root, 10.0f, PxVec3( 0.0f ), box_inertia( 10.0f, PxVec3( 0.2f, 0.3f, 0.1f ) ) );
+	m.links.push_back( root );
+	float capsule_density = 2.0f / ( PxPi * 0.05f * 0.05f * 0.1f + 4.0f / 3.0f * PxPi * 0.05f * 0.05f * 0.05f );
+	std::vector<std::pair<PxArticulationJointReducedCoordinate*, PxVec3>> spins;
+	for ( int limb = 0; limb < 4; ++limb )
+	{
+		PxArticulationLink* parent = root;
+		PxVec3 offset( 0.2f * ( limb % 2 ) - 0.1f, 0.3f * ( limb / 2 ) - 0.15f, 0.0f );
+		if ( spread ) offset = PxVec3( 0.5f * ( limb % 2 ) - 0.25f, 0.7f * ( limb / 2 ) - 0.35f, 0.0f );
+		PxVec3 at = PxVec3( 0.0f, 2.0f, 0.0f ) + offset;
+		for ( int k = 0; k < 6; ++k )
+		{
+			PxArticulationLink* link = m.articulation->createLink( parent, PxTransform( at ) );
+			if ( shapes )
+			{
+				PxShape* capsule = PxRigidActorExt::createExclusiveShape( *link, PxCapsuleGeometry( 0.05f, 0.05f ), *g_material );
+				capsule->setLocalPose( PxTransform( PxVec3( 0.0f, -0.1f, 0.0f ), PxQuat( PxHalfPi, PxVec3( 0.0f, 0.0f, 1.0f ) ) ) );
+				PxRigidBodyExt::updateMassAndInertia( *link, capsule_density );
+			}
+			else
+				set_mass( link, 2.0f, PxVec3( 0.0f, -0.1f, 0.0f ), box_inertia( 2.0f, PxVec3( 0.05f, 0.1f, 0.05f ) ) );
+			PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
+			joint->setJointType( PxArticulationJointType::eSPHERICAL );
+			joint->setParentPose( PxTransform( offset, x_to_z() ) );
+			joint->setChildPose( PxTransform( PxVec3( 0.0f ), x_to_z() ) );
+			const PxArticulationAxis::Enum axes[3] = { PxArticulationAxis::eTWIST, PxArticulationAxis::eSWING1, PxArticulationAxis::eSWING2 };
+			for ( PxArticulationAxis::Enum axis : axes )
+			{
+				if ( driven )
+				{
+					float limit = axis == PxArticulationAxis::eTWIST ? 0.5f : 1.0f;
+					joint->setMotion( axis, PxArticulationMotion::eLIMITED );
+					joint->setLimitParams( axis, PxArticulationLimit( -limit, limit ) );
+					joint->setDriveParams( axis, PxArticulationDrive( 400.0f, 40.0f, PxPerformanceEnvelope( 1000.0f ), PxArticulationDriveType::eFORCE ) );
+					joint->setDriveTarget( axis, 0.0f );
+				}
+				else
+					joint->setMotion( axis, PxArticulationMotion::eFREE );
+			}
+			// The aephysics rate (0.3 k, 0.1, -0.2) in the child frame: twist
+			// on its z, swing 1 on its y, swing 2 on its -x.
+			spins.push_back( { joint, PxVec3( 0.3f * k, 0.1f, -0.2f ) } );
+			m.links.push_back( link );
+			parent = link;
+			at += PxVec3( 0.0f, -0.2f, 0.0f );
+			offset = PxVec3( 0.0f, -0.2f, 0.0f );
+		}
+	}
+	scene->addArticulation( *m.articulation );
+	for ( auto& spin : spins )
+	{
+		spin.first->setJointVelocity( PxArticulationAxis::eTWIST, spin.second.z );
+		spin.first->setJointVelocity( PxArticulationAxis::eSWING1, spin.second.y );
+		spin.first->setJointVelocity( PxArticulationAxis::eSWING2, -spin.second.x );
+	}
+	m.articulation->updateKinematic( PxArticulationKinematicFlag::ePOSITION | PxArticulationKinematicFlag::eVELOCITY );
+	return m;
+}
+
+static void run( const char* name, PxScene* scene, Model m )
+{
+	float dt = 1.0f / 60.0f / (float)g_substeps;
+	int links = (int)m.links.size();
+	// PhysX gives a link 0.05 linear and angular damping and caps it at
+	// 100 m/s and 50 rad/s (Sc::BodyCore); a rigid dynamic gets neither
+	// damping nor the linear cap, and aephysics's links get none of them.
+	// Matched here, so both libraries step the same equations.
+	for ( PxArticulationLink* link : m.links )
+	{
+		link->setLinearDamping( 0.0f );
+		link->setAngularDamping( 0.0f );
+		link->setMaxLinearVelocity( 1e16f );
+		link->setMaxAngularVelocity( 1e16f );
+	}
+	double start = now_ms();
+	// A tree that blows up is stopped at the first pose that is not finite
+	// (stepped on, PhysX's broad phase faults on it).
+	int failed = -1;
+	for ( int i = 0; i < STEPS && failed < 0; ++i )
+		for ( int s = 0; s < g_substeps && failed < 0; ++s )
+		{
+			scene->simulate( dt );
+			scene->fetchResults( true );
+			for ( PxArticulationLink* link : m.links )
+				if ( !link->getGlobalPose().p.isFinite() || link->getGlobalPose().p.magnitude() > 1e6f ) failed = i;
+		}
+	double took = now_ms() - start;
+	if ( failed >= 0 )
+	{
+		printf( "physx articulation: %s: %d links, blew up at step %d (a link's pose past 1e6 m or not finite)\n", name, (int)m.links.size(), failed );
+		return;
+	}
+	PxArticulationLink* tip = m.links.back();
+	float height = ( tip->getGlobalPose() * tip->getCMassLocalPose() ).p.y;
+	printf( "physx articulation: %s: %d links, %d steps %.3f ms, %.6f ms per step, %.2f ns per link per sub-step (tip height %.6f)\n", name, links, STEPS,
+			took, took / STEPS, 1e6 * took / ( (double)STEPS * g_substeps * links ), height );
+}
+
+static void scene_run( const char* name, Model ( *build )( PxScene* ), bool with_ground )
+{
+	PxScene* scene = make_scene();
+	if ( with_ground ) ground( scene );
+	Model m = build( scene );
+	run( name, scene, m );
+	scene->release();
+}
+
+static Model chain_100( PxScene* s ) { return chain( s, 100, 1.0f, false ); }
+static Model chain_heavy( PxScene* s ) { return chain( s, 40, 100.0f, false ); }
+static Model chain_limited( PxScene* s ) { return chain( s, 100, 1.0f, true ); }
+static Model tree_alone( PxScene* s ) { return tree( s, false, false, false, false ); }
+static Model tree_driven( PxScene* s ) { return tree( s, false, false, true, false ); }
+static Model tree_ground( PxScene* s ) { return tree( s, false, true, false, false ); }
+static Model tree_self( PxScene* s ) { return tree( s, true, true, false, true ); }
+static Model tree_ground_driven( PxScene* s ) { return tree( s, false, true, true, false ); }
+
+// One inverse-dynamics computation on the tree, `calls` times, each after
+// commonInit (as aephysics takes the kinematics each call): microseconds a call.
+static void time_calls()
+{
+	PxScene* scene = make_scene();
+	Model m = tree( scene, false, false, false, false );
+	scene->simulate( 1.0f / 60.0f );
+	scene->fetchResults( true );
+	PxArticulationReducedCoordinate* a = m.articulation;
+	PxArticulationCache* cache = a->createCache();
+	a->copyInternalStateToCache( *cache, PxArticulationCacheFlag::eALL );
+	PxU32 dofs = a->getDofs();
+	for ( PxU32 k = 0; k < dofs; ++k ) cache->jointAcceleration[k] = 0.1f * k;
+	const int calls = 20000;
+	const char* names[5] = { "joint forces for accelerations (computeJointForce)", "mass matrix (computeMassMatrix)", "Jacobian (computeDenseJacobian)",
+							 "gravity compensation (computeGravityCompensation)", "Coriolis compensation (computeCoriolisCompensation)" };
+	for ( int kind = 0; kind < 5; ++kind )
+	{
+		double start = now_ms();
+		for ( int i = 0; i < calls; ++i )
+		{
+			a->commonInit();
+			if ( kind == 0 ) a->computeJointForce( *cache );
+			if ( kind == 1 ) a->computeMassMatrix( *cache );
+			if ( kind == 2 )
+			{
+				PxU32 rows, cols;
+				a->computeDenseJacobian( *cache, rows, cols );
+			}
+			if ( kind == 3 ) a->computeGravityCompensation( *cache );
+			if ( kind == 4 ) a->computeCoriolisCompensation( *cache );
+		}
+		double took = now_ms() - start;
+		printf( "physx articulation: %s, tree: %u dofs (+6 root), %.3f us a call\n", names[kind], dofs, 1000.0 * took / calls );
+	}
+	cache->release();
+	scene->release();
+}
+
+int main( int argc, char** argv )
+{
+	setvbuf( stdout, nullptr, _IONBF, 0 );
+	if ( argc > 1 ) g_substeps = atoi( argv[1] );
+	if ( argc > 2 ) g_tgs = strcmp( argv[2], "tgs" ) == 0;
+	if ( argc > 3 ) g_position_iterations = (PxU32)atoi( argv[3] );
+	if ( argc > 4 ) g_velocity_iterations = (PxU32)atoi( argv[4] );
+	PxFoundation* foundation = PxCreateFoundation( PX_PHYSICS_VERSION, g_allocator, g_error );
+	g_physics = PxCreatePhysics( PX_PHYSICS_VERSION, *foundation, PxTolerancesScale() );
+	g_dispatcher = PxDefaultCpuDispatcherCreate( 0 );   // 0: tasks run on the calling thread
+	g_material = g_physics->createMaterial( 0.6f, 0.6f, 0.0f );
+	printf( "physx articulation: %s, %d sub-steps, %u/%u iterations\n", g_tgs ? "tgs" : "pgs", g_substeps, g_position_iterations, g_velocity_iterations );
+
+	scene_run( "chain", chain_100, false );
+	scene_run( "tree", tree_alone, false );
+	scene_run( "heavy chain", chain_heavy, false );
+	scene_run( "tree in a world, on the ground", tree_ground, true );
+	scene_run( "tree in a world, colliding with itself", tree_self, true );
+	scene_run( "tree, driven and limited", tree_driven, false );
+	scene_run( "chain, every joint limited", chain_limited, false );
+	time_calls();
+	scene_run( "tree in a world, driven and limited", tree_ground_driven, true );
+
+	g_dispatcher->release();
+	g_physics->release();
+	foundation->release();
+	return 0;
+}

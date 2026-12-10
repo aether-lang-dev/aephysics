@@ -31,6 +31,9 @@ once a step and sub-steps its solve four times), 64 cars cost 1.33x Jolt,
 
 - [The bake-off](#the-bake-off): Box3D, Jolt and PhysX 5.13 on identical
   scenes, and why aephysics follows Box3D.
+- [Articulations against PhysX's](#articulations-against-physxs-2026-12-10-252):
+  bench/articulation.ae's scenes on PhysX's reduced-coordinate
+  articulations.
 - [Layer by layer](#layer-by-layer): each module against the same code in
   Box3D: [dynamic_tree](#dynamic_tree), [hull](#hull),
   [distance](#distance), [lanes](#lanes), [manifold](#manifold),
@@ -154,6 +157,73 @@ What it says:
 
 `scripts/build_physx.sh` builds PhysX and `bench/bake_physx.cpp`;
 `scripts/bake.sh 300` then runs it beside the other two.
+
+### Articulations against PhysX's (2026-12-10, #252)
+
+`bench/articulation_physx.cpp` builds `bench/articulation.ae`'s scenes on
+PhysX 5.13's reduced-coordinate articulations, link for link: the same
+masses, inertias, joint frames, limits, drives and starting joint rates,
+the same capsules and torso box on the ground. PhysX's per-link defaults
+that aephysics has no counterpart for (0.05 linear and angular damping, a
+100 m/s and 50 rad/s cap, from `Sc::BodyCore`) are switched off; with them
+on, the free-falling tree ended 73 m higher than aephysics's after 10 s,
+and with them off both end within 0.1 m (-498.1 m). Both run one thread,
+600 steps of 1/60 s, best of three alternating runs on the i7-13700K;
+PhysX is MSVC `/O2`, aephysics GCC `-O3`. aephysics takes four sub-steps
+of one iteration each, so `articulation_physx 4 tgs 1 1` is the
+like-for-like budget; PhysX's recommended setting for articulations is
+TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
+
+| scene, ms per step | aephysics, 4 sub-steps | PhysX TGS, 4 sub-steps 1/1 | PhysX TGS, 1 step 4/1 (its recommended) |
+|---|---|---|---|
+| chain: 100 revolute links | **0.090** | 0.187 | 0.079 |
+| tree: 25 links, ball joints, floating root | **0.031** | 0.090 | 0.033 |
+| tree, driven and limited | 0.141 | **0.101** | 0.041 |
+| chain, every joint limited | 0.298 | **0.191** | 0.083 |
+| heavy chain: 40 links, 100 kg tip | 1.49 (implicit) | **0.084** | 0.034 |
+| tree on the ground (torso box, capsule limbs) | 0.376 | **0.137** | blew up at step 200 |
+| tree spread, colliding with itself | 0.557 | **0.152** | blew up at step 78 |
+| tree on the ground, driven and limited | 0.391 | **0.147** | 0.058 |
+
+| query on the tree (78 dofs), us a call | aephysics | PhysX |
+|---|---|---|
+| inverse dynamics (RNEA; `computeJointForce`) | **1.21** | 2.25 |
+| mass matrix (CRBA; `computeMassMatrix`) | 5.38 | **3.44** |
+| Jacobian (`computeDenseJacobian`) | **4.85** | 4.95 |
+| gravity compensation | 0.90 | 0.87 |
+| Coriolis compensation | (inside RNEA) | 2.86 |
+
+What it says:
+
+- The tree in joint coordinates is the fast part of aephysics: free of
+  limits and contacts, a sub-step costs 0.2 to 0.3 us a link, two to three
+  times less than PhysX's TGS sub-step and level with PhysX's whole
+  recommended frame.
+- Limits and drives cost more in aephysics: 4.5 times the free tree's
+  step against PhysX's 1.1 times (#279 already made them one exact sweep a
+  pass; PhysX solves them in the same sweep as its other rows).
+- In a world aephysics is 2.7 to 3.7 times PhysX. Each contact with a link
+  takes that link's impulse response down and up the tree, where PhysX
+  computes a link's response once a sub-step and shares it among its
+  contacts. That is #271, filed from this table and next.
+- The heavy chain needs aephysics's implicit step (the explicit one gains
+  energy at a 100 kg tip on 1 kg links), at 18 times PhysX's TGS cost.
+  PhysX's TGS holds it with its velocity-level rows in the solver.
+- PhysX's recommended one-step setting is not stable on these ragdolls:
+  the tree on the ground blows up at step 200 (2 kg capsule links, light
+  about their axes) and the self-colliding tree at step 78. With the
+  starting joint rates zeroed they still blow up (steps 156 and 24), and
+  at 16 position iterations (steps 131 and 6); given four sub-steps both
+  hold. With PhysX's link damping and caps on, as it ships, the tree on
+  the ground goes sooner, at step 59. aephysics's four sub-steps hold
+  every scene.
+- The inverse dynamics are level, except PhysX's mass matrix at 0.64
+  times. Ours runs the composite-rigid-body algorithm over the joint rows;
+  PhysX's is filed under the same issue as a place to look.
+
+`scripts/build_physx.sh` builds it into `target/articulation_physx.exe`;
+run it with no arguments for PhysX's recommended setting, or
+`4 tgs 1 1` for aephysics's budget.
 
 Not measured: Bullet (an older sequential-impulse design without sub-stepping, the
 collision library under GTA IV/V's RAGE -- Euphoria sat on it, but the

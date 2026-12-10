@@ -134,7 +134,18 @@ Then:
 scripts/bench.sh tree           # one layer: bench/tree.ae against bench/tree_box3d.c
 scripts/bench.sh suite          # Box3D's benchmark suite: its scenes against ours
 scripts/bench.sh vehicle        # cars: bench/vehicle.ae against Jolt's VehicleConstraint (bench/vehicle_jolt.cpp)
-scripts/bake.sh 300             # the bake-off: Box3D and Jolt on identical scenes
+scripts/bake.sh 300             # the bake-off: Box3D, Jolt and PhysX on identical scenes
+```
+
+PhysX 5.13 is Windows and Visual Studio 2022 only; `scripts/build_physx.sh`
+fetches and builds it with the bake-off's program and the articulation
+bench:
+
+```sh
+scripts/build_physx.sh
+target/articulation_physx.exe           # bench/articulation.ae's scenes at PhysX's recommended setting
+target/articulation_physx.exe 4 tgs 1 1 # at aephysics's budget: four sub-steps, one iteration
+ae build bench/articulation.ae -o target/articulation && target/articulation
 ```
 
 Every pair runs the same scene through the same code path in both engines,
