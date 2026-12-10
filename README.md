@@ -47,7 +47,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   limited-slip differential, brakes and aero, solved in the sub-steps,
   on static or moving ground (a lift carries the car, a trolley is
   pushed back as the car drives off it, an articulation's links
-  through their tree).
+  through their tree), each tyre gripping as the material of the
+  triangle under it (asphalt, kerb, grass on one track mesh).
 - **Ragdolls:** a twelve-bone figure with a person's joint ranges, optional
   ankles, and pose drive through joint springs or kinematic anchors.
 - **Articulations:** trees of links in joint coordinates (Featherstone's
