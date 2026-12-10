@@ -804,9 +804,27 @@ articulation.articulation_set_joint_armature(a, elbow, math.vec3(0.02, 0.0, 0.0)
 A joint impulse is the articulated-body algorithm's generalised force:
 `articulation_propagate_joint_impulse` starts the backward pass at the
 joint, so its parent takes the equal and opposite impulse and the tree's
-momentum is unchanged; the joint's response comes from three such test
-impulses. Each joint's rows are solved one after another against that
-response, then sent through the tree as one impulse.
+momentum is unchanged.
+
+A pass over the rows is one sweep down the tree (#279, as PhysX's
+`solveInternalJointConstraintRecursive`), and exact Gauss-Seidel:
+- Each sub-step, every visited link's response to an impulse on it, the
+  whole tree moving, comes from its parent's in one step (Featherstone's
+  inverse operational-space inertia,
+  Omega = P X Omega_parent X^T P^T + S D^-1 S^T), and with it the joint's
+  response and its link's to a joint impulse: O(n), against a test
+  impulse's walk to the root for each joint.
+- Going down, a link's change of velocity is the articulated-body
+  algorithm's forward pass from its parent's, exact while nothing below
+  it has moved. Its joint's rows are solved one after another on that
+  rate against the joint's response, and move the link by its response.
+- Each child's subtree hands its impulse back up as the backward pass
+  would; a link with more children to visit moves by its own response to
+  it, so the next child starts from the velocities the impulses so far
+  left.
+- One forward pass at the end puts the pass's impulses on every link.
+  Links with no rows at or below them are not visited, and a pass whose
+  rows all held (open limits) moves nothing.
 
 Measured in tests/test_articulation_rows.ae:
 - A joint impulse matches the mass matrix's inverse on a double pendulum
@@ -825,13 +843,18 @@ Measured in tests/test_articulation_rows.ae:
 - Static friction holds a pendulum level against 20 N m and lets it go
   at 15; dynamic and viscous friction give a slide's exact rate and its
   terminal one.
+- One sweep equals the same rows solved a joint at a time, depth first,
+  each through the tree (to 1e-12, on a branched floating tree whose
+  depth-first order is not its index order); the responses from Omega
+  match test impulses to 1e-9 on trees with every joint kind; a tree built
+  level by level moves as one built limb by limb.
 
 The standalone step solves the rows four times with their push and four
 without (`articulation_set_joint_iterations`). A powered ragdoll (25
-links, a drive, a cone and a twist on every joint) takes 0.55 ms per step
-at 4 sub-steps, against 0.03 ms unpowered: each joint's impulse goes
-through the whole tree, so a pass costs n^2. PhysX solves a pass in one
-sweep down the tree (#279).
+links, a drive, a cone and a twist on every joint) takes 0.14 ms per step
+at 4 sub-steps, against 0.03 ms unpowered, and a 100-link chain with a
+limit on every joint 0.30 ms against 0.09 ms (bench/articulation.ae;
+before the sweep, 0.51 and 0.69 ms).
 
 ### Articulations in a world
 
@@ -950,7 +973,7 @@ with their push and relaxed, the articulation's iterations each pass. A
 three-link arm on stiff drives holds its targets within 3 mrad under
 gravity, and friction holds it once the drives are off
 (tests/test_articulation_world.ae). In a world the powered ragdoll takes
-0.83 ms per step.
+0.39 ms per step.
 
 Contacts and joints on links are solved in the solver's serial overflow,
 after the plain ones, so worlds without articulations step as before, bit

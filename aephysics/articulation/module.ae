@@ -54,7 +54,7 @@ exports (
     articulation_set_joint_friction, articulation_set_limit_tuning, articulation_set_joint_iterations, articulation_get_joint_iterations,
     articulation_get_joint_limit_impulse, articulation_get_joint_drive_impulse, articulation_get_joint_friction_impulse,
     articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
-    articulation_propagate_joint_impulse, articulation_joint_response,
+    articulation_propagate_joint_impulse, articulation_joint_response, articulation_sweep_response_error,
     articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_integrate_velocities, articulation_integrate_positions,
@@ -193,6 +193,8 @@ struct Articulation {
     // JointRow[capacity], null until a joint has any; the iterations the
     // standalone step solves them by, and the limits' softness.
     rows: ptr
+    sweep: ptr
+    swept: bool                    // the sweep's pass has moved something yet
     joint_iterations: int
     limit_hertz: float
     limit_damping_ratio: float
@@ -209,6 +211,25 @@ struct Articulation {
 // response. Friction is PhysX 5.13's: held below the static effort, then
 // the dynamic effort and the viscous coefficient times the rate. The
 // armature is added to the joint's own inertia.
+// A link's part in the rows' sweep (#279): its children, whether rows lie
+// at or below it, its own changes of velocity per unit joint impulse
+// (by column) and per unit spatial impulse on it (a link the sweep comes
+// back to between children), and the pass's working values.
+struct SweepLink {
+    first_child: int
+    next_sibling: int
+    path_next: int
+    needed: bool
+    child_needed: bool
+    branch: bool
+    from_joint_x: SpatialVector
+    from_joint_y: SpatialVector
+    from_joint_z: SpatialVector
+    self_response: SpatialMatrix
+    bias: SpatialVector
+    tau: Vec3
+}
+
 struct JointRow {
     armature: Vec3
     limited: bool
@@ -363,6 +384,8 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.drag = null
     a.inv_h = 0.0
     a.rows = null
+    a.sweep = null
+    a.swept = false
     a.joint_iterations = 4
     a.limit_hertz = 60.0
     a.limit_damping_ratio = 2.0
@@ -374,6 +397,7 @@ destroy_articulation(a: *Articulation) {
     if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
     if a.drag != null { basics.free_bytes(a.drag, a.capacity * sizeof(LinkDrag)) }
     if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
+    if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
 }
@@ -1570,6 +1594,7 @@ joint_row(a: *Articulation, index: int) -> *JointRow { return (a.rows + index * 
 ensure_rows(a: *Articulation) {
     if a.rows != null { return }
     a.rows = basics.alloc(a.capacity * sizeof(JointRow))
+    a.sweep = basics.alloc(a.capacity * sizeof(SweepLink))
     i = 0
     while i < a.capacity {
         r = joint_row(a, i)
@@ -1786,12 +1811,18 @@ articulation_propagate_joint_impulse(a: *Articulation, index: int, tau: Vec3, ap
     a.impulse_stamp = a.impulse_stamp + 1
     stamp = a.impulse_stamp
     bias = spatial_zero()
+    // A test impulse with the sweep's links walks the path alone on the
+    // way down, each link's next on it kept on the way up.
+    walk = apply == false && a.sweep != null
+    top = index
     i = index
     while i >= 0 {
         link = articulation_link(a, i)
         link.impulse_mark = stamp
         link.impulse_bias = bias
         link.impulse_u = math.vec3_zero()
+        top = i
+        if walk && link.parent >= 0 { sweep_link(a, link.parent).path_next = i }
         if link.dofs > 0 && link.kind != JOINT_FREE {
             u = tau
             if i != index {
@@ -1810,6 +1841,7 @@ articulation_propagate_joint_impulse(a: *Articulation, index: int, tau: Vec3, ap
     last = index
     if apply { last = a.count - 1 }
     i = 0
+    if walk { i = top }
     while i <= last {
         link = articulation_link(a, i)
         on_path = link.impulse_mark == stamp
@@ -1834,7 +1866,11 @@ articulation_propagate_joint_impulse(a: *Articulation, index: int, tau: Vec3, ap
         }
         link.delta_v = base
         if apply { link.v = spatial_add(link.v, base) }
-        i = i + 1
+        if walk && i != index {
+            i = sweep_link(a, i).path_next
+        } else {
+            i = i + 1
+        }
     }
     return own
 }
@@ -1850,38 +1886,286 @@ articulation_joint_response(a: *Articulation, index: int) -> Matrix3 {
     return Matrix3 { cx: c0, cy: c1, cz: c2 }
 }
 
+sweep_link(a: *Articulation, index: int) -> *SweepLink { return (a.sweep + index * sizeof(SweepLink)) as *SweepLink }
+
 // Each sub-step, on the articulated inertias at its start: the joints'
 // responses, a spherical joint's cone axis, the rows' impulses dropped
-// where they are off.
+// where they are off; the tree's children, the links the sweep visits, and
+// the responses it moves them by.
 articulation_prepare_joint_rows(a: *Articulation, h: float) {
     if a.rows == null { return }
     i = 0
     while i < a.count {
+        sl = sweep_link(a, i)
+        sl.first_child = 0 - 1
+        sl.next_sibling = 0 - 1
+        sl.needed = false
+        sl.child_needed = false
+        sl.branch = false
+        sl.tau = math.vec3_zero()
+        i = i + 1
+    }
+    // Children in index order, each link's rows marked up its path.
+    i = a.count - 1
+    while i >= 0 {
+        link = articulation_link(a, i)
+        sl = sweep_link(a, i)
+        if row_active(joint_row(a, i)) && row_joint(a, i) { sl.needed = true }
+        if link.parent >= 0 {
+            up = sweep_link(a, link.parent)
+            sl.next_sibling = up.first_child
+            up.first_child = i
+            if sl.needed {
+                if up.child_needed { up.branch = true }
+                up.child_needed = true
+                up.needed = true
+            }
+        }
+        i = i - 1
+    }
+    // Down the tree over the links the sweep visits: each one's response
+    // to a spatial impulse on it, the whole tree moving (Featherstone's
+    // inverse operational-space inertia, Omega), from its parent's in one
+    // step each; the joint's response and its link's to a joint impulse
+    // from the parent's too. O(n), against a test impulse's walk to the
+    // root for each joint.
+    i = 0
+    while i < a.count {
         r = joint_row(a, i)
-        if row_active(r) && row_joint(a, i) {
-            link = articulation_link(a, i)
-            r.response = articulation_joint_response(a, i)
-            if link.dofs == 3 && r.limited {
-                // The swing axis in the child's frame: the parent's z turned
-                // onto the child's, about it the angle grows.
-                z_child = math.rotate_vector(link.rotation, math.vec3_axis_z())
-                axis = math.cross(math.vec3_axis_z(), z_child)
-                if math.length(axis) > 1e-9 { r.cone_axis = math.inv_rotate_vector(link.rotation, math.normalize(axis)) }
+        sl = sweep_link(a, i)
+        link = articulation_link(a, i)
+        if sl.needed {
+            take_responses(a, i, link, sl, r)
+            if row_active(r) && row_joint(a, i) {
+                if link.dofs == 3 && r.limited {
+                    // The swing axis in the child's frame: the parent's z
+                    // turned onto the child's, about it the angle grows.
+                    z_child = math.rotate_vector(link.rotation, math.vec3_axis_z())
+                    axis = math.cross(math.vec3_axis_z(), z_child)
+                    if math.length(axis) > 1e-9 { r.cone_axis = math.inv_rotate_vector(link.rotation, math.normalize(axis)) }
+                }
+                if r.limited == false {
+                    r.lower_impulse = 0.0
+                    r.upper_impulse = 0.0
+                    r.cone_impulse = 0.0
+                }
+                if r.driven == false { r.drive_impulse = math.vec3_zero() }
             }
-            if r.limited == false {
-                r.lower_impulse = 0.0
-                r.upper_impulse = 0.0
-                r.cone_impulse = 0.0
-            }
-            if r.driven == false { r.drive_impulse = math.vec3_zero() }
         }
         i = i + 1
     }
 }
 
-// The impulses the rows applied last, applied again.
+unit_force(k: int) -> SpatialVector {
+    if k == 0 { return SpatialVector { angular: math.vec3_axis_x(), linear: math.vec3_zero() } }
+    if k == 1 { return SpatialVector { angular: math.vec3_axis_y(), linear: math.vec3_zero() } }
+    if k == 2 { return SpatialVector { angular: math.vec3_axis_z(), linear: math.vec3_zero() } }
+    if k == 3 { return SpatialVector { angular: math.vec3_zero(), linear: math.vec3_axis_x() } }
+    if k == 4 { return SpatialVector { angular: math.vec3_zero(), linear: math.vec3_axis_y() } }
+    return SpatialVector { angular: math.vec3_zero(), linear: math.vec3_axis_z() }
+}
+
+// Omega's k-th column into m.
+set_column(m: *SpatialMatrix, k: int, c: SpatialVector) {
+    if k == 0 { m.aa.cx = c.angular; m.la.cx = c.linear }
+    if k == 1 { m.aa.cy = c.angular; m.la.cy = c.linear }
+    if k == 2 { m.aa.cz = c.angular; m.la.cz = c.linear }
+    if k == 3 { m.al.cx = c.angular; m.ll.cx = c.linear }
+    if k == 4 { m.al.cy = c.angular; m.ll.cy = c.linear }
+    if k == 5 { m.al.cz = c.angular; m.ll.cz = c.linear }
+}
+
+// The parent's Omega seen from link `link`'s frame: X Omega_p X^T f, f a
+// force in the link's frame; zero under a link fixed to the world.
+from_parent(a: *Articulation, link: *ArticulationLink, f: SpatialVector) -> SpatialVector {
+    if link.parent < 0 { return spatial_zero() }
+    return plucker_apply_motion(link.x_up, spatial_apply(sweep_link(a, link.parent).self_response, plucker_apply_force_transpose(link.x_up, f)))
+}
+
+// S times a joint-space vector, as a motion; U times one, as a force.
+motion_of(link: *ArticulationLink, q: Vec3) -> SpatialVector {
+    m = spatial_scale(q.x, subspace(link, 0))
+    if link.dofs == 3 { m = spatial_add(m, spatial_add(spatial_scale(q.y, subspace(link, 1)), spatial_scale(q.z, subspace(link, 2)))) }
+    return m
+}
+force_of(link: *ArticulationLink, q: Vec3) -> SpatialVector {
+    return spatial_add(spatial_scale(q.x, link.u0), spatial_add(spatial_scale(q.y, link.u1), spatial_scale(q.z, link.u2)))
+}
+joint_part(link: *ArticulationLink, q: Vec3) -> Vec3 {
+    if link.dofs == 1 { return math.vec3(q.x, 0.0, 0.0) }
+    return q
+}
+
+// Link `index`'s Omega, its joint's response and its link's to a joint
+// impulse, its parent's Omega already taken. With D = S^T IA S, U = IA S
+// and P = 1 - S D^-1 U^T: Omega = P X Omega_p X^T P^T + S D^-1 S^T; the
+// joint's response D^-1 + D^-1 U^T X Omega_p X^T U D^-1; the link's
+// S (that) - X Omega_p X^T U D^-1.
+take_responses(a: *Articulation, index: int, link: *ArticulationLink, sl: *SweepLink, r: *JointRow) {
+    k = 0
+    if link.kind == JOINT_FREE {
+        while k < 6 {
+            set_column(&sl.self_response, k, spatial_solve(link.ia, unit_force(k)))
+            k = k + 1
+        }
+        return
+    }
+    jointed = link.dofs > 0
+    while k < 6 {
+        f = unit_force(k)
+        own = spatial_zero()
+        if jointed {
+            sf = joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(f, subspace(link, 0)), spatial_dot(f, subspace(link, 1)), spatial_dot(f, subspace(link, 2)))))
+            own = motion_of(link, sf)
+            f = spatial_sub(f, force_of(link, sf))
+        }
+        m = from_parent(a, link, f)
+        if jointed {
+            m = spatial_sub(m, motion_of(link, joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(link.u0, m), spatial_dot(link.u1, m), spatial_dot(link.u2, m))))))
+        }
+        set_column(&sl.self_response, k, spatial_add(m, own))
+        k = k + 1
+    }
+    if (row_active(r) && row_joint(a, index)) == false { return }
+    // The joint's columns: tau = e_j.
+    cols_r = math.mat3_zero()
+    j = 0
+    while j < link.dofs {
+        e = math.vec3_axis_x()
+        if j == 1 { e = math.vec3_axis_y() }
+        if j == 2 { e = math.vec3_axis_z() }
+        dinv_e = joint_part(link, math.mul_mv(link.d_inv, e))
+        m = from_parent(a, link, force_of(link, dinv_e))
+        col = math.add(dinv_e, joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(link.u0, m), spatial_dot(link.u1, m), spatial_dot(link.u2, m)))))
+        b = spatial_sub(motion_of(link, col), m)
+        if j == 0 { cols_r.cx = col; sl.from_joint_x = b }
+        if j == 1 { cols_r.cy = col; sl.from_joint_y = b }
+        if j == 2 { cols_r.cz = col; sl.from_joint_z = b }
+        j = j + 1
+    }
+    if link.dofs == 1 {
+        sl.from_joint_y = spatial_zero()
+        sl.from_joint_z = spatial_zero()
+    }
+    r.response = cols_r
+}
+
+// The largest gap between the responses the sweep takes from Omega and
+// the ones test impulses give (a test of #279's recursion): each visited
+// link's Omega against six spatial test impulses, each joint's response
+// and its link's against its joint test impulses. Needs the rows prepared.
+articulation_sweep_response_error(a: *Articulation) -> float {
+    if a.rows == null || a.sweep == null { return 0.0 }
+    worst = 0.0
+    i = 0
+    while i < a.count {
+        sl = sweep_link(a, i)
+        link = articulation_link(a, i)
+        if sl.needed {
+            k = 0
+            while k < 6 {
+                f = unit_force(k)
+                worst = math.max_float(worst, spatial_gap(spatial_apply(sl.self_response, f), link_impulse_response(a, i, f)))
+                k = k + 1
+            }
+            r = joint_row(a, i)
+            if row_active(r) && row_joint(a, i) {
+                j = 0
+                while j < link.dofs {
+                    e = math.vec3_axis_x()
+                    b = sl.from_joint_x
+                    c = r.response.cx
+                    if j == 1 { e = math.vec3_axis_y(); b = sl.from_joint_y; c = r.response.cy }
+                    if j == 2 { e = math.vec3_axis_z(); b = sl.from_joint_z; c = r.response.cz }
+                    own = articulation_propagate_joint_impulse(a, i, e, false)
+                    worst = math.max_float(worst, math.length(math.sub(own, c)))
+                    worst = math.max_float(worst, spatial_gap(link.delta_v, b))
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return worst
+}
+
+spatial_gap(x: SpatialVector, y: SpatialVector) -> float {
+    return math.max_float(math.length(math.sub(x.angular, y.angular)), math.length(math.sub(x.linear, y.linear)))
+}
+
+// A link's change of velocity (its frame) from a spatial impulse on it.
+link_impulse_response(a: *Articulation, index: int, impulse: SpatialVector) -> SpatialVector {
+    propagate_impulse(a, index, impulse, index, 0 - 1, false)
+    return articulation_link(a, index).delta_v
+}
+
+// Every joint impulse the sweep gathered (SweepLink.tau) through the tree
+// at once: the articulated-body algorithm's backward pass from the leaves,
+// u = tau - S^T Z and Z + U D^-1 u passed up, then its forward pass over
+// every link. Internal, the tree's momentum stays.
+apply_joint_impulses(a: *Articulation) {
+    i = 0
+    while i < a.count {
+        sweep_link(a, i).bias = spatial_zero()
+        i = i + 1
+    }
+    i = a.count - 1
+    while i >= 0 {
+        link = articulation_link(a, i)
+        sl = sweep_link(a, i)
+        z = sl.bias
+        link.impulse_bias = z
+        link.impulse_u = math.vec3_zero()
+        if link.dofs > 0 && link.kind != JOINT_FREE {
+            u = math.vec3(sl.tau.x - spatial_dot(z, subspace(link, 0)), 0.0, 0.0)
+            if link.dofs == 3 { u = math.vec3(u.x, sl.tau.y - spatial_dot(z, subspace(link, 1)), sl.tau.z - spatial_dot(z, subspace(link, 2))) }
+            link.impulse_u = u
+            k = math.mul_mv(link.d_inv, u)
+            z = spatial_add(z, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+        }
+        if link.parent >= 0 {
+            up = sweep_link(a, link.parent)
+            up.bias = spatial_add(up.bias, plucker_apply_force_transpose(link.x_up, z))
+        }
+        sl.tau = math.vec3_zero()
+        i = i - 1
+    }
+    forward_joint_impulses(a, false)
+}
+
+// The forward pass of the joint impulses the backward pass (or the sweep)
+// left on the links as impulse_u, the root's as impulse_bias; with
+// `visited`, the links the sweep did not visit take none.
+forward_joint_impulses(a: *Articulation, visited: bool) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if visited && sweep_link(a, i).needed == false {
+            link.impulse_u = math.vec3_zero()
+            link.impulse_bias = spatial_zero()
+        }
+        base = spatial_zero()
+        if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).delta_v) }
+        if link.kind == JOINT_FREE {
+            base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+            a.root_velocity = spatial_add(a.root_velocity, base)
+        } else if link.dofs > 0 {
+            dq = math.mul_mv(link.d_inv, math.sub(link.impulse_u, math.vec3(spatial_dot(link.u0, base), spatial_dot(link.u1, base), spatial_dot(link.u2, base))))
+            if link.dofs == 1 { dq = math.vec3(dq.x, 0.0, 0.0) }
+            base = spatial_add(base, spatial_scale(dq.x, subspace(link, 0)))
+            if link.dofs == 3 { base = spatial_add(base, spatial_add(spatial_scale(dq.y, subspace(link, 1)), spatial_scale(dq.z, subspace(link, 2)))) }
+            link.velocity = math.add(link.velocity, dq)
+        }
+        link.delta_v = base
+        link.v = spatial_add(link.v, base)
+        i = i + 1
+    }
+}
+
+// The impulses the rows applied last, applied again, in one pass.
 articulation_warm_start_joint_rows(a: *Articulation) {
     if a.rows == null { return }
+    any = false
     i = 0
     while i < a.count {
         r = joint_row(a, i)
@@ -1893,10 +2177,12 @@ articulation_warm_start_joint_rows(a: *Articulation) {
                 tau = math.add(tau, math.mul_sv(r.lower_impulse - r.upper_impulse, math.vec3_axis_z()))
                 tau = math.sub(tau, math.mul_sv(r.cone_impulse, r.cone_axis))
             }
-            if math.length_squared(tau) > 0.0 { articulation_propagate_joint_impulse(a, i, tau, true) }
+            sweep_link(a, i).tau = tau
+            if math.length_squared(tau) > 0.0 { any = true }
         }
         i = i + 1
     }
+    if any { apply_joint_impulses(a) }
 }
 
 // A row along `j` (a unit direction over the joint's rates): its response.
@@ -1926,25 +2212,91 @@ limit_side(a: *Articulation, h: float, c: float, v: float, response: float, old:
     return math.max_float(old - mass_scale * mass * (v + bias) - impulse_scale * old, 0.0)
 }
 
-// One pass over the rows: each joint's drive, friction, then limits, each
-// row's impulse going through the tree at once (Gauss-Seidel). With
-// `use_bias` the limits push out of a violation softly; the drives and the
-// friction are the same in either pass, as a body's springs are.
+// One pass over the rows (#279, PhysX's sweep, exact): down the tree
+// depth first, each joint's drive, friction, then limits solved on the
+// velocities the impulses before it left, Gauss-Seidel, and the pass's
+// impulses through the tree once at the end. A link's change on the way
+// down is the articulated-body algorithm's forward pass from its parent's,
+// exact while nothing below it has moved; its joint's impulse moves it by
+// its response; each child's subtree hands its impulse back up, and a
+// link with more children to visit takes it by its own response. Links
+// with no rows at or below them are not visited. A pass costs the links
+// on the rows' paths, and one pass over the tree. With `use_bias` the
+// limits push out of a violation softly; the drives and the friction are
+// the same in either pass, as a body's springs are.
 articulation_solve_joint_rows(a: *Articulation, h: float, use_bias: bool) {
     if a.rows == null { return }
+    a.swept = false
     i = 0
     while i < a.count {
-        r = joint_row(a, i)
-        if row_active(r) && row_joint(a, i) {
-            link = articulation_link(a, i)
-            if link.dofs == 1 {
-                solve_rows_1(a, i, link, r, h, use_bias)
-            } else {
-                solve_rows_3(a, i, link, r, h, use_bias)
-            }
-        }
+        if articulation_link(a, i).parent < 0 && sweep_link(a, i).needed { sweep_down(a, i, spatial_zero(), h, use_bias) }
         i = i + 1
     }
+    // A pass whose rows all held (open limits, friction at rest at no
+    // effort) moved nothing.
+    if a.swept { forward_joint_impulses(a, true) }
+}
+
+// Link `index`'s visit: its velocity's change from its parent's `above`
+// (in the parent's frame); returns the impulse its subtree passes up, the
+// backward pass's Z + U D^-1 u in the parent's frame.
+sweep_down(a: *Articulation, index: int, above: SpatialVector, h: float, use_bias: bool) -> SpatialVector {
+    link = articulation_link(a, index)
+    sl = sweep_link(a, index)
+    dv = spatial_zero()
+    dq = math.vec3_zero()
+    // Nothing moved yet in this pass: no link has changed.
+    moving = a.swept
+    if moving && link.parent >= 0 { dv = plucker_apply_motion(link.x_up, above) }
+    if moving == false {
+        dv = spatial_zero()
+    } else if link.dofs > 0 && link.kind != JOINT_FREE {
+        dq = math.mul_mv(link.d_inv, math.vec3(0.0 - spatial_dot(link.u0, dv), 0.0 - spatial_dot(link.u1, dv), 0.0 - spatial_dot(link.u2, dv)))
+        if link.dofs == 1 { dq = math.vec3(dq.x, 0.0, 0.0) }
+        dv = spatial_add(dv, spatial_scale(dq.x, subspace(link, 0)))
+        if link.dofs == 3 { dv = spatial_add(dv, spatial_add(spatial_scale(dq.y, subspace(link, 1)), spatial_scale(dq.z, subspace(link, 2)))) }
+    } else if link.kind == JOINT_FREE {
+        dv = spatial_zero()
+    }
+    r = joint_row(a, index)
+    tau = math.vec3_zero()
+    if row_active(r) && row_joint(a, index) {
+        rate = math.add(link.velocity, dq)
+        if link.dofs == 1 {
+            tau = solve_rows_1(a, link, r, h, use_bias, rate)
+        } else {
+            tau = solve_rows_3(a, link, r, h, use_bias, rate)
+        }
+        if tau.x != 0.0 || tau.y != 0.0 || tau.z != 0.0 {
+            a.swept = true
+            dv = spatial_add(dv, spatial_add(spatial_scale(tau.x, sl.from_joint_x), spatial_add(spatial_scale(tau.y, sl.from_joint_y), spatial_scale(tau.z, sl.from_joint_z))))
+        }
+    }
+    z = spatial_zero()
+    c = sl.first_child
+    while c >= 0 {
+        child = sweep_link(a, c)
+        if child.needed {
+            y = sweep_down(a, c, dv, h, use_bias)
+            z = spatial_add(z, y)
+            // Z is the impulse's negative: the link moves by -R Z.
+            if sl.branch { dv = spatial_sub(dv, spatial_apply(sl.self_response, y)) }
+        }
+        c = child.next_sibling
+    }
+    // The backward pass's values for the forward pass at the end.
+    link.impulse_bias = z
+    link.impulse_u = math.vec3_zero()
+    if link.dofs > 0 && link.kind != JOINT_FREE {
+        u = math.vec3(tau.x - spatial_dot(z, subspace(link, 0)), 0.0, 0.0)
+        if link.dofs == 3 { u = math.vec3(u.x, tau.y - spatial_dot(z, subspace(link, 1)), tau.z - spatial_dot(z, subspace(link, 2))) }
+        if link.dofs == 1 { u = math.vec3(u.x, 0.0, 0.0) }
+        link.impulse_u = u
+        k = math.mul_mv(link.d_inv, u)
+        z = spatial_add(z, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+    }
+    if link.parent >= 0 { return plucker_apply_force_transpose(link.x_up, z) }
+    return z
 }
 
 // A drive's new accumulated impulse along one row (PhysX's implicit
@@ -1978,11 +2330,10 @@ friction_row(r: *JointRow, h: float, v: float, response: float, old: float) -> f
 
 friction_on(r: *JointRow) -> bool { return r.static_friction > 0.0 || r.dynamic_friction > 0.0 || r.viscous_friction > 0.0 }
 
-// A joint's rows solved one after another against its own response, the
-// joint's rates moved by each row's impulse at once (response times it,
-// exact: the rest of the tree's answer is in the response), the impulses
-// summed and sent through the tree once: one propagation a joint, not one
-// a row, the same Gauss-Seidel solve.
+// A joint's rows solved one after another against its own response from
+// the rate `rate`, the joint's rates moved by each row's impulse at once
+// (response times it, exact: the rest of the tree's answer is in the
+// response); returns the impulses summed, for the sweep to carry.
 struct RowPass {
     velocity: Vec3
     impulse: Vec3
@@ -1995,8 +2346,8 @@ take_row(p: *RowPass, r: *JointRow, j: Vec3, lambda: float) {
     p.velocity = math.add(p.velocity, math.mul_mv(r.response, tau))
 }
 
-solve_rows_1(a: *Articulation, i: int, link: *ArticulationLink, r: *JointRow, h: float, use_bias: bool) {
-    p = RowPass { velocity: link.velocity, impulse: math.vec3_zero() }
+solve_rows_1(a: *Articulation, link: *ArticulationLink, r: *JointRow, h: float, use_bias: bool, rate: Vec3) -> Vec3 {
+    p = RowPass { velocity: rate, impulse: math.vec3_zero() }
     x = math.vec3_axis_x()
     response = r.response.cx.x
     if r.driven {
@@ -2019,11 +2370,11 @@ solve_rows_1(a: *Articulation, i: int, link: *ArticulationLink, r: *JointRow, h:
         r.upper_impulse = limit_side(a, h, r.upper - link.position, 0.0 - p.velocity.x, response, old, use_bias)
         take_row(&p, r, x, old - r.upper_impulse)
     }
-    if p.impulse.x != 0.0 { articulation_propagate_joint_impulse(a, i, p.impulse, true) }
+    return p.impulse
 }
 
-solve_rows_3(a: *Articulation, i: int, link: *ArticulationLink, r: *JointRow, h: float, use_bias: bool) {
-    p = RowPass { velocity: link.velocity, impulse: math.vec3_zero() }
+solve_rows_3(a: *Articulation, link: *ArticulationLink, r: *JointRow, h: float, use_bias: bool, rate: Vec3) -> Vec3 {
+    p = RowPass { velocity: rate, impulse: math.vec3_zero() }
     if r.driven {
         // The error rotation, the target's from the joint's, in the
         // child's frame: a row along each of its axes.
@@ -2065,5 +2416,5 @@ solve_rows_3(a: *Articulation, i: int, link: *ArticulationLink, r: *JointRow, h:
         r.upper_impulse = limit_side(a, h, r.upper - twist, 0.0 - p.velocity.z, r.response.cz.z, old, use_bias)
         take_row(&p, r, z, old - r.upper_impulse)
     }
-    if math.length_squared(p.impulse) > 0.0 { articulation_propagate_joint_impulse(a, i, p.impulse, true) }
+    return p.impulse
 }
