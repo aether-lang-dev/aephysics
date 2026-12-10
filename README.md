@@ -25,7 +25,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   height fields and baked compounds. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
-  off as the spring's frequency and damping say).
+  off as the spring's frequency and damping say). A mesh or height field
+  sets the gap bodies rest at over it, Box3D's 5 mm or down to flush, as
+  PhysX's per-shape rest offset.
 - **Joints:** distance, motor, filter, parallel, prismatic, revolute,
   spherical, weld and wheel, with springs, motors and limits. A spherical
   joint's cone can sit off its axis and be elliptical.

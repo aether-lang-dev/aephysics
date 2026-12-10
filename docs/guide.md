@@ -224,14 +224,32 @@ The shape definition's fields: `density` (kg/m³, default 1000),
 per-triangle materials), `filter`, `is_sensor`, the event switches
 `enable_contact_events`, `enable_hit_events`, `enable_sensor_events` and
 `enable_pre_solve_events` (all off by default), `enable_custom_filtering`,
-`update_body_mass`, `name` and `user_data`.
+`update_body_mass`, `rest_offset`, `name` and `user_data`.
+
+**A mesh's rest offset (#254).** A body rests `rest_offset` above a mesh
+or height field: its contacts take it off every separation, so the solver
+holds the body that far out. The default is Box3D's 5 mm
+(`B3_MESH_REST_OFFSET`). PhysX sets it per shape
+(`PxShape::setRestOffset`), and so does aephysics: any value from 0 to
+below the speculative distance (0.02), at creation or with
+`shape_set_rest_offset(shape, value)`. A unit box rests at 0.50493 on a
+grid mesh by default, 0.50193 at 2 mm and 0.49993 at 0, the height a
+hull floor gives. Other shapes ignore it.
+
+What the 5 mm buys was measured with 64 boxes dropped turning and
+spinning on a grid mesh, the deepest any went below the triangles: small
+fast ones go less deep with it (0.1 m boxes at 30 m/s: 4 mm at 5 mm,
+9.5 mm at 2 mm, 11.4 mm at 0), large slow ones about as deep (0.5 m boxes
+at 3 m/s: 4.9, 4.6 and 5.4 cm). All settle and sleep alike. A game that
+wants a body flush on a track or a floor mesh can set 0 and accept the
+deeper impacts.
 
 A sensor shape (`is_sensor`) detects overlaps without colliding. It reports
 only when it has `enable_sensor_events`, and then only the shapes that have
 it too.
 
-After creation, a shape's density, filter, friction, restitution and
-material can change (`shape_set_density`, `shape_set_filter`,
+After creation, a shape's density, filter, friction, restitution,
+material and rest offset can change (`shape_set_density`, `shape_set_filter`, `shape_set_rest_offset`,
 `shape_set_friction`, `shape_set_restitution`,
 `shape_set_surface_material`), and so can its geometry
 (`shape_set_sphere`, `shape_set_capsule`, `shape_set_hull`,
@@ -1342,6 +1360,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   `SurfaceMaterial`): a surface with its own contact spring that a body
   sinks into and bounces off as its frequency and ratio say, as PhysX's
   compliant contacts. See [Materials and filtering](#materials-and-filtering).
+- **A rest offset per mesh** (`ShapeDef.rest_offset`,
+  `shape_set_rest_offset`): the gap a body rests at over a mesh or height
+  field, Box3D's fixed 5 mm by default, set per shape as PhysX's rest
+  offset. See [Shapes](#shapes).
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the
   game drives hard does not sink into what it pushes.
