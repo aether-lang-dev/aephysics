@@ -46,7 +46,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   an engine, a clutch, a manual or automatic gearbox, an open or
   limited-slip differential, brakes and aero, solved in the sub-steps,
   on static or moving ground (a lift carries the car, a trolley is
-  pushed back as the car drives off it).
+  pushed back as the car drives off it, an articulation's links
+  through their tree).
 - **Ragdolls:** a twelve-bone figure with a person's joint ranges, optional
   ankles, and pose drive through joint springs or kinematic anchors.
 - **Articulations:** trees of links in joint coordinates (Featherstone's
