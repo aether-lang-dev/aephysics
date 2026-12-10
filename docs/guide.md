@@ -856,6 +856,66 @@ at 4 sub-steps, against 0.03 ms unpowered, and a 100-link chain with a
 limit on every joint 0.30 ms against 0.09 ms (bench/articulation.ae;
 before the sweep, 0.51 and 0.69 ms).
 
+### Inverse dynamics
+
+For motion control (#252 part D, PhysX's `computeJointForce`,
+`computeGravityCompensation`, `computeCoriolisCompensation`,
+`computeGeneralizedExternalForce`, `computeMassMatrix`,
+`computeDenseJacobian`, `computeCentroidalMomentumMatrix`). Results go into
+caller-owned float arrays, the degrees of freedom laid out as PhysX lays
+them: a floating root's 6 first (its spatial velocity in its own frame,
+angular then linear), then each joint's in link order (1 for a hinge or a
+slide, 3 for a ball joint, 0 for a weld).
+
+```aether
+n = articulation.articulation_dof_count(a)
+tau = basics.alloc(n * 8)
+articulation.articulation_gravity_compensation(a, tau)   // G: holds the pose at rest
+articulation.articulation_set_dof_forces(a, tau)         // as the joints' forces
+m = basics.alloc(n * n * 8)
+articulation.articulation_mass_matrix(a, m)              // M, row-major
+```
+
+- `articulation_inverse_dynamics(a, qdd, tau)`: the forces that give the
+  accelerations `qdd` from the state as it is, against gravity and the
+  links' applied forces, `M qdd + C + G - J^T f`, by the recursive
+  Newton-Euler algorithm. `articulation_joint_force_for` is `M qdd` alone,
+  `articulation_coriolis_compensation` the velocity terms,
+  `articulation_generalized_external_force` the applied forces'.
+- `articulation_mass_matrix`: M by the composite rigid-body algorithm,
+  armature on the diagonal.
+- `articulation_jacobian`: 6 rows a link, its world angular velocity and
+  its centre's world velocity per unit rate, so `J qdot` is
+  `articulation_link_velocity`.
+- `articulation_center_of_mass`, and
+  `articulation_centroidal_momentum_matrix`: A with `A qdot` the angular
+  momentum about the centre of mass and the linear momentum, and its bias
+  `A' qdot`.
+- `articulation_get_dof_velocities`, `articulation_get_dof_accelerations`
+  (the last forward dynamics') and `articulation_set_dof_forces` move dof
+  vectors in and out.
+
+Drag and joint damping are not in them, as in PhysX's. Call them between
+steps.
+
+Measured in tests/test_articulation_dynamics.ae, on a tree of every joint
+kind, fixed (with armature) and floating, posed and moving:
+- The inverse dynamics of the articulated-body algorithm's accelerations
+  give back the joint forces to 1e-9, and so does M qdd + C + G.
+- M is symmetric, positive definite, and qdot^T M qdot / 2 is the kinetic
+  energy with the armature's; a double pendulum's M and G are their closed
+  forms to 1e-12.
+- Gravity compensation holds an arm out for 2 s within 1e-9 rad; Coriolis
+  compensation leaves a spinning arm unaccelerated.
+- J qdot is every link's velocity to 1e-12, and an applied force's
+  generalised force is -J^T f.
+- A free tree's centroidal momentum is its links' about the centre of
+  mass, and `A qdd + A' qdot` is nil at the accelerations it takes.
+
+On the 25-link tree (78 degrees of freedom) a call takes 1.2 us for the
+inverse dynamics, 0.9 us for gravity compensation, 6 us for M and 5 us for
+the Jacobian (bench/articulation.ae).
+
 ### Articulations in a world
 
 `dynamics.add_articulation` puts an articulation in a world: each link

@@ -55,6 +55,10 @@ exports (
     articulation_get_joint_limit_impulse, articulation_get_joint_drive_impulse, articulation_get_joint_friction_impulse,
     articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
     articulation_propagate_joint_impulse, articulation_joint_response, articulation_sweep_response_error,
+    articulation_dof_count, articulation_dof_offset, articulation_get_dof_velocities, articulation_get_dof_accelerations,
+    articulation_set_dof_forces, articulation_inverse_dynamics, articulation_gravity_compensation,
+    articulation_coriolis_compensation, articulation_generalized_external_force, articulation_joint_force_for,
+    articulation_mass_matrix, articulation_jacobian, articulation_center_of_mass, articulation_centroidal_momentum_matrix,
     articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_integrate_velocities, articulation_integrate_positions,
@@ -2417,4 +2421,415 @@ solve_rows_3(a: *Articulation, link: *ArticulationLink, r: *JointRow, h: float, 
         take_row(&p, r, z, old - r.upper_impulse)
     }
     return p.impulse
+}
+
+// --- inverse dynamics (#252 part D) ---------------------------------------------------------------
+
+// The degrees of freedom, as PhysX lays them out: a floating root's 6 first
+// (its spatial velocity in its own frame, angular then linear), then each
+// link's joint in index order (1 for a hinge or a slide, 3 for a ball joint,
+// its child-frame angular velocity, 0 for a weld).
+link_dofs(link: *ArticulationLink) -> int {
+    if link.kind == JOINT_FREE { return 6 }
+    return link.dofs
+}
+
+articulation_dof_count(a: *Articulation) -> int {
+    n = 0
+    i = 0
+    while i < a.count {
+        n = n + link_dofs(articulation_link(a, i))
+        i = i + 1
+    }
+    return n
+}
+
+// Where link `index`'s degrees of freedom start.
+articulation_dof_offset(a: *Articulation, index: int) -> int {
+    n = 0
+    i = 0
+    while i < index && i < a.count {
+        n = n + link_dofs(articulation_link(a, i))
+        i = i + 1
+    }
+    return n
+}
+
+dof_at(values: ptr, k: int) -> float { return (values as float[])[k] }
+set_dof(values: ptr, k: int, x: float) { (values as float[])[k] = x }
+
+// A link's joint-space part of a dof vector, from offset `at`.
+read_joint(values: ptr, at: int, dofs: int) -> Vec3 {
+    if dofs == 1 { return math.vec3(dof_at(values, at), 0.0, 0.0) }
+    if dofs == 3 { return math.vec3(dof_at(values, at), dof_at(values, at + 1), dof_at(values, at + 2)) }
+    return math.vec3_zero()
+}
+write_joint(values: ptr, at: int, dofs: int, q: Vec3) {
+    if dofs >= 1 { set_dof(values, at, q.x) }
+    if dofs == 3 {
+        set_dof(values, at + 1, q.y)
+        set_dof(values, at + 2, q.z)
+    }
+}
+read_spatial(values: ptr, at: int) -> SpatialVector {
+    return SpatialVector { angular: math.vec3(dof_at(values, at), dof_at(values, at + 1), dof_at(values, at + 2)),
+                           linear: math.vec3(dof_at(values, at + 3), dof_at(values, at + 4), dof_at(values, at + 5)) }
+}
+write_spatial(values: ptr, at: int, f: SpatialVector) {
+    set_dof(values, at, f.angular.x)
+    set_dof(values, at + 1, f.angular.y)
+    set_dof(values, at + 2, f.angular.z)
+    set_dof(values, at + 3, f.linear.x)
+    set_dof(values, at + 4, f.linear.y)
+    set_dof(values, at + 5, f.linear.z)
+}
+
+// The rates, a floating root's velocity first, into `out` (dof_count floats).
+articulation_get_dof_velocities(a: *Articulation, out: ptr) {
+    k = 0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE { write_spatial(out, k, a.root_velocity) } else { write_joint(out, k, link.dofs, link.velocity) }
+        k = k + link_dofs(link)
+        i = i + 1
+    }
+}
+
+// The accelerations the last articulation_compute_accelerations (or step)
+// found, a floating root's spatial acceleration first.
+articulation_get_dof_accelerations(a: *Articulation, out: ptr) {
+    k = 0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE { write_spatial(out, k, a.root_acceleration) } else { write_joint(out, k, link.dofs, link.acceleration) }
+        k = k + link_dofs(link)
+        i = i + 1
+    }
+}
+
+// The joints' forces from a dof vector (a floating root's 6 are passed over:
+// it has no joint to apply them).
+articulation_set_dof_forces(a: *Articulation, forces: ptr) {
+    k = 0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind != JOINT_FREE && link.dofs > 0 { link.force = read_joint(forces, k, link.dofs) }
+        k = k + link_dofs(link)
+        i = i + 1
+    }
+}
+
+// The recursive Newton-Euler algorithm (Featherstone table 5.1) on the
+// pose and rates as they are: the forces at the joints (a floating root's
+// spatial force on it) that give the accelerations `qdd` (null: none),
+// with the velocity terms when `velocities`, against gravity when
+// `gravity`, and against the links' applied forces when `external`.
+// Forward: a = X a_parent + S qdd + v x S qdot; backward: f = I a + v x* I v
+// less what is applied, passed up as X^T f; tau = S^T f, plus the
+// armature's own share. Into `out` (dof_count floats). Drag and joint
+// damping are not in it, as PhysX's.
+rnea(a: *Articulation, qdd: ptr, velocities: bool, gravity: bool, external: bool, out: ptr) {
+    articulation_update_kinematics(a)
+    // Forward: accelerations; each link's own force into its `pa`.
+    k = 0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        acc = spatial_zero()
+        if link.parent >= 0 { acc = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).a) }
+        if link.kind == JOINT_FREE {
+            if qdd != null { acc = read_spatial(qdd, k) }
+        } else if link.dofs > 0 {
+            if velocities { acc = spatial_add(acc, link.c) }
+            if qdd != null { acc = spatial_add(acc, motion_of(link, read_joint(qdd, k, link.dofs))) }
+        }
+        link.a = acc
+        f = spatial_apply(rigid_spatial_inertia(link.mass, link.com, link.inertia), acc)
+        if velocities {
+            linear = math.mul_sv(link.mass, math.add(link.v.linear, math.cross(link.v.angular, link.com)))
+            momentum = SpatialVector { angular: math.add(math.mul_mv(link.inertia, link.v.angular), math.cross(link.com, linear)), linear: linear }
+            f = spatial_add(f, spatial_force_cross(link.v, momentum))
+        }
+        if gravity {
+            weight = math.mul_sv(link.mass * link.gravity_scale, math.inv_rotate_vector(link.world.q, a.gravity))
+            f = spatial_sub(f, SpatialVector { angular: math.cross(link.com, weight), linear: weight })
+        }
+        if external { f = spatial_sub(f, world_force_in_link(link, link.external_force, link.external_torque)) }
+        link.pa = f
+        k = k + link_dofs(link)
+        i = i + 1
+    }
+    // Backward: each link's force to its parent; the joint's share of it.
+    k = articulation_dof_count(a)
+    i = a.count - 1
+    while i >= 0 {
+        link = articulation_link(a, i)
+        k = k - link_dofs(link)
+        f = link.pa
+        if link.kind == JOINT_FREE {
+            write_spatial(out, k, f)
+        } else if link.dofs > 0 {
+            tau = math.vec3(spatial_dot(f, subspace(link, 0)), 0.0, 0.0)
+            if link.dofs == 3 { tau = math.vec3(tau.x, spatial_dot(f, subspace(link, 1)), spatial_dot(f, subspace(link, 2))) }
+            if a.rows != null && qdd != null {
+                armature = joint_row(a, i).armature
+                q = read_joint(qdd, k, link.dofs)
+                tau = math.add(tau, math.vec3(armature.x * q.x, armature.y * q.y, armature.z * q.z))
+            }
+            write_joint(out, k, link.dofs, tau)
+        }
+        if link.parent >= 0 {
+            parent = articulation_link(a, link.parent)
+            parent.pa = spatial_add(parent.pa, plucker_apply_force_transpose(link.x_up, f))
+        }
+        i = i - 1
+    }
+}
+
+// The forces that give the accelerations `qdd` from the state as it is,
+// against gravity and the applied forces: M qdd + C + G less J^T f
+// (PhysX's computeJointForce with computeGravityCompensation and
+// computeCoriolisCompensation). Applied as joint forces (a floating
+// root's as a force on it), the step's accelerations are `qdd`.
+articulation_inverse_dynamics(a: *Articulation, qdd: ptr, out: ptr) { rnea(a, qdd, true, true, true, out) }
+
+// The forces that hold the tree against gravity at rest (G).
+articulation_gravity_compensation(a: *Articulation, out: ptr) { rnea(a, null, false, true, false, out) }
+
+// The forces that hold off the velocity terms at the rates as they are
+// (C qdot: Coriolis and centrifugal).
+articulation_coriolis_compensation(a: *Articulation, out: ptr) { rnea(a, null, true, false, false, out) }
+
+// The forces that hold off the links' applied forces (-J^T f).
+articulation_generalized_external_force(a: *Articulation, out: ptr) { rnea(a, null, false, false, true, out) }
+
+// M qdd alone: no gravity, no velocity terms, nothing applied.
+articulation_joint_force_for(a: *Articulation, qdd: ptr, out: ptr) { rnea(a, qdd, false, false, false, out) }
+
+// The joint-space mass matrix (dof_count x dof_count, row-major) by the
+// composite rigid-body algorithm (Featherstone table 6.2): each link's
+// composite inertia passed up, then for each of its degrees of freedom
+// F = Ic S carried up its path, M_ij = S_j^T F. The armature on the
+// diagonal. O(n d), d the depth.
+articulation_mass_matrix(a: *Articulation, out: ptr) {
+    articulation_update_kinematics(a)
+    n = articulation_dof_count(a)
+    k = 0
+    while k < n * n {
+        set_dof(out, k, 0.0)
+        k = k + 1
+    }
+    // Composite inertias in `ia_passed` (scratch, as the next step's
+    // accelerations write them again).
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        link.ia_passed = rigid_spatial_inertia(link.mass, link.com, link.inertia)
+        i = i + 1
+    }
+    i = a.count - 1
+    while i >= 0 {
+        link = articulation_link(a, i)
+        if link.parent >= 0 {
+            parent = articulation_link(a, link.parent)
+            parent.ia_passed = spatial_matrix_add(parent.ia_passed, plucker_transform_inertia(link.x_up, link.ia_passed))
+        }
+        i = i - 1
+    }
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        count = link_dofs(link)
+        at = articulation_dof_offset(a, i)
+        c = 0
+        while c < count {
+            col = at + c
+            f = spatial_apply(link.ia_passed, dof_motion(link, c))
+            // Its own block, then its ancestors'.
+            r = 0
+            while r < count {
+                set_dof(out, (at + r) * n + col, spatial_dot(f, dof_motion(link, r)))
+                r = r + 1
+            }
+            if a.rows != null && link.kind != JOINT_FREE {
+                armature = joint_row(a, i).armature
+                extra = armature.x
+                if c == 1 { extra = armature.y }
+                if c == 2 { extra = armature.z }
+                set_dof(out, col * n + col, dof_at(out, col * n + col) + extra)
+            }
+            j = i
+            while articulation_link(a, j).parent >= 0 {
+                f = plucker_apply_force_transpose(articulation_link(a, j).x_up, f)
+                j = articulation_link(a, j).parent
+                up = articulation_link(a, j)
+                up_at = articulation_dof_offset(a, j)
+                r = 0
+                while r < link_dofs(up) {
+                    value = spatial_dot(f, dof_motion(up, r))
+                    set_dof(out, (up_at + r) * n + col, value)
+                    set_dof(out, col * n + up_at + r, value)
+                    r = r + 1
+                }
+            }
+            c = c + 1
+        }
+        i = i + 1
+    }
+}
+
+// A degree of freedom's motion in its link's frame: a floating root's unit
+// motions, a joint's subspace column.
+dof_motion(link: *ArticulationLink, k: int) -> SpatialVector {
+    if link.kind == JOINT_FREE {
+        if k < 3 { return SpatialVector { angular: unit_axis(k), linear: math.vec3_zero() } }
+        return SpatialVector { angular: math.vec3_zero(), linear: unit_axis(k - 3) }
+    }
+    return subspace(link, k)
+}
+
+unit_axis(k: int) -> Vec3 {
+    if k == 0 { return math.vec3_axis_x() }
+    if k == 1 { return math.vec3_axis_y() }
+    return math.vec3_axis_z()
+}
+
+// A motion in link `j`'s frame as the world velocity of link `k`'s centre
+// of mass and its world angular velocity.
+motion_at(a: *Articulation, j: int, m: SpatialVector, k: int) -> SpatialVector {
+    from = articulation_link(a, j)
+    to = articulation_link(a, k)
+    w = math.rotate_vector(from.world.q, m.angular)
+    origin = math.rotate_vector(from.world.q, m.linear)
+    centre = math.transform_point(to.world, to.com)
+    return SpatialVector { angular: w, linear: math.add(origin, math.cross(w, math.sub(centre, from.world.p))) }
+}
+
+// The links' Jacobian in the world (6 count x dof_count, row-major, as
+// PhysX's computeDenseJacobian): link k's rows 6k to 6k + 5 are its world
+// angular velocity and its centre of mass's world velocity per unit rate,
+// so J qdot is articulation_link_velocity for every link.
+articulation_jacobian(a: *Articulation, out: ptr) {
+    articulation_update_kinematics(a)
+    n = articulation_dof_count(a)
+    k = 0
+    while k < 6 * a.count * n {
+        set_dof(out, k, 0.0)
+        k = k + 1
+    }
+    k = 0
+    while k < a.count {
+        j = k
+        while j >= 0 {
+            link = articulation_link(a, j)
+            at = articulation_dof_offset(a, j)
+            c = 0
+            while c < link_dofs(link) {
+                m = motion_at(a, j, dof_motion(link, c), k)
+                row = 6 * k
+                set_dof(out, row * n + at + c, m.angular.x)
+                set_dof(out, (row + 1) * n + at + c, m.angular.y)
+                set_dof(out, (row + 2) * n + at + c, m.angular.z)
+                set_dof(out, (row + 3) * n + at + c, m.linear.x)
+                set_dof(out, (row + 4) * n + at + c, m.linear.y)
+                set_dof(out, (row + 5) * n + at + c, m.linear.z)
+                c = c + 1
+            }
+            j = link.parent
+        }
+        k = k + 1
+    }
+}
+
+// The tree's centre of mass in the world.
+articulation_center_of_mass(a: *Articulation) -> Vec3 {
+    total = 0.0
+    sum = math.vec3_zero()
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        sum = math.add(sum, math.mul_sv(link.mass, math.transform_point(link.world, link.com)))
+        total = total + link.mass
+        i = i + 1
+    }
+    if total <= 0.0 { return sum }
+    return math.mul_sv(1.0 / total, sum)
+}
+
+// A link's momentum about the world point `g` from its centre's world
+// velocity and its world angular velocity: [I w + (c - g) x m v; m v].
+momentum_about(link: *ArticulationLink, g: Vec3, motion: SpatialVector) -> SpatialVector {
+    linear = math.mul_sv(link.mass, motion.linear)
+    w_local = math.inv_rotate_vector(link.world.q, motion.angular)
+    spin = math.rotate_vector(link.world.q, math.mul_mv(link.inertia, w_local))
+    centre = math.transform_point(link.world, link.com)
+    return SpatialVector { angular: math.add(spin, math.cross(math.sub(centre, g), linear)), linear: linear }
+}
+
+// The centroidal momentum matrix (6 x dof_count, row-major, as PhysX's
+// computeCentroidalMomentumMatrix): A qdot is the tree's angular momentum
+// about its centre of mass and its linear momentum, world axes; `bias`
+// (6 floats) is A' qdot, the momentum's rate at no acceleration and no
+// gravity: the links' net forces at the rates as they are, about the centre.
+articulation_centroidal_momentum_matrix(a: *Articulation, out: ptr, bias: ptr) {
+    articulation_update_kinematics(a)
+    g = articulation_center_of_mass(a)
+    n = articulation_dof_count(a)
+    k = 0
+    while k < 6 * n {
+        set_dof(out, k, 0.0)
+        k = k + 1
+    }
+    k = 0
+    while k < a.count {
+        j = k
+        while j >= 0 {
+            link = articulation_link(a, j)
+            at = articulation_dof_offset(a, j)
+            c = 0
+            while c < link_dofs(link) {
+                h = momentum_about(articulation_link(a, k), g, motion_at(a, j, dof_motion(link, c), k))
+                col = at + c
+                set_dof(out, col, dof_at(out, col) + h.angular.x)
+                set_dof(out, n + col, dof_at(out, n + col) + h.angular.y)
+                set_dof(out, 2 * n + col, dof_at(out, 2 * n + col) + h.angular.z)
+                set_dof(out, 3 * n + col, dof_at(out, 3 * n + col) + h.linear.x)
+                set_dof(out, 4 * n + col, dof_at(out, 4 * n + col) + h.linear.y)
+                set_dof(out, 5 * n + col, dof_at(out, 5 * n + col) + h.linear.z)
+                c = c + 1
+            }
+            j = link.parent
+        }
+        k = k + 1
+    }
+    // The bias: RNEA's forward pass at no acceleration and no gravity
+    // leaves each link's net force in `pa`; their moments about g.
+    scratch = basics.alloc(n * sizeof(float))
+    rnea(a, null, true, false, false, scratch)
+    basics.free_bytes(scratch, n * sizeof(float))
+    torque = math.vec3_zero()
+    force = math.vec3_zero()
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        net = link_net_force(link)
+        f = math.rotate_vector(link.world.q, net.linear)
+        t = math.rotate_vector(link.world.q, net.angular)
+        torque = math.add(torque, math.add(t, math.cross(math.sub(link.world.p, g), f)))
+        force = math.add(force, f)
+        i = i + 1
+    }
+    write_spatial(bias, 0, SpatialVector { angular: torque, linear: force })
+}
+
+// A link's own net force, I a + v x* I v, after rnea's forward pass (its
+// children's added to `pa` by the backward one, so taken again here).
+link_net_force(link: *ArticulationLink) -> SpatialVector {
+    f = spatial_apply(rigid_spatial_inertia(link.mass, link.com, link.inertia), link.a)
+    linear = math.mul_sv(link.mass, math.add(link.v.linear, math.cross(link.v.angular, link.com)))
+    momentum = SpatialVector { angular: math.add(math.mul_mv(link.inertia, link.v.angular), math.cross(link.com, linear)), linear: linear }
+    return spatial_add(f, spatial_force_cross(link.v, momentum))
 }
