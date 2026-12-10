@@ -53,6 +53,8 @@ exports (
     articulation_set_joint_drive, articulation_set_drive_target, articulation_set_drive_target_rotation, articulation_enable_joint_drive,
     articulation_set_joint_friction, articulation_set_limit_tuning, articulation_set_joint_iterations, articulation_get_joint_iterations,
     articulation_get_joint_limit_impulse, articulation_get_joint_drive_impulse, articulation_get_joint_friction_impulse,
+    articulation_add_mimic_joint, articulation_set_mimic_gear, articulation_set_mimic_compliance, articulation_get_mimic_impulse,
+    articulation_get_mimic_response, articulation_mimic_joint_count,
     articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
     articulation_propagate_joint_impulse, articulation_joint_response, articulation_sweep_response_error,
     articulation_dof_count, articulation_dof_offset, articulation_get_dof_velocities, articulation_get_dof_accelerations,
@@ -212,6 +214,29 @@ struct Articulation {
     // A setter changed what moves the tree (#269): a world it sleeps in
     // wakes it at its next step's start, as PhysX's autowake.
     wake_request: bool
+    // The mimic joints (#290), MimicJoint[mimic_capacity], null until one
+    // is added.
+    mimics: ptr
+    mimic_count: int
+    mimic_capacity: int
+}
+
+// A mimic joint (#290, PhysX's PxArticulationMimicJoint): two 1-dof joints
+// of the tree held to q_a + gear q_b + offset = 0, gears or a rack and
+// pinion or a gripper's fingers. Rigid by default (the limits' softness
+// pulls a violation back, as PhysX's Baumgarte bias), or a spring of
+// `hertz` and `damping_ratio` towards it. The sub-step's: its response,
+// J M^-1 J^T with J = [1, gear] over the two rates, and its accumulated
+// impulse on joint A (gear times it on joint B).
+struct MimicJoint {
+    link_a: int
+    link_b: int
+    gear: float
+    offset: float
+    hertz: float
+    damping_ratio: float
+    response: float
+    impulse: float
 }
 
 // A joint's rows (#252 part C, PhysX's internal constraints): what is set
@@ -404,6 +429,9 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.limit_hertz = 60.0
     a.limit_damping_ratio = 2.0
     a.wake_request = false
+    a.mimics = null
+    a.mimic_count = 0
+    a.mimic_capacity = 0
     return a
 }
 
@@ -413,6 +441,7 @@ destroy_articulation(a: *Articulation) {
     if a.drag != null { basics.free_bytes(a.drag, a.capacity * sizeof(LinkDrag)) }
     if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
     if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
+    if a.mimics != null { basics.free_bytes(a.mimics, a.mimic_capacity * sizeof(MimicJoint)) }
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
 }
@@ -428,12 +457,14 @@ destroy_articulation(a: *Articulation) {
 const STATE_MAGIC = 0x54524141    // "AART", little-endian
 const STATE_HAS_DRAG = 1
 const STATE_HAS_ROWS = 2
+const STATE_HAS_MIMICS = 4
 const STATE_HEADER = 16
 
 articulation_state_size(a: *Articulation) -> int {
     n = STATE_HEADER + sizeof(Articulation) + a.count * sizeof(ArticulationLink)
     if a.drag != null { n = n + a.count * sizeof(LinkDrag) }
     if a.rows != null { n = n + a.count * (sizeof(JointRow) + sizeof(SweepLink)) }
+    if a.mimic_count > 0 { n = n + a.mimic_count * sizeof(MimicJoint) }
     return n
 }
 
@@ -442,6 +473,7 @@ articulation_save_state(a: *Articulation, dst: ptr) {
     flags = 0
     if a.drag != null { flags = flags | STATE_HAS_DRAG }
     if a.rows != null { flags = flags | STATE_HAS_ROWS }
+    if a.mimic_count > 0 { flags = flags | STATE_HAS_MIMICS }
     header = dst as int[]
     header[0] = STATE_MAGIC
     header[1] = a.capacity
@@ -456,6 +488,8 @@ articulation_save_state(a: *Articulation, dst: ptr) {
     copy.drag = null
     copy.rows = null
     copy.sweep = null
+    copy.mimics = null
+    copy.mimic_capacity = copy.mimic_count
     at = at + sizeof(Articulation)
     memcpy(dst + at, a.links, a.count * sizeof(ArticulationLink))
     at = at + a.count * sizeof(ArticulationLink)
@@ -467,7 +501,9 @@ articulation_save_state(a: *Articulation, dst: ptr) {
         memcpy(dst + at, a.rows, a.count * sizeof(JointRow))
         at = at + a.count * sizeof(JointRow)
         memcpy(dst + at, a.sweep, a.count * sizeof(SweepLink))
+        at = at + a.count * sizeof(SweepLink)
     }
+    if a.mimic_count > 0 { memcpy(dst + at, a.mimics, a.mimic_count * sizeof(MimicJoint)) }
 }
 
 // Whether two states' bytes are the same (a recording's test for what the
@@ -506,12 +542,20 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
     capacity = header[1]
     count = header[2]
     flags = header[3]
-    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 3 { return null }
+    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 7 { return null }
     expected = STATE_HEADER + sizeof(Articulation) + count * sizeof(ArticulationLink)
     if (flags & STATE_HAS_DRAG) != 0 { expected = expected + count * sizeof(LinkDrag) }
     if (flags & STATE_HAS_ROWS) != 0 { expected = expected + count * (sizeof(JointRow) + sizeof(SweepLink)) }
-    if size != expected { return null }
     saved = (src + STATE_HEADER) as *Articulation
+    // Mimic joints come with rows (add_mimic_joint makes them), each
+    // between two 1-dof joints of the tree.
+    mimic_count = 0
+    if (flags & STATE_HAS_MIMICS) != 0 {
+        mimic_count = saved.mimic_count
+        if mimic_count < 1 || (flags & STATE_HAS_ROWS) == 0 { return null }
+        expected = expected + mimic_count * sizeof(MimicJoint)
+    }
+    if size != expected { return null }
     links = src + STATE_HEADER + sizeof(Articulation)
     i = 0
     while i < count {
@@ -524,6 +568,17 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         i = i + 1
     }
     if saved.floating && (links as *ArticulationLink).kind != JOINT_FREE { return null }
+    mimics = src + expected - mimic_count * sizeof(MimicJoint)
+    i = 0
+    while i < mimic_count {
+        m = (mimics + i * sizeof(MimicJoint)) as *MimicJoint
+        if m.link_a < 0 || m.link_a >= count || m.link_b < 0 || m.link_b >= count || m.link_a == m.link_b { return null }
+        if one_dof((links + m.link_a * sizeof(ArticulationLink)) as *ArticulationLink) == false { return null }
+        if one_dof((links + m.link_b * sizeof(ArticulationLink)) as *ArticulationLink) == false { return null }
+        if math.is_valid_float(m.gear) == false || math.is_valid_float(m.offset) == false { return null }
+        if (m.hertz >= 0.0) == false || (m.damping_ratio >= 0.0) == false || math.is_valid_float(m.hertz) == false || math.is_valid_float(m.damping_ratio) == false { return null }
+        i = i + 1
+    }
     a = into
     if a == null {
         a = basics.alloc(sizeof(Articulation)) as *Articulation
@@ -532,6 +587,7 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         if a.drag != null { basics.free_bytes(a.drag, a.capacity * sizeof(LinkDrag)) }
         if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
         if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
+        if a.mimics != null { basics.free_bytes(a.mimics, a.mimic_capacity * sizeof(MimicJoint)) }
         basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     }
     memcpy(a as ptr, saved as ptr, sizeof(Articulation))
@@ -557,8 +613,18 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         a.sweep = basics.alloc(capacity * sizeof(SweepLink))
         memcpy(a.sweep, src + at, count * sizeof(SweepLink))
     }
+    a.mimics = null
+    a.mimic_count = mimic_count
+    a.mimic_capacity = mimic_count
+    if mimic_count > 0 {
+        a.mimics = basics.alloc(mimic_count * sizeof(MimicJoint))
+        memcpy(a.mimics, mimics, mimic_count * sizeof(MimicJoint))
+    }
     return a
 }
+
+// A revolute or prismatic joint: one degree of freedom, a coordinate.
+one_dof(link: *ArticulationLink) -> bool { return link.kind == JOINT_REVOLUTE || link.kind == JOINT_PRISMATIC }
 
 articulation_link(a: *Articulation, index: int) -> *ArticulationLink { return (a.links + index * sizeof(ArticulationLink)) as *ArticulationLink }
 articulation_link_count(a: *Articulation) -> int { return a.count }
@@ -2184,10 +2250,216 @@ articulation_get_joint_friction_impulse(a: *Articulation, index: int) -> Vec3 {
     return joint_row(a, index).friction_impulse
 }
 
-// Whether any joint has a limit, a drive or friction on (armature alone
-// needs no rows).
+// --- mimic joints (#290, PhysX's PxArticulationMimicJoint) ----------------------------------------
+
+mimic_at(a: *Articulation, index: int) -> *MimicJoint { return (a.mimics + index * sizeof(MimicJoint)) as *MimicJoint }
+
+// Joints `link_a`'s and `link_b`'s (each a revolute or a prismatic joint,
+// two of them) held to q_a + gear q_b + offset = 0: gear -2 turns B at
+// minus half A's angle the other way round, a revolute A and a prismatic
+// B make a rack and pinion (gear the pinion's radius over -1 m, in rad per
+// m). Rigid until set_mimic_compliance. The mimic joint's index, or -1.
+articulation_add_mimic_joint(a: *Articulation, link_a: int, link_b: int, gear: float, offset: float) -> int {
+    if link_a < 0 || link_a >= a.count || link_b < 0 || link_b >= a.count || link_a == link_b { return 0 - 1 }
+    if one_dof(articulation_link(a, link_a)) == false || one_dof(articulation_link(a, link_b)) == false { return 0 - 1 }
+    if math.is_valid_float(gear) == false || math.is_valid_float(offset) == false { return 0 - 1 }
+    ensure_rows(a)
+    if a.mimic_count == a.mimic_capacity {
+        grown = math.max_int(4, 2 * a.mimic_capacity)
+        fresh = basics.alloc(grown * sizeof(MimicJoint))
+        if a.mimics != null {
+            memcpy(fresh, a.mimics, a.mimic_count * sizeof(MimicJoint))
+            basics.free_bytes(a.mimics, a.mimic_capacity * sizeof(MimicJoint))
+        }
+        a.mimics = fresh
+        a.mimic_capacity = grown
+    }
+    index = a.mimic_count
+    a.mimic_count = a.mimic_count + 1
+    m = mimic_at(a, index)
+    m.link_a = link_a
+    m.link_b = link_b
+    m.gear = gear
+    m.offset = offset
+    m.hertz = 0.0
+    m.damping_ratio = 0.0
+    m.response = 0.0
+    m.impulse = 0.0
+    a.wake_request = true
+    return index
+}
+
+articulation_mimic_joint_count(a: *Articulation) -> int { return a.mimic_count }
+
+// A new gear ratio and offset, from the next step.
+articulation_set_mimic_gear(a: *Articulation, index: int, gear: float, offset: float) {
+    if index < 0 || index >= a.mimic_count || math.is_valid_float(gear) == false || math.is_valid_float(offset) == false { return }
+    m = mimic_at(a, index)
+    if m.gear != gear || m.offset != offset { a.wake_request = true }
+    m.gear = gear
+    m.offset = offset
+}
+
+// A spring of `hertz` and `damping_ratio` towards the coupling instead of
+// a rigid one (hertz 0). PhysX's natural frequency is 2 pi hertz: its
+// erp / dt and 1 / (r + cfm) are this spring's bias rate and mass scale
+// over r (Box3D's soft step), so the same values give the same motion.
+articulation_set_mimic_compliance(a: *Articulation, index: int, hertz: float, damping_ratio: float) {
+    if index < 0 || index >= a.mimic_count || (hertz >= 0.0) == false || (damping_ratio >= 0.0) == false { return }
+    if math.is_valid_float(hertz) == false || math.is_valid_float(damping_ratio) == false { return }
+    m = mimic_at(a, index)
+    if m.hertz != hertz || m.damping_ratio != damping_ratio { a.wake_request = true }
+    m.hertz = hertz
+    m.damping_ratio = damping_ratio
+}
+
+// The impulse the mimic joint applied over the last sub-step on joint A
+// (N s or N m s; gear times it on joint B).
+articulation_get_mimic_impulse(a: *Articulation, index: int) -> float {
+    if index < 0 || index >= a.mimic_count { return 0.0 }
+    return mimic_at(a, index).impulse
+}
+
+// The coupling's response at the last prepare: the change of
+// rate_a + gear rate_b per unit impulse along it, J M^-1 J^T.
+articulation_get_mimic_response(a: *Articulation, index: int) -> float {
+    if index < 0 || index >= a.mimic_count { return 0.0 }
+    return mimic_at(a, index).response
+}
+
+// A joint impulse `tau` on link `index`'s 1-dof joint, gathered up its
+// path as a deferred impulse (articulation_apply_deferred_world_impulse's
+// walk, the joint's own share tau where a link impulse has -S^T Z):
+// internal, a floating tree's momentum stays.
+deferred_joint_impulse(a: *Articulation, index: int, tau: float) {
+    a.impulse_stamp = a.impulse_stamp + 1
+    link = articulation_link(a, index)
+    u = math.vec3(tau, 0.0, 0.0)
+    link.impulse_u = math.add(link.impulse_u, u)
+    k = math.mul_mv(link.d_inv, u)
+    bias = spatial_scale(k.x, link.u0)
+    if link.parent >= 0 { bias = plucker_apply_force_transpose(link.x_up, bias) }
+    i = link.parent
+    while i >= 0 {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE {
+            link.impulse_bias = spatial_add(link.impulse_bias, bias)
+        } else if link.dofs > 0 {
+            w = math.vec3(0.0 - spatial_dot(bias, subspace(link, 0)), 0.0, 0.0)
+            if link.dofs == 3 { w = math.vec3(w.x, 0.0 - spatial_dot(bias, subspace(link, 1)), 0.0 - spatial_dot(bias, subspace(link, 2))) }
+            link.impulse_u = math.add(link.impulse_u, w)
+            k = math.mul_mv(link.d_inv, w)
+            bias = spatial_add(bias, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+        }
+        if link.parent >= 0 { bias = plucker_apply_force_transpose(link.x_up, bias) }
+        i = link.parent
+    }
+}
+
+// The change of link `index`'s 1-dof joint rate by the deferred impulses
+// gathered so far: down its path alone, O(depth).
+deferred_joint_rate_change(a: *Articulation, index: int) -> float {
+    link = articulation_link(a, index)
+    base = spatial_zero()
+    if link.parent >= 0 { base = plucker_apply_motion(link.x_up, deferred_delta_v(a, link.parent)) }
+    return link.d_inv.cx.x * (link.impulse_u.x - spatial_dot(link.u0, base))
+}
+
+// The deferred shares on link `index`'s path to the root cleared: a walk
+// that reads only that path (deferred_delta_v) starts from nothing there.
+clear_deferred_path(a: *Articulation, index: int) {
+    i = index
+    while i >= 0 {
+        link = articulation_link(a, i)
+        link.impulse_u = math.vec3_zero()
+        link.impulse_bias = spatial_zero()
+        link.delta_v = spatial_zero()
+        link.impulse_mark = 0
+        i = link.parent
+    }
+}
+
+// Each mimic joint's response, on the articulated inertias the rows were
+// prepared on: the test impulse J^T (1 on A, gear on B) up both paths, the
+// rates' change down them, r = dq_a + gear dq_b. PhysX's four test
+// impulses (rAA, rAB, rBA, rBB) summed by the gear, in one walk, O(depth).
+// Its impulse is kept for the warm start.
+prepare_mimics(a: *Articulation) {
+    i = 0
+    while i < a.mimic_count {
+        m = mimic_at(a, i)
+        clear_deferred_path(a, m.link_a)
+        clear_deferred_path(a, m.link_b)
+        deferred_joint_impulse(a, m.link_a, 1.0)
+        deferred_joint_impulse(a, m.link_b, m.gear)
+        m.response = deferred_joint_rate_change(a, m.link_a) + m.gear * deferred_joint_rate_change(a, m.link_b)
+        clear_deferred_path(a, m.link_a)
+        clear_deferred_path(a, m.link_b)
+        i = i + 1
+    }
+    a.impulse_stamp = a.impulse_stamp + 1
+}
+
+// One pass over the mimic joints, before the rows (PhysX's order: with
+// the tendons, ahead of friction, drives and limits), Gauss-Seidel: each
+// one's rates read through the impulses before it, its impulse gathered
+// up both joints' paths (deferred, O(depth) each, as PhysX's
+// pxcFsApplyImpulses), every joint moved by them at the pass's end in one
+// forward pass. A rigid one is pushed back with the limits' softness in
+// the biased pass and held in the relax pass; a compliant one is its
+// spring in both, as a drive is.
+solve_mimics(a: *Articulation, h: float, use_bias: bool) {
+    if a.mimic_count == 0 { return }
+    articulation_begin_deferred(a)
+    moved = false
+    i = 0
+    while i < a.mimic_count {
+        m = mimic_at(a, i)
+        if m.response > 0.0 {
+            link_a = articulation_link(a, m.link_a)
+            link_b = articulation_link(a, m.link_b)
+            c = link_a.position + m.gear * link_b.position + m.offset
+            v = link_a.velocity.x + m.gear * link_b.velocity.x
+            if moved { v = v + deferred_joint_rate_change(a, m.link_a) + m.gear * deferred_joint_rate_change(a, m.link_b) }
+            hertz = 0.0
+            ratio = 0.0
+            if m.hertz > 0.0 {
+                hertz = m.hertz
+                ratio = m.damping_ratio
+            } else if use_bias {
+                hertz = a.limit_hertz
+                ratio = a.limit_damping_ratio
+            }
+            bias = 0.0
+            mass_scale = 1.0
+            impulse_scale = 0.0
+            if hertz > 0.0 {
+                omega = 2.0 * math.PI * hertz
+                a1 = 2.0 * ratio + h * omega
+                a2 = h * omega * a1
+                a3 = 1.0 / (1.0 + a2)
+                bias = omega / a1 * c
+                mass_scale = a2 * a3
+                impulse_scale = a3
+            }
+            delta = 0.0 - mass_scale / m.response * (v + bias) - impulse_scale * m.impulse
+            if delta != 0.0 {
+                m.impulse = m.impulse + delta
+                deferred_joint_impulse(a, m.link_a, delta)
+                deferred_joint_impulse(a, m.link_b, m.gear * delta)
+                moved = true
+            }
+        }
+        i = i + 1
+    }
+    if moved { articulation_flush_deferred(a) }
+}
+
+// Whether any joint has a limit, a drive or friction on, or a mimic joint
+// couples two (armature alone needs no rows).
 articulation_has_joint_rows(a: *Articulation) -> bool {
     if a.rows == null { return false }
+    if a.mimic_count > 0 { return true }
     i = 0
     while i < a.count {
         if row_active(joint_row(a, i)) { return true }
@@ -2352,6 +2624,7 @@ articulation_prepare_joint_rows(a: *Articulation, h: float) {
         }
         i = i + 1
     }
+    prepare_mimics(a)
 }
 
 unit_force(k: int) -> SpatialVector {
@@ -2580,6 +2853,18 @@ articulation_warm_start_joint_rows(a: *Articulation) {
         }
         i = i + 1
     }
+    i = 0
+    while i < a.mimic_count {
+        m = mimic_at(a, i)
+        if m.impulse != 0.0 {
+            sa = sweep_link(a, m.link_a)
+            sb = sweep_link(a, m.link_b)
+            sa.tau = math.vec3(sa.tau.x + m.impulse, sa.tau.y, sa.tau.z)
+            sb.tau = math.vec3(sb.tau.x + m.gear * m.impulse, sb.tau.y, sb.tau.z)
+            any = true
+        }
+        i = i + 1
+    }
     if any { apply_joint_impulses(a) }
 }
 
@@ -2624,6 +2909,7 @@ limit_side(a: *Articulation, h: float, c: float, v: float, response: float, old:
 // the same in either pass, as a body's springs are.
 articulation_solve_joint_rows(a: *Articulation, h: float, use_bias: bool) {
     if a.rows == null { return }
+    solve_mimics(a, h, use_bias)
     a.swept = false
     i = 0
     while i < a.count {

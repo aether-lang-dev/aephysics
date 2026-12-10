@@ -866,6 +866,59 @@ at 4 sub-steps, against 0.03 ms unpowered, and a 100-link chain with a
 limit on every joint 0.30 ms against 0.09 ms (bench/articulation.ae;
 before the sweep, 0.51 and 0.69 ms).
 
+### Mimic joints
+
+A mimic joint (#290, PhysX's `PxArticulationMimicJoint`) holds two
+revolute or prismatic joints of one tree to
+`q_a + gear q_b + offset = 0`: meshed gears, a rack and pinion, a
+gripper's fingers closing together.
+
+```aether
+m = articulation.articulation_add_mimic_joint(a, pinion, rack, 0.0 - 1.0 / radius, 0.0)  // the rack at radius times the angle
+articulation.articulation_set_mimic_gear(a, m, gear, offset)
+articulation.articulation_set_mimic_compliance(a, m, 4.0, 1.0)   // a 4 Hz spring, critically damped, instead of rigid
+impulse = articulation.articulation_get_mimic_impulse(a, m)      // on joint A over the last sub-step; gear times it on B
+```
+
+- It is solved with the joint rows, ahead of them, as PhysX orders it
+  (with the tendons, before friction, drives and limits). Rigid, a
+  violation is pulled back with the limits' softness and the relax pass
+  holds it; compliant, it is a spring in both passes, as a drive is.
+  PhysX's natural frequency is 2 pi `hertz`: its erp / dt and
+  1 / (r + cfm) are the soft step's bias rate and mass scale over r, so
+  the same values give the same motion.
+- Its mass is 1 / r with r = J M^-1 J^T, J = [1, gear]. PhysX takes r
+  from four test impulses (rAA, rAB, rBA, rBB); here one test impulse,
+  J^T itself, goes up both joints' paths and the rates' change comes down
+  them, O(depth).
+- A pass gathers each mimic joint's impulse up its two paths as a
+  deferred impulse (the contacts' #271 machinery, joint shares where a
+  contact has link ones) and reads the next one's rates through them, so
+  the pass is exact Gauss-Seidel at O(depth) a joint, and one forward
+  pass at its end moves the tree. Applying each through the whole tree
+  had cost 0.76 ms a step on a 32-wheel gear train; deferred it costs
+  0.08 ms, the same as PhysX's (bench/RESULTS.md).
+- A spherical joint takes none: its position is a rotation, not an angle
+  about an axis. The mimic joints are in the articulation's state, so
+  snapshots, body sets and recordings carry them.
+
+Measured in tests/test_articulation_mimic.ae:
+- The response equals J M^-1 J^T from a double pendulum's mass matrix to
+  1e-12.
+- Two wheels geared 2 to 1 under a torque on one, a rack and pinion, and
+  a train of 8 wheels each turn as one inertia (I_a + I_b / 4,
+  I + m R^2, 8 I): within 0.5% of the closed form after 1 s (the
+  semi-implicit step's own t (t + h) / 2), the coupling held to 3e-5 rad.
+- A jolt of 5 rad/s on the train's first wheel keeps the train's
+  momentum along the meshes to 1e-12 and is shared out in one step at 8
+  iterations to within 4.6% of each wheel's 5/8 rad/s (Gauss-Seidel's
+  convergence over a chain of 7 couplings; without reading each joint's
+  rates through the impulses before it, 12.6%).
+- A 0.2 rad violation: rigid, gone in 0.5 s; a 2 Hz undamped spring
+  crosses zero at 0.127 s (a quarter period, 0.125); critically damped,
+  it never passes zero.
+- The same in a world, and through bytes bit for bit.
+
 ### Inverse dynamics
 
 For motion control (#252 part D, PhysX's `computeJointForce`,
