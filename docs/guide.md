@@ -586,8 +586,14 @@ solved with the other constraints in every sub-step:
 - **Tyres:** forces and the aligning moment from a tyre model at the
   wheel's slip ratio, slip angle and load. Pacejka's relaxation lengths
   carry the slip from sub-step to sub-step, so a tyre is stable down to
-  standstill. The ground shape's friction over `reference_friction`
-  scales the tyre's grip.
+  standstill. The friction of the ground material under the tyre over
+  `reference_friction` scales the tyre's grip: on a mesh or height field
+  with per-triangle materials, the hit triangle's (asphalt, kerb, grass
+  and gravel on one track mesh), on a compound its child's (#250, as a
+  contact on the triangle takes its friction). The wheel's state gives
+  the material's user id (`material_id`) for the surface's sound, dust
+  and marks; `dynamics.shape_get_hit_material` is the same lookup for any
+  query's hit.
 - **Drivetrain:** an engine torque curve with an idle governor, friction
   (engine braking) and a limiter; a clutch, automatic or by pedal; a
   manual or automatic gearbox; an open or limited-slip differential;
