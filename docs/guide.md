@@ -1133,7 +1133,12 @@ impulses) wake a sleeping tree at the next step's start, as PhysX's
 autowake does. Only a change wakes it: a host that sets the same drive
 target every frame lets its arm sleep once it is there. A world with
 `enable_sleep` off, or a link whose body has sleep turned off
-(`body_enable_sleep`), keeps its tree awake.
+(`body_enable_sleep`), keeps its tree awake. A link's sleep velocity
+measures its spin over its shapes' extent; a link with no shapes (a
+gear, a driveline's shaft, a robot's inner link) measures it over the
+box its mass and inertia give (#291), so a shapeless wheel turning about
+its own centre keeps the tree awake. A plain shapeless body keeps
+Box3D's zero extent.
 
 **Custom joints on links (#277).** A custom joint's callbacks reach its
 two bodies through a `CustomPair`, the same operations the built-in kinds
