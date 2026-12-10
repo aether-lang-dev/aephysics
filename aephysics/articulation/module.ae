@@ -62,6 +62,8 @@ exports (
     articulation_request_wake, articulation_wake_requested, articulation_clear_wake_request, articulation_settle,
     articulation_state_size, articulation_save_state, articulation_load_state, articulation_state_equal,
     articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
+    articulation_omega_size, articulation_link_omegas, articulation_response_from_omega,
+    articulation_begin_deferred, articulation_apply_deferred_world_impulse, articulation_deferred_link_velocity, articulation_flush_deferred,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
     articulation_integrate_velocities, articulation_integrate_positions,
     articulation_link_transform, articulation_link_com, articulation_link_velocity,
@@ -1265,6 +1267,101 @@ articulation_apply_world_impulse(a: *Articulation, index: int, impulse: Vec3, an
     propagate_impulse(a, index, world_force_in_link(articulation_link(a, index), impulse, angular_impulse), a.count - 1, 0 - 1, true)
 }
 
+// --- deferred impulses (#271, PhysX's deferred Z) -------------------------------------------------
+
+// A pass of many impulses on a tree (a world's contacts on its links) takes
+// each one up its link's path to the root alone and gathers it there, as
+// PhysX's articulation does in its solver (DyFeatherstoneArticulation's
+// deferred Z): each joint keeps the sum of its shares u = -S^T Z, a
+// floating root the sum of the bias that reaches it. A link's velocity is
+// read through them down its path, and one forward pass at the pass's end
+// moves every joint and link by all of them at once. The backward pass is
+// linear in the impulse and the forward pass linear in the shares, so the
+// result is the impulses applied one by one (propagate_impulse with
+// `apply`), in another order of the sums: O(depth) an impulse and O(links)
+// a pass, where one by one it is O(links) an impulse.
+//
+// The shares are kept in the links' impulse_u and impulse_bias, and a
+// link's change of velocity in delta_v, valid while its impulse_mark is
+// the tree's impulse_stamp: nothing else propagates an impulse between
+// articulation_begin_deferred and articulation_flush_deferred.
+articulation_begin_deferred(a: *Articulation) {
+    a.impulse_stamp = a.impulse_stamp + 1
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        link.impulse_u = math.vec3_zero()
+        link.impulse_bias = spatial_zero()
+        link.delta_v = spatial_zero()
+        link.impulse_mark = 0
+        i = i + 1
+    }
+}
+
+// An impulse through link `index`'s centre of mass and an angular impulse
+// about it, in world space, gathered up its path (the backward pass of
+// propagate_impulse, summed).
+articulation_apply_deferred_world_impulse(a: *Articulation, index: int, impulse: Vec3, angular_impulse: Vec3) {
+    if index < 0 || index >= a.count { return }
+    a.wake_request = true
+    a.impulse_stamp = a.impulse_stamp + 1
+    link = articulation_link(a, index)
+    p = world_force_in_link(link, impulse, angular_impulse)
+    if is_floating(a) {
+        a.held_momentum = SpatialVector { angular: math.vec3_zero(), linear: math.add(a.held_momentum.linear, math.rotate_vector(link.world.q, p.linear)) }
+    }
+    bias = spatial_scale(0.0 - 1.0, p)
+    i = index
+    while i >= 0 {
+        link = articulation_link(a, i)
+        if link.kind == JOINT_FREE {
+            link.impulse_bias = spatial_add(link.impulse_bias, bias)
+        } else if link.dofs > 0 {
+            u = math.vec3(0.0 - spatial_dot(bias, subspace(link, 0)), 0.0, 0.0)
+            if link.dofs == 3 { u = math.vec3(u.x, 0.0 - spatial_dot(bias, subspace(link, 1)), 0.0 - spatial_dot(bias, subspace(link, 2))) }
+            link.impulse_u = math.add(link.impulse_u, u)
+            k = math.mul_mv(link.d_inv, u)
+            bias = spatial_add(bias, spatial_add(spatial_scale(k.x, link.u0), spatial_add(spatial_scale(k.y, link.u1), spatial_scale(k.z, link.u2))))
+        }
+        if link.parent >= 0 { bias = plucker_apply_force_transpose(link.x_up, bias) }
+        i = link.parent
+    }
+}
+
+// The change of link `index`'s velocity (its frame) by every impulse
+// gathered so far: the forward pass down its path alone, each link's kept
+// until the next impulse.
+deferred_delta_v(a: *Articulation, index: int) -> SpatialVector {
+    link = articulation_link(a, index)
+    if link.impulse_mark == a.impulse_stamp { return link.delta_v }
+    base = spatial_zero()
+    if link.parent >= 0 { base = plucker_apply_motion(link.x_up, deferred_delta_v(a, link.parent)) }
+    if link.kind == JOINT_FREE {
+        base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+    } else if link.dofs > 0 {
+        dq = math.mul_mv(link.d_inv, math.sub(link.impulse_u, math.vec3(spatial_dot(link.u0, base), spatial_dot(link.u1, base), spatial_dot(link.u2, base))))
+        if link.dofs == 1 { dq = math.vec3(dq.x, 0.0, 0.0) }
+        base = spatial_add(base, spatial_scale(dq.x, subspace(link, 0)))
+        if link.dofs == 3 { base = spatial_add(base, spatial_add(spatial_scale(dq.y, subspace(link, 1)), spatial_scale(dq.z, subspace(link, 2)))) }
+    }
+    link.delta_v = base
+    link.impulse_mark = a.impulse_stamp
+    return base
+}
+
+// Link `index`'s velocity in the world with the impulses gathered so far
+// (articulation_link_velocity's terms), O(depth).
+articulation_deferred_link_velocity(a: *Articulation, index: int) -> SpatialVector {
+    link = articulation_link(a, index)
+    return link_motion_in_world(link, spatial_add(link.v, deferred_delta_v(a, index)))
+}
+
+// Every joint and link moved by the impulses gathered, in one forward pass.
+articulation_flush_deferred(a: *Articulation) {
+    forward_joint_impulses(a, false)
+    a.impulse_stamp = a.impulse_stamp + 1
+}
+
 // The link's response (LinkResponse), by six test impulses, each along the
 // link's path to the root, O(depth):
 // what a contact on it reckons its effective mass by.
@@ -1284,6 +1381,80 @@ articulation_link_response(a: *Articulation, index: int) -> LinkResponse {
         if k < 3 { force = unit } else { torque = unit }
         propagate_impulse(a, index, world_force_in_link(link, force, torque), index, 0 - 1, false)
         dv = link_motion_in_world(link, link.delta_v)
+        if k == 0 { lf.cx = dv.linear; af.cx = dv.angular }
+        if k == 1 { lf.cy = dv.linear; af.cy = dv.angular }
+        if k == 2 { lf.cz = dv.linear; af.cz = dv.angular }
+        if k == 3 { lt.cx = dv.linear; at.cx = dv.angular }
+        if k == 4 { lt.cy = dv.linear; at.cy = dv.angular }
+        if k == 5 { lt.cz = dv.linear; at.cz = dv.angular }
+        k = k + 1
+    }
+    return LinkResponse { linear_from_force: lf, linear_from_torque: lt, angular_from_force: af, angular_from_torque: at }
+}
+
+// The bytes of one link's Omega (articulation_link_omegas).
+articulation_omega_size() -> int { return sizeof(SpatialMatrix) }
+
+// Every link's response to a spatial impulse on it (Featherstone's inverse
+// operational-space inertia, Omega, in its frame about its origin), into
+// `out` (count of them), each from its parent's in one step (as the rows'
+// sweep takes them, take_responses): O(links) for the whole tree, where a
+// response by test impulses is six walks along the link's path (#271).
+articulation_link_omegas(a: *Articulation, out: ptr) {
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        m = (out + i * sizeof(SpatialMatrix)) as *SpatialMatrix
+        k = 0
+        if link.kind == JOINT_FREE {
+            while k < 6 {
+                set_column(m, k, spatial_solve(link.ia, unit_force(k)))
+                k = k + 1
+            }
+        } else {
+            jointed = link.dofs > 0
+            parent = null as *SpatialMatrix
+            if link.parent >= 0 { parent = (out + link.parent * sizeof(SpatialMatrix)) as *SpatialMatrix }
+            while k < 6 {
+                f = unit_force(k)
+                own = spatial_zero()
+                if jointed {
+                    sf = joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(f, subspace(link, 0)), spatial_dot(f, subspace(link, 1)), spatial_dot(f, subspace(link, 2)))))
+                    own = motion_of(link, sf)
+                    f = spatial_sub(f, force_of(link, sf))
+                }
+                mv = spatial_zero()
+                if link.parent >= 0 { mv = plucker_apply_motion(link.x_up, spatial_apply(parent[0], plucker_apply_force_transpose(link.x_up, f))) }
+                if jointed {
+                    mv = spatial_sub(mv, motion_of(link, joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(link.u0, mv), spatial_dot(link.u1, mv), spatial_dot(link.u2, mv))))))
+                }
+                set_column(m, k, spatial_add(mv, own))
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Link `index`'s LinkResponse from its Omega (articulation_link_omegas,
+// at the tree's present pose): articulation_link_response's, in six
+// products where it takes six test impulses.
+articulation_response_from_omega(a: *Articulation, index: int, omega: ptr) -> LinkResponse {
+    link = articulation_link(a, index)
+    m = omega as *SpatialMatrix
+    lf = math.mat3_zero()
+    lt = math.mat3_zero()
+    af = math.mat3_zero()
+    at = math.mat3_zero()
+    k = 0
+    while k < 6 {
+        unit = math.vec3_axis_x()
+        if k == 1 || k == 4 { unit = math.vec3_axis_y() }
+        if k == 2 || k == 5 { unit = math.vec3_axis_z() }
+        force = math.vec3_zero()
+        torque = math.vec3_zero()
+        if k < 3 { force = unit } else { torque = unit }
+        dv = link_motion_in_world(link, spatial_apply(m[0], world_force_in_link(link, force, torque)))
         if k == 0 { lf.cx = dv.linear; af.cx = dv.angular }
         if k == 1 { lf.cy = dv.linear; af.cy = dv.angular }
         if k == 2 { lf.cz = dv.linear; af.cz = dv.angular }
