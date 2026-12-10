@@ -145,6 +145,16 @@ algorithm's backward pass at the joint, so it moves the tree and leaves
 its momentum. A pass is one depth-first sweep, exact Gauss-Seidel, on
 responses taken down the tree from each parent's in O(n).
 
+A tree is one island (#269). Nothing in the constraint graph joins its
+links, so `add_articulation` merges their bodies' islands and the island
+split unions each link body with its tree's root body. The island sleeps
+as any other, when its slowest link has been under its threshold for the
+time to sleep; the tree's rates are zeroed as it falls asleep, and the
+solver's articulation passes skip a tree whose root body is not awake. An
+articulation's setters cannot see the world, so a change through one sets
+a wake request that the step reads at its start (PhysX's autowake), and
+the step clears what its own passes set at its end.
+
 ## Precision
 
 Positions are double: a body's transform and centre of mass, the geometry,

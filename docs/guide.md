@@ -1039,10 +1039,32 @@ Contacts and joints on links are solved in the solver's serial overflow,
 after the plain ones, so worlds without articulations step as before, bit
 for bit.
 
+**Sleep (#269).** A tree is one island: once its slowest link has been
+under its body's sleep threshold for the world's time to sleep, the whole
+tree falls asleep, its rates zeroed, and it costs nothing until it wakes.
+The bench's ragdoll, its joints damped, dropped on the ground is asleep
+by about 5.3 s: over 10 s it takes 0.17 ms a step where it took 0.33
+awake. Undamped, the first link of each limb spins about its own axis
+between two frictionless ball joints for ever, and like a spinning body
+it never sleeps: give a ragdoll's joints damping or friction. It wakes
+whole as a body does: a contact beginning, a joint, an impulse on a link's body,
+`body_set_awake`, or at once:
+
+```aether
+dynamics.wake_articulation(world_id, index)
+```
+
+The articulation's own setters (joint positions, rates and forces, drive
+targets and gains, limits, the root's pose and velocity, gravity,
+impulses) wake a sleeping tree at the next step's start, as PhysX's
+autowake does. Only a change wakes it: a host that sets the same drive
+target every frame lets its arm sleep once it is there. A world with
+`enable_sleep` off, or a link whose body has sleep turned off
+(`body_enable_sleep`), keeps its tree awake.
+
 What is not there yet:
 - Custom joints on link bodies are refused (#277): their callbacks move their
   bodies by their masses, which a link alone does not have.
-- Links never sleep (#269).
 - A world holding an articulation is not saved by snapshots, and a
   recording world refuses one (#270).
 
