@@ -47,8 +47,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
 - **Articulations:** trees of links in joint coordinates (Featherstone's
   articulated-body algorithm, as PhysX's reduced-coordinate ones), with
   an explicit midpoint step or an implicit one for stiff rigs. In a world,
-  each link is a body that collides, and a contact moves the whole tree
-  through the link's response.
+  each link is a body that collides and takes joints to other bodies, and
+  a contact or a joint moves the whole tree through the link's response.
 - **Tooling:** snapshots that load and step on bit for bit, recording and
   replay of every call with seeking, debug drawing, and host hooks for the
   allocator, the log and assertions.

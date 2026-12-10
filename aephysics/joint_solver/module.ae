@@ -27,6 +27,7 @@ import aephysics.contact_solver
 exports (
     CustomJointFunctions, custom_joint_functions, state_of,
     prepare_joint, warm_start_joint, solve_joint, dummy_state, point_mass_matrix, prepare_joints, warm_start_joints, solve_joints, prepare_joints_range, warm_start_joints_range, solve_joints_range,
+    prepare_overflow_joints, refresh_articulated_joints, warm_start_overflow_joints, solve_overflow_joints,
     joint_get_constraint_force, joint_get_constraint_torque, get_joint_constraint_force, get_joint_constraint_torque,
     JOINT_IMPULSE_COUNT, joint_get_impulses, joint_set_impulses, joint_impulses_io,
     prepare_distance_joint, warm_start_distance_joint, solve_distance_joint,
@@ -3327,6 +3328,758 @@ solve_joints_range(ctx: *StepContext, color: *GraphColor, start: int, end: int, 
         solve_joint(dynamics.joint_sim_at(&color.joint_sims, i), ctx, use_bias)
         i = i + 1
     }
+}
+
+// --- joints on articulations' links (#268) ------------------------------------------------------
+//
+// A joint with an articulation's link for a body is solved in the
+// overflow, serially, with each side's response in place of its inverse
+// mass and inertia, as a contact on a link is (contact_solver's
+// ContactSide): a link's 6x6 response moves the whole tree. Each kind keeps
+// its own blocks (the weld's rotation then its point, the hinge's axial
+// rows, its perpendicular pair, its point): an angular block's mass is
+// taken against the sum of the sides' angular responses to a torque, where
+// a body's is its inverse inertia, and a point block's against the sum of
+// the sides' point responses, where a body's is m I - skew(r) i skew(r).
+// The impulses go into the trees at the joint's end, every link's body
+// following. The joints sit in the overflow where the graph put them (their
+// places there are the joints' own); the overflow's passes take the k-th
+// joint on a link beside the world's k-th ArticulatedJoint.
+
+// The overflow's joints prepared; those on links given their sides.
+prepare_overflow_joints(ctx: *StepContext, color: *GraphColor) {
+    w = ctx.world
+    basics.buffer_clear(&w.articulated_joints)
+    i = 0
+    while i < color.joint_sims.count {
+        base = dynamics.joint_sim_at(&color.joint_sims, i)
+        prepare_joint(base, ctx)
+        if w.articulations.count > 0 && dynamics.joint_on_link(w, base) {
+            aj = dynamics.articulated_joint_at(w, basics.buffer_push(&w.articulated_joints))
+            aj.a = contact_solver.contact_side(w, dynamics.body_link(w, base.body_id_a), base.inv_mass_a, math.widen_mat3(base.inv_inertia_a))
+            aj.b = contact_solver.contact_side(w, dynamics.body_link(w, base.body_id_b), base.inv_mass_b, math.widen_mat3(base.inv_inertia_b))
+            prepare_articulated_joint(base, aj)
+        }
+        i = i + 1
+    }
+}
+
+// Each sub-step after the first, the sides' responses and the masses
+// taken again at the trees' poses, as for contacts on links.
+refresh_articulated_joints(ctx: *StepContext, color: *GraphColor) {
+    w = ctx.world
+    if w.articulated_joints.count == 0 { return }
+    k = 0
+    i = 0
+    while i < color.joint_sims.count {
+        base = dynamics.joint_sim_at(&color.joint_sims, i)
+        if dynamics.joint_on_link(w, base) {
+            aj = dynamics.articulated_joint_at(w, k)
+            contact_solver.refresh_side(w, &aj.a)
+            contact_solver.refresh_side(w, &aj.b)
+            prepare_articulated_joint(base, aj)
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+warm_start_overflow_joints(ctx: *StepContext, color: *GraphColor) {
+    w = ctx.world
+    linked = w.articulated_joints.count > 0
+    k = 0
+    i = 0
+    while i < color.joint_sims.count {
+        base = dynamics.joint_sim_at(&color.joint_sims, i)
+        if linked && dynamics.joint_on_link(w, base) {
+            warm_start_articulated_joint(base, ctx, dynamics.articulated_joint_at(w, k))
+            k = k + 1
+        } else {
+            warm_start_joint(base, ctx)
+        }
+        i = i + 1
+    }
+}
+
+// The overflow's joints solved, each flagged in `joint_bits` when its
+// reaction passes its thresholds (the solver's joint events).
+solve_overflow_joints(ctx: *StepContext, color: *GraphColor, use_bias: bool, joint_bits: *BitSet) {
+    w = ctx.world
+    linked = w.articulated_joints.count > 0
+    max = math.MAX_FLOAT
+    k = 0
+    i = 0
+    while i < color.joint_sims.count {
+        sim = dynamics.joint_sim_at(&color.joint_sims, i)
+        if linked && dynamics.joint_on_link(w, sim) {
+            solve_articulated_joint(sim, ctx, dynamics.articulated_joint_at(w, k), use_bias)
+            k = k + 1
+        } else {
+            solve_joint(sim, ctx, use_bias)
+        }
+        if use_bias && (sim.force_threshold < max || sim.torque_threshold < max) && basics.bitset_get(joint_bits, sim.joint_id) == false {
+            reaction = dynamics.get_joint_reaction(w, sim, ctx.inv_h)
+            if reaction.force >= sim.force_threshold || reaction.torque >= sim.torque_threshold {
+                basics.bitset_set(joint_bits, sim.joint_id)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// The sides' angular responses to a torque, summed: a body's inverse
+// inertia, a link's in its tree.
+side_turn(aj: *ArticulatedJoint) -> Matrix3 { return math.add_mm(aj.a.angular_from_torque, aj.b.angular_from_torque) }
+
+// One over a row's J R J^T along `axis` of the angular responses, 0 for none.
+axis_mass(turn: Matrix3, axis: Vec3) -> float {
+    k = math.dot(axis, math.mul_mv(turn, axis))
+    if k > 0.0 { return 1.0 / k }
+    return 0.0
+}
+
+// The velocity change of a side's point at r per unit impulse there, by
+// column (a body's: m I - skew(r) i skew(r)).
+point_response(s: *ContactSide, r: Vec3) -> Matrix3 {
+    return Matrix3 { cx: point_column(s, r, math.vec3_axis_x()), cy: point_column(s, r, math.vec3_axis_y()), cz: point_column(s, r, math.vec3_axis_z()) }
+}
+
+point_column(s: *ContactSide, r: Vec3, d: Vec3) -> Vec3 {
+    t = math.cross(r, d)
+    dv = math.add(math.mul_mv(s.linear_from_force, d), math.mul_mv(s.linear_from_torque, t))
+    dw = math.add(math.mul_mv(s.angular_from_force, d), math.mul_mv(s.angular_from_torque, t))
+    return math.add(dv, math.cross(dw, r))
+}
+
+// The point block's matrix: the relative velocity of the two points per
+// unit impulse between them.
+point_pair_matrix(aj: *ArticulatedJoint, r_a: Vec3, r_b: Vec3) -> Matrix3 {
+    return math.add_mm(point_response(&aj.a, r_a), point_response(&aj.b, r_b))
+}
+
+// An impulse p at the points, on B and its negative on A.
+push_pair(aj: *ArticulatedJoint, p: Vec3, r_a: Vec3, r_b: Vec3, v_a: *Vec3, w_a: *Vec3, v_b: *Vec3, w_b: *Vec3) {
+    contact_solver.push_side(&aj.a, math.neg(p), r_a, v_a, w_a)
+    contact_solver.push_side(&aj.b, p, r_b, v_b, w_b)
+}
+
+// An angular impulse t, on B and its negative on A.
+twist_pair(aj: *ArticulatedJoint, t: Vec3, v_a: *Vec3, w_a: *Vec3, v_b: *Vec3, w_b: *Vec3) {
+    contact_solver.twist_side(&aj.a, math.neg(t), v_a, w_a)
+    contact_solver.twist_side(&aj.b, t, v_b, w_b)
+}
+
+// The joint's velocities kept: a link's through its tree.
+finish_pair(ctx: *StepContext, aj: *ArticulatedJoint, state_a: *BodyState, v_a: Vec3, w_a: Vec3, state_b: *BodyState, v_b: Vec3, w_b: Vec3) {
+    contact_solver.finish_side(ctx, &aj.a, state_a, v_a, w_a)
+    contact_solver.finish_side(ctx, &aj.b, state_b, v_b, w_b)
+}
+
+// The kind's masses against the sides' responses, after its own prepare
+// made them for plain bodies.
+prepare_articulated_joint(base: *JointSim, aj: *ArticulatedJoint) {
+    turn = side_turn(aj)
+    base.fixed_rotation = math.det(turn) < 1000.0 * math.TINY
+    kind = base.kind
+    if kind == dynamics.JOINT_WELD {
+        j = dynamics.weld_joint_of(base)
+        j.angular_mass = math.invert_matrix(turn)
+    } else if kind == dynamics.JOINT_REVOLUTE {
+        r = dynamics.revolute_joint_of(base)
+        r.axial_mass = axis_mass(turn, r.rotation_axis_z)
+    } else if kind == dynamics.JOINT_SPHERICAL {
+        s = dynamics.spherical_joint_of(base)
+        spherical_angular_rows(s, s.frame_a.q, s.frame_b.q, turn)
+        if s.enable_spring || s.enable_motor {
+            if base.fixed_rotation == false { s.rotation_mass = math.invert_matrix(turn) } else { s.rotation_mass = math.mat3_zero() }
+        }
+    } else if kind == dynamics.JOINT_DISTANCE {
+        d = dynamics.distance_joint_of(base)
+        axis = math.normalize(math.add(math.sub(d.anchor_b, d.anchor_a), d.delta_center))
+        d.axial_mass = inverse_or_zero(pair_mass_along(aj, d.anchor_a, d.anchor_b, axis))
+    } else if kind == dynamics.JOINT_PRISMATIC {
+        p = dynamics.prismatic_joint_of(base)
+        p.rotation_mass = math.invert_matrix(turn)
+    }
+}
+
+warm_start_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
+    kind = base.kind
+    if kind == dynamics.JOINT_DISTANCE {
+        warm_start_articulated_distance(base, ctx, aj)
+        return
+    }
+    if kind == dynamics.JOINT_PRISMATIC {
+        warm_start_articulated_prismatic(base, ctx, aj)
+        return
+    }
+    linear = math.vec3_zero()
+    angular = math.vec3_zero()
+    frame_a = math.vec3_zero()
+    frame_b = math.vec3_zero()
+    index_a = NULL_INDEX
+    index_b = NULL_INDEX
+    if kind == dynamics.JOINT_WELD {
+        j = dynamics.weld_joint_of(base)
+        linear = j.linear_impulse
+        angular = j.angular_impulse
+        frame_a = j.frame_a.p
+        frame_b = j.frame_b.p
+        index_a = j.index_a
+        index_b = j.index_b
+    } else if kind == dynamics.JOINT_REVOLUTE {
+        r = dynamics.revolute_joint_of(base)
+        linear = r.linear_impulse
+        axial = r.spring_impulse + r.motor_impulse + r.lower_impulse - r.upper_impulse
+        angular = math.mul_add(math.blend2(r.perp_impulse.x, r.perp_axis_x, r.perp_impulse.y, r.perp_axis_y), axial, r.rotation_axis_z)
+        frame_a = r.frame_a.p
+        frame_b = r.frame_b.p
+        index_a = r.index_a
+        index_b = r.index_b
+    } else if kind == dynamics.JOINT_SPHERICAL {
+        s = dynamics.spherical_joint_of(base)
+        linear = s.linear_impulse
+        angular = spherical_angular_impulse(s)
+        frame_a = s.frame_a.p
+        frame_b = s.frame_b.p
+        index_a = s.index_a
+        index_b = s.index_b
+    } else {
+        return
+    }
+    state_a = state_of(ctx, index_a)
+    state_b = state_of(ctx, index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), frame_a)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), frame_b)
+    push_pair(aj, linear, r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    twist_pair(aj, angular, &v_a, &w_a, &v_b, &w_b)
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// The distance joint's impulses along the axis where the bodies are now.
+warm_start_articulated_distance(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
+    j = dynamics.distance_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.anchor_a)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.anchor_b)
+    ds = math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), math.sub(r_b, r_a))
+    axis = math.normalize(math.add(j.delta_center, ds))
+    push_pair(aj, math.mul_sv(j.impulse + j.lower_impulse - j.upper_impulse + j.motor_impulse, axis), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// The prismatic joint's: its linear impulses on A at B's anchor, its
+// angular one.
+warm_start_articulated_prismatic(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint) {
+    j = dynamics.prismatic_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.frame_a.p)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.frame_b.p)
+    d = math.add(math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), j.delta_center), math.sub(r_b, r_a))
+    axis = math.rotate_vector(math.widen_quat(state_a.dq), j.joint_axis)
+    perp_y = math.rotate_vector(math.widen_quat(state_a.dq), j.perp_axis_y)
+    perp_z = math.rotate_vector(math.widen_quat(state_a.dq), j.perp_axis_z)
+    axial = j.spring_impulse + j.motor_impulse + j.lower_impulse - j.upper_impulse
+    p = math.blend3(axial, axis, j.perp_impulse.x, perp_y, j.perp_impulse.y, perp_z)
+    push_pair(aj, p, math.add(r_a, d), r_b, &v_a, &w_a, &v_b, &w_b)
+    twist_pair(aj, j.angular_impulse, &v_a, &w_a, &v_b, &w_b)
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+solve_articulated_joint(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    kind = base.kind
+    if kind == dynamics.JOINT_DISTANCE { solve_articulated_distance(base, ctx, aj, use_bias) }
+    else if kind == dynamics.JOINT_PRISMATIC { solve_articulated_prismatic(base, ctx, aj, use_bias) }
+    else if kind == dynamics.JOINT_WELD { solve_articulated_weld(base, ctx, aj, use_bias) }
+    else if kind == dynamics.JOINT_REVOLUTE { solve_articulated_revolute(base, ctx, aj, use_bias) }
+    else if kind == dynamics.JOINT_SPHERICAL { solve_articulated_spherical(base, ctx, aj, use_bias) }
+}
+
+// The point block of a weld, hinge or ball joint, softened as the
+// kind's own: Box3D's three rows, against the sides' point responses.
+solve_articulated_point(base: *JointSim, aj: *ArticulatedJoint, state_a: *BodyState, state_b: *BodyState, frame_a: Vec3, frame_b: Vec3, delta_center: Vec3,
+                        soft: Softness, biased: bool, impulse: *Vec3, v_a: *Vec3, w_a: *Vec3, v_b: *Vec3, w_b: *Vec3) {
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), frame_a)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), frame_b)
+    cdot = math.sub(math.sub(math.add(v_b[0], math.cross(w_b[0], r_b)), v_a[0]), math.cross(w_a[0], r_a))
+    bias = math.vec3_zero()
+    mass_scale = 1.0
+    impulse_scale = 0.0
+    if biased {
+        separation = math.add(math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), math.sub(r_b, r_a)), delta_center)
+        bias = math.mul_sv(soft.bias_rate, separation)
+        mass_scale = soft.mass_scale
+        impulse_scale = soft.impulse_scale
+    }
+    b = math.solve3(point_pair_matrix(aj, r_a, r_b), math.add(cdot, bias))
+    delta = math.mul_sub(math.mul_sv(0.0 - mass_scale, b), impulse_scale, impulse[0])
+    impulse[0] = math.add(impulse[0], delta)
+    push_pair(aj, delta, r_a, r_b, v_a, w_a, v_b, w_b)
+}
+
+// solve_weld_joint against the sides' responses.
+solve_articulated_weld(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    j = dynamics.weld_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+    if math.dot_quat(quat_a, quat_b) < 0.0 { quat_b = math.negate_quat(quat_b) }
+    rel_q = math.inv_mul_quat(quat_a, quat_b)
+    if base.fixed_rotation == false {
+        bias = math.vec3_zero()
+        mass_scale = 1.0
+        impulse_scale = 0.0
+        if use_bias || j.angular_hertz > 0.0 {
+            delta_rotation = math.delta_quat_to_rotation(rel_q, math.quat_identity())
+            bias = math.mul_sv(j.angular_spring.bias_rate, math.neg(math.rotate_vector(quat_a, delta_rotation)))
+            mass_scale = j.angular_spring.mass_scale
+            impulse_scale = j.angular_spring.impulse_scale
+        }
+        cdot = math.sub(w_b, w_a)
+        impulse = math.mul_sub(math.mul_sv(0.0 - mass_scale, math.mul_mv(j.angular_mass, math.add(cdot, bias))), impulse_scale, j.angular_impulse)
+        j.angular_impulse = math.add(j.angular_impulse, impulse)
+        twist_pair(aj, impulse, &v_a, &w_a, &v_b, &w_b)
+    }
+    linear = j.linear_impulse
+    solve_articulated_point(base, aj, state_a, state_b, j.frame_a.p, j.frame_b.p, j.delta_center, j.linear_spring, use_bias || j.linear_hertz > 0.0, &linear, &v_a, &w_a, &v_b, &w_b)
+    j.linear_impulse = linear
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// solve_revolute_joint against the sides' responses.
+solve_articulated_revolute(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    j = dynamics.revolute_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    fixed_rotation = base.fixed_rotation
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+    if math.dot_quat(quat_a, quat_b) < 0.0 { quat_b = math.negate_quat(quat_b) }
+    rel_q = math.inv_mul_quat(quat_a, quat_b)
+    axis = j.rotation_axis_z
+    if j.enable_spring && fixed_rotation == false {
+        c = math.get_twist_angle(rel_q) - j.target_angle
+        bias = j.spring_softness.bias_rate * c
+        cdot = math.dot(math.sub(w_b, w_a), axis)
+        delta = 0.0 - j.spring_softness.mass_scale * j.axial_mass * (cdot + bias) - j.spring_softness.impulse_scale * j.spring_impulse
+        j.spring_impulse = j.spring_impulse + delta
+        twist_pair(aj, math.mul_sv(delta, axis), &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_motor && fixed_rotation == false {
+        cdot = math.dot(math.sub(w_b, w_a), axis) - j.motor_speed
+        delta = 0.0 - j.axial_mass * cdot
+        max_impulse = j.max_motor_torque * ctx.h
+        new_impulse = math.clamp_float(j.motor_impulse + delta, 0.0 - max_impulse, max_impulse)
+        delta = new_impulse - j.motor_impulse
+        j.motor_impulse = new_impulse
+        twist_pair(aj, math.mul_sv(delta, axis), &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_limit && fixed_rotation == false {
+        angle = math.get_twist_angle(rel_q)
+        // Lower.
+        scales = limit_scales(base, ctx, angle - j.lower_angle, use_bias)
+        cdot = math.dot(math.sub(w_b, w_a), axis)
+        old_impulse = j.lower_impulse
+        delta = 0.0 - scales.mass_scale * j.axial_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.lower_impulse = math.max_float(old_impulse + delta, 0.0)
+        delta = j.lower_impulse - old_impulse
+        twist_pair(aj, math.mul_sv(delta, axis), &v_a, &w_a, &v_b, &w_b)
+        // Upper, the signs flipped.
+        scales = limit_scales(base, ctx, j.upper_angle - angle, use_bias)
+        cdot = math.dot(math.sub(w_a, w_b), axis)
+        old_impulse = j.upper_impulse
+        delta = 0.0 - scales.mass_scale * j.axial_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.upper_impulse = math.max_float(old_impulse + delta, 0.0)
+        delta = j.upper_impulse - old_impulse
+        twist_pair(aj, math.mul_sv(0.0 - delta, axis), &v_a, &w_a, &v_b, &w_b)
+    }
+    if fixed_rotation == false {
+        bias2 = Vec2 { x: 0.0, y: 0.0 }
+        mass_scale = 1.0
+        impulse_scale = 0.0
+        if use_bias {
+            bias2 = math.mul_sv2(base.constraint_softness.bias_rate, Vec2 { x: rel_q.x, y: rel_q.y })
+            mass_scale = base.constraint_softness.mass_scale
+            impulse_scale = base.constraint_softness.impulse_scale
+        }
+        perp_x = perp_axis(quat_a, rel_q, math.vec3_axis_x())
+        perp_y = perp_axis(quat_a, rel_q, math.vec3_axis_y())
+        j.perp_axis_x = perp_x
+        j.perp_axis_y = perp_y
+        turn = side_turn(aj)
+        kxx = math.dot(perp_x, math.mul_mv(turn, perp_x))
+        kyy = math.dot(perp_y, math.mul_mv(turn, perp_y))
+        kxy = math.dot(perp_x, math.mul_mv(turn, perp_y))
+        k2 = Matrix2 { cx: Vec2 { x: kxx, y: kxy }, cy: Vec2 { x: kxy, y: kyy } }
+        w_rel = math.sub(w_b, w_a)
+        cdot2 = Vec2 { x: math.dot(w_rel, perp_x), y: math.dot(w_rel, perp_y) }
+        old_perp = j.perp_impulse
+        sol = math.solve2(k2, math.add2(cdot2, bias2))
+        delta2 = math.sub2(math.mul_sv2(0.0 - mass_scale, sol), math.mul_sv2(impulse_scale, old_perp))
+        j.perp_impulse = math.add2(j.perp_impulse, delta2)
+        twist_pair(aj, math.blend2(delta2.x, perp_x, delta2.y, perp_y), &v_a, &w_a, &v_b, &w_b)
+    }
+    linear = j.linear_impulse
+    solve_articulated_point(base, aj, state_a, state_b, j.frame_a.p, j.frame_b.p, j.delta_center, base.constraint_softness, use_bias, &linear, &v_a, &w_a, &v_b, &w_b)
+    j.linear_impulse = linear
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// solve_spherical_joint against the sides' responses (a plain ball joint
+// too: the single-precision point is the plain bodies' path).
+solve_articulated_spherical(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    j = dynamics.spherical_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    fixed_rotation = base.fixed_rotation
+    turn = side_turn(aj)
+    quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+    quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+    rel_q = math.inv_mul_quat(quat_a, quat_b)
+    cone_gap = 0.0
+    if j.enable_cone_limit { cone_gap = dynamics.spherical_cone_gap(j, rel_q) }
+    twist = 0.0
+    twist_stretch = 1.0
+    if j.enable_twist_limit {
+        twist_q = dynamics.spherical_twist_rotation(j, rel_q)
+        twist = math.get_twist_angle(twist_q)
+        stretch = math.sqrt_float(1.0 + (twist_q.x * twist_q.x + twist_q.y * twist_q.y) / (twist_q.z * twist_q.z + twist_q.w * twist_q.w))
+        twist_stretch = math.max_float(1.0, 0.5 * math.max_float(stretch, math.length(j.twist_jacobian)))
+    }
+    if fixed_rotation == false && (j.enable_cone_limit || j.enable_twist_limit || j.lock_cone_minor) {
+        reach = 2.0 * ctx.h * math.length(math.sub(w_b, w_a))
+        spherical_rows_where_now(j, quat_a, quat_b, cone_gap, twist, turn, reach, twist_stretch * reach)
+    }
+    if j.enable_spring && j.spring_per_axis && fixed_rotation == false {
+        delta_rotation = math.delta_quat_to_rotation(rel_q, j.target_rotation)
+        axis_index = 0
+        while axis_index < 3 {
+            hertz = j.axis_hertz.x
+            ratio = j.axis_damping_ratio.x
+            error = delta_rotation.x
+            local = math.vec3_axis_x()
+            if axis_index == 1 {
+                hertz = j.axis_hertz.y
+                ratio = j.axis_damping_ratio.y
+                error = delta_rotation.y
+                local = math.vec3_axis_y()
+            } else if axis_index == 2 {
+                hertz = j.axis_hertz.z
+                ratio = j.axis_damping_ratio.z
+                error = delta_rotation.z
+                local = math.vec3_axis_z()
+            }
+            if hertz > 0.0 {
+                soft = dynamics.make_soft(hertz, ratio, ctx.h)
+                axis = math.rotate_vector(quat_a, local)
+                mass = axis_mass(turn, axis)
+                cdot = math.dot(axis, math.sub(w_b, w_a))
+                accumulated = math.dot(axis, j.spring_impulse)
+                impulse = 0.0 - soft.mass_scale * mass * (cdot - soft.bias_rate * error) - soft.impulse_scale * accumulated
+                p = math.mul_sv(impulse, axis)
+                j.spring_impulse = math.add(j.spring_impulse, p)
+                twist_pair(aj, p, &v_a, &w_a, &v_b, &w_b)
+            }
+            axis_index = axis_index + 1
+        }
+    } else if j.enable_spring && fixed_rotation == false {
+        delta_rotation = math.delta_quat_to_rotation(rel_q, j.target_rotation)
+        c = math.neg(math.rotate_vector(quat_a, delta_rotation))
+        bias = math.mul_sv(j.spring_softness.bias_rate, c)
+        cdot = math.sub(w_b, w_a)
+        impulse = math.mul_sub(math.mul_sv(0.0 - j.spring_softness.mass_scale, math.mul_mv(j.rotation_mass, math.add(cdot, bias))), j.spring_softness.impulse_scale, j.spring_impulse)
+        j.spring_impulse = math.add(j.spring_impulse, impulse)
+        twist_pair(aj, impulse, &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_motor && fixed_rotation == false {
+        cdot = math.sub(w_b, w_a)
+        lambda = math.neg(math.mul_mv(j.rotation_mass, math.sub(cdot, j.motor_velocity)))
+        new_impulse = math.add(j.motor_impulse, lambda)
+        len = math.length(new_impulse)
+        max_impulse = j.max_motor_torque * ctx.h
+        if len > max_impulse { new_impulse = math.mul_sv(max_impulse / len, new_impulse) }
+        lambda = math.sub(new_impulse, j.motor_impulse)
+        j.motor_impulse = new_impulse
+        twist_pair(aj, lambda, &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_twist_limit && fixed_rotation == false {
+        jacobian = j.twist_jacobian
+        // Lower.
+        scales = softened_limit_scales(j.twist_limit_softness, ctx, twist - j.lower_twist_angle, use_bias)
+        cdot = math.dot(math.sub(w_b, w_a), jacobian)
+        old_impulse = j.lower_twist_impulse
+        delta = 0.0 - scales.mass_scale * j.twist_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.lower_twist_impulse = math.max_float(old_impulse + delta, 0.0)
+        delta = j.lower_twist_impulse - old_impulse
+        twist_pair(aj, math.mul_sv(delta, jacobian), &v_a, &w_a, &v_b, &w_b)
+        // Upper, the signs flipped.
+        scales = softened_limit_scales(j.twist_limit_softness, ctx, j.upper_twist_angle - twist, use_bias)
+        cdot = math.dot(math.sub(w_a, w_b), jacobian)
+        old_impulse = j.upper_twist_impulse
+        delta = 0.0 - scales.mass_scale * j.twist_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.upper_twist_impulse = math.max_float(old_impulse + delta, 0.0)
+        delta = j.upper_twist_impulse - old_impulse
+        twist_pair(aj, math.mul_sv(0.0 - delta, jacobian), &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_cone_limit && fixed_rotation == false {
+        swing_axis = j.swing_axis
+        scales = limit_scales(base, ctx, cone_gap, use_bias)
+        cdot = math.dot(math.sub(w_a, w_b), swing_axis)
+        old_impulse = j.swing_impulse
+        delta = 0.0 - scales.mass_scale * j.swing_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+        j.swing_impulse = math.max_float(old_impulse + delta, 0.0)
+        delta = j.swing_impulse - old_impulse
+        twist_pair(aj, math.mul_sv(0.0 - delta, swing_axis), &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.lock_cone_minor && fixed_rotation == false {
+        lock_axis = j.lock_axis
+        cdot = math.dot(math.sub(w_b, w_a), lock_axis)
+        bias = 0.0
+        mass_scale = 1.0
+        impulse_scale = 0.0
+        if use_bias {
+            bias = base.constraint_softness.bias_rate * dynamics.spherical_lock_error(j, quat_a, quat_b)
+            mass_scale = base.constraint_softness.mass_scale
+            impulse_scale = base.constraint_softness.impulse_scale
+        }
+        delta = 0.0 - mass_scale * j.lock_mass * (cdot + bias) - impulse_scale * j.lock_impulse
+        j.lock_impulse = j.lock_impulse + delta
+        twist_pair(aj, math.mul_sv(delta, lock_axis), &v_a, &w_a, &v_b, &w_b)
+    }
+    linear = j.linear_impulse
+    solve_articulated_point(base, aj, state_a, state_b, j.frame_a.p, j.frame_b.p, j.delta_center, base.constraint_softness, use_bias, &linear, &v_a, &w_a, &v_b, &w_b)
+    j.linear_impulse = linear
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// A row's J R J^T along `u` at the points: the relative velocity along u
+// of A's point at r_a and B's at r_b per unit impulse along u there.
+pair_mass_along(aj: *ArticulatedJoint, r_a: Vec3, r_b: Vec3, u: Vec3) -> float {
+    return contact_solver.side_mass(&aj.a, r_a, u, u) + contact_solver.side_mass(&aj.b, r_b, u, u)
+}
+
+// The same across two directions, symmetrized (the responses are).
+pair_mass_across(aj: *ArticulatedJoint, r_a: Vec3, r_b: Vec3, u: Vec3, t: Vec3) -> float {
+    forward = contact_solver.side_mass(&aj.a, r_a, u, t) + contact_solver.side_mass(&aj.b, r_b, u, t)
+    back = contact_solver.side_mass(&aj.a, r_a, t, u) + contact_solver.side_mass(&aj.b, r_b, t, u)
+    return 0.5 * (forward + back)
+}
+
+inverse_or_zero(k: float) -> float {
+    if k > 0.0 { return 1.0 / k }
+    return 0.0
+}
+
+// solve_distance_joint against the sides' responses: every row along the
+// axis at the anchors.
+solve_articulated_distance(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    j = dynamics.distance_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.anchor_a)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.anchor_b)
+    ds = math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), math.sub(r_b, r_a))
+    separation = math.add(j.delta_center, ds)
+    len = math.length(separation)
+    axis = math.normalize(separation)
+    if j.enable_spring && (j.min_length < j.max_length || j.enable_limit == false) {
+        if j.hertz > 0.0 {
+            vr = math.add(math.sub(v_b, v_a), math.sub(math.cross(w_b, r_b), math.cross(w_a, r_a)))
+            cdot = math.dot(axis, vr)
+            c = len - j.length
+            bias = j.distance_softness.bias_rate * c
+            m = j.distance_softness.mass_scale * j.axial_mass
+            old_impulse = j.impulse
+            impulse = 0.0 - m * (cdot + bias) - j.distance_softness.impulse_scale * old_impulse
+            j.impulse = math.clamp_float(j.impulse + impulse, j.lower_spring_force * ctx.h, j.upper_spring_force * ctx.h)
+            impulse = j.impulse - old_impulse
+            push_pair(aj, math.mul_sv(impulse, axis), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+        }
+        if j.enable_limit {
+            // Lower.
+            vr = math.add(math.sub(v_b, v_a), math.sub(math.cross(w_b, r_b), math.cross(w_a, r_a)))
+            cdot = math.dot(axis, vr)
+            scales = limit_scales(base, ctx, len - j.min_length, use_bias)
+            impulse = 0.0 - scales.mass_scale * j.axial_mass * (cdot + scales.bias) - scales.impulse_scale * j.lower_impulse
+            new_impulse = math.max_float(0.0, j.lower_impulse + impulse)
+            impulse = new_impulse - j.lower_impulse
+            j.lower_impulse = new_impulse
+            push_pair(aj, math.mul_sv(impulse, axis), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+            // Upper.
+            vr = math.add(math.sub(v_a, v_b), math.sub(math.cross(w_a, r_a), math.cross(w_b, r_b)))
+            cdot = math.dot(axis, vr)
+            scales = limit_scales(base, ctx, j.max_length - len, use_bias)
+            impulse = 0.0 - scales.mass_scale * j.axial_mass * (cdot + scales.bias) - scales.impulse_scale * j.upper_impulse
+            new_impulse = math.max_float(0.0, j.upper_impulse + impulse)
+            impulse = new_impulse - j.upper_impulse
+            j.upper_impulse = new_impulse
+            push_pair(aj, math.mul_sv(0.0 - impulse, axis), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+        }
+        if j.enable_motor {
+            vr = math.add(math.sub(v_b, v_a), math.sub(math.cross(w_b, r_b), math.cross(w_a, r_a)))
+            cdot = math.dot(axis, vr)
+            impulse = j.axial_mass * (j.motor_speed - cdot)
+            old_impulse = j.motor_impulse
+            max_impulse = ctx.h * j.max_motor_force
+            j.motor_impulse = math.clamp_float(j.motor_impulse + impulse, 0.0 - max_impulse, max_impulse)
+            impulse = j.motor_impulse - old_impulse
+            push_pair(aj, math.mul_sv(impulse, axis), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+        }
+    } else {
+        vr = math.add(math.sub(v_b, v_a), math.sub(math.cross(w_b, r_b), math.cross(w_a, r_a)))
+        cdot = math.dot(axis, vr)
+        c = len - j.length
+        bias = 0.0
+        mass_scale = 1.0
+        impulse_scale = 0.0
+        if use_bias {
+            bias = base.constraint_softness.bias_rate * c
+            mass_scale = base.constraint_softness.mass_scale
+            impulse_scale = base.constraint_softness.impulse_scale
+        }
+        impulse = 0.0 - mass_scale * j.axial_mass * (cdot + bias) - impulse_scale * j.impulse
+        j.impulse = j.impulse + impulse
+        push_pair(aj, math.mul_sv(impulse, axis), r_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
+}
+
+// solve_prismatic_joint against the sides' responses: its rows along and
+// across the axis act on A at B's anchor (r_a + d) and on B at its own.
+solve_articulated_prismatic(base: *JointSim, ctx: *StepContext, aj: *ArticulatedJoint, use_bias: bool) {
+    j = dynamics.prismatic_joint_of(base)
+    state_a = state_of(ctx, j.index_a)
+    state_b = state_of(ctx, j.index_b)
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    fixed_rotation = base.fixed_rotation
+    r_a = math.rotate_vector(math.widen_quat(state_a.dq), j.frame_a.p)
+    r_b = math.rotate_vector(math.widen_quat(state_b.dq), j.frame_b.p)
+    d = math.add(math.add(math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp)), j.delta_center), math.sub(r_b, r_a))
+    on_a = math.add(r_a, d)
+    axis = math.rotate_vector(math.widen_quat(state_a.dq), j.joint_axis)
+    translation = math.dot(d, axis)
+    axial_mass = inverse_or_zero(pair_mass_along(aj, on_a, r_b, axis))
+    if j.enable_spring {
+        c = translation - j.target_translation
+        bias = j.spring_softness.bias_rate * c
+        cdot = math.dot(math.sub(math.sub(math.add(v_b, math.cross(w_b, r_b)), v_a), math.cross(w_a, on_a)), axis)
+        delta = 0.0 - j.spring_softness.mass_scale * axial_mass * (cdot + bias) - j.spring_softness.impulse_scale * j.spring_impulse
+        j.spring_impulse = j.spring_impulse + delta
+        push_pair(aj, math.mul_sv(delta, axis), on_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_motor {
+        cdot = math.dot(math.sub(math.sub(math.add(v_b, math.cross(w_b, r_b)), v_a), math.cross(w_a, on_a)), axis) - j.motor_speed
+        delta = 0.0 - axial_mass * cdot
+        max_impulse = j.max_motor_force * ctx.h
+        new_impulse = math.clamp_float(j.motor_impulse + delta, 0.0 - max_impulse, max_impulse)
+        delta = new_impulse - j.motor_impulse
+        j.motor_impulse = new_impulse
+        push_pair(aj, math.mul_sv(delta, axis), on_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    }
+    if j.enable_limit {
+        speculative = 0.25 * (j.upper_translation - j.lower_translation)
+        // Lower.
+        c = translation - j.lower_translation
+        if c < speculative {
+            scales = limit_scales(base, ctx, c, use_bias)
+            cdot = math.dot(math.sub(math.sub(math.add(v_b, math.cross(w_b, r_b)), v_a), math.cross(w_a, on_a)), axis)
+            old_impulse = j.lower_impulse
+            delta = 0.0 - scales.mass_scale * axial_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+            j.lower_impulse = math.max_float(old_impulse + delta, 0.0)
+            delta = j.lower_impulse - old_impulse
+            push_pair(aj, math.mul_sv(delta, axis), on_a, r_b, &v_a, &w_a, &v_b, &w_b)
+        } else {
+            j.lower_impulse = 0.0
+        }
+        // Upper, with the signs flipped.
+        c = j.upper_translation - translation
+        if c < speculative {
+            scales = limit_scales(base, ctx, c, use_bias)
+            cdot = 0.0 - math.dot(math.sub(math.sub(math.add(v_b, math.cross(w_b, r_b)), v_a), math.cross(w_a, on_a)), axis)
+            old_impulse = j.upper_impulse
+            delta = 0.0 - scales.mass_scale * axial_mass * (cdot + scales.bias) - scales.impulse_scale * old_impulse
+            j.upper_impulse = math.max_float(old_impulse + delta, 0.0)
+            neg_delta = old_impulse - j.upper_impulse
+            push_pair(aj, math.mul_sv(neg_delta, axis), on_a, r_b, &v_a, &w_a, &v_b, &w_b)
+        } else {
+            j.upper_impulse = 0.0
+        }
+    }
+    if fixed_rotation == false {
+        bias = math.vec3_zero()
+        mass_scale = 1.0
+        impulse_scale = 0.0
+        if use_bias {
+            quat_a = math.mul_quat(math.widen_quat(state_a.dq), j.frame_a.q)
+            quat_b = math.mul_quat(math.widen_quat(state_b.dq), j.frame_b.q)
+            rel_q = math.inv_mul_quat(quat_a, quat_b)
+            delta_rotation = math.delta_quat_to_rotation(rel_q, math.quat_identity())
+            bias = math.mul_sv(base.constraint_softness.bias_rate, math.neg(math.rotate_vector(quat_a, delta_rotation)))
+            mass_scale = base.constraint_softness.mass_scale
+            impulse_scale = base.constraint_softness.impulse_scale
+        }
+        cdot = math.sub(w_b, w_a)
+        impulse = math.sub(math.mul_sv(0.0 - mass_scale, math.mul_mv(j.rotation_mass, math.add(cdot, bias))), math.mul_sv(impulse_scale, j.angular_impulse))
+        j.angular_impulse = math.add(j.angular_impulse, impulse)
+        twist_pair(aj, impulse, &v_a, &w_a, &v_b, &w_b)
+    }
+    // The point on the line.
+    perp_y = math.rotate_vector(math.widen_quat(state_a.dq), j.perp_axis_y)
+    perp_z = math.rotate_vector(math.widen_quat(state_a.dq), j.perp_axis_z)
+    bias2 = Vec2 { x: 0.0, y: 0.0 }
+    mass_scale2 = 1.0
+    impulse_scale2 = 0.0
+    if use_bias {
+        bias2 = math.mul_sv2(base.constraint_softness.bias_rate, Vec2 { x: math.dot(perp_y, d), y: math.dot(perp_z, d) })
+        mass_scale2 = base.constraint_softness.mass_scale
+        impulse_scale2 = base.constraint_softness.impulse_scale
+    }
+    v_rel = math.sub(math.sub(math.add(v_b, math.cross(w_b, r_b)), v_a), math.cross(w_a, on_a))
+    cdot2 = Vec2 { x: math.dot(perp_y, v_rel), y: math.dot(perp_z, v_rel) }
+    kyy = pair_mass_along(aj, on_a, r_b, perp_y)
+    kzz = pair_mass_along(aj, on_a, r_b, perp_z)
+    kyz = pair_mass_across(aj, on_a, r_b, perp_y, perp_z)
+    k2 = Matrix2 { cx: Vec2 { x: kyy, y: kyz }, cy: Vec2 { x: kyz, y: kzz } }
+    old_perp = j.perp_impulse
+    sol = math.solve2(k2, math.add2(cdot2, bias2))
+    delta2 = math.sub2(math.mul_sv2(0.0 - mass_scale2, sol), math.mul_sv2(impulse_scale2, old_perp))
+    j.perp_impulse = math.add2(old_perp, delta2)
+    push_pair(aj, math.blend2(delta2.x, perp_y, delta2.y, perp_z), on_a, r_b, &v_a, &w_a, &v_b, &w_b)
+    finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
 }
 
 // The force and torque a joint applies, from its last impulses (b3Joint_GetConstraintForce/Torque).

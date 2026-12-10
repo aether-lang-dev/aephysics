@@ -792,13 +792,39 @@ into the tree at once, and every link's body follows. A link's mass,
 gravity scale and forces come from its body at each step, and an impulse
 on its body (`body_apply_linear_impulse` and the rest) goes into the tree.
 
-Contacts on links are solved in the solver's serial overflow, after the
-plain ones, so worlds without articulations step as before, bit for bit.
+A link's body takes joints to other bodies: weld, revolute, spherical,
+prismatic, distance and filter joints, with their limits, springs and
+motors (#268). A prop welded to a hand, a box hung from an arm, a door
+hinged to a robot's link:
+
+```aether
+weld = dynamics.default_weld_joint_def()
+weld.base.body_id_a = dynamics.articulation_link_body(world_id, index, hand)
+weld.base.body_id_b = prop
+weld.base.local_frame_a = grip
+dynamics.create_weld_joint(world_id, &weld)
+```
+
+Each kind keeps its own blocks (the weld's rotation then its point, the
+hinge's axial rows, its perpendicular pair, its point), with the link's
+response in place of a body's mass: an angular block's mass is taken
+against the sides' responses to a torque, a point block's against their
+point responses, and the impulse goes into the tree. So the rigid relax
+pass leaves a ball joint's anchors on an arm moving together to 2e-6 m/s,
+where the link's free-body mass left 6e-4. The responses are taken again
+each sub-step: taken once a step, a tree holding a welded ball went to NaN
+on landing.
+
+Contacts and joints on links are solved in the solver's serial overflow,
+after the plain ones, so worlds without articulations step as before, bit
+for bit.
 
 What is not there yet:
 - Links of one articulation pass through each other (no self-collision),
   as PhysX's default (#267).
-- Joints on link bodies are refused (#268).
+- Wheel, motor, parallel and custom joints on link bodies are refused
+  (#268), and so is a joint between two links of one articulation, which
+  would close a loop through the tree (#267).
 - Links never sleep (#269).
 - A world holding an articulation is not saved by snapshots, and a
   recording world refuses one (#270).
