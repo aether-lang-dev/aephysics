@@ -55,7 +55,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   so even a tree started with its links inside each other settles.
   Joints take PhysX's limits (a spherical joint's cone and twist), implicit
   position and velocity drives, static, dynamic and viscous friction, and
-  armature, solved in one exact sweep down the tree per pass.
+  armature, solved in one exact sweep down the tree per pass. Inverse
+  dynamics for motion control: the mass matrix, gravity and Coriolis
+  compensation, Jacobians and the centroidal momentum matrix.
 - **Tooling:** snapshots that load and step on bit for bit, recording and
   replay of every call with seeking, debug drawing, and host hooks for the
   allocator, the log and assertions.
