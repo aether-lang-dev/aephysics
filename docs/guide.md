@@ -733,15 +733,27 @@ What it gives today (#252 part A), measured in tests/test_articulation.ae:
   Euler in joint space, as PhysX's. Four times the sub-steps leave a
   quarter of it.
 
-**The limit today (#259).** A heavy weight on light links diverges at 4
-sub-steps: a 100 kg weight on 0.1 kg links blows up within seconds, and
-holds at 16. A light link's own rotation under the weight's pull is faster
-than the sub-step can follow. The fix is an implicit step before links
-join a world as bodies (#252 part B, contacts and joints on links).
+**Heavy on light (#259).** A heavy weight on light links is stiff: a light
+link's own rotation under the weight's pull is faster than an explicit
+sub-step can follow. A 100 kg weight on 0.1 kg links, explicit at 4
+sub-steps, gains energy without end. Two answers, as PhysX gives:
+- The guards on the default explicit step. `articulation_set_joint_damping`
+  damps every joint's rate (1/s, none by default), and
+  `articulation_set_max_joint_velocity` caps it (100 rad/s by default,
+  PhysX's). The cap keeps a step that outruns its sub-steps finite; it
+  does not make it right.
+- The implicit step, `articulation_enable_implicit`: linearly implicit
+  Euler in the joint coordinates, its derivatives by finite differences of
+  the articulated-body algorithm. The heavy chain at 4 sub-steps holds for
+  10 s with its energy never above where it started, and every joint where
+  its frame puts it. It costs 2 n + 1 accelerations and an n x n solve per
+  sub-step for n degrees of freedom. The 40-link heavy chain takes 2.1 ms
+  per step, and a 25-link tree (78 degrees of freedom) 3.3 ms, against
+  0.02 to 0.08 ms explicit. Use it for the rigs that need it.
 
-The cost is about 0.2 microseconds per link per sub-step on one thread
-(bench/articulation.ae: a 100-link chain takes 0.08 ms per step at 4
-sub-steps).
+The explicit step costs about 0.2 microseconds per link per sub-step on
+one thread (bench/articulation.ae: a 100-link chain takes 0.07 ms per step
+at 4 sub-steps).
 
 ## Snapshots, recording and replay
 
