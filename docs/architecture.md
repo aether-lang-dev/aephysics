@@ -135,7 +135,10 @@ serial passes send each to its kind's articulated solve, the kind's own
 blocks against the sides' responses. When both sides are links of one
 tree (self-collision, a loop), each side also carries the other's cross
 response, so every impulse moves both, and their responses are taken
-again after the sub-step's positions, before the relax pass.
+again after the sub-step's positions, before the relax pass. Their
+contact rows carry PhysX's link force mixing, and each step
+starts with every link held to the world's speeds and given its body's
+damping, as forces in the tree's articulated-body pass.
 
 ## Precision
 
