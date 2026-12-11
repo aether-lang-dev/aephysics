@@ -22,10 +22,11 @@ import aephysics.math
 
 exports (
     CORE_POINT, CORE_SEGMENT, CORE_CYLINDER, CORE_POINTS, MAX_CONTACTS,
-    ConvexShape, ContactPatch, GjkResult,
+    ConvexShape, ContactPatch, GjkResult, GjkSeed, empty_seed,
     convex_shape, point_core, segment_core, cylinder_core, points_core,
     convex_support, support_local, convex_bounds_lower, convex_bounds_upper,
-    gjk_distance, gjk_distance_from, signed_distance, generate_contacts, generate_contacts_from, generate_plane_contacts, patch_point, patch_depth
+    gjk_distance, gjk_distance_from, gjk_distance_seeded, signed_distance, rounded_inside, certified_distance,
+    generate_contacts, generate_contacts_from, generate_contacts_seeded, generate_plane_contacts, patch_point, patch_depth
 )
 
 const CORE_POINT = 0
@@ -76,9 +77,13 @@ core_point(s: *ConvexShape, i: int) -> Vec3 { return (s.points as Vec3[])[i] }
 support_local(s: *ConvexShape, dir: Vec3) -> Vec3 {
     if s.kind == CORE_SEGMENT { return math.vec3(sign1(dir.x) * s.half_length, 0.0, 0.0) }
     if s.kind == CORE_CYLINDER {
-        d = math.normalize(dir)
-        if math.abs_float(d.y) < 0.00001 && math.abs_float(d.z) < 0.00001 { return math.vec3(sign1(d.x) * s.half_length, s.radius, 0.0) }
-        return math.add(math.vec3(sign1(d.x) * s.half_length, 0.0, 0.0), math.mul_sv(s.radius, math.normalize(math.vec3(0.0, d.y, d.z))))
+        // Along the axis within 1e-5 of the direction's length: the rim
+        // point on y. Else the cap's centre out by the radius across the
+        // axis; one square root, `dir` needing no normalising (#307).
+        across = dir.y * dir.y + dir.z * dir.z
+        if across < 0.0000000001 * (across + dir.x * dir.x) { return math.vec3(sign1(dir.x) * s.half_length, s.radius, 0.0) }
+        k = s.radius / math.sqrt_float(across)
+        return math.vec3(sign1(dir.x) * s.half_length, k * dir.y, k * dir.z)
     }
     if s.kind == CORE_POINTS {
         if s.points == null || s.count == 0 { return math.vec3_zero() }
@@ -479,6 +484,7 @@ struct SVert {
     s: float
     a: int
     b: int
+    d: Vec3      // the direction it was found along
 }
 
 struct Simplex4 {
@@ -503,7 +509,7 @@ set_sv(s: *Simplex4, i: int, v: SVert) {
     else { s.v3 = v }
 }
 
-with_s(v: SVert, w: float) -> SVert { return SVert { p: v.p, s: w, a: v.a, b: v.b } }
+with_s(v: SVert, w: float) -> SVert { return SVert { p: v.p, s: w, a: v.a, b: v.b, d: v.d } }
 
 struct Gjk {
     simplex: Simplex4
@@ -525,7 +531,7 @@ gjk_add_point(g: *Gjk, a: *ConvexShape, va: *Verts, b: *ConvexShape, vb: *Verts,
         if v.a == ai && v.b == bi { return BIG }
         i = i + 1
     }
-    set_sv(&g.simplex, g.simplex.n, SVert { p: p, s: 0.0, a: ai, b: bi })
+    set_sv(&g.simplex, g.simplex.n, SVert { p: p, s: 0.0, a: ai, b: bi, d: dir })
     g.simplex.n = g.simplex.n + 1
     return math.dot(p, math.neg(dir))
 }
@@ -689,6 +695,31 @@ closest_on_tetrahedron(w: *Simplex4) -> int {
     return 4
 }
 
+// Where the last GJK on a pair ended: the directions its simplex's
+// vertices were found along, in the frame the shapes' poses are in (#307).
+// A pair at rest starts the next GJK there and ends in about one support
+// instead of six, as Box3D's b3SimplexCache and PhysX's GJK cache do.
+struct GjkSeed {
+    count: int
+    d0: Vec3
+    d1: Vec3
+    d2: Vec3
+}
+
+empty_seed() -> GjkSeed { return GjkSeed { count: 0, d0: math.vec3_zero(), d1: math.vec3_zero(), d2: math.vec3_zero() } }
+
+// A seed GJK can start from: one to three directions, each a number and
+// not zero. Anything else (a cache's bytes before its first GJK) is none.
+seed_usable(seed: *GjkSeed) -> bool {
+    if seed.count < 1 || seed.count > 3 { return false }
+    if usable_dir(seed.d0) == false { return false }
+    if seed.count >= 2 && usable_dir(seed.d1) == false { return false }
+    if seed.count >= 3 && usable_dir(seed.d2) == false { return false }
+    return true
+}
+
+usable_dir(d: Vec3) -> bool { return math.is_valid_vec3(d) && math.length_squared(d) > 0.0 }
+
 // GJK's and EPA's answer: the closest points on the cores, the axis from
 // A to B (PhysX's points from B to A; this engine's normals go from A to
 // B), and the distance along it (negative overlapping); BIG apart past the
@@ -698,6 +729,7 @@ struct GjkResult {
     point_b: Vec3
     axis: Vec3
     distance: float
+    tolerance: float   // how far past the true distance GJK or EPA may stop
 }
 
 // The cores' distance (PhysX's computeGjkDistance), margins left out: 0
@@ -712,16 +744,31 @@ gjk_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float) -> GjkResult
 // is nearly the answer, so GJK ends in a few supports where the line
 // between the centres takes eight or more (a wheel on a wide box).
 gjk_distance_from(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3) -> GjkResult {
+    seed = empty_seed()
+    return gjk_distance_seeded(a, b, max_distance, hint, &seed)
+}
+
+// The same, starting from `seed` when it holds directions (its simplex
+// found again along them), and leaving in it where this one ended.
+gjk_distance_seeded(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3, seed: *GjkSeed) -> GjkResult {
     va = new_verts(a)
     vb = new_verts(b)
-    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG }
-    zero = SVert { p: math.vec3_zero(), s: 0.0, a: 0, b: 0 }
+    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG, tolerance: 0.0 }
+    zero = SVert { p: math.vec3_zero(), s: 0.0, a: 0, b: 0, d: math.vec3_zero() }
     g = Gjk { simplex: Simplex4 { v0: zero, v1: zero, v2: zero, v3: zero, n: 0 }, closest: math.vec3(BIG, 0.0, 0.0), iteration: 0 }
-    dir = math.normalize(hint)
-    if math.length_squared(dir) == 0.0 { dir = math.normalize(math.sub(core_center(b), core_center(a))) }
-    if math.length_squared(dir) == 0.0 { dir = math.vec3_axis_x() }
-    gjk_add_point(&g, a, &va, b, &vb, dir)
+    if seed_usable(seed) {
+        gjk_add_point(&g, a, &va, b, &vb, seed.d0)
+        if seed.count >= 2 { gjk_add_point(&g, a, &va, b, &vb, seed.d1) }
+        if seed.count >= 3 { gjk_add_point(&g, a, &va, b, &vb, seed.d2) }
+    } else {
+        dir = math.normalize(hint)
+        if math.length_squared(dir) == 0.0 { dir = math.normalize(math.sub(core_center(b), core_center(a))) }
+        if math.length_squared(dir) == 0.0 { dir = math.vec3_axis_x() }
+        gjk_add_point(&g, a, &va, b, &vb, dir)
+    }
+    seed.count = 0
     eps = 0.01 * math.min_float(va.accuracy, vb.accuracy)
+    out.tolerance = eps
     // gjk_add_point stops it within 100 iterations; the guard is a bound.
     guard = 0
     while guard < 200 {
@@ -748,6 +795,10 @@ gjk_distance_from(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: V
             out.point_b = pb
             out.axis = dir
             out.distance = closest
+            seed.count = math.min_int(g.simplex.n, 3)
+            seed.d0 = g.simplex.v0.d
+            seed.d1 = g.simplex.v1.d
+            seed.d2 = g.simplex.v2.d
             return out
         }
         if proj > max_distance { return out }
@@ -958,7 +1009,7 @@ epa_compute_closest(e: *Epa) {
 epa_depth(a: *ConvexShape, b: *ConvexShape) -> GjkResult {
     va = new_verts(a)
     vb = new_verts(b)
-    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG }
+    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG, tolerance: 0.0 }
     e = Epa { nv: 0, nf: 0, closest: 0, cx: 0.0, cy: 0.0, cz: 0.0, cw: 0.0, c0: 0, c1: 0, c2: 0,
               bx: 0.0, by: 0.0, bz: 0.0, bw: 0.0, b0: 0, b1: 0, b2: 0, proj: 0.0 - BIG }
     dir0 = math.normalize(math.sub(core_center(b), core_center(a)))
@@ -974,6 +1025,7 @@ epa_depth(a: *ConvexShape, b: *ConvexShape) -> GjkResult {
     e.proj = 0.0 - BIG
     if e.nf == 0 { return out }
     eps = 0.01 * math.min_float(va.accuracy, vb.accuracy)
+    out.tolerance = eps
     // epa_add_point stops it within 32 vertices; the guard is a bound.
     guard = 0
     while guard < 200 {
@@ -1278,11 +1330,67 @@ generate_contacts(a: *ConvexShape, b: *ConvexShape, contact_distance: float, cul
 
 // The same with GJK searching first along `hint` (gjk_distance_from).
 generate_contacts_from(a: *ConvexShape, b: *ConvexShape, contact_distance: float, cull_dir: Vec3, hint: Vec3, out: *ContactPatch) {
+    seed = empty_seed()
+    generate_contacts_seeded(a, b, contact_distance, cull_dir, hint, &seed, out)
+}
+
+// A cylinder core rounded inside itself (#307): its half length and radius
+// less m, and m its margin, so it lies inside the cylinder, the same on
+// its side and caps and short of it only at the rims (by 0.41 m at most).
+// m is the linear slop, or a quarter of the radius or half length when
+// smaller. Any other core is itself.
+rounded_inside(s: *ConvexShape) -> ConvexShape {
+    if s.kind != CORE_CYLINDER { return convex_shape(s.kind, s.half_length, s.radius, s.points, s.count, 0.0, s.pose) }
+    m = math.min_float(math.LINEAR_SLOP, 0.25 * math.min_float(s.radius, s.half_length))
+    return convex_shape(CORE_CYLINDER, s.half_length - m, s.radius - m, null, 0, m, s.pose)
+}
+
+// The cores' signed distance without EPA when it can be proven (#307). A
+// shape rests a little into what holds it (the soft contact gives under
+// the weight), so the cores overlap at rest and EPA ran on every resting
+// cylinder. Here GJK runs on the cylinders rounded inside themselves,
+// which a shallow overlap leaves apart: its axis n and the rounded
+// shapes' separation, an upper bound on the cores' signed distance as
+// they lie inside the cores; the cores' separation along n from their own
+// supports is a lower bound, as no axis shows them farther apart than
+// they are. When the two meet (a face on a face, a side on a face) that
+// is the signed distance and n its axis, what EPA would find. BIG when
+// they do not meet, or neither is a cylinder.
+certified_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3, seed: *GjkSeed) -> GjkResult {
+    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG, tolerance: 0.0 }
+    if a.kind != CORE_CYLINDER && b.kind != CORE_CYLINDER { return out }
+    ra = rounded_inside(a)
+    rb = rounded_inside(b)
+    r = gjk_distance_seeded(&ra, &rb, max_distance + ra.margin + rb.margin, hint, seed)
+    if r.distance < FLT_EPS || r.distance == BIG { return out }
+    n = r.axis
+    upper = r.distance - ra.margin - rb.margin
+    pa = math.transform_point(a.pose, support_local(a, math.inv_rotate_vector(a.pose.q, n)))
+    pb = math.transform_point(b.pose, support_local(b, math.inv_rotate_vector(b.pose.q, math.neg(n))))
+    lower = math.dot(n, math.sub(pb, pa))
+    // GJK stops within its tolerance of the rounded shapes' distance, as
+    // EPA stops within the same of the depth: bounds that meet that close
+    // give what EPA would.
+    if upper - lower > r.tolerance { return out }
+    out.point_a = math.add(r.point_a, math.mul_sv(ra.margin, n))
+    out.point_b = math.sub(r.point_b, math.mul_sv(rb.margin, n))
+    out.axis = n
+    out.distance = lower
+    out.tolerance = r.tolerance
+    return out
+}
+
+// The same starting GJK from `seed` (gjk_distance_seeded), which it leaves
+// where this pair's GJK ended.
+generate_contacts_seeded(a: *ConvexShape, b: *ConvexShape, contact_distance: float, cull_dir: Vec3, hint: Vec3, seed: *GjkSeed, out: *ContactPatch) {
     out.points.n = 0
     out.normal = math.vec3_zero()
     max_distance = a.margin + b.margin + contact_distance
-    r = gjk_distance_from(a, b, max_distance, hint)
-    if r.distance < FLT_EPS { r = epa_depth(a, b) }
+    r = certified_distance(a, b, max_distance, hint, seed)
+    if r.distance == BIG {
+        r = gjk_distance_from(a, b, max_distance, hint)
+        if r.distance < FLT_EPS { r = epa_depth(a, b) }
+    }
     if r.distance > max_distance { return }
     if math.dot(cull_dir, r.axis) < 0.0 - 0.00001 { return }
     point0 = math.add(r.point_a, math.mul_sv(a.margin, r.axis))
