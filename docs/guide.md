@@ -650,6 +650,34 @@ saving process's addresses. Until `restore_vehicle` or `load_state`
 binds them again, the joint does nothing. Either way the vehicle runs on
 to the same bits.
 
+**Recordings (#247).** A vehicle in a world that records is recorded
+with it, and the replay makes its own vehicle and drives it to the same
+bits (the replay's vehicles: `recording.player_vehicle(player, i)`):
+
+- `create_vehicle` records the def and the anchor and joint ids it made
+  (one record makes all three in the replay); `destroy_vehicle` records
+  their end. A vehicle the world holds when the recording starts is
+  recorded whole (def, wheels, bars, tyres, state).
+- Before each step the vehicle compares itself with what the last step
+  left and records what the host changed: only the controls (throttle,
+  brake, steer, handbrake, clutch, gear) when that is all, the whole
+  state otherwise, and the def, wheels, bars and tyres when any changed
+  (a radius, a bar, a tyre's coefficients changed in place). A drive
+  that moves the controls every step costs about 70 bytes a step for the
+  car.
+- A Magic Formula tyre is recorded with its coefficients and replays
+  alone. A host's own tyre model is code: give the player a binder,
+  `recording.player_set_tyre_binder(player, bind, context)`, which fills
+  the model of a chassis's wheel; it is asked when the recording's model
+  for that wheel changes. Without one the replay fails at that record,
+  never plays a different car. Data the host changes inside its own model
+  is not seen.
+- The wheels' casts are the step's own work and are not recorded as the
+  host's queries. Seeking rebuilds the replay's vehicles from the
+  keyframe.
+- `restore_vehicle` is refused while the world records: restore, then
+  start the recording.
+
 **Moving ground (#248).** A wheel stands on whatever its ray finds
 except the chassis: static, kinematic or dynamic. Every velocity the
 wheel reads (the suspension's closing speed, the tyre's slip) is the
@@ -1325,7 +1353,8 @@ its world owns), `remove_articulation`, self-collision and
 `wake_articulation`. An articulation's setters cannot see the world, so
 before each step the world compares each tree's state with what the last
 step left and records it whole when the host changed anything; the
-replay sets the same bytes.
+replay sets the same bytes. Vehicles are recorded the same way (#247, see
+[Vehicles](#vehicles)).
 
 ```aether
 rec = recording.create_recording()
