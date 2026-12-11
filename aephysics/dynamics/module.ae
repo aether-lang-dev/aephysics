@@ -66,6 +66,7 @@ exports (
     articulation_is_awake, wake_articulation, wake_requested_articulations, clear_articulation_wake_requests, articulation_tree_root,
     world_articulation, add_owned_articulation, place_loaded_articulation, grow_articulation_slots, set_articulation_state, record_articulation_changes, note_articulation_states,
     OP_ADD_ARTICULATION, OP_REMOVE_ARTICULATION, OP_ARTICULATION_SET_SELF_COLLISION, OP_WAKE_ARTICULATION, OP_ARTICULATION_STATE,
+    OP_CREATE_VEHICLE, OP_RESTORE_VEHICLE, OP_VEHICLE_CONFIG, OP_VEHICLE_STATE, OP_VEHICLE_INPUT, OP_DESTROY_VEHICLE, hold_recording, resume_recording,
     World, Body, BodySim, BodyState, WorldShape, Contact, ContactEdge, Joint, JointEdge,
     SolverSet, Island, IslandSim, ContactLink, JointLink,
     NULL_INDEX, MAX_WORLDS, STATIC_SET, DISABLED_SET, AWAKE_SET, FIRST_SLEEPING_SET, SPECULATIVE_DISTANCE, MAX_RESTITUTION_ITERATIONS,
@@ -138,7 +139,7 @@ exports (
     SphericalJointDef, WeldJointDef, WheelJointDef, CustomJointDef, CustomJoint, JointId, JointPair, JointReaction,
     DistanceJoint, MotorJoint, ParallelJoint, PrismaticJoint, RevoluteJoint, SphericalJoint, WeldJoint, WheelJoint,
     JOINT_PARALLEL, JOINT_DISTANCE, JOINT_FILTER, JOINT_MOTOR, JOINT_PRISMATIC, JOINT_REVOLUTE, JOINT_SPHERICAL, JOINT_WELD, JOINT_WHEEL, JOINT_CUSTOM,
-    JOINT_DATA_BYTES, create_custom_joint, default_custom_joint_def, custom_joint_of, custom_joint_user, custom_joint_bind,
+    JOINT_DATA_BYTES, create_custom_joint, default_custom_joint_def, custom_joint_of, custom_joint_user, custom_joint_bind, custom_joint_unbind,
     make_soft, default_joint_def, default_parallel_joint_def, default_distance_joint_def, default_motor_joint_def,
     default_filter_joint_def, default_prismatic_joint_def, default_revolute_joint_def, default_spherical_joint_def,
     default_weld_joint_def, default_wheel_joint_def, null_joint_id,
@@ -1781,6 +1782,8 @@ struct StepListener {
     listener_fn: fn(WorldId, float, ptr)
     context: ptr
     removed: bool
+    recorder: fn(WorldId, int, ptr)  // null, or what the listener's object writes to a recording (#247)
+    hasher: fn(ptr) -> long          // null, or its object's state as a hash, folded into the world's (#302)
 }
 
 // A joint whose reaction crossed its force or torque threshold this step.
@@ -2730,6 +2733,15 @@ hash_world_state(w: *World) -> long {
         }
         i = i + 1
     }
+    // Each step listener's own state (a vehicle's engine, spins and slips,
+    // #302), in the listeners' order: a replay whose vehicle parts from the
+    // recording is found at that step, not when it reaches a body.
+    i = 0
+    while i < w.step_listeners.count {
+        l = (w.step_listeners.data + i * sizeof(StepListener)) as *StepListener
+        if l.removed == false && l.hasher != null { hash = (hash ^ l.hasher(l.context)) * prime }
+        i = i + 1
+    }
     return hash
 }
 make_body_id(w: *World, body_id: int) -> BodyId { return BodyId { index1: body_id + 1, world0: w.world_id, generation: body_at(w, body_id).generation } }
@@ -3205,7 +3217,7 @@ struct RecordedGeometry {
 // which older players skip.
 const RECORDING_MAGIC = 0x43525041    // "APRC", little-endian
 const RECORDING_MAJOR_VERSION = 4       // 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232); 4: a shape definition its rest offset (#254)
-const RECORDING_MINOR_VERSION = 2       // 1: articulations (#270); 2: a joint's serial flag (#248)
+const RECORDING_MINOR_VERSION = 3       // 1: articulations (#270); 2: a joint's serial flag (#248); 3: vehicles (#247)
 const RECORDING_HEADER_BYTES = 32
 
 const OP_STATE_HASH = 2
@@ -3397,6 +3409,27 @@ const OP_WAKE_ARTICULATION = 190
 const OP_ARTICULATION_STATE = 191
 const OP_SHAPE_SET_REST_OFFSET = 192
 const OP_JOINT_SET_SOLVE_SERIALLY = 193
+// A vehicle's records (aephysics.vehicle, #247), each naming it by its
+// joint's id: made, whole (a recording begun with it), its host data
+// changed, its state changed, its inputs changed, destroyed.
+const OP_CREATE_VEHICLE = 194
+const OP_RESTORE_VEHICLE = 195
+const OP_VEHICLE_CONFIG = 196
+const OP_VEHICLE_STATE = 197
+const OP_VEHICLE_INPUT = 198
+const OP_DESTROY_VEHICLE = 199
+
+// The world's recording set aside while a call makes or frees what its
+// own record stands for (a vehicle's anchor and joint, #247), so a replay
+// of that one record does it all; given back by resume_recording.
+hold_recording(world0: int) -> ptr {
+    w = world_at(world0)
+    r = w.recording
+    w.recording = null
+    return r
+}
+
+resume_recording(world0: int, r: @keep ptr) { world_at(world0).recording = r }
 
 // Whether the world of this index is recording: the hooks' test, false
 // for an index that is not a world's.
@@ -7831,12 +7864,28 @@ custom_joint_bind(id: JointId, functions: ptr, user: ptr) -> bool {
     return true
 }
 
+// A custom joint left unbound, doing nothing, as a snapshot's load leaves
+// it (#247: a replay's vehicle that could not be rebuilt). False for
+// another kind, a bad id or a world mid-step.
+custom_joint_unbind(id: JointId) -> bool {
+    if joint_is_valid(id) == false { return false }
+    w = world_at(id.world0)
+    if w.locked { return false }
+    sim = get_joint_sim(w, joint_at(w, id.index1 - 1))
+    if sim.kind != JOINT_CUSTOM { return false }
+    c = custom_joint_of(sim)
+    c.functions = null
+    c.user = null
+    return true
+}
+
 default_custom_joint_def() -> CustomJointDef {
     return CustomJointDef { base: default_joint_def(), functions: null, user: null }
 }
 
 // A custom joint between the def's bodies (#245); a null functions block,
-// or a world that records, is refused.
+// or a world that records, is refused (a replay has not the host's
+// callbacks; a vehicle makes its own with the recording held, #247).
 create_custom_joint(world_id: WorldId, def: *CustomJointDef) -> JointId {
     if def.functions == null { return null_joint_id() }
     // A recording could not replay the host's callbacks (#247).

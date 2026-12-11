@@ -901,6 +901,7 @@ main() {
     on_a_trolley()
     in_the_air()
     on_a_link_pallet()
+    recorded_drives()
     hull.destroy_hull(g_ground as *HullData)
     hull.destroy_hull(g_split_left as *HullData)
     hull.destroy_hull(g_split_right as *HullData)
@@ -1580,11 +1581,6 @@ refusals() {
     bad = def
     bad.chassis = dynamics.create_body(world_id, &bdef)
     check(vehicle.create_vehicle(world_id, bad) == null, "create_vehicle: refuses a static chassis")
-    r = recording.create_recording()
-    recording.start_recording(world_id, r)
-    check(vehicle.create_vehicle(world_id, def) == null, "create_vehicle: refused while the world records (#247)")
-    recording.stop_recording(world_id)
-    recording.destroy_recording(r)
     v = vehicle.create_vehicle(world_id, def)
     check(v != null, "create_vehicle: the def itself is taken")
     model = tyre.magic_formula_model(g_tyre as *MagicFormula)
@@ -1632,4 +1628,250 @@ stays_awake() {
     check(spin > 1.0 && dynamics.body_is_awake(v.chassis), "sleep: a car whose wheels spin stays awake")
     vehicle.destroy_vehicle(v)
     dynamics.destroy_world(world_id)
+}
+
+// --- recordings (#247) -------------------------------------------------------------------------------
+
+const DRIVE_STEPS = 240
+
+var g_rec_tyre: ptr = null      // a tyre the drive changes in place
+var g_bind_calls = 0
+var g_frame_queries = 0         // the queries a replay's frames kept: the host's; the wheels' casts are the step's own, not one
+var g_drive_host = false        // the drive's tyre is the host's model: its data is not changed in place (a replay could not know)
+
+// The host's own tyre model: the Magic Formula behind the host's code.
+host_forces(model: ptr, slip_ratio: float, slip_tan: float, load: float, camber: float, grip: float, out: *TyreForces) {
+    tyre.magic_formula_forces(model as *MagicFormula, slip_ratio, slip_tan, load, camber, grip, out)
+}
+
+host_relaxation(model: ptr, load: float, camber: float, out: *TyreRelaxation) {
+    m = model as *MagicFormula
+    out.longitudinal = tyre.magic_formula_relaxation_longitudinal(m, load)
+    out.lateral = tyre.magic_formula_relaxation_lateral(m, load, camber)
+}
+
+host_model() -> TyreModel { return TyreModel { forces: host_forces, relaxation: host_relaxation, model: g_rec_tyre } }
+
+bind_host(context: ptr, chassis: BodyId, wheel: int, out: *TyreModel) -> bool {
+    g_bind_calls = g_bind_calls + 1
+    out.forces = host_forces
+    out.relaxation = host_relaxation
+    out.model = g_rec_tyre
+    return true
+}
+
+// The car for a recorded drive, on the drive's own tyre (`host`: the
+// host's model of it, else the Magic Formula's).
+drive_car(world_id: WorldId, host: bool) -> *Vehicle {
+    v = vehicle.create_vehicle(world_id, car_def(world_id, 0.0))
+    model = tyre.magic_formula_model(g_rec_tyre as *MagicFormula)
+    if host { model = host_model() }
+    // The left front's strut and rolling direction a little off the axes:
+    // their unit vectors are not exact, as a real car's are not.
+    tilted = wheel_def(0.9, 0.0, true, model)
+    tilted.direction = math.vec3(0.05, -1.0, 0.0)
+    tilted.forward = math.vec3(0.0, 0.05, 1.0)
+    vehicle.add_wheel(v, tilted)
+    vehicle.add_wheel(v, wheel_def(-0.9, 0.0, true, model))
+    vehicle.add_wheel(v, wheel_def(0.835, 0.0 - WHEELBASE, false, model))
+    vehicle.add_wheel(v, wheel_def(-0.835, 0.0 - WHEELBASE, false, model))
+    vehicle.add_anti_roll_bar(v, 0, 1, 20000.0)
+    return v
+}
+
+// The host's drive, step `i`: every kind of change a recording keeps.
+// The controls each step; a shift; a radius, a bar and the tyre's data
+// changed in place (the config); a wheel's spin seeded (the state).
+drive_step(world_id: WorldId, v: *Vehicle, i: int) {
+    k = i as float
+    if i == 0 { vehicle.set_gear(v, 1) }
+    throttle = 0.4 + 0.5 * tyre.exact_sin(0.05 * k) * tyre.exact_sin(0.05 * k)
+    steer = 0.0
+    if i >= 60 { steer = 0.6 * tyre.exact_sin(0.03 * (k - 60.0)) }
+    brake = 0.0
+    if i >= 200 {
+        throttle = 0.0
+        brake = 0.5
+        vehicle.set_handbrake(v, 0.3)
+        vehicle.set_clutch(v, 0.5)
+    }
+    vehicle.set_input(v, throttle, brake, steer)
+    if i == 120 { vehicle.set_gear(v, 2) }
+    if i == 150 { vehicle.set_wheel_radius(v, 2, 0.325) }
+    if i == 160 { vehicle.add_anti_roll_bar(v, 2, 3, 15000.0) }
+    if i == 170 && g_drive_host == false { (g_rec_tyre as *MagicFormula).pdx1 = 0.9 * (g_rec_tyre as *MagicFormula).pdx1 }
+    if i == 190 { vehicle.set_wheel_spin(v, 0, 1.1 * vehicle.get_wheel_state(v, 0).omega) }
+    physics_world.step(world_id, TIME_STEP, SUB_STEPS)
+}
+
+struct Drive {
+    poses: ptr              // float[7 per frame]: the chassis's position and rotation after each step
+    rpm: ptr                // float per frame: the engine's
+    recording: *Recording
+}
+
+// A drive recorded: the car made after the recording starts, or (`early`)
+// before it, driven 30 steps unrecorded first.
+record_drive(early: bool, host: bool) -> Drive {
+    t = tyre.example_pac2002_235_60r16()
+    memcpy(g_rec_tyre, (&t) as ptr, sizeof(MagicFormula))
+    g_drive_host = host
+    world_id = make_world(0.0)
+    r = recording.create_recording()
+    if early == false { recording.start_recording(world_id, r) }
+    v = drive_car(world_id, host)
+    if early {
+        i = 0
+        while i < 30 {
+            drive_step(world_id, v, i)
+            i = i + 1
+        }
+        recording.start_recording(world_id, r)
+    }
+    d = Drive { poses: calloc(7 * DRIVE_STEPS, 8), rpm: calloc(DRIVE_STEPS, 8), recording: r }
+    poses = d.poses as float[]
+    rpm = d.rpm as float[]
+    i = 0
+    while i < DRIVE_STEPS {
+        drive_step(world_id, v, i)
+        p = dynamics.body_get_position(v.chassis)
+        q = dynamics.body_get_rotation(v.chassis)
+        poses[7 * i] = p.x
+        poses[7 * i + 1] = p.y
+        poses[7 * i + 2] = p.z
+        poses[7 * i + 3] = q.x
+        poses[7 * i + 4] = q.y
+        poses[7 * i + 5] = q.z
+        poses[7 * i + 6] = q.w
+        rpm[i] = vehicle.engine_rpm(v)
+        i = i + 1
+    }
+    recording.stop_recording(world_id)
+    vehicle.destroy_vehicle(v)
+    dynamics.destroy_world(world_id)
+    return d
+}
+
+// The records of `op` in a recording, and their bytes (header included).
+op_bytes(r: *Recording, op: int) -> (int, int) {
+    data = recording.recording_data(r)
+    words = data as int[]
+    at = 32 + words[2]
+    end = words[3]
+    count = 0
+    bytes = 0
+    while at + 8 <= end {
+        record = (data + at) as int[]
+        if record[0] == op {
+            count = count + 1
+            bytes = bytes + 8 + record[1]
+        }
+        at = at + 8 + record[1]
+    }
+    return count, bytes
+}
+
+free_drive(d: Drive) {
+    free(d.poses)
+    free(d.rpm)
+    recording.destroy_recording(d.recording)
+}
+
+// The replay's car against the recorded drive after `frame` steps.
+same_pose(d: Drive, p: *Player, frame: int) -> bool {
+    if recording.player_vehicle_count(p) != 1 { return false }
+    v = recording.player_vehicle(p, 0)
+    at = dynamics.body_get_position(v.chassis)
+    q = dynamics.body_get_rotation(v.chassis)
+    poses = d.poses as float[]
+    i = 7 * (frame - 1)
+    same = at.x == poses[i] && at.y == poses[i + 1] && at.z == poses[i + 2]
+    same = same && q.x == poses[i + 3] && q.y == poses[i + 4] && q.z == poses[i + 5] && q.w == poses[i + 6]
+    return same && vehicle.engine_rpm(v) == (d.rpm as float[])[frame - 1]
+}
+
+// The drive replayed frame by frame: the frames that match it bit for bit.
+replay_drive(d: Drive, binder: bool) -> int {
+    p = recording.create_player(recording.recording_data(d.recording), recording.recording_size(d.recording), 1)
+    if p == null { return -1 }
+    if binder { recording.player_set_tyre_binder(p, bind_host, g_rec_tyre) }
+    recording.player_set_keyframe_policy(p, 0 as long, 16)
+    matched = 0
+    g_frame_queries = 0
+    while recording.player_step_frame(p) {
+        if same_pose(d, p, recording.player_frame(p)) { matched = matched + 1 }
+        g_frame_queries = g_frame_queries + recording.player_frame_query_count(p)
+    }
+    if recording.player_failed(p) || recording.player_has_diverged(p) { matched = -matched - 1 }
+    recording.destroy_player(p)
+    return matched
+}
+
+// Seeks back to `frame` through a keyframe, and on to the end.
+seek_drive(d: Drive, frame: int) -> bool {
+    p = recording.create_player(recording.recording_data(d.recording), recording.recording_size(d.recording), 1)
+    if p == null { return false }
+    recording.player_set_keyframe_policy(p, 0 as long, 16)
+    while recording.player_step_frame(p) {}
+    keyframes = recording.player_keyframe_count(p)
+    recording.player_seek_frame(p, frame)
+    back = recording.player_frame(p) == frame && same_pose(d, p, frame)
+    while recording.player_step_frame(p) {}
+    end = recording.player_frame(p) == DRIVE_STEPS && same_pose(d, p, DRIVE_STEPS)
+    clean = recording.player_failed(p) == false && recording.player_has_diverged(p) == false
+    println("recorded drive: seek to ${frame} through ${keyframes} keyframes: back ${back}, to the end ${end}, clean ${clean}")
+    recording.destroy_player(p)
+    return keyframes > 1 && back && end && clean
+}
+
+// A replay whose car parts from the recording in its own state only (its
+// engine nudged by a billionth of an rpm after frame 10, no body touched
+// yet): the player finds it at the next step (#302).
+nudged_replay(d: Drive) -> int {
+    p = recording.create_player(recording.recording_data(d.recording), recording.recording_size(d.recording), 1)
+    if p == null { return -1 }
+    while recording.player_frame(p) < 10 && recording.player_step_frame(p) {}
+    v = recording.player_vehicle(p, 0)
+    vehicle.set_engine_rpm(v, vehicle.engine_rpm(v) * (1.0 + 0.000000001))
+    while recording.player_has_diverged(p) == false && recording.player_step_frame(p) {}
+    found = recording.player_diverge_frame(p)
+    recording.destroy_player(p)
+    return found
+}
+
+recorded_drives() {
+    t = tyre.example_pac2002_235_60r16()
+    g_rec_tyre = malloc(sizeof(MagicFormula))
+    memcpy(g_rec_tyre, (&t) as ptr, sizeof(MagicFormula))
+    d = record_drive(false, false)
+    matched = replay_drive(d, false)
+    println("recorded drive: ${matched} of ${DRIVE_STEPS} frames the same bits, ${recording.recording_size(d.recording)} bytes, ${g_frame_queries} queries kept")
+    check(matched == DRIVE_STEPS, "recorded drive: the replay drives the car to the same bits every frame (#247)")
+    check(g_frame_queries == 0, "recorded drive: the wheels' casts are not recorded as the host's queries")
+    inputs, input_bytes = op_bytes(d.recording, dynamics.OP_VEHICLE_INPUT)
+    configs, config_bytes = op_bytes(d.recording, dynamics.OP_VEHICLE_CONFIG)
+    states, state_bytes = op_bytes(d.recording, dynamics.OP_VEHICLE_STATE)
+    serial, serial_bytes = op_bytes(d.recording, dynamics.OP_JOINT_SET_SOLVE_SERIALLY)
+    println("recorded drive: ${inputs} input records (${input_bytes} bytes), ${configs} config (${config_bytes}), ${states} state (${state_bytes}), ${serial} solve-serially")
+    check(serial == 0, "recorded drive: the listener's own joint setting is not recorded")
+    check(configs == 4 && states == 2, "recorded drive: the wheels and bar, the radius, the second bar and the tyre's data as config; the spin seed as state")
+    found = nudged_replay(d)
+    println("recorded drive: a replay's engine nudged after frame 10 is found parted at frame ${found}")
+    check(found == 11, "recorded drive: the per-step check covers the car's own state, not only its bodies (#302)")
+    check(seek_drive(d, 101), "recorded drive: a seek back through a keyframe rebuilds the car, and it drives on the same")
+    free_drive(d)
+    d = record_drive(true, false)
+    matched = replay_drive(d, false)
+    println("recorded drive begun with the car: ${matched} of ${DRIVE_STEPS} frames the same bits")
+    check(matched == DRIVE_STEPS, "recorded drive: a car the world held when the recording began replays the same")
+    free_drive(d)
+    d = record_drive(false, true)
+    g_bind_calls = 0
+    unbound = replay_drive(d, false)
+    matched = replay_drive(d, true)
+    println("recorded drive on a host tyre: without a binder ${unbound}, with ${matched} of ${DRIVE_STEPS} (${g_bind_calls} binds)")
+    check(unbound < 0, "recorded drive: a host tyre with no binder fails the replay, never plays it wrong")
+    check(matched == DRIVE_STEPS && g_bind_calls == 4, "recorded drive: a host tyre replays through the binder, asked once per wheel")
+    free_drive(d)
+    free(g_rec_tyre)
 }

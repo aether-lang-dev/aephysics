@@ -53,6 +53,7 @@ import aephysics.joint_solver
 import aephysics.physics_world
 import aephysics.snapshot
 import aephysics.debug_draw
+import aephysics.vehicle
 
 exports (
     Player, PlayerInfo, QueryInfo, QueryHit, QUERY_OVERLAP_AABB, QUERY_OVERLAP_SHAPE, QUERY_CAST_RAY, QUERY_CAST_SHAPE,
@@ -63,7 +64,7 @@ exports (
     player_at_end, player_at_pre_step, player_has_diverged, player_diverge_frame, player_failed, player_info,
     player_set_worker_count, player_set_keyframe_policy, player_keyframe_budget, player_keyframe_min_interval,
     player_keyframe_interval, player_keyframe_bytes, player_keyframe_count, player_body_count, player_body_id,
-    validate_replay
+    player_set_tyre_binder, player_vehicle_count, player_vehicle, validate_replay
 )
 
 extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
@@ -153,6 +154,9 @@ start_recording(world_id: WorldId, r: *Recording) -> bool {
     snapshot.free_snapshot(snap, snap_count)
     w.recording = r as ptr
     r.owner = world_id.index1
+    // The vehicles it holds, whole (the snapshot has their joints unbound),
+    // before the hash, which takes in their state (#302).
+    physics_world.record_step_listeners(world_id, physics_world.LISTENER_RECORD_START)
     recorder = dynamics.rec_begin(world_id.index1 - 1, dynamics.OP_STATE_HASH)
     dynamics.rec_long(recorder, dynamics.hash_world_state(w))
     dynamics.rec_end(recorder)
@@ -220,6 +224,8 @@ struct Keyframe {
     diverge_frame: int
     bodies: ptr                    // BodyId[body_count]
     body_count: int
+    vehicles: ptr                  // the player's vehicles whole (#247): per vehicle its config's bytes and them, its state's and them
+    vehicle_bytes: int
 }
 
 struct Player {
@@ -267,6 +273,8 @@ struct Player {
     frame_hits: Buffer             // QueryHit
     frame_proxy_points: Buffer     // Vec3: the frame's proxy queries' points
     pending_key: long              // the key of the tag record just read, for the query after it
+    vehicles: Buffer               // ptr: the vehicles the replay made (#247), the player's
+    tyres: TyreBinder              // the host's tyre models for them, by chassis and wheel
 }
 
 player_geometry_at(p: *Player, index: int) -> *PlayerGeometry { return (p.geometry.data + index * sizeof(PlayerGeometry)) as *PlayerGeometry }
@@ -324,6 +332,8 @@ create_player(data: ptr, size: int, worker_count: int) -> *Player {
     p.frame_queries = basics.buffer_create(sizeof(FrameQuery), 0)
     p.frame_hits = basics.buffer_create(sizeof(QueryHit), 0)
     p.frame_proxy_points = basics.buffer_create(sizeof(Vec3), 0)
+    p.vehicles = basics.buffer_create(8, 0)
+    p.tyres = TyreBinder { bind: null, context: null }
     p.keyframe_interval = DEFAULT_KEYFRAME_INTERVAL
     p.keyframe_min_interval = DEFAULT_KEYFRAME_INTERVAL
     p.keyframe_budget = DEFAULT_KEYFRAME_BUDGET as long
@@ -357,6 +367,8 @@ create_player(data: ptr, size: int, worker_count: int) -> *Player {
 // The player freed: its world first, then the geometry the world used.
 destroy_player(p: *Player) {
     if p == null { return }
+    release_vehicles(p)
+    basics.buffer_destroy(&p.vehicles)
     if dynamics.world_is_valid(p.world_id) { dynamics.destroy_world(p.world_id) }
     i = 0
     while i < p.geometry.count {
@@ -747,6 +759,7 @@ player_sub_step_frame(p: *Player) {
 // Back to frame 0 (b3RecPlayer_Restart), the world restored in place so its
 // id stays.
 player_restart(p: *Player) {
+    release_vehicles(p)
     if snapshot.restore_world(p.world_id, &p.def, p.data + p.snapshot_at, p.snapshot_bytes) == false {
         p.failed = true
         p.at_end = true
@@ -787,7 +800,8 @@ player_seek_frame(p: *Player, frame: int) {
 
 // The world as the keyframe holds it, in place, and the player where it was.
 restore_keyframe(p: *Player, k: *Keyframe) {
-    if snapshot.restore_world(p.world_id, &p.def, k.block, k.byte_count) == false {
+    release_vehicles(p)
+    if snapshot.restore_world(p.world_id, &p.def, k.block, k.byte_count) == false || restore_vehicles(p, k) == false {
         p.failed = true
         p.at_end = true
         return
@@ -806,9 +820,10 @@ restore_keyframe(p: *Player, k: *Keyframe) {
 free_keyframe(k: *Keyframe) {
     snapshot.free_snapshot(k.block, k.byte_count)
     if k.bodies != null { basics.free_bytes(k.bodies, k.body_count * sizeof(BodyId)) }
+    if k.vehicles != null { basics.free_bytes(k.vehicles, k.vehicle_bytes) }
 }
 
-keyframe_cost(k: *Keyframe) -> long { return (k.byte_count + k.body_count * sizeof(BodyId)) as long }
+keyframe_cost(k: *Keyframe) -> long { return (k.byte_count + k.body_count * sizeof(BodyId) + k.vehicle_bytes) as long }
 
 clear_keyframes(p: *Player) {
     i = 0
@@ -826,7 +841,8 @@ clear_keyframes(p: *Player) {
 capture_keyframe(p: *Player) {
     block, byte_count = snapshot.save_world(p.world_id)
     if block == null { return }
-    cost = (byte_count + p.bodies.count * sizeof(BodyId)) as long
+    vehicle_bytes = vehicles_size(p)
+    cost = (byte_count + p.bodies.count * sizeof(BodyId) + vehicle_bytes) as long
     while p.keyframes.count > 0 && p.keyframe_bytes + cost > p.keyframe_budget {
         p.keyframe_interval = p.keyframe_interval * 2
         kept = 0
@@ -861,6 +877,12 @@ capture_keyframe(p: *Player) {
     if p.bodies.count > 0 {
         k.bodies = basics.alloc(p.bodies.count * sizeof(BodyId))
         memcpy(k.bodies, p.bodies.data, p.bodies.count * sizeof(BodyId))
+    }
+    k.vehicle_bytes = vehicle_bytes
+    k.vehicles = null
+    if vehicle_bytes > 0 {
+        k.vehicles = basics.alloc(vehicle_bytes)
+        save_vehicles(p, k.vehicles)
     }
     p.keyframe_bytes = p.keyframe_bytes + cost
     p.last_keyframe_frame = p.frame
@@ -1691,6 +1713,7 @@ dispatch(p: *Player, op: int) -> bool {
     }
     if dispatch_query(p, op) { return true }
     if dispatch_articulation(p, op) { return true }
+    if dispatch_vehicle(p, op) { return true }
     return dispatch_call(p, op)
 }
 
@@ -1767,6 +1790,193 @@ dispatch_articulation(p: *Player, op: int) -> bool {
         index = read_int(p)
         data, n = read_state(p)
         if p.ok && dynamics.set_articulation_state(w, index, data, n) == false { p.ok = false }
+        return true
+    }
+    return false
+}
+
+// --- vehicles (#247) -------------------------------------------------------------------------------
+
+// The host's tyre models for the replay's vehicles (#247): a vehicle's
+// wheel on a host model (not magic_formula_model) has its model from
+// `bind(context, chassis, wheel index, out)`, asked when the recording's
+// model for that wheel changed; without one, or when it returns false,
+// the replay fails at that record. Magic Formula tyres replay alone.
+player_set_tyre_binder(p: *Player, bind: fn(ptr, BodyId, int, *TyreModel) -> bool, context: @keep ptr) {
+    p.tyres = TyreBinder { bind: bind, context: context }
+}
+
+player_vehicle_count(p: *Player) -> int { return p.vehicles.count }
+
+// The replay's vehicle `index`, in the order made (null past the end):
+// the player's, freed with it; read it, do not set it.
+player_vehicle(p: *Player, index: int) -> *Vehicle {
+    if index < 0 || index >= p.vehicles.count { return null }
+    return (p.vehicles.data as ptr[])[index] as *Vehicle
+}
+
+// The replay's vehicle whose joint is the recorded id; -1 if none.
+find_vehicle(p: *Player, joint: JointId) -> int {
+    i = 0
+    while i < p.vehicles.count {
+        id = vehicle.joint_of(player_vehicle(p, i))
+        if id.index1 == joint.index1 && id.generation == joint.generation { return i }
+        i = i + 1
+    }
+    return NULL_INDEX
+}
+
+keep_vehicle(p: *Player, v: *Vehicle) {
+    index = basics.buffer_push(&p.vehicles)
+    (p.vehicles.data as ptr[])[index] = v as ptr
+}
+
+drop_vehicle_at(p: *Player, index: int) {
+    each = p.vehicles.data as ptr[]
+    i = index
+    while i + 1 < p.vehicles.count {
+        each[i] = each[i + 1]
+        i = i + 1
+    }
+    basics.buffer_pop(&p.vehicles)
+}
+
+// Every vehicle let go without touching the world, which a snapshot is
+// about to replace (or the world is about to go).
+release_vehicles(p: *Player) {
+    i = 0
+    while i < p.vehicles.count {
+        vehicle.release_vehicle(player_vehicle(p, i))
+        i = i + 1
+    }
+    p.vehicles.count = 0
+}
+
+vehicles_size(p: *Player) -> int {
+    bytes = 0
+    i = 0
+    while i < p.vehicles.count {
+        v = player_vehicle(p, i)
+        bytes = bytes + 8 + vehicle.config_size(v) + vehicle.state_size(v)
+        i = i + 1
+    }
+    return bytes
+}
+
+save_vehicles(p: *Player, block: ptr) {
+    at = 0
+    i = 0
+    while i < p.vehicles.count {
+        v = player_vehicle(p, i)
+        config_bytes = vehicle.config_size(v)
+        state_bytes = vehicle.state_size(v)
+        memcpy(block + at, (&config_bytes) as ptr, 4)
+        vehicle.save_config(v, block + at + 4)
+        at = at + 4 + config_bytes
+        memcpy(block + at, (&state_bytes) as ptr, 4)
+        vehicle.save_state(v, block + at + 4, state_bytes)
+        at = at + 4 + state_bytes
+        i = i + 1
+    }
+}
+
+// The keyframe's vehicles bound again to its restored world.
+restore_vehicles(p: *Player, k: *Keyframe) -> bool {
+    at = 0
+    while at < k.vehicle_bytes {
+        config_bytes = read_header_int(k.vehicles, at)
+        config = k.vehicles + at + 4
+        at = at + 4 + config_bytes
+        state_bytes = read_header_int(k.vehicles, at)
+        state = k.vehicles + at + 4
+        at = at + 4 + state_bytes
+        v = vehicle.replay_restore(p.world_id, config, config_bytes, state, state_bytes, &p.tyres)
+        if v == null { return false }
+        keep_vehicle(p, v)
+    }
+    return true
+}
+
+// The vehicle calls: made (and its anchor tracked as the body it is),
+// rebuilt whole, its config, state or controls set as recorded, freed.
+dispatch_vehicle(p: *Player, op: int) -> bool {
+    if op == dynamics.OP_CREATE_VEHICLE {
+        config, n = read_state(p)
+        anchor = read_body_id(p)
+        joint = read_joint_id(p)
+        if p.ok {
+            v = vehicle.replay_create(p.world_id, config, n, &p.tyres)
+            if v == null {
+                p.ok = false
+                return true
+            }
+            keep_vehicle(p, v)
+            made_anchor = vehicle.anchor_of(v)
+            made_joint = vehicle.joint_of(v)
+            check_made(p, made_anchor.index1, made_anchor.generation, anchor.index1, anchor.generation)
+            check_made(p, made_joint.index1, made_joint.generation, joint.index1, joint.generation)
+            track_body_create(p, made_anchor)
+        }
+        return true
+    }
+    if op == dynamics.OP_RESTORE_VEHICLE {
+        config, config_bytes = read_state(p)
+        state, state_bytes = read_state(p)
+        if p.ok {
+            v = vehicle.replay_restore(p.world_id, config, config_bytes, state, state_bytes, &p.tyres)
+            if v == null {
+                p.ok = false
+                return true
+            }
+            keep_vehicle(p, v)
+        }
+        return true
+    }
+    if op == dynamics.OP_VEHICLE_CONFIG || op == dynamics.OP_VEHICLE_STATE {
+        joint = read_joint_id(p)
+        block, n = read_state(p)
+        if p.ok {
+            index = find_vehicle(p, joint)
+            if index == NULL_INDEX {
+                p.ok = false
+                return true
+            }
+            v = player_vehicle(p, index)
+            if op == dynamics.OP_VEHICLE_CONFIG {
+                if vehicle.apply_config(v, block, n, &p.tyres) == false { p.ok = false }
+            } else if vehicle.load_state(v, block, n) == false {
+                p.ok = false
+            }
+        }
+        return true
+    }
+    if op == dynamics.OP_VEHICLE_INPUT {
+        joint = read_joint_id(p)
+        if need(p, 56) == false {
+            p.ok = false
+            return true
+        }
+        values = p.data + p.cursor
+        p.cursor = p.cursor + 56
+        if p.ok {
+            index = find_vehicle(p, joint)
+            if index == NULL_INDEX || vehicle.replay_input(player_vehicle(p, index), values) == false { p.ok = false }
+        }
+        return true
+    }
+    if op == dynamics.OP_DESTROY_VEHICLE {
+        joint = read_joint_id(p)
+        if p.ok {
+            index = find_vehicle(p, joint)
+            if index == NULL_INDEX {
+                p.ok = false
+                return true
+            }
+            v = player_vehicle(p, index)
+            track_body_destroy(p, vehicle.anchor_of(v))
+            vehicle.destroy_vehicle(v)
+            drop_vehicle_at(p, index)
+        }
         return true
     }
     return false
