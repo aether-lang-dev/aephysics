@@ -285,6 +285,43 @@ with the same bits. At the same sub-steps aephysics matches PhysX's cost
 at 1/1 iterations while doing 4 and 4 (its default: 4 with the push, 4
 relaxed), with the coupling held 1.4 times tighter.
 
+### Fixed tendons against PhysX's (2026-12-11, #252 part F)
+
+The gear train with a fixed tendon for each mimic joint: 32 wheels of
+0.5 kg m^2, each pair tied by a tendon L = q_k + q_k+1 pulled to 0 by a
+spring of 10000 N m/rad, critically damped for two wheels, a torque of
+1 N m on the first, 600 steps of 1/60 (bench/articulation.ae and
+bench/articulation_physx.cpp, the same scene). The first tendon carries
+31/32 of the torque, so its static deflection is 9.69e-5 rad. Worst |L|
+over the run, the first wheel's angle after 1 s (closed form for a rigid
+train 0.03125 rad; the springs' give puts the first wheel ahead of it),
+ms per step.
+
+| | ms per step | first wheel at 1 s | worst \|L\| | worst \|L\| / static deflection |
+|---|---|---|---|---|
+| aephysics, 4 sub-steps, 4/4 iterations | 0.087 | 0.0323277 | 1.00e-4 | 1.03 |
+| PhysX TGS, 1 sub-step, 4/1 (its default) | 0.034 | 0.034624 | 2.67e-4 | 2.75 |
+| PhysX TGS, 4 sub-steps, 1/1 | 0.098 | 0.033033 | 1.79e-4 | 1.85 |
+| PhysX TGS, 4 sub-steps, 4/1 | 0.154 | 0.033491 | 1.81e-4 | 1.87 |
+
+At the same sub-steps aephysics is 1.1 times faster than PhysX at 1/1
+iterations and 1.8 times faster at 4/1, while doing 4 and 4. The
+tendon holds its stiffness: the worst stretch is the static deflection
+plus 3% of dynamic overshoot. PhysX's comes out near twice it: PhysX
+averages the length error over a tendon's joints and gives each joint
+its own row, so with two joints each feels about half the spring. Here a
+tendon is one row along J = c, and k means the same thing whatever the
+number of joints. Against the mimic joints on the same train, a tendon
+costs 0.087 against 0.080 ms per step, 0.23 us more per tendon a step.
+
+The branch against main on the other articulation scenes, best of 3
+(the tendons add a branch to the joint rows' solve): the chain 0.0889
+against 0.0887 ms, the tree 0.0295 against 0.0298, the 100-link chain
+with every joint limited 0.295 against 0.300, the gear train 0.0799
+against 0.0798: the same within the run-to-run noise, and every
+checksum (tip heights, the gear train's angles and coupling) the same
+to the bit.
+
 Not measured: Bullet (an older sequential-impulse design without sub-stepping, the
 collision library under GTA IV/V's RAGE -- Euphoria sat on it, but the
 solver is not where the field is today). Rapier is Rust and its idioms

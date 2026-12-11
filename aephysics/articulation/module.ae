@@ -55,6 +55,9 @@ exports (
     articulation_get_joint_limit_impulse, articulation_get_joint_drive_impulse, articulation_get_joint_friction_impulse,
     articulation_add_mimic_joint, articulation_set_mimic_gear, articulation_set_mimic_compliance, articulation_get_mimic_impulse,
     articulation_get_mimic_response, articulation_mimic_joint_count,
+    articulation_add_fixed_tendon, articulation_add_fixed_tendon_joint, articulation_set_tendon_spring, articulation_set_tendon_rest_length,
+    articulation_set_tendon_limits, articulation_get_tendon_length, articulation_get_tendon_impulse, articulation_get_tendon_limit_impulse,
+    articulation_get_tendon_response, articulation_fixed_tendon_count, articulation_tendon_joint_count,
     articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
     articulation_propagate_joint_impulse, articulation_joint_response, articulation_sweep_response_error,
     articulation_dof_count, articulation_dof_offset, articulation_get_dof_velocities, articulation_get_dof_accelerations,
@@ -219,6 +222,49 @@ struct Articulation {
     mimics: ptr
     mimic_count: int
     mimic_capacity: int
+    // The fixed tendons (#252 part F), FixedTendon[tendon_capacity], and
+    // their joints, TendonJoint[tendon_joint_capacity], each tendon's in
+    // one run; null until a tendon is added.
+    tendons: ptr
+    tendon_count: int
+    tendon_capacity: int
+    tendon_joints: ptr
+    tendon_joint_count: int
+    tendon_joint_capacity: int
+}
+
+// A fixed tendon (#252 part F, PhysX's PxArticulationFixedTendon): a
+// length over 1-dof joints of the tree, L = sum c_i q_i + offset, a spring
+// of `stiffness` and `damping` pulls to `rest_length`, and a spring of
+// `limit_stiffness` (and the same damping) pushes back into [low, high]
+// from outside it (none at 0). Fingers that curl together off one cable, a
+// car's linked steering, a wire-driven arm. One row along J = c over the
+// joints' rates, so the joints feel tau_i = -c_i (k (L - L0) + d dL/dt):
+// the cable's energy, exactly (PhysX splits it into a row a joint, each
+// with its own response and 1 / c_i, and averages the error over the
+// joints). The sub-step's: the length at its start, the row's response
+// J M^-1 J^T, and the spring's and the limit's accumulated impulses along L.
+struct FixedTendon {
+    first: int
+    count: int
+    stiffness: float
+    damping: float
+    limit_stiffness: float
+    rest_length: float
+    low: float
+    high: float
+    offset: float
+    length: float
+    response: float
+    impulse: float
+    limit_impulse: float
+}
+
+// A fixed tendon's joint: link `link`'s revolute or prismatic joint, its
+// coordinate counted `coefficient` times into the tendon's length.
+struct TendonJoint {
+    link: int
+    coefficient: float
 }
 
 // A mimic joint (#290, PhysX's PxArticulationMimicJoint): two 1-dof joints
@@ -432,6 +478,12 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.mimics = null
     a.mimic_count = 0
     a.mimic_capacity = 0
+    a.tendons = null
+    a.tendon_count = 0
+    a.tendon_capacity = 0
+    a.tendon_joints = null
+    a.tendon_joint_count = 0
+    a.tendon_joint_capacity = 0
     return a
 }
 
@@ -442,6 +494,7 @@ destroy_articulation(a: *Articulation) {
     if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
     if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
     if a.mimics != null { basics.free_bytes(a.mimics, a.mimic_capacity * sizeof(MimicJoint)) }
+    free_tendons(a)
     basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     basics.free_bytes(a as ptr, sizeof(Articulation))
 }
@@ -458,6 +511,7 @@ const STATE_MAGIC = 0x54524141    // "AART", little-endian
 const STATE_HAS_DRAG = 1
 const STATE_HAS_ROWS = 2
 const STATE_HAS_MIMICS = 4
+const STATE_HAS_TENDONS = 8
 const STATE_HEADER = 16
 
 articulation_state_size(a: *Articulation) -> int {
@@ -465,6 +519,7 @@ articulation_state_size(a: *Articulation) -> int {
     if a.drag != null { n = n + a.count * sizeof(LinkDrag) }
     if a.rows != null { n = n + a.count * (sizeof(JointRow) + sizeof(SweepLink)) }
     if a.mimic_count > 0 { n = n + a.mimic_count * sizeof(MimicJoint) }
+    if a.tendon_count > 0 { n = n + a.tendon_count * sizeof(FixedTendon) + a.tendon_joint_count * sizeof(TendonJoint) }
     return n
 }
 
@@ -474,6 +529,7 @@ articulation_save_state(a: *Articulation, dst: ptr) {
     if a.drag != null { flags = flags | STATE_HAS_DRAG }
     if a.rows != null { flags = flags | STATE_HAS_ROWS }
     if a.mimic_count > 0 { flags = flags | STATE_HAS_MIMICS }
+    if a.tendon_count > 0 { flags = flags | STATE_HAS_TENDONS }
     header = dst as int[]
     header[0] = STATE_MAGIC
     header[1] = a.capacity
@@ -490,6 +546,10 @@ articulation_save_state(a: *Articulation, dst: ptr) {
     copy.sweep = null
     copy.mimics = null
     copy.mimic_capacity = copy.mimic_count
+    copy.tendons = null
+    copy.tendon_capacity = copy.tendon_count
+    copy.tendon_joints = null
+    copy.tendon_joint_capacity = copy.tendon_joint_count
     at = at + sizeof(Articulation)
     memcpy(dst + at, a.links, a.count * sizeof(ArticulationLink))
     at = at + a.count * sizeof(ArticulationLink)
@@ -503,7 +563,15 @@ articulation_save_state(a: *Articulation, dst: ptr) {
         memcpy(dst + at, a.sweep, a.count * sizeof(SweepLink))
         at = at + a.count * sizeof(SweepLink)
     }
-    if a.mimic_count > 0 { memcpy(dst + at, a.mimics, a.mimic_count * sizeof(MimicJoint)) }
+    if a.mimic_count > 0 {
+        memcpy(dst + at, a.mimics, a.mimic_count * sizeof(MimicJoint))
+        at = at + a.mimic_count * sizeof(MimicJoint)
+    }
+    if a.tendon_count > 0 {
+        memcpy(dst + at, a.tendons, a.tendon_count * sizeof(FixedTendon))
+        at = at + a.tendon_count * sizeof(FixedTendon)
+        if a.tendon_joint_count > 0 { memcpy(dst + at, a.tendon_joints, a.tendon_joint_count * sizeof(TendonJoint)) }
+    }
 }
 
 // Whether two states' bytes are the same (a recording's test for what the
@@ -542,7 +610,7 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
     capacity = header[1]
     count = header[2]
     flags = header[3]
-    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 7 { return null }
+    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 15 { return null }
     expected = STATE_HEADER + sizeof(Articulation) + count * sizeof(ArticulationLink)
     if (flags & STATE_HAS_DRAG) != 0 { expected = expected + count * sizeof(LinkDrag) }
     if (flags & STATE_HAS_ROWS) != 0 { expected = expected + count * (sizeof(JointRow) + sizeof(SweepLink)) }
@@ -554,6 +622,18 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         mimic_count = saved.mimic_count
         if mimic_count < 1 || (flags & STATE_HAS_ROWS) == 0 { return null }
         expected = expected + mimic_count * sizeof(MimicJoint)
+    }
+    // Tendons too, their joints in one run a tendon, in order.
+    tendon_count = 0
+    tendon_joint_count = 0
+    if (flags & STATE_HAS_TENDONS) != 0 {
+        tendon_count = saved.tendon_count
+        tendon_joint_count = saved.tendon_joint_count
+        if tendon_count < 1 || tendon_joint_count < 0 || (flags & STATE_HAS_ROWS) == 0 { return null }
+        if tendon_count > (size - expected) / sizeof(FixedTendon) { return null }
+        expected = expected + tendon_count * sizeof(FixedTendon)
+        if tendon_joint_count > (size - expected) / sizeof(TendonJoint) { return null }
+        expected = expected + tendon_joint_count * sizeof(TendonJoint)
     }
     if size != expected { return null }
     links = src + STATE_HEADER + sizeof(Articulation)
@@ -568,7 +648,10 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         i = i + 1
     }
     if saved.floating && (links as *ArticulationLink).kind != JOINT_FREE { return null }
-    mimics = src + expected - mimic_count * sizeof(MimicJoint)
+    tendon_joints = src + expected - tendon_joint_count * sizeof(TendonJoint)
+    tendons = tendon_joints - tendon_count * sizeof(FixedTendon)
+    mimics = tendons - mimic_count * sizeof(MimicJoint)
+    if tendons_fit(links, count, tendons, tendon_count, tendon_joints, tendon_joint_count) == false { return null }
     i = 0
     while i < mimic_count {
         m = (mimics + i * sizeof(MimicJoint)) as *MimicJoint
@@ -588,6 +671,7 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         if a.rows != null { basics.free_bytes(a.rows, a.capacity * sizeof(JointRow)) }
         if a.sweep != null { basics.free_bytes(a.sweep, a.capacity * sizeof(SweepLink)) }
         if a.mimics != null { basics.free_bytes(a.mimics, a.mimic_capacity * sizeof(MimicJoint)) }
+        free_tendons(a)
         basics.free_bytes(a.links, a.capacity * sizeof(ArticulationLink))
     }
     memcpy(a as ptr, saved as ptr, sizeof(Articulation))
@@ -620,7 +704,50 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         a.mimics = basics.alloc(mimic_count * sizeof(MimicJoint))
         memcpy(a.mimics, mimics, mimic_count * sizeof(MimicJoint))
     }
+    a.tendons = null
+    a.tendon_count = tendon_count
+    a.tendon_capacity = tendon_count
+    a.tendon_joints = null
+    a.tendon_joint_count = tendon_joint_count
+    a.tendon_joint_capacity = tendon_joint_count
+    if tendon_count > 0 {
+        a.tendons = basics.alloc(tendon_count * sizeof(FixedTendon))
+        memcpy(a.tendons, tendons, tendon_count * sizeof(FixedTendon))
+    }
+    if tendon_joint_count > 0 {
+        a.tendon_joints = basics.alloc(tendon_joint_count * sizeof(TendonJoint))
+        memcpy(a.tendon_joints, tendon_joints, tendon_joint_count * sizeof(TendonJoint))
+    }
     return a
+}
+
+// Whether saved tendons are ones add_fixed_tendon and add_fixed_tendon_joint
+// could make on these links: each tendon's joints the run after the one
+// before's, every joint a 1-dof one of the tree, no joint twice in a
+// tendon, every value one the setters take.
+tendons_fit(links: ptr, count: int, tendons: ptr, tendon_count: int, joints: ptr, joint_count: int) -> bool {
+    next = 0
+    i = 0
+    while i < tendon_count {
+        t = (tendons + i * sizeof(FixedTendon)) as *FixedTendon
+        if t.first != next || t.count < 0 || t.count > joint_count - next { return false }
+        if tendon_values_valid(t.stiffness, t.damping, t.limit_stiffness, t.rest_length, t.low, t.high, t.offset) == false { return false }
+        j = t.first
+        while j < t.first + t.count {
+            tj = (joints + j * sizeof(TendonJoint)) as *TendonJoint
+            if tj.link < 0 || tj.link >= count || math.is_valid_float(tj.coefficient) == false || tj.coefficient == 0.0 { return false }
+            if one_dof((links + tj.link * sizeof(ArticulationLink)) as *ArticulationLink) == false { return false }
+            k = t.first
+            while k < j {
+                if ((joints + k * sizeof(TendonJoint)) as *TendonJoint).link == tj.link { return false }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        next = next + t.count
+        i = i + 1
+    }
+    return next == joint_count
 }
 
 // A revolute or prismatic joint: one degree of freedom, a coordinate.
@@ -2407,11 +2534,18 @@ prepare_mimics(a: *Articulation) {
 // pxcFsApplyImpulses), every joint moved by them at the pass's end in one
 // forward pass. A rigid one is pushed back with the limits' softness in
 // the biased pass and held in the relax pass; a compliant one is its
-// spring in both, as a drive is.
-solve_mimics(a: *Articulation, h: float, use_bias: bool) {
-    if a.mimic_count == 0 { return }
+// spring in both, as a drive is. The tendons go first (solve_tendons),
+// in the same deferred pass, one flush for both.
+solve_couplings(a: *Articulation, h: float, use_bias: bool) {
+    if a.mimic_count == 0 && a.tendon_joint_count == 0 { return }
     articulation_begin_deferred(a)
-    moved = false
+    moved = solve_tendons(a, h)
+    if solve_mimics(a, h, use_bias, moved) { moved = true }
+    if moved { articulation_flush_deferred(a) }
+}
+
+solve_mimics(a: *Articulation, h: float, use_bias: bool, moved_before: bool) -> bool {
+    moved = moved_before
     i = 0
     while i < a.mimic_count {
         m = mimic_at(a, i)
@@ -2452,14 +2586,287 @@ solve_mimics(a: *Articulation, h: float, use_bias: bool) {
         }
         i = i + 1
     }
-    if moved { articulation_flush_deferred(a) }
+    return moved
 }
 
-// Whether any joint has a limit, a drive or friction on, or a mimic joint
-// couples two (armature alone needs no rows).
+// --- fixed tendons (#252 part F, PhysX's PxArticulationFixedTendon) ----------------------------
+
+tendon_at(a: *Articulation, index: int) -> *FixedTendon { return (a.tendons + index * sizeof(FixedTendon)) as *FixedTendon }
+tendon_joint_at(a: *Articulation, index: int) -> *TendonJoint { return (a.tendon_joints + index * sizeof(TendonJoint)) as *TendonJoint }
+
+free_tendons(a: *Articulation) {
+    if a.tendons != null { basics.free_bytes(a.tendons, a.tendon_capacity * sizeof(FixedTendon)) }
+    if a.tendon_joints != null { basics.free_bytes(a.tendon_joints, a.tendon_joint_capacity * sizeof(TendonJoint)) }
+    a.tendons = null
+    a.tendon_joints = null
+}
+
+tendon_values_valid(stiffness: float, damping: float, limit_stiffness: float, rest_length: float, low: float, high: float, offset: float) -> bool {
+    if math.is_valid_float(stiffness) == false || math.is_valid_float(damping) == false || math.is_valid_float(limit_stiffness) == false { return false }
+    if math.is_valid_float(rest_length) == false || math.is_valid_float(low) == false || math.is_valid_float(high) == false { return false }
+    if math.is_valid_float(offset) == false { return false }
+    if stiffness < 0.0 || damping < 0.0 || limit_stiffness < 0.0 { return false }
+    return low <= high
+}
+
+// A fixed tendon of no joints yet: a spring of `stiffness` (N/m or N m per
+// unit of length) and `damping` towards `rest_length`, and one of
+// `limit_stiffness` back into [low, high] (0: no limit; -MAX_FLOAT and
+// MAX_FLOAT for an open side). Its joints come with
+// articulation_add_fixed_tendon_joint. The tendon's index, or -1.
+articulation_add_fixed_tendon(a: *Articulation, stiffness: float, damping: float, limit_stiffness: float, rest_length: float, low: float, high: float, offset: float) -> int {
+    if tendon_values_valid(stiffness, damping, limit_stiffness, rest_length, low, high, offset) == false { return 0 - 1 }
+    ensure_rows(a)
+    if a.tendon_count == a.tendon_capacity {
+        grown = math.max_int(4, 2 * a.tendon_capacity)
+        fresh = basics.alloc(grown * sizeof(FixedTendon))
+        if a.tendons != null {
+            memcpy(fresh, a.tendons, a.tendon_count * sizeof(FixedTendon))
+            basics.free_bytes(a.tendons, a.tendon_capacity * sizeof(FixedTendon))
+        }
+        a.tendons = fresh
+        a.tendon_capacity = grown
+    }
+    index = a.tendon_count
+    a.tendon_count = a.tendon_count + 1
+    t = tendon_at(a, index)
+    t.first = a.tendon_joint_count
+    t.count = 0
+    t.stiffness = stiffness
+    t.damping = damping
+    t.limit_stiffness = limit_stiffness
+    t.rest_length = rest_length
+    t.low = low
+    t.high = high
+    t.offset = offset
+    t.length = 0.0
+    t.response = 0.0
+    t.impulse = 0.0
+    t.limit_impulse = 0.0
+    a.wake_request = true
+    return index
+}
+
+// Link `link`'s joint (a revolute or a prismatic one, once a tendon)
+// into tendon `tendon`'s length, `coefficient` (non-zero) times its
+// coordinate. The joint's index in the tendon, or -1.
+articulation_add_fixed_tendon_joint(a: *Articulation, tendon: int, link: int, coefficient: float) -> int {
+    if tendon < 0 || tendon >= a.tendon_count || link < 0 || link >= a.count { return 0 - 1 }
+    if one_dof(articulation_link(a, link)) == false || math.is_valid_float(coefficient) == false || coefficient == 0.0 { return 0 - 1 }
+    t = tendon_at(a, tendon)
+    j = t.first
+    while j < t.first + t.count {
+        if tendon_joint_at(a, j).link == link { return 0 - 1 }
+        j = j + 1
+    }
+    if a.tendon_joint_count == a.tendon_joint_capacity {
+        grown = math.max_int(8, 2 * a.tendon_joint_capacity)
+        fresh = basics.alloc(grown * sizeof(TendonJoint))
+        if a.tendon_joints != null {
+            memcpy(fresh, a.tendon_joints, a.tendon_joint_count * sizeof(TendonJoint))
+            basics.free_bytes(a.tendon_joints, a.tendon_joint_capacity * sizeof(TendonJoint))
+        }
+        a.tendon_joints = fresh
+        a.tendon_joint_capacity = grown
+    }
+    // Into the tendon's run: the later tendons' joints move up one.
+    at = t.first + t.count
+    j = a.tendon_joint_count
+    while j > at {
+        memcpy(tendon_joint_at(a, j) as ptr, tendon_joint_at(a, j - 1) as ptr, sizeof(TendonJoint))
+        j = j - 1
+    }
+    a.tendon_joint_count = a.tendon_joint_count + 1
+    i = tendon + 1
+    while i < a.tendon_count {
+        later = tendon_at(a, i)
+        later.first = later.first + 1
+        i = i + 1
+    }
+    tj = tendon_joint_at(a, at)
+    tj.link = link
+    tj.coefficient = coefficient
+    t.count = t.count + 1
+    a.wake_request = true
+    return t.count - 1
+}
+
+articulation_fixed_tendon_count(a: *Articulation) -> int { return a.tendon_count }
+
+articulation_tendon_joint_count(a: *Articulation, tendon: int) -> int {
+    if tendon < 0 || tendon >= a.tendon_count { return 0 }
+    return tendon_at(a, tendon).count
+}
+
+// A new spring, from the next step.
+articulation_set_tendon_spring(a: *Articulation, tendon: int, stiffness: float, damping: float) {
+    if tendon < 0 || tendon >= a.tendon_count { return }
+    t = tendon_at(a, tendon)
+    if tendon_values_valid(stiffness, damping, t.limit_stiffness, t.rest_length, t.low, t.high, t.offset) == false { return }
+    if t.stiffness != stiffness || t.damping != damping { a.wake_request = true }
+    t.stiffness = stiffness
+    t.damping = damping
+}
+
+// A new rest length and offset, from the next step (a cable reeled in).
+articulation_set_tendon_rest_length(a: *Articulation, tendon: int, rest_length: float, offset: float) {
+    if tendon < 0 || tendon >= a.tendon_count { return }
+    t = tendon_at(a, tendon)
+    if tendon_values_valid(t.stiffness, t.damping, t.limit_stiffness, rest_length, t.low, t.high, offset) == false { return }
+    if t.rest_length != rest_length || t.offset != offset { a.wake_request = true }
+    t.rest_length = rest_length
+    t.offset = offset
+}
+
+// New limits and their spring (0: none), from the next step.
+articulation_set_tendon_limits(a: *Articulation, tendon: int, low: float, high: float, limit_stiffness: float) {
+    if tendon < 0 || tendon >= a.tendon_count { return }
+    t = tendon_at(a, tendon)
+    if tendon_values_valid(t.stiffness, t.damping, limit_stiffness, t.rest_length, low, high, t.offset) == false { return }
+    if t.low != low || t.high != high || t.limit_stiffness != limit_stiffness { a.wake_request = true }
+    t.low = low
+    t.high = high
+    t.limit_stiffness = limit_stiffness
+}
+
+tendon_length(a: *Articulation, t: *FixedTendon) -> float {
+    length = t.offset
+    j = t.first
+    while j < t.first + t.count {
+        tj = tendon_joint_at(a, j)
+        length = length + tj.coefficient * articulation_link(a, tj.link).position
+        j = j + 1
+    }
+    return length
+}
+
+// The tendon's length now, sum c_i q_i + offset.
+articulation_get_tendon_length(a: *Articulation, tendon: int) -> float {
+    if tendon < 0 || tendon >= a.tendon_count { return 0.0 }
+    return tendon_length(a, tendon_at(a, tendon))
+}
+
+// The impulse the tendon's spring applied along its length over the last
+// sub-step (each joint took c_i times it); its limit's apart.
+articulation_get_tendon_impulse(a: *Articulation, tendon: int) -> float {
+    if tendon < 0 || tendon >= a.tendon_count { return 0.0 }
+    return tendon_at(a, tendon).impulse
+}
+
+articulation_get_tendon_limit_impulse(a: *Articulation, tendon: int) -> float {
+    if tendon < 0 || tendon >= a.tendon_count { return 0.0 }
+    return tendon_at(a, tendon).limit_impulse
+}
+
+// The tendon's response at the last prepare: the change of dL/dt per unit
+// impulse along it, J M^-1 J^T.
+articulation_get_tendon_response(a: *Articulation, tendon: int) -> float {
+    if tendon < 0 || tendon >= a.tendon_count { return 0.0 }
+    return tendon_at(a, tendon).response
+}
+
+// Each tendon's length at the sub-step's start and its response: the test
+// impulse J^T (c_i on each joint) up the joints' paths at once, the rates'
+// change down them, r = sum c_i dq_i, O(joints x depth), as a mimic
+// joint's. A limit's impulse is dropped when the length is inside it or
+// on the side it does not push from.
+prepare_tendons(a: *Articulation) {
+    i = 0
+    while i < a.tendon_count {
+        t = tendon_at(a, i)
+        t.length = tendon_length(a, t)
+        j = t.first
+        while j < t.first + t.count {
+            clear_deferred_path(a, tendon_joint_at(a, j).link)
+            j = j + 1
+        }
+        j = t.first
+        while j < t.first + t.count {
+            tj = tendon_joint_at(a, j)
+            deferred_joint_impulse(a, tj.link, tj.coefficient)
+            j = j + 1
+        }
+        r = 0.0
+        j = t.first
+        while j < t.first + t.count {
+            tj = tendon_joint_at(a, j)
+            r = r + tj.coefficient * deferred_joint_rate_change(a, tj.link)
+            j = j + 1
+        }
+        j = t.first
+        while j < t.first + t.count {
+            clear_deferred_path(a, tendon_joint_at(a, j).link)
+            j = j + 1
+        }
+        t.response = r
+        if t.limit_stiffness <= 0.0 { t.limit_impulse = 0.0 }
+        if t.length <= t.high && t.limit_impulse < 0.0 { t.limit_impulse = 0.0 }
+        if t.length >= t.low && t.limit_impulse > 0.0 { t.limit_impulse = 0.0 }
+        i = i + 1
+    }
+    a.impulse_stamp = a.impulse_stamp + 1
+}
+
+// An implicit spring's new accumulated impulse along a row (a drive's,
+// PhysX's computeSpringParams): of stiffness k and damping d, `e` the
+// error it closes, v the row's rate with `old` in it, r its response.
+tendon_spring(h: float, k: float, d: float, e: float, v: float, response: float, old: float) -> float {
+    gain = h * (h * k + d)
+    return (h * k * e - gain * v + gain * response * old) / (1.0 + gain * response)
+}
+
+// One pass over the tendons, ahead of the mimic joints (PhysX's order),
+// Gauss-Seidel in the deferred pass: each one's rate dL/dt read through
+// the impulses before it, its spring's then its limit's impulse, the
+// change gathered up every joint's path, c_i times it. The same in the
+// biased and the relax pass: a spring, as a drive.
+solve_tendons(a: *Articulation, h: float) -> bool {
+    moved = false
+    i = 0
+    while i < a.tendon_count {
+        t = tendon_at(a, i)
+        if t.response > 0.0 {
+            v = 0.0
+            j = t.first
+            while j < t.first + t.count {
+                tj = tendon_joint_at(a, j)
+                rate = articulation_link(a, tj.link).velocity.x
+                if moved { rate = rate + deferred_joint_rate_change(a, tj.link) }
+                v = v + tj.coefficient * rate
+                j = j + 1
+            }
+            spring = tendon_spring(h, t.stiffness, t.damping, t.rest_length - t.length, v, t.response, t.impulse)
+            delta = spring - t.impulse
+            t.impulse = spring
+            v = v + t.response * delta
+            limit = 0.0
+            if t.limit_stiffness > 0.0 && t.length > t.high {
+                limit = math.min_float(tendon_spring(h, t.limit_stiffness, t.damping, t.high - t.length, v, t.response, t.limit_impulse), 0.0)
+            } else if t.limit_stiffness > 0.0 && t.length < t.low {
+                limit = math.max_float(tendon_spring(h, t.limit_stiffness, t.damping, t.low - t.length, v, t.response, t.limit_impulse), 0.0)
+            }
+            delta = delta + limit - t.limit_impulse
+            t.limit_impulse = limit
+            if delta != 0.0 {
+                j = t.first
+                while j < t.first + t.count {
+                    tj = tendon_joint_at(a, j)
+                    deferred_joint_impulse(a, tj.link, tj.coefficient * delta)
+                    j = j + 1
+                }
+                moved = true
+            }
+        }
+        i = i + 1
+    }
+    return moved
+}
+
+// Whether any joint has a limit, a drive or friction on, a mimic joint
+// couples two, or a tendon pulls on any (armature alone needs no rows).
 articulation_has_joint_rows(a: *Articulation) -> bool {
     if a.rows == null { return false }
-    if a.mimic_count > 0 { return true }
+    if a.mimic_count > 0 || a.tendon_joint_count > 0 { return true }
     i = 0
     while i < a.count {
         if row_active(joint_row(a, i)) { return true }
@@ -2624,6 +3031,7 @@ articulation_prepare_joint_rows(a: *Articulation, h: float) {
         }
         i = i + 1
     }
+    prepare_tendons(a)
     prepare_mimics(a)
 }
 
@@ -2865,6 +3273,22 @@ articulation_warm_start_joint_rows(a: *Articulation) {
         }
         i = i + 1
     }
+    i = 0
+    while i < a.tendon_count {
+        t = tendon_at(a, i)
+        total = t.impulse + t.limit_impulse
+        if total != 0.0 {
+            j = t.first
+            while j < t.first + t.count {
+                tj = tendon_joint_at(a, j)
+                s = sweep_link(a, tj.link)
+                s.tau = math.vec3(s.tau.x + tj.coefficient * total, s.tau.y, s.tau.z)
+                j = j + 1
+            }
+            any = true
+        }
+        i = i + 1
+    }
     if any { apply_joint_impulses(a) }
 }
 
@@ -2909,7 +3333,7 @@ limit_side(a: *Articulation, h: float, c: float, v: float, response: float, old:
 // the same in either pass, as a body's springs are.
 articulation_solve_joint_rows(a: *Articulation, h: float, use_bias: bool) {
     if a.rows == null { return }
-    solve_mimics(a, h, use_bias)
+    solve_couplings(a, h, use_bias)
     a.swept = false
     i = 0
     while i < a.count {
