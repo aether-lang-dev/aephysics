@@ -245,6 +245,25 @@ kind, posed and moving.
 |---|---|---|---|
 | mass matrix (`computeMassMatrix`) | 5.41 | **3.29** | 3.44 |
 
+### A world's trees take their inertias once a pose (2026-12-11, #320)
+
+A world took the articulated-body algorithm whole at its step's start
+and then twice each sub-step: in the velocities' half and after the
+positions' half. The velocities' half of a sub-step runs at the pose the
+positions' half before it (or the step's start) took the inertias at, so
+that half now passes only the biases up, as PhysX's sub-steps reuse the
+step's. The inertias are the same numbers: the world state's hash after
+600 steps of each scene is unchanged, bit for bit. Best of three
+alternating runs, ms per step:
+
+| scene | before | after | PhysX TGS, 4 sub-steps 1/1 |
+|---|---|---|---|
+| tree in a world, on the ground | 0.194 | **0.173** | 0.137 |
+| tree in a world, colliding with itself | 0.281 | **0.261** | 0.152 |
+| tree in a world, driven and limited | 0.265 | **0.249** | 0.147 |
+| tree in a world, damped joints, sleeping | 0.091 | **0.082** | |
+| tree in a world, under 64 boxes | 0.413 | **0.399** | |
+
 ### Energy: what holds and what is only bounded (2026-12-11, #315)
 
 Both benches now print each standalone tree's energy gained between step

@@ -941,7 +941,7 @@ at 4 sub-steps). Against PhysX 5.13's articulations on the same scenes
 ([bench/RESULTS.md](../bench/RESULTS.md#articulations-against-physxs-2026-12-10-252)),
 a free tree's sub-step costs a half to a third of PhysX's TGS sub-step,
 while a tree on the ground cost about three times PhysX's until #271 made
-it 1.6 to 2 times, and PhysX's recommended single step blows up on the
+it 1.6 to 2 times and #320 1.3 to 1.7 times, and PhysX's recommended single step blows up on the
 ragdolls that four sub-steps hold.
 
 ### Joint limits, drives, friction and armature
