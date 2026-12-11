@@ -209,12 +209,28 @@ The seven kinds:
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
-| compound | spheres, capsules, hulls and meshes baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
+| compound | spheres, capsules, hulls, meshes and cylinders baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
 spheres, capsules, hulls and cylinders, never with each other, so they
 belong on static and kinematic bodies. A compound's children are spheres,
-capsules, hulls and meshes; a cylinder child is not offered yet (#306).
+capsules, hulls, meshes and cylinders.
+
+**A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
+material }` in the definition's `cylinders` and `cylinder_count`, the
+cylinder given as a cylinder shape takes it (its caps' centres and its
+radius, in the compound's frame). Box3D has no cylinder, so they come after
+its kinds in the child order (capsules, hulls, meshes, spheres, then
+cylinders) and Box3D's children keep their indices. A cylinder child is
+the lone cylinder in every query and contact: a ray, a shape cast, an
+overlap and the mover's planes give what the lone cylinder gives at the
+same place, to the bit, with the child's index and material; a box dropped
+on a compound's lying log runs the course it runs on a lone cylinder, to
+the bit; a torn wheel on a compound's disc gains 0.005 m/s at most and
+rises at 0.14 m/s at most; a 5 cm ball at 300 m/s stops on a 2 cm disc
+(`tests/test_compound_cylinder.ae`). A compound's bytes carry its
+cylinders, and a block whose cylinder has no length or radius, is off the
+numbers or has its material past the table is refused.
 
 **Cylinders (#305).** A cylinder rolls as a wheel rolls. Its contacts are
 PhysX 5.13's convex core (`aephysics.convex_core`, from PhysX's

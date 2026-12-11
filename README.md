@@ -23,7 +23,7 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   motion locks, sleeping, bullets and continuous collision for fast bodies.
 - **Shapes:** spheres, capsules, cylinders (PhysX's convex core: a wheel
   rolls on a line, not on a polygon's corners), convex hulls (quickhull),
-  triangle meshes, height fields and baked compounds. Materials carry friction, restitution,
+  triangle meshes, height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
   off as the spring's frequency and damping say). A mesh or height field
