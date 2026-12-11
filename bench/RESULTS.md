@@ -181,9 +181,9 @@ TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
 | tree, driven and limited | 0.135; **0.072** at 1 iteration a pass | 0.101 | 0.041 |
 | chain, every joint limited | 0.269; **0.159** at 1 iteration a pass | 0.191 | 0.083 |
 | heavy chain: 40 links, 100 kg tip | **0.671** (implicit) | 0.084, does not hold (#315) | 0.034, does not hold |
-| tree on the ground (torso box, capsule limbs) | 0.172 (0.376 before #271) | **0.139** | blew up at step 200 |
-| tree spread, colliding with itself | 0.219 (0.557 before #271, 0.258 before #324) | **0.152** | blew up at step 78 |
-| tree on the ground, driven and limited | 0.245; 0.181 at 1 iteration a pass (0.391 before #271) | **0.148** | 0.058 |
+| tree on the ground (torso box, capsule limbs) | 0.164 (0.376 before #271) | **0.139** | blew up at step 200 |
+| tree spread, colliding with itself | 0.210 (0.557 before #271, 0.258 before #324) | **0.152** | blew up at step 78 |
+| tree on the ground, driven and limited | 0.237; 0.175 at 1 iteration a pass (0.391 before #271) | **0.148** | 0.058 |
 
 | query on the tree (78 dofs), us a call | aephysics | PhysX |
 |---|---|---|
@@ -210,7 +210,7 @@ What it says:
   link took that link's impulse response down and up the tree, where
   PhysX computes a link's response once a sub-step and shares it among
   its contacts. #271 took that, and at the like-for-like budget it is now
-  1.2 to 1.45 times (#324, measured again 2026-12-11; the driven tree at
+  1.18 to 1.38 times (#324, measured again 2026-12-11; the driven tree at
   one iteration a pass, as for the tree alone): the deferred impulse
   passes, the Omega pass and the joint rows' sweep are most of what is
   left.
@@ -295,6 +295,32 @@ energy within 200 steps, and its tree on the ground blows up at step 51
 default); its explicit step on the heavy chain gains 3,700 J over the
 500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
 at 1.5 ms (0.67 ms since, below).
+
+### The floating root's solve factored once a pose (2026-12-11, #324)
+
+A floating root's acceleration and every impulse through the tree solve
+its 6x6 articulated inertia (by its Schur complement): six times for its
+Omega, once a flush of the deferred impulses, once for the rows'
+responses, each inverting the angular block and the Schur complement
+again. The inertia changes only where the articulated-body algorithm
+takes it, so its factors (the angular block's inverse, the Schur
+complement's cofactors and inverse determinant, as math.solve3 takes
+them) are taken there and kept in the tree; each solve is the products
+alone, the same to the bit. Every checksum of the articulation bench and
+the golden trace are unchanged.
+
+Best of five alternating runs, ms per step:
+
+| scene | before | after |
+|---|---|---|
+| tree (floating, 25 links) | 0.0295 | **0.0265** |
+| tree, implicit | 1.234 | **1.150** |
+| tree, driven and limited, 1 iteration | 0.0709 | **0.0673** |
+| tree in a world, on the ground | 0.175 | **0.164** |
+| tree in a world, colliding with itself | 0.223 | **0.210** |
+| tree in a world, driven and limited, 1 iteration | 0.183 | **0.175** |
+| tree in a world, under 64 boxes | 0.371 | **0.354** |
+| fixed-root chains and trains | | unchanged |
 
 ### Coupled contacts taken once a pose (2026-12-11, #324)
 

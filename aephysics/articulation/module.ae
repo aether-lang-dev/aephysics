@@ -107,6 +107,22 @@ struct SpatialMatrix {
     ll: Matrix3
 }
 
+// A symmetric positive definite SpatialMatrix's solve taken apart
+// (spatial_solve): its angular block's inverse, its off-diagonal blocks,
+// and its Schur complement's cofactor rows and inverse determinant
+// (math.solve3's), so a floating root's many solves at one pose cost the
+// products alone, each the same to the bit (#324).
+struct SpatialFactor {
+    aa_inv: Matrix3
+    al: Matrix3
+    la: Matrix3
+    sx: Vec3
+    sy: Vec3
+    sz: Vec3
+    inv: float
+    solvable: bool
+}
+
 // The Plucker transform from a frame A to a frame B (Featherstone's
 // B_X_A): `e` turns A's coordinates into B's, `r` is B's origin in A's
 // coordinates.
@@ -217,6 +233,9 @@ struct Articulation {
     sweep: ptr
     swept: bool                    // the sweep's pass has moved something yet
     joint_iterations: int
+    // The floating root's articulated inertia factored (spatial_factor),
+    // taken where the inertias are (accelerations).
+    root_factor: SpatialFactor
     limit_hertz: float
     limit_damping_ratio: float
     // A setter changed what moves the tree (#269): a world it sleeps in
@@ -501,11 +520,37 @@ plucker_transform_inertia(x: Plucker, m: SpatialMatrix) -> SpatialMatrix {
 
 // M x = b for a symmetric positive definite M, by its Schur complement.
 spatial_solve(m: SpatialMatrix, b: SpatialVector) -> SpatialVector {
+    f = spatial_factor(m)
+    return spatial_solve_factored(&f, b)
+}
+
+spatial_factor(m: SpatialMatrix) -> SpatialFactor {
     aa_inv = math.invert_matrix(m.aa)
     schur = math.sub_mm(m.ll, math.mul_mm(m.la, math.mul_mm(aa_inv, m.al)))
-    linear = math.solve3(schur, math.sub(b.linear, math.mul_mv(m.la, math.mul_mv(aa_inv, b.angular))))
-    angular = math.mul_mv(aa_inv, math.sub(b.angular, math.mul_mv(m.al, linear)))
+    d = math.det(schur)
+    f = SpatialFactor { aa_inv: aa_inv, al: m.al, la: m.la, sx: math.vec3_zero(), sy: math.vec3_zero(), sz: math.vec3_zero(), inv: 0.0, solvable: false }
+    if math.abs_float(d) > 1000.0 * math.TINY {
+        f.solvable = true
+        f.inv = 1.0 / d
+        f.sx = math.cross(schur.cy, schur.cz)
+        f.sy = math.cross(schur.cz, schur.cx)
+        f.sz = math.cross(schur.cx, schur.cy)
+    }
+    return f
+}
+
+spatial_solve_factored(f: *SpatialFactor, b: SpatialVector) -> SpatialVector {
+    rhs = math.sub(b.linear, math.mul_mv(f.la, math.mul_mv(f.aa_inv, b.angular)))
+    linear = math.vec3_zero()
+    if f.solvable { linear = Vec3 { x: f.inv * math.dot(f.sx, rhs), y: f.inv * math.dot(f.sy, rhs), z: f.inv * math.dot(f.sz, rhs) } }
+    angular = math.mul_mv(f.aa_inv, math.sub(b.angular, math.mul_mv(f.al, linear)))
     return SpatialVector { angular: angular, linear: linear }
+}
+
+// The floating root's solve on its articulated inertia, factored once a
+// pose (accelerations).
+root_solve(a: *Articulation, b: SpatialVector) -> SpatialVector {
+    return spatial_solve_factored(&a.root_factor, b)
 }
 
 // --- the tree -----------------------------------------------------------------------------------
@@ -533,6 +578,7 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.sweep = null
     a.swept = false
     a.joint_iterations = 4
+    a.root_factor = SpatialFactor { aa_inv: math.mat3_zero(), al: math.mat3_zero(), la: math.mat3_zero(), sx: math.vec3_zero(), sy: math.vec3_zero(), sz: math.vec3_zero(), inv: 0.0, solvable: false }
     a.limit_hertz = 60.0
     a.limit_damping_ratio = 2.0
     a.wake_request = false
@@ -1264,6 +1310,7 @@ accelerations(a: *Articulation) {
         }
         i = i - 1
     }
+    if a.count > 0 && articulation_link(a, 0).kind == JOINT_FREE { a.root_factor = spatial_factor(articulation_link(a, 0).ia) }
     forward_accelerations(a)
 }
 
@@ -1332,7 +1379,7 @@ forward_accelerations(a: *Articulation) {
         base = spatial_zero()
         if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).a) }
         if link.kind == JOINT_FREE {
-            link.a = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.pa))
+            link.a = root_solve(a, spatial_scale(0.0 - 1.0, link.pa))
             a.root_acceleration = link.a
         } else if link.dofs > 0 {
             prime = spatial_add(base, link.c)
@@ -1637,7 +1684,7 @@ propagate_impulse(a: *Articulation, index: int, impulse: SpatialVector, last: in
         base = spatial_zero()
         if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).delta_v) }
         if link.kind == JOINT_FREE {
-            base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+            base = root_solve(a, spatial_scale(0.0 - 1.0, link.impulse_bias))
             if apply { a.root_velocity = spatial_add(a.root_velocity, base) }
         } else if link.dofs > 0 {
             u = math.vec3_zero()
@@ -1747,7 +1794,7 @@ deferred_delta_v(a: *Articulation, index: int) -> SpatialVector {
     base = spatial_zero()
     if link.parent >= 0 { base = plucker_apply_motion(link.x_up, deferred_delta_v(a, link.parent)) }
     if link.kind == JOINT_FREE {
-        base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+        base = root_solve(a, spatial_scale(0.0 - 1.0, link.impulse_bias))
     } else if link.dofs > 0 {
         dq = math.mul_mv(link.d_inv, math.sub(link.impulse_u, math.vec3(spatial_dot(link.u0, base), spatial_dot(link.u1, base), spatial_dot(link.u2, base))))
         if link.dofs == 1 { dq = math.vec3(dq.x, 0.0, 0.0) }
@@ -1818,7 +1865,7 @@ articulation_link_omegas(a: *Articulation, out: ptr) {
         k = 0
         if link.kind == JOINT_FREE {
             while k < 6 {
-                set_column(m, k, spatial_solve(link.ia, unit_force(k)))
+                set_column(m, k, root_solve(a, unit_force(k)))
                 k = k + 1
             }
         } else {
@@ -3643,7 +3690,7 @@ articulation_propagate_joint_impulse(a: *Articulation, index: int, tau: Vec3, ap
         base = spatial_zero()
         if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).delta_v) }
         if link.kind == JOINT_FREE {
-            base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+            base = root_solve(a, spatial_scale(0.0 - 1.0, link.impulse_bias))
             if apply { a.root_velocity = spatial_add(a.root_velocity, base) }
         } else if link.dofs > 0 {
             u = math.vec3_zero()
@@ -3822,7 +3869,7 @@ take_responses(a: *Articulation, index: int, link: *ArticulationLink, sl: *Sweep
     k = 0
     if link.kind == JOINT_FREE {
         while k < 6 {
-            set_column(&sl.self_response, k, spatial_solve(link.ia, unit_force(k)))
+            set_column(&sl.self_response, k, root_solve(a, unit_force(k)))
             k = k + 1
         }
         return
@@ -3964,7 +4011,7 @@ forward_joint_impulses(a: *Articulation, visited: bool) {
         base = spatial_zero()
         if link.parent >= 0 { base = plucker_apply_motion(link.x_up, articulation_link(a, link.parent).delta_v) }
         if link.kind == JOINT_FREE {
-            base = spatial_solve(link.ia, spatial_scale(0.0 - 1.0, link.impulse_bias))
+            base = root_solve(a, spatial_scale(0.0 - 1.0, link.impulse_bias))
             a.root_velocity = spatial_add(a.root_velocity, base)
         } else if link.dofs > 0 {
             dq = math.mul_mv(link.d_inv, math.sub(link.impulse_u, math.vec3(spatial_dot(link.u0, base), spatial_dot(link.u1, base), spatial_dot(link.u2, base))))
