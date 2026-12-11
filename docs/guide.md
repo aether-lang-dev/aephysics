@@ -191,26 +191,69 @@ shape_def.base_material.friction = 0.4
 
 dynamics.create_sphere_shape(body, &shape_def, manifold.sphere(math.vec3_zero(), 0.5))
 dynamics.create_capsule_shape(body, &shape_def, manifold.capsule(math.vec3(0.0, 0.0 - 0.5, 0.0), math.vec3(0.0, 0.5, 0.0), 0.25))
+// A wheel: a cylinder between two cap centres, flat-capped.
+dynamics.create_cylinder_shape(body, &shape_def, manifold.capsule(math.vec3(0.0 - 0.12, 0.0, 0.0), math.vec3(0.12, 0.0, 0.0), 0.33))
 
 box = hull.make_box_hull(0.5, 0.25, 1.0)       // half extents
 dynamics.create_hull_shape(body, &shape_def, box)
 hull.destroy_hull(box)                          // the world kept its own copy
 ```
 
-The six kinds:
+The seven kinds:
 
 | kind | geometry | made with |
 |---|---|---|
 | sphere | a centre and a radius | `manifold.sphere(center, radius)` |
 | capsule | two centres and a radius | `manifold.capsule(center1, center2, radius)` |
+| cylinder | its caps' two centres and a radius, flat-capped | `manifold.capsule(center1, center2, radius)` to `create_cylinder_shape` |
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
 | compound | spheres, capsules, hulls and meshes baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
-spheres, capsules and hulls, never with each other, so they belong on
-static and kinematic bodies.
+spheres, capsules, hulls and cylinders, never with each other, so they
+belong on static and kinematic bodies. A compound's children are spheres,
+capsules, hulls and meshes; a cylinder child is not offered yet (#306).
+
+**Cylinders (#305).** A cylinder rolls as a wheel rolls. Its contacts are
+PhysX 5.13's convex core (`aephysics.convex_core`, from PhysX's
+`GuConvexSupport.h` and `GuRefGjkEpa.h`): the shape is a support function,
+GJK and EPA find its closest points and depth against the other shape, and
+the two shapes' faces meeting along that axis are clipped into a patch of
+up to four points. Its side has no face, so lying on the ground it touches
+along the line under its axle, two points with the normal through the
+axle, and stood on a cap it touches with the cap. A 16-sided hull of the
+same size strikes the ground with its corners instead. A torn wheel
+(radius 0.33 m, 148 rad/s, 55 m/s) dropped onto a mesh, measured over the
+0.1 s after it lands (`tests/test_cylinder.ae`):
+
+| ground | cylinder: rises at | 16-sided hull: rises at |
+|---|---|---|
+| box | 0.10 m/s | 0 m/s |
+| mesh | 0 m/s | 11.4 m/s |
+| height field | 0 m/s | 10.0 m/s |
+| any, tumbling | 0.58 m/s at most | 4.84 m/s |
+
+It is a solid cylinder for its mass (m = ρπr²L, I = mr²/2 about its axis
+and m(3r² + L²)/12 across), its bounds are exact, rays and shape casts
+meet the exact cylinder (the cast by conservative advancement on the
+convex core's GJK), and it overlaps, senses and blocks the character mover
+as itself. Only the continuous collision sweeps a 16-sided prism around
+it, which stops no later than the cylinder would; the contacts that follow
+are the cylinder's. Its rolling resistance takes its radius. A cylinder of
+no length or no radius is refused; unlike a capsule, a short one is not
+made a sphere. `shape_get_capsule` reads its centres and radius back, and
+`shape_set_cylinder` changes them.
+
+A round surface's contact points are predicted through the sub-steps from
+the shape's core (its axle), which turns with the body, not from the
+points, which on a spinning wheel turn up off the ground: at 148 rad/s a
+wheel turns 0.6 rad a sub-step, and predicted from its points it sank
+6 cm into the ground before the next step found it. Spheres and capsules
+have the same choice behind `enable_round_contacts`, off by default so
+Box3D's scenes keep Box3D's results; see [Where aephysics goes past
+Box3D](#where-aephysics-goes-past-box3d).
 
 Who owns the geometry: a hull shape holds the world's own copy (equal hulls
 share one), so the caller may destroy its hull once the shape is made. A
@@ -252,8 +295,8 @@ After creation, a shape's density, filter, friction, restitution,
 material and rest offset can change (`shape_set_density`, `shape_set_filter`, `shape_set_rest_offset`,
 `shape_set_friction`, `shape_set_restitution`,
 `shape_set_surface_material`), and so can its geometry
-(`shape_set_sphere`, `shape_set_capsule`, `shape_set_hull`,
-`shape_set_mesh`). `destroy_shape(shape, update_body_mass)` removes one.
+(`shape_set_sphere`, `shape_set_capsule`, `shape_set_cylinder`,
+`shape_set_hull`, `shape_set_mesh`). `destroy_shape(shape, update_body_mass)` removes one.
 
 ### A body with its mass set by hand
 
@@ -286,7 +329,7 @@ same way: the program composes the mass properties itself.
 ## Materials and filtering
 
 A `SurfaceMaterial` has `friction` (default 0.6), `restitution` (0),
-`rolling_resistance` (spheres and capsules), `tangent_velocity` (a
+`rolling_resistance` (spheres, capsules and cylinders), `tangent_velocity` (a
 conveyor's surface speed in the shape's frame), `user_material_id` (passed
 through to events and query results) and `custom_color` for drawing. Two
 touching materials mix through the world's friction and restitution
@@ -1517,6 +1560,19 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   `shape_set_rest_offset`): the gap a body rests at over a mesh or height
   field, Box3D's fixed 5 mm by default, set per shape as PhysX's rest
   offset. See [Shapes](#shapes).
+- **Cylinders** (`create_cylinder_shape`), on PhysX's convex core: a wheel
+  that rolls on a line under its axle instead of a polygon's corners. See
+  [Shapes](#shapes).
+- **Round contacts** (`enable_round_contacts`, `WorldDef.enable_round_contacts`):
+  a sphere's or capsule's contact predicted through the sub-steps from its
+  core, as a cylinder's always is. Box3D predicts it from the contact point,
+  which turns with the body, so a rolling ball's point lifts off the ground
+  within the step: a 0.25 m ball rolling at 8 m/s rides 5 mm into the
+  ground and loses 0.023 m/s in 10 s with no rolling resistance, where with
+  this it rides 0.07 mm in and loses 0.0003 m/s; spinning at 148 rad/s it
+  sinks 6 cm (a 0.2 m capsule 3.5 cm), with this 0.08 mm at most.
+  `physics_world.enable_round_contacts(world_id, flag)` turns it on or off
+  on a live world.
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the
   game drives hard does not sink into what it pushes.

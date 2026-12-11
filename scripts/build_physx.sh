@@ -4,7 +4,8 @@
 # its supported Windows toolchain, Visual Studio 2022, and the bake program
 # bench/bake_physx.cpp linked against them into target/bake_physx.exe, and
 # the articulation bench bench/articulation_physx.cpp into
-# target/articulation_physx.exe.
+# target/articulation_physx.exe, and the cylinder bench
+# bench/cylinder_physx.cpp into target/cylinder_physx.exe.
 # Windows only: PhysX does not support MinGW.
 #
 #   scripts/build_physx.sh
@@ -45,6 +46,7 @@ cat > target/build_bake_physx.bat <<BAT
 call "$vs/VC/Auxiliary/Build/vcvars64.bat" >nul
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/bake_physx.cpp /Fetarget/bake_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/articulation_physx.cpp /Fetarget/articulation_physx.exe /Fotarget/ /link $libs
+cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/cylinder_physx.cpp /Fetarget/cylinder_physx.exe /Fotarget/ /link $libs
 BAT
 cmd //c "target\build_bake_physx.bat" >/dev/null
 echo "physx built: $PHYSX_REF, target/bake_physx.exe, target/articulation_physx.exe"

@@ -1,0 +1,1315 @@
+// aephysics.convex_core -- convex shapes given by a support function: a
+// core (a point, a segment, a cylinder, or a point cloud) and a margin
+// around it, their distance and depth by GJK and EPA on the support, and
+// a contact patch of up to four points from the two shapes' contacting
+// faces (#305).
+//
+// The shape is PhysX 5.13's convex core (GuConvexSupport.h, GuRefGjkEpa.h
+// and GuConvexSupport.cpp, NVIDIA, BSD-3-Clause): every core gives a local
+// support and a contact face (up to four points of the face that meets a
+// direction, none for a round part), GJK finds the closest points and the
+// axis, EPA the depth when they overlap, and the faces clipped against
+// each other along the axis make the patch. A round part has no face, so a
+// cylinder rolling on a face touches it along its side's line under the
+// axle and nowhere else, and its normal passes through the axle.
+//
+// Names are PhysX's in snake case: generateContacts is generate_contacts.
+// Differences: the cores this engine needs (point, segment, cylinder,
+// points), a cylinder given by its half length rather than its height;
+// PhysX's fixed arrays are structs of named fields or float arrays on the
+// stack.
+import aephysics.math
+
+exports (
+    CORE_POINT, CORE_SEGMENT, CORE_CYLINDER, CORE_POINTS, MAX_CONTACTS,
+    ConvexShape, ContactPatch, GjkResult,
+    convex_shape, point_core, segment_core, cylinder_core, points_core,
+    convex_support, support_local, convex_bounds_lower, convex_bounds_upper,
+    gjk_distance, gjk_distance_from, signed_distance, generate_contacts, generate_contacts_from, generate_plane_contacts, patch_point, patch_depth
+)
+
+const CORE_POINT = 0
+const CORE_SEGMENT = 1
+const CORE_CYLINDER = 2
+const CORE_POINTS = 3
+
+const MAX_CONTACTS = 4
+const MAX_FACE_POINTS = 4
+const BIG = 340282346600000000000000000000000000000.0
+// PhysX's single-precision epsilon, which its tolerances are in.
+const FLT_EPS = 0.00000011920929
+// The contact face's tolerances: within ~8 degrees of a face's normal, or
+// of perpendicular to a line.
+const FACE_COS = 0.99
+const LINE_COS = 0.14
+
+// A convex shape: its core in its own frame, a margin around it, and
+// where it is. A sphere is a point with a margin, a capsule a segment
+// along x with one.
+struct ConvexShape {
+    kind: int
+    half_length: float     // a segment's or a cylinder's, along x
+    radius: float          // a cylinder's
+    points: ptr            // Vec3[count] for CORE_POINTS, in the shape's frame
+    count: int
+    margin: float
+    pose: Transform
+}
+
+convex_shape(kind: int, half_length: float, radius: float, points: @keep ptr, count: int, margin: float, pose: Transform) -> ConvexShape {
+    return ConvexShape { kind: kind, half_length: half_length, radius: radius, points: points, count: count, margin: margin, pose: pose }
+}
+
+point_core(margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_POINT, 0.0, 0.0, null, 0, margin, pose) }
+segment_core(half_length: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_SEGMENT, half_length, 0.0, null, 0, margin, pose) }
+cylinder_core(half_length: float, radius: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_CYLINDER, half_length, radius, null, 0, margin, pose) }
+points_core(points: @keep ptr, count: int, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_POINTS, 0.0, 0.0, points, count, margin, pose) }
+
+sign1(x: float) -> float {
+    if x >= 0.0 { return 1.0 }
+    return 0.0 - 1.0
+}
+
+core_point(s: *ConvexShape, i: int) -> Vec3 { return (s.points as Vec3[])[i] }
+
+// The farthest point of the core along `dir`, in its frame (no margin).
+support_local(s: *ConvexShape, dir: Vec3) -> Vec3 {
+    if s.kind == CORE_SEGMENT { return math.vec3(sign1(dir.x) * s.half_length, 0.0, 0.0) }
+    if s.kind == CORE_CYLINDER {
+        d = math.normalize(dir)
+        if math.abs_float(d.y) < 0.00001 && math.abs_float(d.z) < 0.00001 { return math.vec3(sign1(d.x) * s.half_length, s.radius, 0.0) }
+        return math.add(math.vec3(sign1(d.x) * s.half_length, 0.0, 0.0), math.mul_sv(s.radius, math.normalize(math.vec3(0.0, d.y, d.z))))
+    }
+    if s.kind == CORE_POINTS {
+        if s.points == null || s.count == 0 { return math.vec3_zero() }
+        best = 0
+        top = 0.0 - BIG
+        i = 0
+        while i < s.count {
+            dot = math.dot(dir, core_point(s, i))
+            if dot > top {
+                top = dot
+                best = i
+            }
+            i = i + 1
+        }
+        return core_point(s, best)
+    }
+    return math.vec3_zero()
+}
+
+// The farthest point of the shape, margin included, along a unit `dir`
+// in the world.
+convex_support(s: *ConvexShape, dir: Vec3) -> Vec3 {
+    p = math.transform_point(s.pose, support_local(s, math.inv_rotate_vector(s.pose.q, dir)))
+    return math.add(p, math.mul_sv(s.margin, dir))
+}
+
+convex_bounds_lower(s: *ConvexShape) -> Vec3 {
+    return math.vec3(convex_support(s, math.vec3(0.0 - 1.0, 0.0, 0.0)).x, convex_support(s, math.vec3(0.0, 0.0 - 1.0, 0.0)).y, convex_support(s, math.vec3(0.0, 0.0, 0.0 - 1.0)).z)
+}
+
+convex_bounds_upper(s: *ConvexShape) -> Vec3 {
+    return math.vec3(convex_support(s, math.vec3_axis_x()).x, convex_support(s, math.vec3_axis_y()).y, convex_support(s, math.vec3_axis_z()).z)
+}
+
+// --- polygons ---------------------------------------------------------------------------------------
+
+// Up to 16 points, each with a value (a depth), on the stack.
+struct Poly {
+    x: float[16]
+    y: float[16]
+    z: float[16]
+    w: float[16]
+    n: int
+}
+
+new_poly() -> Poly { return Poly { n: 0 } }
+poly_at(p: *Poly, i: int) -> Vec3 { return math.vec3(p.x[i], p.y[i], p.z[i]) }
+
+poly_put(p: *Poly, i: int, v: Vec3, w: float) {
+    p.x[i] = v.x
+    p.y[i] = v.y
+    p.z[i] = v.z
+    p.w[i] = w
+}
+
+poly_push(p: *Poly, v: Vec3, w: float) {
+    if p.n >= 16 { return }
+    poly_put(p, p.n, v, w)
+    p.n = p.n + 1
+}
+
+poly_swap(p: *Poly, i: int, j: int) {
+    a = poly_at(p, i)
+    wa = p.w[i]
+    poly_put(p, i, poly_at(p, j), p.w[j])
+    poly_put(p, j, a, wa)
+}
+
+// Indices into a Poly, up to four.
+struct Picks {
+    i0: int
+    i1: int
+    i2: int
+    i3: int
+    n: int
+}
+
+pick(k: *Picks, i: int) -> int {
+    if i == 0 { return k.i0 }
+    if i == 1 { return k.i1 }
+    if i == 2 { return k.i2 }
+    return k.i3
+}
+
+pick_push(k: *Picks, index: int) {
+    if k.n == 0 { k.i0 = index }
+    else if k.n == 1 { k.i1 = index }
+    else if k.n == 2 { k.i2 = index }
+    else { k.i3 = index }
+    k.n = k.n + 1
+}
+
+// Up to four of the points making the biggest polygon about `normal`
+// (PhysX's reducePolygon): the two farthest apart (the first and the one
+// farthest from it with `keep_first`), then the farthest on either side of
+// the line through them.
+reduce_polygon(p: *Poly, normal: Vec3, keep_first: bool) -> Picks {
+    k = Picks { i0: 0, i1: 0, i2: 0, i3: 0, n: 0 }
+    pi0 = 0 - 1
+    pi1 = 0 - 1
+    if keep_first {
+        pi0 = 0
+        top = 0.0 - BIG
+        j = 0
+        while j < p.n {
+            d = math.length_squared(math.sub(poly_at(p, j), poly_at(p, 0)))
+            if d > top + FLT_EPS {
+                top = d
+                pi1 = j
+            }
+            j = j + 1
+        }
+    } else {
+        top = 0.0 - BIG
+        i = 0
+        while i < p.n {
+            j = 0
+            while j < p.n {
+                d = math.length_squared(math.sub(poly_at(p, j), poly_at(p, i)))
+                if d > top + FLT_EPS {
+                    top = d
+                    pi0 = i
+                    pi1 = j
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    if pi0 < 0 || pi1 < 0 { return k }
+    if pi0 == pi1 {
+        pick_push(&k, pi0)
+        return k
+    }
+    p0 = poly_at(p, pi0)
+    n01 = math.cross(normal, math.sub(poly_at(p, pi1), p0))
+    pi2 = 0 - 1
+    pi3 = 0 - 1
+    low = 0.0
+    high = 0.0
+    i = 0
+    while i < p.n {
+        d = math.dot(n01, math.sub(poly_at(p, i), p0))
+        if d < low - FLT_EPS {
+            pi2 = i
+            low = d
+        }
+        if d > high + FLT_EPS {
+            pi3 = i
+            high = d
+        }
+        i = i + 1
+    }
+    pick_push(&k, pi0)
+    pick_push(&k, pi1)
+    if pi2 >= 0 && pi2 != pi0 && pi2 != pi1 { pick_push(&k, pi2) }
+    if pi3 >= 0 && pi3 != pi0 && pi3 != pi1 && pi3 != pi2 { pick_push(&k, pi3) }
+    return k
+}
+
+// --- contact faces ----------------------------------------------------------------------------------
+
+// The points of a face (up to four) and its normal.
+struct Face {
+    normal: Vec3
+    points: Poly
+}
+
+// The points turned about `normal` through `center` until the first lies
+// towards `ref` (PhysX's rotatePoints): a cap's four points put where the
+// contact is.
+rotate_points(f: *Face, center: Vec3, ref: Vec3, normal: Vec3) {
+    dir0 = math.normalize(math.sub(poly_at(&f.points, 0), center))
+    if math.length_squared(dir0) == 0.0 { return }
+    rel = math.sub(ref, center)
+    dir1 = math.normalize(math.sub(rel, math.mul_sv(math.dot(normal, rel), normal)))
+    if math.length_squared(dir1) == 0.0 { return }
+    if math.length_squared(math.cross(dir0, dir1)) < FLT_EPS * FLT_EPS { return }
+    q = math.compute_quat_between_unit_vectors(dir0, dir1)
+    i = 0
+    while i < f.points.n {
+        poly_put(&f.points, i, math.add(center, math.rotate_vector(q, math.sub(poly_at(&f.points, i), center))), 0.0)
+        i = i + 1
+    }
+}
+
+// The core's face meeting the local direction `d` (its points in the
+// shape's frame), none for a round part or a direction between faces.
+contact_face_local(s: *ConvexShape, dir: Vec3, ref: Vec3, f: *Face) {
+    f.points.n = 0
+    f.normal = math.vec3_zero()
+    d = math.normalize(dir)
+    if s.kind == CORE_SEGMENT {
+        if math.abs_float(d.x) < LINE_COS {
+            f.normal = math.normalize(math.vec3(0.0, d.y, d.z))
+            poly_push(&f.points, math.vec3(s.half_length, 0.0, 0.0), 0.0)
+            poly_push(&f.points, math.vec3(0.0 - s.half_length, 0.0, 0.0), 0.0)
+        }
+        return
+    }
+    if s.kind == CORE_CYLINDER {
+        h = s.half_length
+        r = s.radius
+        if math.abs_float(d.x) > FACE_COS && r > 0.0 {
+            sx = sign1(d.x)
+            f.normal = math.vec3(sx, 0.0, 0.0)
+            poly_push(&f.points, math.vec3(sx * h, r, 0.0), 0.0)
+            poly_push(&f.points, math.vec3(sx * h, 0.0, r), 0.0)
+            poly_push(&f.points, math.vec3(sx * h, 0.0 - r, 0.0), 0.0)
+            poly_push(&f.points, math.vec3(sx * h, 0.0, 0.0 - r), 0.0)
+            rotate_points(f, math.vec3(sx * h, 0.0, 0.0), ref, f.normal)
+        } else if math.abs_float(d.x) < LINE_COS && h > 0.0 {
+            dr = math.normalize(math.vec3(0.0, d.y, d.z))
+            f.normal = dr
+            poly_push(&f.points, math.add(math.vec3(h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
+            poly_push(&f.points, math.add(math.vec3(0.0 - h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
+        }
+        return
+    }
+    if s.kind == CORE_POINTS { points_face(s, dir, f) }
+}
+
+// A point cloud's face (PhysX's contactFace for ePOINTS): the plane
+// through the three points farthest along `dir`, or the line through two,
+// when its normal is within ~8 degrees of `dir`; then every point on that
+// plane, reduced to the four making the biggest polygon.
+points_face(s: *ConvexShape, dir: Vec3, f: *Face) {
+    if s.points == null || s.count == 0 { return }
+    i0 = 0 - 1
+    i1 = 0 - 1
+    i2 = 0 - 1
+    d0 = 0.0 - BIG
+    d1 = 0.0 - BIG
+    d2 = 0.0 - BIG
+    i = 0
+    while i < s.count {
+        dot = math.dot(dir, core_point(s, i))
+        if dot > d0 {
+            d2 = d1
+            i2 = i1
+            d1 = d0
+            i1 = i0
+            d0 = dot
+            i0 = i
+        } else if dot > d1 {
+            d2 = d1
+            i2 = i1
+            d1 = dot
+            i1 = i
+        } else if dot > d2 {
+            d2 = dot
+            i2 = i
+        }
+        i = i + 1
+    }
+    if i1 < 0 { return }
+    p0 = core_point(s, i0)
+    normal = math.vec3_zero()
+    if i2 < 0 {
+        e = math.sub(core_point(s, i1), p0)
+        n = math.normalize(math.cross(math.cross(dir, e), e))
+        if math.dot(dir, n) > FACE_COS { normal = n } else { return }
+    } else {
+        e1 = math.sub(core_point(s, i1), p0)
+        e2 = math.sub(core_point(s, i2), p0)
+        n0 = math.normalize(math.cross(e1, e2))
+        dot0 = math.dot(dir, n0)
+        if dot0 > FACE_COS {
+            normal = n0
+        } else if dot0 < 0.0 - FACE_COS {
+            normal = math.neg(n0)
+        } else {
+            n1 = math.normalize(math.cross(math.cross(e1, dir), e1))
+            if math.dot(dir, n1) > FACE_COS {
+                normal = n1
+            } else {
+                n2 = math.normalize(math.cross(math.cross(e2, dir), e2))
+                if math.dot(dir, n2) > FACE_COS { normal = n2 } else { return }
+            }
+        }
+    }
+    f.normal = normal
+    top = math.dot(normal, p0)
+    // Every point on the face, the one deepest along `dir` first, kept to
+    // the four making the biggest polygon as they come.
+    i = 0
+    while i < s.count {
+        p = core_point(s, i)
+        if math.abs_float(math.dot(normal, p) - top) < 0.0001 {
+            grown = new_poly()
+            poly_push(&grown, p, 0.0)
+            j = 0
+            while j < f.points.n {
+                poly_push(&grown, poly_at(&f.points, j), 0.0)
+                j = j + 1
+            }
+            j = 1
+            while j < grown.n {
+                if math.dot(poly_at(&grown, 0), dir) < math.dot(poly_at(&grown, j), dir) { poly_swap(&grown, 0, j) }
+                j = j + 1
+            }
+            k = reduce_polygon(&grown, dir, true)
+            f.points.n = 0
+            j = 0
+            while j < k.n {
+                poly_push(&f.points, poly_at(&grown, pick(&k, j)), 0.0)
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    if f.points.n < 2 { f.points.n = 0 }
+}
+
+// The shape's face meeting the world direction `dir` near `point`, in the
+// world, its points carried out by the margin.
+contact_face(s: *ConvexShape, dir: Vec3, point: Vec3, f: *Face) {
+    contact_face_local(s, math.inv_rotate_vector(s.pose.q, dir), math.inv_transform_point(s.pose, point), f)
+    f.normal = math.rotate_vector(s.pose.q, f.normal)
+    i = 0
+    while i < f.points.n {
+        poly_put(&f.points, i, math.add(math.transform_point(s.pose, poly_at(&f.points, i)), math.mul_sv(s.margin, f.normal)), 0.0)
+        i = i + 1
+    }
+}
+
+// --- GJK and EPA on the cores (PhysX's RefGjkEpa) --------------------------------------------------
+
+const MAX_VERTS = 32
+
+// A shape's support points so far, welded within its accuracy (1% of its
+// extent), so the algorithms can tell a point they have seen.
+struct Verts {
+    x: float[32]
+    y: float[32]
+    z: float[32]
+    n: int
+    accuracy: float
+}
+
+new_verts(s: *ConvexShape) -> Verts {
+    v = Verts { n: 0, accuracy: 0.0 }
+    lower = math.vec3(support_local(s, math.vec3(0.0 - 1.0, 0.0, 0.0)).x, support_local(s, math.vec3(0.0, 0.0 - 1.0, 0.0)).y, support_local(s, math.vec3(0.0, 0.0, 0.0 - 1.0)).z)
+    upper = math.vec3(support_local(s, math.vec3_axis_x()).x, support_local(s, math.vec3_axis_y()).y, support_local(s, math.vec3_axis_z()).z)
+    e = math.sub(upper, lower)
+    // 1% of the thinnest way through the core, where PhysX takes 1% of the
+    // widest: a support point within it of a known one is that one, so on
+    // a slab (a 400 m by 2 m ground box) the widest's 4 m welded the top
+    // face's corners onto the bottom's and GJK met a ground 2 m too low.
+    // A segment's or a point's zero widths do not count.
+    thinnest = BIG
+    if e.x > FLT_EPS { thinnest = e.x }
+    if e.y > FLT_EPS { thinnest = math.min_float(thinnest, e.y) }
+    if e.z > FLT_EPS { thinnest = math.min_float(thinnest, e.z) }
+    if thinnest == BIG { thinnest = 0.0 }
+    v.accuracy = math.max_float(0.01 * thinnest, FLT_EPS)
+    return v
+}
+
+vert_at(v: *Verts, i: int) -> Vec3 { return math.vec3(v.x[i], v.y[i], v.z[i]) }
+
+// The core's centre of bounds in the world (no margin), where the search starts.
+core_center(s: *ConvexShape) -> Vec3 {
+    lower = math.vec3(support_local(s, math.vec3(0.0 - 1.0, 0.0, 0.0)).x, support_local(s, math.vec3(0.0, 0.0 - 1.0, 0.0)).y, support_local(s, math.vec3(0.0, 0.0, 0.0 - 1.0)).z)
+    upper = math.vec3(support_local(s, math.vec3_axis_x()).x, support_local(s, math.vec3_axis_y()).y, support_local(s, math.vec3_axis_z()).z)
+    return math.transform_point(s.pose, math.mul_sv(0.5, math.add(lower, upper)))
+}
+
+// The index of the core's support point along the world `dir`, a known
+// one when it is within the accuracy of it.
+support_index(s: *ConvexShape, v: *Verts, dir: Vec3) -> int {
+    p = math.transform_point(s.pose, support_local(s, math.inv_rotate_vector(s.pose.q, dir)))
+    weld = v.accuracy * v.accuracy
+    closest = MAX_VERTS
+    best = BIG
+    i = v.n - 1
+    while i >= 0 {
+        d = math.length_squared(math.sub(vert_at(v, i), p))
+        if d < weld { return i }
+        if best > d {
+            best = d
+            closest = i
+        }
+        i = i - 1
+    }
+    if v.n == MAX_VERTS { return closest }
+    v.x[v.n] = p.x
+    v.y[v.n] = p.y
+    v.z[v.n] = p.z
+    v.n = v.n + 1
+    return v.n - 1
+}
+
+// A simplex vertex: the difference of the support points, its weight, and
+// the points' indices.
+struct SVert {
+    p: Vec3
+    s: float
+    a: int
+    b: int
+}
+
+struct Simplex4 {
+    v0: SVert
+    v1: SVert
+    v2: SVert
+    v3: SVert
+    n: int
+}
+
+sv(s: *Simplex4, i: int) -> SVert {
+    if i == 0 { return s.v0 }
+    if i == 1 { return s.v1 }
+    if i == 2 { return s.v2 }
+    return s.v3
+}
+
+set_sv(s: *Simplex4, i: int, v: SVert) {
+    if i == 0 { s.v0 = v }
+    else if i == 1 { s.v1 = v }
+    else if i == 2 { s.v2 = v }
+    else { s.v3 = v }
+}
+
+with_s(v: SVert, w: float) -> SVert { return SVert { p: v.p, s: w, a: v.a, b: v.b } }
+
+struct Gjk {
+    simplex: Simplex4
+    closest: Vec3
+    iteration: int
+}
+
+// Adds the support difference along `dir`; returns its projection on
+// -dir (a gap when positive), BIG to stop: a repeated point, or stuck.
+gjk_add_point(g: *Gjk, a: *ConvexShape, va: *Verts, b: *ConvexShape, vb: *Verts, dir: Vec3) -> float {
+    g.iteration = g.iteration + 1
+    if g.iteration > 100 { return BIG }
+    ai = support_index(a, va, dir)
+    bi = support_index(b, vb, math.neg(dir))
+    p = math.sub(vert_at(va, ai), vert_at(vb, bi))
+    i = 0
+    while i < g.simplex.n {
+        v = sv(&g.simplex, i)
+        if v.a == ai && v.b == bi { return BIG }
+        i = i + 1
+    }
+    set_sv(&g.simplex, g.simplex.n, SVert { p: p, s: 0.0, a: ai, b: bi })
+    g.simplex.n = g.simplex.n + 1
+    return math.dot(p, math.neg(dir))
+}
+
+// The simplex's point closest to the origin by its Voronoi regions,
+// the simplex reduced to the feature it lies on; kept only when closer
+// than the best so far (else the new vertex is dropped).
+gjk_compute_closest(g: *Gjk) {
+    w = g.simplex
+    w.v0 = with_s(w.v0, 0.0)
+    w.v1 = with_s(w.v1, 0.0)
+    w.v2 = with_s(w.v2, 0.0)
+    w.v3 = with_s(w.v3, 0.0)
+    n = w.n
+    if n == 1 {
+        w.v0 = with_s(w.v0, 1.0)
+    } else if n == 2 {
+        a = w.v0.p
+        b = w.v1.p
+        ba = math.sub(a, b)
+        sba = math.dot(ba, math.neg(b))
+        if sba <= 0.0 {
+            w.v0 = with_s(w.v1, 1.0)
+            n = 1
+        } else {
+            s0 = sba / math.length_squared(ba)
+            w.v0 = with_s(w.v0, s0)
+            w.v1 = with_s(w.v1, 1.0 - s0)
+        }
+    } else if n == 3 {
+        n = closest_on_triangle(&w)
+    } else if n == 4 {
+        n = closest_on_tetrahedron(&w)
+    }
+    w.n = n
+    closest = math.add(math.add(math.mul_sv(w.v0.s, w.v0.p), math.mul_sv(w.v1.s, w.v1.p)), math.add(math.mul_sv(w.v2.s, w.v2.p), math.mul_sv(w.v3.s, w.v3.p)))
+    if math.length(closest) < math.length(g.closest) - FLT_EPS {
+        g.closest = closest
+        g.simplex = w
+    } else {
+        g.simplex.n = g.simplex.n - 1
+    }
+}
+
+closest_on_triangle(w: *Simplex4) -> int {
+    a = w.v0.p
+    b = w.v1.p
+    c = w.v2.p
+    ca = math.sub(a, c)
+    cb = math.sub(b, c)
+    sca = math.dot(ca, math.neg(c))
+    scb = math.dot(cb, math.neg(c))
+    if sca <= 0.0 && scb <= 0.0 {
+        w.v0 = with_s(w.v2, 1.0)
+        return 1
+    }
+    abc = math.cross(math.sub(b, a), math.sub(c, a))
+    iabc = 1.0 / math.length_squared(abc)
+    pabc = math.mul_sv(math.dot(abc, a) * iabc, abc)
+    tca = math.dot(abc, math.cross(math.sub(c, pabc), math.sub(a, pabc)))
+    if sca > 0.0 && tca <= 0.0 {
+        s0 = sca / math.length_squared(ca)
+        w.v1 = with_s(w.v2, 1.0 - s0)
+        w.v0 = with_s(w.v0, s0)
+        return 2
+    }
+    tbc = math.dot(abc, math.cross(math.sub(b, pabc), math.sub(c, pabc)))
+    if scb > 0.0 && tbc <= 0.0 {
+        s0 = scb / math.length_squared(cb)
+        w.v0 = with_s(w.v1, s0)
+        w.v1 = with_s(w.v2, 1.0 - s0)
+        return 2
+    }
+    s0 = tbc * iabc
+    s1 = tca * iabc
+    w.v0 = with_s(w.v0, s0)
+    w.v1 = with_s(w.v1, s1)
+    w.v2 = with_s(w.v2, 1.0 - s0 - s1)
+    if math.dot(abc, a) > 0.0 {
+        swap = w.v0
+        w.v0 = w.v1
+        w.v1 = swap
+    }
+    return 3
+}
+
+closest_on_tetrahedron(w: *Simplex4) -> int {
+    a = w.v0.p
+    b = w.v1.p
+    c = w.v2.p
+    d = w.v3.p
+    da = math.sub(a, d)
+    db = math.sub(b, d)
+    dc = math.sub(c, d)
+    nd = math.neg(d)
+    sda = math.dot(da, nd)
+    sdb = math.dot(db, nd)
+    sdc = math.dot(dc, nd)
+    if sda <= 0.0 && sdb <= 0.0 && sdc <= 0.0 {
+        w.v0 = with_s(w.v3, 1.0)
+        return 1
+    }
+    dab = math.cross(da, db)
+    idab = 1.0 / math.length_squared(dab)
+    pdab = math.mul_sv(math.dot(dab, d) * idab, dab)
+    dbc = math.cross(db, dc)
+    idbc = 1.0 / math.length_squared(dbc)
+    pdbc = math.mul_sv(math.dot(dbc, d) * idbc, dbc)
+    dca = math.cross(dc, da)
+    idca = 1.0 / math.length_squared(dca)
+    pdca = math.mul_sv(math.dot(dca, d) * idca, dca)
+    tda = math.dot(dab, math.cross(math.sub(d, pdab), math.sub(a, pdab)))
+    tad = math.dot(dca, math.cross(math.sub(a, pdca), math.sub(d, pdca)))
+    if sda > 0.0 && tda <= 0.0 && tad <= 0.0 {
+        s0 = sda / math.length_squared(da)
+        w.v1 = with_s(w.v3, 1.0 - s0)
+        w.v0 = with_s(w.v0, s0)
+        return 2
+    }
+    tdb = math.dot(dbc, math.cross(math.sub(d, pdbc), math.sub(b, pdbc)))
+    tbd = math.dot(dab, math.cross(math.sub(b, pdab), math.sub(d, pdab)))
+    if sdb > 0.0 && tdb <= 0.0 && tbd <= 0.0 {
+        s0 = sdb / math.length_squared(db)
+        w.v0 = with_s(w.v1, s0)
+        w.v1 = with_s(w.v3, 1.0 - s0)
+        return 2
+    }
+    tcd = math.dot(dbc, math.cross(math.sub(c, pdbc), math.sub(d, pdbc)))
+    tdc = math.dot(dca, math.cross(math.sub(d, pdca), math.sub(c, pdca)))
+    if sdc > 0.0 && tdc <= 0.0 && tcd <= 0.0 {
+        s0 = sdc / math.length_squared(dc)
+        w.v0 = with_s(w.v2, s0)
+        w.v1 = with_s(w.v3, 1.0 - s0)
+        return 2
+    }
+    abc = math.cross(math.sub(b, a), math.sub(c, a))
+    if tda > 0.0 && tbd > 0.0 && math.dot(dab, d) < 0.0 && math.dot(abc, dab) > 0.0 {
+        s0 = tbd * idab
+        s1 = tda * idab
+        w.v0 = with_s(w.v0, s0)
+        w.v1 = with_s(w.v1, s1)
+        w.v2 = with_s(w.v3, 1.0 - s0 - s1)
+        return 3
+    }
+    if tdb > 0.0 && tcd > 0.0 && math.dot(dbc, d) < 0.0 && math.dot(abc, dbc) > 0.0 {
+        s0 = tcd * idbc
+        s1 = tdb * idbc
+        w.v0 = with_s(w.v1, s0)
+        w.v1 = with_s(w.v2, s1)
+        w.v2 = with_s(w.v3, 1.0 - s0 - s1)
+        return 3
+    }
+    if tdc > 0.0 && tad > 0.0 && math.dot(dca, d) < 0.0 && math.dot(abc, dca) > 0.0 {
+        s0 = tdc * idca
+        s2 = tad * idca
+        w.v0 = with_s(w.v0, s0)
+        w.v2 = with_s(w.v2, s2)
+        w.v1 = with_s(w.v3, 1.0 - s0 - s2)
+        return 3
+    }
+    return 4
+}
+
+// GJK's and EPA's answer: the closest points on the cores, the axis from
+// A to B (PhysX's points from B to A; this engine's normals go from A to
+// B), and the distance along it (negative overlapping); BIG apart past the
+// limit or failed.
+struct GjkResult {
+    point_a: Vec3
+    point_b: Vec3
+    axis: Vec3
+    distance: float
+}
+
+// The cores' distance (PhysX's computeGjkDistance), margins left out: 0
+// when they touch or overlap, BIG once a support shows they are farther
+// apart than `max_distance`.
+gjk_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float) -> GjkResult {
+    return gjk_distance_from(a, b, max_distance, math.vec3_zero())
+}
+
+// The same, searching first along `hint` (from A to B; zero for none): a
+// contact's normal from the last step, which on a resting or rolling pair
+// is nearly the answer, so GJK ends in a few supports where the line
+// between the centres takes eight or more (a wheel on a wide box).
+gjk_distance_from(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3) -> GjkResult {
+    va = new_verts(a)
+    vb = new_verts(b)
+    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG }
+    zero = SVert { p: math.vec3_zero(), s: 0.0, a: 0, b: 0 }
+    g = Gjk { simplex: Simplex4 { v0: zero, v1: zero, v2: zero, v3: zero, n: 0 }, closest: math.vec3(BIG, 0.0, 0.0), iteration: 0 }
+    dir = math.normalize(hint)
+    if math.length_squared(dir) == 0.0 { dir = math.normalize(math.sub(core_center(b), core_center(a))) }
+    if math.length_squared(dir) == 0.0 { dir = math.vec3_axis_x() }
+    gjk_add_point(&g, a, &va, b, &vb, dir)
+    eps = 0.01 * math.min_float(va.accuracy, vb.accuracy)
+    // gjk_add_point stops it within 100 iterations; the guard is a bound.
+    guard = 0
+    while guard < 200 {
+        guard = guard + 1
+        gjk_compute_closest(&g)
+        closest = math.length(g.closest)
+        if closest < eps {
+            out.distance = 0.0
+            return out
+        }
+        dir = math.neg(math.normalize(g.closest))
+        proj = gjk_add_point(&g, a, &va, b, &vb, dir)
+        if proj >= closest - eps {
+            pa = math.vec3_zero()
+            pb = math.vec3_zero()
+            i = 0
+            while i < g.simplex.n {
+                v = sv(&g.simplex, i)
+                pa = math.add(pa, math.mul_sv(v.s, vert_at(&va, v.a)))
+                pb = math.add(pb, math.mul_sv(v.s, vert_at(&vb, v.b)))
+                i = i + 1
+            }
+            out.point_a = pa
+            out.point_b = pb
+            out.axis = dir
+            out.distance = closest
+            return out
+        }
+        if proj > max_distance { return out }
+    }
+    return out
+}
+
+// EPA's polytope: its vertices' support indices, its faces' planes and
+// corners, all on the stack.
+const MAX_FACES = 60
+const MAX_EDGES = 90
+
+struct Epa {
+    va: int[32]
+    vb: int[32]
+    nv: int
+    px: float[60]
+    py: float[60]
+    pz: float[60]
+    pw: float[60]
+    f0: int[60]
+    f1: int[60]
+    f2: int[60]
+    nf: int
+    closest: int        // the closest face's plane copied out
+    cx: float
+    cy: float
+    cz: float
+    cw: float
+    c0: int
+    c1: int
+    c2: int
+    bx: float           // the best face so far
+    by: float
+    bz: float
+    bw: float
+    b0: int
+    b1: int
+    b2: int
+    proj: float
+}
+
+struct Plane4 {
+    n: Vec3
+    d: float
+    ok: bool
+}
+
+epa_vertex(e: *Epa, va: *Verts, vb: *Verts, i: int) -> Vec3 { return math.sub(vert_at(va, e.va[i]), vert_at(vb, e.vb[i])) }
+
+epa_plane(e: *Epa, va: *Verts, vb: *Verts, i0: int, i1: int, i2: int) -> Plane4 {
+    a = epa_vertex(e, va, vb, i0)
+    b = epa_vertex(e, va, vb, i1)
+    c = epa_vertex(e, va, vb, i2)
+    abc = math.add(math.add(math.cross(math.sub(b, a), math.sub(c, a)), math.cross(math.sub(c, b), math.sub(a, b))), math.cross(math.sub(a, c), math.sub(b, c)))
+    l = math.length(abc)
+    if l < FLT_EPS { return Plane4 { n: math.vec3_zero(), d: 0.0, ok: false } }
+    n = math.mul_sv(1.0 / l, abc)
+    return Plane4 { n: n, d: math.dot(n, math.neg(a)), ok: true }
+}
+
+epa_put_face(e: *Epa, at: int, p: Plane4, i0: int, i1: int, i2: int) {
+    e.px[at] = p.n.x
+    e.py[at] = p.n.y
+    e.pz[at] = p.n.z
+    e.pw[at] = p.d
+    e.f0[at] = i0
+    e.f1[at] = i1
+    e.f2[at] = i2
+}
+
+epa_copy_face(e: *Epa, to: int, from: int) {
+    e.px[to] = e.px[from]
+    e.py[to] = e.py[from]
+    e.pz[to] = e.pz[from]
+    e.pw[to] = e.pw[from]
+    e.f0[to] = e.f0[from]
+    e.f1[to] = e.f1[from]
+    e.f2[to] = e.f2[from]
+}
+
+face_corner(e: *Epa, f: int, j: int) -> int {
+    if j == 0 { return e.f0[f] }
+    if j == 1 { return e.f1[f] }
+    return e.f2[f]
+}
+
+struct Edges {
+    e0: int[90]
+    e1: int[90]
+    n: int
+}
+
+// Adds the support difference along `dir` to the polytope: the faces it
+// lies above go, and a fan from it over their open edges comes (PhysX's
+// EpaDepth::addPoint). BIG to stop.
+epa_add_point(e: *Epa, a: *ConvexShape, va: *Verts, b: *ConvexShape, vb: *Verts, dir: Vec3) -> float {
+    if e.nv > MAX_VERTS - 1 { return BIG }
+    ai = support_index(a, va, dir)
+    bi = support_index(b, vb, math.neg(dir))
+    p = math.sub(vert_at(va, ai), vert_at(vb, bi))
+    proj = math.dot(p, math.neg(dir))
+    if proj > e.proj {
+        e.proj = proj
+        e.bx = e.cx
+        e.by = e.cy
+        e.bz = e.cz
+        e.bw = e.cw
+        e.b0 = e.c0
+        e.b1 = e.c1
+        e.b2 = e.c2
+    }
+    i = 0
+    while i < e.nv {
+        if ai == e.va[i] && bi == e.vb[i] { return BIG }
+        i = i + 1
+    }
+    e.va[e.nv] = ai
+    e.vb[e.nv] = bi
+    e.nv = e.nv + 1
+    if e.nv < 3 { return 0.0 }
+    if e.nv == 3 {
+        plane0 = epa_plane(e, va, vb, 0, 1, 2)
+        plane1 = epa_plane(e, va, vb, 1, 0, 2)
+        if plane0.ok == false || plane1.ok == false { return BIG }
+        epa_put_face(e, 0, plane0, 0, 1, 2)
+        epa_put_face(e, 1, plane1, 1, 0, 2)
+        e.nf = 2
+        return 0.0
+    }
+    test = 0.01 * math.min_float(va.accuracy, vb.accuracy)
+    edges = Edges { n: 0 }
+    i = e.nf - 1
+    while i >= 0 {
+        if e.px[i] * p.x + e.py[i] * p.y + e.pz[i] * p.z + e.pw[i] > test {
+            j = 0
+            while j < 3 {
+                v0 = face_corner(e, i, j)
+                v1 = face_corner(e, i, (j + 1) % 3)
+                add = true
+                k = edges.n - 1
+                while k >= 0 {
+                    if v0 == edges.e1[k] && v1 == edges.e0[k] {
+                        add = false
+                        edges.n = edges.n - 1
+                        edges.e0[k] = edges.e0[edges.n]
+                        edges.e1[k] = edges.e1[edges.n]
+                        k = 0 - 1
+                    }
+                    k = k - 1
+                }
+                if add && edges.n < MAX_EDGES {
+                    edges.e0[edges.n] = v0
+                    edges.e1[edges.n] = v1
+                    edges.n = edges.n + 1
+                }
+                j = j + 1
+            }
+            e.nf = e.nf - 1
+            epa_copy_face(e, i, e.nf)
+        }
+        i = i - 1
+    }
+    if edges.n == 0 { return BIG }
+    if e.nf > MAX_FACES - edges.n { return BIG }
+    i = 0
+    while i < edges.n {
+        plane = epa_plane(e, va, vb, edges.e0[i], edges.e1[i], e.nv - 1)
+        if plane.ok == false { return BIG }
+        epa_put_face(e, e.nf, plane, edges.e0[i], edges.e1[i], e.nv - 1)
+        e.nf = e.nf + 1
+        i = i + 1
+    }
+    return proj
+}
+
+epa_compute_closest(e: *Epa) {
+    closest = 0
+    top = 0.0 - BIG
+    i = 0
+    while i < e.nf {
+        if e.pw[i] > top {
+            closest = i
+            top = e.pw[i]
+        }
+        i = i + 1
+    }
+    e.cx = e.px[closest]
+    e.cy = e.py[closest]
+    e.cz = e.pz[closest]
+    e.cw = e.pw[closest]
+    e.c0 = e.f0[closest]
+    e.c1 = e.f1[closest]
+    e.c2 = e.f2[closest]
+    if e.nf == 2 {
+        e.bx = e.cx
+        e.by = e.cy
+        e.bz = e.cz
+        e.bw = e.cw
+        e.b0 = e.c0
+        e.b1 = e.c1
+        e.b2 = e.c2
+    }
+}
+
+// The cores' depth when they overlap (PhysX's computeEpaDepth): the
+// distance negative, the closest points on the polytope's best face.
+epa_depth(a: *ConvexShape, b: *ConvexShape) -> GjkResult {
+    va = new_verts(a)
+    vb = new_verts(b)
+    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG }
+    e = Epa { nv: 0, nf: 0, closest: 0, cx: 0.0, cy: 0.0, cz: 0.0, cw: 0.0, c0: 0, c1: 0, c2: 0,
+              bx: 0.0, by: 0.0, bz: 0.0, bw: 0.0, b0: 0, b1: 0, b2: 0, proj: 0.0 - BIG }
+    dir0 = math.normalize(math.sub(core_center(b), core_center(a)))
+    if math.length_squared(dir0) == 0.0 { dir0 = math.vec3_axis_x() }
+    dir1 = math.normalize(math.arbitrary_perp(dir0))
+    dir2 = math.cross(dir0, dir1)
+    epa_add_point(&e, a, &va, b, &vb, dir0)
+    epa_add_point(&e, a, &va, b, &vb, math.neg(dir0))
+    epa_add_point(&e, a, &va, b, &vb, dir1)
+    if e.nv < 3 { epa_add_point(&e, a, &va, b, &vb, math.neg(dir1)) }
+    if e.nv < 3 { epa_add_point(&e, a, &va, b, &vb, dir2) }
+    if e.nv < 3 { epa_add_point(&e, a, &va, b, &vb, math.neg(dir2)) }
+    e.proj = 0.0 - BIG
+    if e.nf == 0 { return out }
+    eps = 0.01 * math.min_float(va.accuracy, vb.accuracy)
+    // epa_add_point stops it within 32 vertices; the guard is a bound.
+    guard = 0
+    while guard < 200 {
+        guard = guard + 1
+        epa_compute_closest(&e)
+        closest = e.cw
+        dir = math.vec3(e.cx, e.cy, e.cz)
+        proj = epa_add_point(&e, a, &va, b, &vb, dir)
+        if proj >= closest - eps {
+            a0 = vert_at(&va, e.va[e.b0])
+            a1 = vert_at(&va, e.va[e.b1])
+            a2 = vert_at(&va, e.va[e.b2])
+            b0 = vert_at(&vb, e.vb[e.b0])
+            b1 = vert_at(&vb, e.vb[e.b1])
+            b2 = vert_at(&vb, e.vb[e.b2])
+            p = math.sub(a0, b0)
+            q = math.sub(a1, b1)
+            r = math.sub(a2, b2)
+            pqr = math.cross(math.sub(q, p), math.sub(r, p))
+            ipqr = 1.0 / math.length_squared(pqr)
+            ppqr = math.mul_sv(math.dot(pqr, p) * ipqr, pqr)
+            sa = math.dot(pqr, math.cross(math.sub(q, ppqr), math.sub(r, ppqr))) * ipqr
+            sb = math.dot(pqr, math.cross(math.sub(r, ppqr), math.sub(p, ppqr))) * ipqr
+            sc = math.dot(pqr, math.cross(math.sub(p, ppqr), math.sub(q, ppqr))) * ipqr
+            out.point_a = math.add(math.add(math.mul_sv(sa, a0), math.mul_sv(sb, a1)), math.mul_sv(sc, a2))
+            out.point_b = math.add(math.add(math.mul_sv(sa, b0), math.mul_sv(sb, b1)), math.mul_sv(sc, b2))
+            out.axis = math.vec3(e.bx, e.by, e.bz)
+            out.distance = e.bw
+            return out
+        }
+    }
+    return out
+}
+
+// --- the contact patch ------------------------------------------------------------------------------
+
+// Up to four contact points in the world, each midway between the shapes,
+// with its separation (negative overlapping), and the normal from A to B.
+struct ContactPatch {
+    normal: Vec3
+    points: Poly
+}
+
+patch_point(p: *ContactPatch, i: int) -> Vec3 { return poly_at(&p.points, i) }
+patch_depth(p: *ContactPatch, i: int) -> float { return p.points.w[i] }
+
+// The clip planes of a face's edges, parallel to the axis, facing in
+// (PhysX's FaceClipper::makePlanes): each pair of points with every other
+// point on one side.
+make_planes(f: *Face, axis: Vec3, planes: *Poly) {
+    n = f.points.n
+    if n < 3 { return }
+    i = 0
+    while i < n {
+        s = poly_at(&f.points, i)
+        j = i + 1
+        while j < n {
+            e = poly_at(&f.points, j)
+            nn = math.cross(math.sub(e, s), axis)
+            if math.length_squared(nn) >= 0.0000000001 {
+                nn = math.normalize(nn)
+                pos = 0
+                neg = 0
+                k = 0
+                while k < n {
+                    if k != i && k != j {
+                        if math.dot(math.sub(poly_at(&f.points, k), s), nn) > 0.00001 { pos = pos + 1 } else { neg = neg + 1 }
+                    }
+                    k = k + 1
+                }
+                if pos == 0 || neg == 0 {
+                    if pos > 0 { nn = math.neg(nn) }
+                    if planes.n < 8 { poly_push(planes, math.neg(nn), math.dot(nn, s)) }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// Clips the polygon by a plane (its normal, its offset in w), keeping
+// what is on its positive side (PhysX's clipPoly).
+clip_poly(planes: *Poly, k: int, poly: *Poly) {
+    n = poly_at(planes, k)
+    w = planes.w[k]
+    out = new_poly()
+    i = 0
+    while i < poly.n {
+        i1 = (i + 1) % poly.n
+        p0 = poly_at(poly, i)
+        p1 = poly_at(poly, i1)
+        d0 = math.dot(n, p0) + w
+        d1 = math.dot(n, p1) + w
+        if d0 > 0.0 - 0.00001 {
+            poly_push(&out, p0, 0.0)
+            if d1 < 0.0 - 0.00001 && d0 - d1 > 0.00001 { poly_push(&out, math.add(p0, math.mul_sv(d0 / (d0 - d1), math.sub(p1, p0))), 0.0) }
+        } else if d1 > 0.0 - 0.00001 && d1 - d0 > 0.00001 {
+            poly_push(&out, math.add(p0, math.mul_sv(d0 / (d0 - d1), math.sub(p1, p0))), 0.0)
+        }
+        i = i + 1
+    }
+    poly.n = out.n
+    i = 0
+    while i < out.n {
+        poly_put(poly, i, poly_at(&out, i), 0.0)
+        i = i + 1
+    }
+}
+
+// Two faces of two points each, parallel along the axis: where each end
+// projects onto the other segment, midway, with its separation (PhysX's
+// clip2x2). Not parallel, the single point.
+clip_2x2(f0: *Face, f1: *Face, point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
+    a = poly_at(&f0.points, 0)
+    b = poly_at(&f0.points, 1)
+    c = poly_at(&f1.points, 0)
+    d = poly_at(&f1.points, 1)
+    eps = 0.00001
+    if math.abs_float(math.dot(math.cross(math.sub(b, a), math.sub(d, c)), axis)) > eps {
+        clip_none(point0, point1, axis, out)
+        return
+    }
+    pts = new_poly()
+    cd = math.sub(d, c)
+    ab = math.sub(b, a)
+    if math.dot(math.sub(a, c), cd) > 0.0 - eps && math.dot(math.sub(a, d), math.neg(cd)) > 0.0 - eps {
+        a1 = math.add(c, math.mul_sv(math.dot(cd, math.sub(a, c)) / math.length_squared(cd), cd))
+        poly_push(&pts, math.mul_sv(0.5, math.add(a, a1)), math.dot(axis, math.sub(a1, a)))
+    }
+    if math.dot(math.sub(b, c), cd) > 0.0 - eps && math.dot(math.sub(b, d), math.neg(cd)) > 0.0 - eps {
+        b1 = math.add(c, math.mul_sv(math.dot(cd, math.sub(b, c)) / math.length_squared(cd), cd))
+        poly_push(&pts, math.mul_sv(0.5, math.add(b, b1)), math.dot(axis, math.sub(b1, b)))
+    }
+    if math.dot(math.sub(c, a), ab) > 0.0 - eps && math.dot(math.sub(c, b), math.neg(ab)) > 0.0 - eps {
+        c1 = math.add(a, math.mul_sv(math.dot(ab, math.sub(c, a)) / math.length_squared(ab), ab))
+        poly_push(&pts, math.mul_sv(0.5, math.add(c1, c)), math.dot(axis, math.sub(c, c1)))
+    }
+    if math.dot(math.sub(d, a), ab) > 0.0 - eps && math.dot(math.sub(d, b), math.neg(ab)) > 0.0 - eps {
+        d1 = math.add(a, math.mul_sv(math.dot(ab, math.sub(d, a)) / math.length_squared(ab), ab))
+        poly_push(&pts, math.mul_sv(0.5, math.add(d1, d)), math.dot(axis, math.sub(d, d1)))
+    }
+    // Points closer than a millimetre are one, the deeper kept.
+    i = pts.n - 1
+    while i >= 0 {
+        j = i - 1
+        while j >= 0 {
+            if math.length_squared(math.sub(poly_at(&pts, i), poly_at(&pts, j))) < 0.000001 {
+                if pts.w[i] < pts.w[j] { poly_put(&pts, j, poly_at(&pts, i), pts.w[i]) }
+                pts.n = pts.n - 1
+                poly_put(&pts, i, poly_at(&pts, pts.n), pts.w[pts.n])
+                j = 0 - 1
+            }
+            j = j - 1
+        }
+        i = i - 1
+    }
+    out.points = pts
+}
+
+clip_none(point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
+    out.points.n = 0
+    poly_push(&out.points, math.mul_sv(0.5, math.add(point0, point1)), math.dot(axis, math.sub(point1, point0)))
+}
+
+// Two faces, one of three or four points: a quad about the reference
+// point across both faces' extents (or the two-point face itself), clipped
+// by both faces' edge planes, each corner carried onto both faces along
+// the axis and its separation measured; the deepest first, reduced to the
+// four making the biggest polygon (PhysX's clipNxN).
+clip_nxn(f0: *Face, f1: *Face, point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
+    planes = new_poly()
+    make_planes(f0, axis, &planes)
+    make_planes(f1, axis, &planes)
+    poly = new_poly()
+    if f0.points.n == 2 {
+        poly_push(&poly, poly_at(&f0.points, 0), 0.0)
+        poly_push(&poly, poly_at(&f0.points, 1), 0.0)
+    } else if f1.points.n == 2 {
+        poly_push(&poly, poly_at(&f1.points, 0), 0.0)
+        poly_push(&poly, poly_at(&f1.points, 1), 0.0)
+    } else {
+        bx = math.normalize(math.arbitrary_perp(axis))
+        by = math.cross(axis, bx)
+        min_x = BIG
+        max_x = 0.0 - BIG
+        min_y = BIG
+        max_y = 0.0 - BIG
+        i = 0
+        while i < f0.points.n + f1.points.n {
+            p = math.vec3_zero()
+            if i < f0.points.n { p = poly_at(&f0.points, i) } else { p = poly_at(&f1.points, i - f0.points.n) }
+            min_x = math.min_float(min_x, math.dot(p, bx))
+            max_x = math.max_float(max_x, math.dot(p, bx))
+            min_y = math.min_float(min_y, math.dot(p, by))
+            max_y = math.max_float(max_y, math.dot(p, by))
+            i = i + 1
+        }
+        ref = math.mul_sv(0.5, math.add(point0, point1))
+        rx = math.dot(ref, bx)
+        ry = math.dot(ref, by)
+        poly_push(&poly, math.add(ref, math.add(math.mul_sv(min_x - rx, bx), math.mul_sv(min_y - ry, by))), 0.0)
+        poly_push(&poly, math.add(ref, math.add(math.mul_sv(max_x - rx, bx), math.mul_sv(min_y - ry, by))), 0.0)
+        poly_push(&poly, math.add(ref, math.add(math.mul_sv(max_x - rx, bx), math.mul_sv(max_y - ry, by))), 0.0)
+        poly_push(&poly, math.add(ref, math.add(math.mul_sv(min_x - rx, bx), math.mul_sv(max_y - ry, by))), 0.0)
+    }
+    k = 0
+    while k < planes.n {
+        clip_poly(&planes, k, &poly)
+        k = k + 1
+    }
+    // The reference point keeps a point when the clip leaves none. Against
+    // a two-point face (a cylinder's side) the patch lies on that line, so
+    // the point is carried onto it: GJK stops within its tolerance, and on
+    // a round side that tilts the axis, which would leave the point a
+    // millimetre off the line and a third point of the patch where PhysX's
+    // clipNxN keeps it.
+    ref_point = math.mul_sv(0.5, math.add(point0, point1))
+    if f0.points.n == 2 || f1.points.n == 2 {
+        l0 = poly_at(&f1.points, 0)
+        l1 = poly_at(&f1.points, 1)
+        if f0.points.n == 2 {
+            l0 = poly_at(&f0.points, 0)
+            l1 = poly_at(&f0.points, 1)
+        }
+        line = math.sub(l1, l0)
+        len2 = math.length_squared(line)
+        if len2 > 0.0 {
+            t = math.clamp_float(math.dot(math.sub(ref_point, l0), line) / len2, 0.0, 1.0)
+            ref_point = math.add(l0, math.mul_sv(t, line))
+        }
+    }
+    poly_push(&poly, ref_point, 0.0)
+    n0 = f0.normal
+    w0 = 0.0 - math.dot(n0, poly_at(&f0.points, 0))
+    n1 = f1.normal
+    w1 = 0.0 - math.dot(n1, poly_at(&f1.points, 0))
+    dists = new_poly()
+    i = 0
+    while i < poly.n {
+        p = poly_at(&poly, i)
+        p0 = math.sub(p, math.mul_sv((math.dot(n0, p) + w0) / math.dot(axis, n0), axis))
+        p1 = math.sub(p, math.mul_sv((math.dot(n1, p) + w1) / math.dot(axis, n1), axis))
+        poly_push(&dists, math.mul_sv(0.5, math.add(p0, p1)), math.dot(axis, math.sub(p1, p0)))
+        i = i + 1
+    }
+    deepest = 0
+    i = 0
+    while i < dists.n {
+        if dists.w[i] < dists.w[deepest] { deepest = i }
+        i = i + 1
+    }
+    poly_swap(&dists, 0, deepest)
+    picks = reduce_polygon(&dists, axis, true)
+    out.points.n = 0
+    i = 0
+    while i < picks.n {
+        j = pick(&picks, i)
+        poly_push(&out.points, poly_at(&dists, j), dists.w[j])
+        i = i + 1
+    }
+}
+
+// The patch from GJK's or EPA's closest points and axis (PhysX's
+// generateContactPatch): each shape's face meeting the other along the
+// axis, clipped against each other; a single point when either has no
+// face (a round part, or between faces).
+contact_patch(a: *ConvexShape, b: *ConvexShape, point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
+    out.normal = axis
+    f0 = Face { normal: math.vec3_zero(), points: new_poly() }
+    f1 = Face { normal: math.vec3_zero(), points: new_poly() }
+    contact_face(a, axis, point0, &f0)
+    contact_face(b, math.neg(axis), point1, &f1)
+    if f0.points.n < 2 || f1.points.n < 2 {
+        clip_none(point0, point1, axis, out)
+    } else if f0.points.n == 2 && f1.points.n == 2 {
+        clip_2x2(&f0, &f1, point0, point1, axis, out)
+    } else {
+        clip_nxn(&f0, &f1, point0, point1, axis, out)
+    }
+}
+
+// The cores' signed distance: GJK's when apart, EPA's depth (negative)
+// when they overlap; the closest points on each core and the axis from A
+// to B. Margins are not taken off.
+signed_distance(a: *ConvexShape, b: *ConvexShape) -> GjkResult {
+    r = gjk_distance(a, b, BIG)
+    if r.distance < FLT_EPS {
+        r = epa_depth(a, b)
+    }
+    return r
+}
+
+// The contact of two convex shapes within `contact_distance` of touching
+// (PhysX's generateContacts): GJK on the cores, EPA when they overlap,
+// the margins taken off along the axis, then the patch. With a non-zero
+// `cull_dir` (a triangle's normal) a patch whose axis points against it
+// is dropped. The patch's point count is 0 when apart.
+generate_contacts(a: *ConvexShape, b: *ConvexShape, contact_distance: float, cull_dir: Vec3, out: *ContactPatch) {
+    generate_contacts_from(a, b, contact_distance, cull_dir, math.vec3_zero(), out)
+}
+
+// The same with GJK searching first along `hint` (gjk_distance_from).
+generate_contacts_from(a: *ConvexShape, b: *ConvexShape, contact_distance: float, cull_dir: Vec3, hint: Vec3, out: *ContactPatch) {
+    out.points.n = 0
+    out.normal = math.vec3_zero()
+    max_distance = a.margin + b.margin + contact_distance
+    r = gjk_distance_from(a, b, max_distance, hint)
+    if r.distance < FLT_EPS { r = epa_depth(a, b) }
+    if r.distance > max_distance { return }
+    if math.dot(cull_dir, r.axis) < 0.0 - 0.00001 { return }
+    point0 = math.add(r.point_a, math.mul_sv(a.margin, r.axis))
+    point1 = math.sub(r.point_b, math.mul_sv(b.margin, r.axis))
+    contact_patch(a, b, point0, point1, r.axis, out)
+}
+
+// A plane (its unit normal `n` facing out and offset `d`: n.x = d on it)
+// against a convex shape (PhysX's generateContacts with a PxPlane): the
+// shape's face meeting the plane, each point's distance from it.
+generate_plane_contacts(n: Vec3, d: float, b: *ConvexShape, contact_distance: float, out: *ContactPatch) {
+    out.points.n = 0
+    out.normal = n
+    p1 = convex_support(b, math.neg(n))
+    dist = math.dot(n, p1) - d
+    if dist >= contact_distance { return }
+    f = Face { normal: math.vec3_zero(), points: new_poly() }
+    contact_face(b, math.neg(n), p1, &f)
+    if f.points.n == 0 {
+        poly_push(&out.points, math.sub(p1, math.mul_sv(0.5 * dist, n)), dist)
+        return
+    }
+    i = 0
+    while i < f.points.n {
+        p = poly_at(&f.points, i)
+        di = math.dot(n, p) - d
+        poly_push(&out.points, math.sub(p, math.mul_sv(0.5 * di, n)), di)
+        i = i + 1
+    }
+}
