@@ -675,6 +675,11 @@ bits (the replay's vehicles: `recording.player_vehicle(player, i)`):
 - The wheels' casts are the step's own work and are not recorded as the
   host's queries. Seeking rebuilds the replay's vehicles from the
   keyframe.
+- The state hash checked after each step takes in each vehicle's own
+  state (#302), so a replay whose engine or wheels part from the
+  recording is found at that step, before the difference reaches a body.
+  A step listener of the host's can do the same with
+  `physics_world.set_step_listener_hasher`.
 - `restore_vehicle` is refused while the world records: restore, then
   start the recording.
 
