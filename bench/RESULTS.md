@@ -1766,6 +1766,42 @@ test_human): the falling ragdolls sleep at step 256 where they slept at
 not the estimate: the sleep estimate alone back in double still sleeps
 at 256, the inertia alone back in double at 264.
 
+## cylinder (#305)
+
+`bench/cylinder.ae`: 256 wheels (radius 0.33 m, 0.24 m wide) in a 16 by 16
+grid rolling at 10 m/s on a box, 600 steps of 1/60 s in 4 sub-steps, sleep
+off; then the same spinning against the road at 148 rad/s, a torn wheel's
+spin. "Off the ground" is a wheel's lowest point from the road over the
+last 300 steps. The 16-sided hull is what a game made its wheels of before
+the cylinder. `bench/cylinder_physx.cpp` is the scene on PhysX 5.13's
+convex core cylinder (MSVC, one thread). Measured 2026-12-11, AVX2:
+
+| | ms per step | off the ground, mean / worst | up at most |
+|---|---|---|---|
+| aephysics cylinder, rolling | 0.664 | 0.051 / 0.051 mm | 0 m/s |
+| aephysics 16-sided hull, rolling | 0.275 | 2.96 / 17.1 mm | 0.59 m/s |
+| aephysics cylinder, spinning | 0.666 | 0.051 / 0.051 mm | 0 m/s |
+| aephysics 16-sided hull, spinning | 0.217 | 2.73 / 13.6 mm | 0.57 m/s |
+| PhysX cylinder on the box, rolling (TGS 4/1) | 0.283 | 70 m / 502 m | 1.80 m/s |
+| PhysX cylinder on the box, spinning (TGS 4/1) | 0.299 | 52 m / 601 m | 11.1 m/s |
+| PhysX cylinder on a plane, rolling (TGS 4/1) | 0.148 | 0.003 / 0.011 mm | 0 m/s |
+| PhysX cylinder on a plane, rolling (4 sub-steps, 1/1) | 0.457 | 0.009 / 0.013 mm | 0 m/s |
+
+The cylinder rides on a line of two points under its axle; the hull
+strikes with its corners and hops. On the box PhysX's wheels hop and most
+fall through: its convex core welds support points closer than 1% of a
+shape's widest extent (4 m on this box, twice its thickness; aephysics
+takes the thinnest), and on a box 20 m thick, where fewer fall through,
+wheels are still thrown up at 1435 m/s, so its weld is not the whole
+cause. On a plane, at aephysics's budget (4 sub-steps of one iteration),
+PhysX takes 0.46 ms to aephysics's 0.66 ms on the box.
+
+The cylinder costs 2.4 times the hull: about 1.5 us a wheel a step in its
+contact, GJK (6 to 8 supports, 100 ns each) and the patch. GJK starts from
+the pair's last normal; from the line between the centres it took 0.72 ms
+(the microbenchmark: 1008 ns a contact, 740 ns with the hint). Its cost a
+support is the next step (#307).
+
 ## Build flags (inlining)
 
 Since Aether 0.937.0 (aether#3779) `ae build` gives an optimising build
