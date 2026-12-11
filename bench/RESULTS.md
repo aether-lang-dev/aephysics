@@ -188,7 +188,7 @@ TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
 | query on the tree (78 dofs), us a call | aephysics | PhysX |
 |---|---|---|
 | inverse dynamics (RNEA; `computeJointForce`) | **1.21** | 2.25 |
-| mass matrix (CRBA; `computeMassMatrix`) | 5.38 | **3.44** |
+| mass matrix (CRBA; `computeMassMatrix`) | **3.29** (5.38 before #317) | 3.44 |
 | Jacobian (`computeDenseJacobian`) | **4.85** | 4.95 |
 | gravity compensation | 0.90 | 0.87 |
 | Coriolis compensation | (inside RNEA) | 2.86 |
@@ -218,13 +218,32 @@ What it says:
   hold. With PhysX's link damping and caps on, as it ships, the tree on
   the ground goes sooner, at step 59. aephysics's four sub-steps hold
   every scene.
-- The inverse dynamics are level, except PhysX's mass matrix at 0.64
-  times. Ours runs the composite-rigid-body algorithm over the joint rows;
-  PhysX's is filed under the same issue as a place to look.
+- The inverse dynamics are level or ahead. The mass matrix was 1.6 times
+  PhysX's until #317 (below) took it in one frame.
 
 `scripts/build_physx.sh` builds it into `target/articulation_physx.exe`;
 run it with no arguments for PhysX's recommended setting, or
 `4 tgs 1 1` for aephysics's budget.
+
+### The mass matrix in one frame (2026-12-11, #317)
+
+The composite rigid-body algorithm took each link's composite inertia
+into its parent's frame (a 6x6 congruence a link) and carried each
+column's force F = Ic S up its path one transform a level, and looked up
+each ancestor's degree-of-freedom offset by walking the links before it.
+PhysX's (`calculateHFixBase`) works in world axes about each link, so a
+level is a translation. aephysics now goes one step further: everything
+about one point, the first link's origin, in world axes. There a
+subtree's inertia is the plain sum of its links' (ten numbers: the
+inertia about the point, the first moment, the mass) and M_ij = S_j . F_i
+with no carrying at all; each degree of freedom's motion is taken into
+that frame once a call, the offsets once. The matrices agree with the
+old ones to 1e-13 relative on fixed and floating trees of every joint
+kind, posed and moving.
+
+| tree (78 dofs), us a call, best of three alternating | before | after | PhysX |
+|---|---|---|---|
+| mass matrix (`computeMassMatrix`) | 5.41 | **3.29** | 3.44 |
 
 ### Energy: what holds and what is only bounded (2026-12-11, #315)
 

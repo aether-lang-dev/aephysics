@@ -1248,7 +1248,10 @@ articulation.articulation_mass_matrix(a, m)              // M, row-major
   `articulation_coriolis_compensation` the velocity terms,
   `articulation_generalized_external_force` the applied forces'.
 - `articulation_mass_matrix`: M by the composite rigid-body algorithm,
-  armature on the diagonal.
+  armature on the diagonal. It is taken in one frame, the world's axes
+  about the first link's origin, where a subtree's inertia is the sum of
+  its links' (ten numbers each) and each column's force needs no carrying
+  up its path (#317).
 - `articulation_jacobian`: 6 rows a link, its world angular velocity and
   its centre's world velocity per unit rate, so `J qdot` is
   `articulation_link_velocity`.
@@ -1278,8 +1281,9 @@ kind, fixed (with armature) and floating, posed and moving:
   mass, and `A qdd + A' qdot` is nil at the accelerations it takes.
 
 On the 25-link tree (78 degrees of freedom) a call takes 1.2 us for the
-inverse dynamics, 0.9 us for gravity compensation, 6 us for M and 5 us for
-the Jacobian (bench/articulation.ae).
+inverse dynamics, 0.9 us for gravity compensation, 3.3 us for M and 5 us
+for the Jacobian (bench/articulation.ae); PhysX's take 2.25, 0.87, 3.44 and
+4.95 us.
 
 ### Articulations in a world
 
