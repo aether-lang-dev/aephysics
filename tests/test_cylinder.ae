@@ -1,0 +1,477 @@
+// aephysics.cylinder (#305): the cylinder shape. Its mass against the
+// closed form; its exact bounds turned; rays against a brute-force march;
+// a sphere cast onto it; overlaps; and in a world: one lying on a box
+// rests at its radius on two points under its axle, rolls down a slope
+// with a = g sin(theta) / (1 + I / (m r^2)) = 2/3 g sin(theta), stands on
+// its cap, stacks on another, and a torn wheel (r 0.33 m, 148 rad/s,
+// 55 m/s) dropped onto a box, a mesh and a height field gains at most
+// 1 m/s and bounces under 5 m/s, where a 16-sided hull strikes with its
+// corners (ae3d#1415). A snapshot and a recording carry it.
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.distance
+import aephysics.mesh
+import aephysics.height_field
+import aephysics.shape
+import aephysics.compound
+import aephysics.material
+import aephysics.cylinder
+import aephysics.tyre
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+import aephysics.recording
+import aephysics.convex_core
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("cylinder: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+about(axis: Vec3, angle: float) -> Quat {
+    cs = math.compute_cos_sin(0.5 * angle)
+    return math.quat_vs(math.mul_sv(cs.sine, axis), cs.cosine)
+}
+
+const R = 0.33
+const H = 0.12
+const STEP = 0.016666666666666666
+const SUB_STEPS = 4
+
+// Along x, centred at the origin.
+wheel() -> Capsule { return Capsule { center1: math.vec3(0.0 - H, 0.0, 0.0), center2: math.vec3(H, 0.0, 0.0), radius: R } }
+
+// --- the geometry ----------------------------------------------------------------------------------
+
+mass_and_bounds() {
+    c = Capsule { center1: math.vec3(0.0, 0.0 - H, 0.0), center2: math.vec3(0.0, H, 0.0), radius: R }
+    m = cylinder.compute_cylinder_mass(c, 1000.0)
+    expected = 1000.0 * math.PI * R * R * 2.0 * H
+    close("mass", m.mass, expected, 0.000001 * expected)
+    close("inertia about the axis", m.inertia.cy.y, 0.5 * expected * R * R, 0.000001 * expected)
+    close("inertia across", m.inertia.cx.x, expected * (3.0 * R * R + 4.0 * H * H) / 12.0, 0.000001 * expected)
+    // Along x the axis inertia moves to x.
+    mx = cylinder.compute_cylinder_mass(wheel(), 1000.0)
+    close("inertia about x", mx.inertia.cx.x, 0.5 * expected * R * R, 0.000001 * expected)
+    // The bounds of a turned cylinder against the support's extremes.
+    q = math.normalize_quat(math.quat_vs(math.vec3(0.3, 0.5, 0.1), 0.8))
+    t = Transform { p: math.vec3(1.0, 2.0, 3.0), q: q }
+    box = cylinder.compute_cylinder_aabb(wheel(), t)
+    core = cylinder.core_of(wheel(), t)
+    lo = convex_core_lower(&core)
+    hi = convex_core_upper(&core)
+    close("bounds lower x", box.lower.x, lo.x, 0.00001)
+    close("bounds upper y", box.upper.y, hi.y, 0.00001)
+    close("bounds upper z", box.upper.z, hi.z, 0.00001)
+    s = shape.cylinder_shape(wheel(), 1.0)
+    close("centroid", shape.get_shape_centroid(&s).x, 0.0, 0.0)
+    close("projected area side on", shape.get_shape_projected_area(&s, math.vec3_axis_y()), 2.0 * R * 2.0 * H, 0.00001)
+    close("projected area end on", shape.get_shape_projected_area(&s, math.vec3_axis_x()), math.PI * R * R, 0.00001)
+    ensure("convex", shape.is_convex(shape.SHAPE_CYLINDER))
+    ensure("no length refused", cylinder.is_valid_cylinder(Capsule { center1: math.vec3_zero(), center2: math.vec3_zero(), radius: R }) == false)
+}
+
+convex_core_lower(c: *ConvexShape) -> Vec3 { return convex_core.convex_bounds_lower(c) }
+convex_core_upper(c: *ConvexShape) -> Vec3 { return convex_core.convex_bounds_upper(c) }
+
+// Inside the wheel along x.
+inside(p: Vec3) -> bool { return math.abs_float(p.x) <= H && p.y * p.y + p.z * p.z <= R * R }
+
+// Rays from a ring of origins at fixed seeds against a fine march.
+rays() {
+    s = shape.cylinder_shape(wheel(), 1.0)
+    t = math.transform_identity()
+    seed = 12345
+    hits = 0
+    i = 0
+    while i < 200 {
+        seed = (seed * 1103 + 12345) % 65536
+        a = (seed % 6283) as float / 1000.0
+        seed = (seed * 1103 + 12345) % 65536
+        b = (seed % 3141) as float / 1000.0 - 1.5707
+        seed = (seed * 1103 + 12345) % 65536
+        aim = math.vec3(((seed % 200) as float - 100.0) / 500.0, ((seed / 256 % 200) as float - 100.0) / 500.0, 0.0)
+        cs = math.compute_cos_sin(a)
+        cb = math.compute_cos_sin(b)
+        origin = math.mul_sv(1.5, math.vec3(cb.sine, cb.cosine * cs.cosine, cb.cosine * cs.sine))
+        translation = math.mul_sv(3.0, math.normalize(math.sub(aim, origin)))
+        out = shape.ray_cast_shape(&s, t, origin, translation, 1.0)
+        // The march: the first of 30000 steps inside.
+        first = 0 - 1.0
+        k = 0
+        while k <= 30000 && first < 0.0 {
+            f = (k as float) / 30000.0
+            if inside(math.add(origin, math.mul_sv(f, translation))) { first = f }
+            k = k + 1
+        }
+        if first >= 0.0 {
+            hits = hits + 1
+            ensure("ray ${i}: hit", out.hit)
+            if out.hit {
+                close("ray ${i}: fraction", out.fraction, first, 0.0001)
+                p = out.point
+                n = out.normal
+                // The normal is the face's or the side's at the point.
+                expect = math.normalize(math.vec3(0.0, p.y, p.z))
+                if math.abs_float(math.abs_float(p.x) - H) < 0.00001 { expect = math.vec3(p.x / math.abs_float(p.x), 0.0, 0.0) }
+                close("ray ${i}: normal", math.dot(n, expect), 1.0, 0.0001)
+            }
+        } else {
+            ensure("ray ${i}: miss", out.hit == false)
+        }
+        i = i + 1
+    }
+    ensure("rays: most aimed rays hit (${hits})", hits > 100)
+    start_inside = shape.ray_cast_shape(&s, t, math.vec3(0.05, 0.1, 0.0), math.vec3(0.0, 1.0, 0.0), 1.0)
+    ensure("ray from inside: hit at the origin", start_inside.hit && start_inside.fraction == 0.0)
+}
+
+var g_point: ptr = null
+
+// One point as a sphere proxy (the module's one cell, until the next call).
+ball(centre: Vec3, radius: float) -> ShapeProxy {
+    if g_point == null { g_point = calloc(1, sizeof(Vec3)) }
+    (g_point as Vec3[])[0] = centre
+    return distance.shape_proxy(g_point, 1, radius)
+}
+
+// A sphere dropped onto the side from 1 m and cast at the cap.
+casts() {
+    s = shape.cylinder_shape(wheel(), 1.0)
+    t = Transform { p: math.vec3(0.0, 1.0, 0.0), q: math.quat_identity() }
+    centre = math.vec3(0.05, 3.0, 0.1)
+    proxy = ball(centre, 0.25)
+    out = shape.shape_cast_shape(&s, t, proxy, math.vec3(0.0, 0.0 - 4.0, 0.0), 1.0, false)
+    ensure("cast: hit", out.hit)
+    // The reference's cast stops with the cores the radius less the linear
+    // slop apart: the centre R + 0.25 - slop from the axle, 0.1 off it in z.
+    reach = R + 0.25 - math.LINEAR_SLOP
+    rise = math.sqrt_float(reach * reach - 0.01)
+    close("cast: fraction", out.fraction, (3.0 - 1.0 - rise) / 4.0, 0.25 * math.LINEAR_SLOP / 4.0)
+    close("cast: normal through the axle", out.normal.y, rise / reach, 0.0001)
+    close("cast: normal across", out.normal.z, 0.1 / reach, 0.0001)
+    side = ball(math.vec3(2.0, 1.0, 0.0), 0.1)
+    end = shape.shape_cast_shape(&s, t, side, math.vec3(0.0 - 4.0, 0.0, 0.0), 1.0, false)
+    ensure("cast at the cap: hit", end.hit)
+    close("cast at the cap: fraction", end.fraction, (2.0 - H - 0.1) / 4.0, 0.002)
+    close("cast at the cap: normal", end.normal.x, 1.0, 0.0001)
+    // Overlaps: a sphere just off a cap's rim, and just in.
+    off = ball(math.vec3(H + 0.07, 1.0 + R + 0.07, 0.0), 0.09)
+    ensure("overlap: off the rim", shape.overlap_shape(&s, t, off) == false)
+    on = ball(math.vec3(H + 0.05, 1.0 + R + 0.05, 0.0), 0.09)
+    ensure("overlap: on the rim", shape.overlap_shape(&s, t, on))
+    // The time of impact's prism holds the cylinder.
+    p = cylinder.proxy(wheel(), false)
+    pts = p.points as Vec3[]
+    k = 0
+    holds = true
+    while k < p.count {
+        if pts[k].y * pts[k].y + pts[k].z * pts[k].z < R * R - 0.000001 { holds = false }
+        k = k + 1
+    }
+    ensure("the prism holds the cylinder", holds && p.count == cylinder.PRISM_POINTS)
+}
+
+// --- in a world ------------------------------------------------------------------------------------
+
+new_world() -> WorldId {
+    wdef = dynamics.default_world_def()
+    return dynamics.create_world(&wdef)
+}
+
+add_ground_box(world_id: WorldId, q: Quat) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.rotation = q
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    box = hull.make_offset_box_hull(200.0, 1.0, 200.0, math.vec3(0.0, 0.0 - 1.0, 0.0))
+    dynamics.create_hull_shape(ground, &sdef, box)
+    hull.destroy_hull(box)
+    return ground
+}
+
+add_wheel(world_id: WorldId, p: Vec3, q: Quat, friction: float) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = p
+    bdef.rotation = q
+    bdef.allow_fast_rotation = true
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 500.0
+    sdef.base_material.friction = friction
+    made = dynamics.create_cylinder_shape(body, &sdef, wheel())
+    ensure("wheel made", dynamics.shape_is_valid(made))
+    return body
+}
+
+run(world_id: WorldId, seconds: float) {
+    steps = (seconds / STEP + 0.5) as int
+    i = 0
+    while i < steps {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        i = i + 1
+    }
+}
+
+// Lying on a box: rests at its radius (the contact's soft give and the
+// linear slop aside) on two points under the axle.
+resting() {
+    world_id = new_world()
+    add_ground_box(world_id, math.quat_identity())
+    body = add_wheel(world_id, math.vec3(0.0, R + 0.05, 0.0), math.quat_identity(), 0.6)
+    run(world_id, 2.0)
+    p = dynamics.body_get_position(body)
+    close("resting: height", p.y, R, 2.0 * math.LINEAR_SLOP)
+    close("resting: stayed put x", p.x, 0.0, 0.001)
+    close("resting: stayed put z", p.z, 0.0, 0.001)
+    close("resting: still", math.length(dynamics.body_get_linear_velocity(body)), 0.0, 0.001)
+    data_block = basics.alloc(4 * sizeof(ContactData))
+    data = data_block as ContactData[]
+    n = dynamics.body_get_contact_data(body, data, 4)
+    ensure("resting: one contact (${n})", n == 1)
+    if n == 1 {
+        m = data[0].manifolds as *Manifold
+        ensure("resting: one manifold of two points (${data[0].manifold_count}, ${m.point_count})", data[0].manifold_count == 1 && m.point_count == 2)
+    }
+    basics.free_bytes(data_block, 4 * sizeof(ContactData))
+    // Stood on its cap.
+    up = add_wheel(world_id, math.vec3(3.0, H + 0.05, 0.0), math.compute_quat_between_unit_vectors(math.vec3_axis_x(), math.vec3_axis_y()), 0.6)
+    run(world_id, 2.0)
+    p2 = dynamics.body_get_position(up)
+    close("standing: height", p2.y, H, 2.0 * math.LINEAR_SLOP)
+    close("standing: upright", math.rotate_vector(dynamics.body_get_rotation(up), math.vec3_axis_x()).y, 1.0, 0.0001)
+    // A second stood on the first.
+    top = add_wheel(world_id, math.vec3(3.0, 3.0 * H + 0.05, 0.0), math.compute_quat_between_unit_vectors(math.vec3_axis_x(), math.vec3_axis_y()), 0.6)
+    run(world_id, 2.0)
+    close("stacked: height", dynamics.body_get_position(top).y, 3.0 * H, 4.0 * math.LINEAR_SLOP)
+    close("stacked: upright", math.rotate_vector(dynamics.body_get_rotation(top), math.vec3_axis_x()).y, 1.0, 0.0001)
+    dynamics.destroy_world(world_id)
+}
+
+// Rolling without slipping down a 10 degree slope: v = 2/3 g sin(theta) t.
+rolling() {
+    world_id = new_world()
+    theta = 10.0 * math.PI / 180.0
+    // The slope falls along +z: turned about x.
+    q = about(math.vec3_axis_x(), theta)
+    add_ground_box(world_id, q)
+    normal = math.rotate_vector(q, math.vec3_axis_y())
+    body = add_wheel(world_id, math.mul_sv(R, normal), q, 1.0)
+    run(world_id, 0.25)
+    v0 = math.length(dynamics.body_get_linear_velocity(body))
+    run(world_id, 1.0)
+    v1 = math.length(dynamics.body_get_linear_velocity(body))
+    g = 10.0
+    expected = (2.0 / 3.0) * g * math.compute_cos_sin(theta).sine
+    close("rolling: a = 2/3 g sin(theta)", (v1 - v0) / 1.0, expected, 0.02 * expected)
+    // Rolling: the rim's speed is the centre's.
+    w = math.length(dynamics.body_get_angular_velocity(body))
+    close("rolling: no slip", w * R, v1, 0.01 * v1)
+    dynamics.destroy_world(world_id)
+}
+
+// The torn wheel: r 0.33 m, its axle along x, moving 55 m/s along z,
+// spinning at 148 rad/s (`spin`), dropped 5 cm onto the ground. Over the
+// 0.1 s after it first touches its speed gains at most 1 m/s and it never
+// rises faster than 5 m/s (ae3d#1415's acceptance), nor sinks into the
+// ground. A 16-sided hull of the same size (`polygon`) is run the same way
+// for the numbers it gives: its corners strike the ground.
+var g_polygon: ptr = null
+
+polygon_hull() -> *HullData {
+    if g_polygon == null {
+        block = calloc(32, sizeof(Vec3))
+        points = block as Vec3[]
+        i = 0
+        while i < 16 {
+            cs = math.compute_cos_sin((i as float) * 2.0 * math.PI / 16.0)
+            points[2 * i] = math.vec3(0.0 - H, R * cs.cosine, R * cs.sine)
+            points[2 * i + 1] = math.vec3(H, R * cs.cosine, R * cs.sine)
+            i = i + 1
+        }
+        g_polygon = hull.create_hull(points, 32, 32) as ptr
+        free(block)
+    }
+    return g_polygon as *HullData
+}
+
+torn_wheel(world_id: WorldId, name: string, spin: Vec3, polygon: bool) {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, R + 0.05, 0.0)
+    bdef.allow_fast_rotation = true
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 500.0
+    sdef.base_material.friction = 0.9
+    if polygon { dynamics.create_hull_shape(body, &sdef, polygon_hull()) }
+    else { dynamics.create_cylinder_shape(body, &sdef, wheel()) }
+    dynamics.body_set_linear_velocity(body, math.vec3(0.0, 0.0, 55.0))
+    dynamics.body_set_angular_velocity(body, spin)
+    touched = 0 - 1.0
+    time = 0.0
+    top_speed = 0.0
+    top_up = 0.0
+    lowest = BIG_HEIGHT
+    while time < 1.0 && (touched < 0.0 || time < touched + 0.1) {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        time = time + STEP
+        v = dynamics.body_get_linear_velocity(body)
+        y = dynamics.body_get_position(body).y
+        // The lowest point of the wheel: its axle's tilt from level lifts
+        // one cap's rim, so the centre alone does not tell.
+        a = math.rotate_vector(dynamics.body_get_rotation(body), math.vec3_axis_x())
+        bottom = y - H * math.abs_float(a.y) - R * math.sqrt_float(math.max_float(0.0, 1.0 - a.y * a.y))
+        if touched < 0.0 && bottom < 0.01 { touched = time }
+        if touched >= 0.0 {
+            top_speed = math.max_float(top_speed, math.length(v))
+            top_up = math.max_float(top_up, v.y)
+            lowest = math.min_float(lowest, bottom)
+        }
+    }
+    gained = top_speed - 55.0
+    println("cylinder: ${name}: gained ${gained} m/s, rose at ${top_up} m/s, deepest ${0.0 - lowest} m")
+    dynamics.destroy_body(body)
+    if polygon { return }
+    ensure("${name}: touched", touched >= 0.0)
+    ensure("${name}: gains at most 1 m/s (${gained})", gained <= 1.0)
+    ensure("${name}: rises under 5 m/s (${top_up})", top_up < 5.0)
+    // Never deeper in the ground than the slop and the contact's give.
+    ensure("${name}: on the ground, not in it (${lowest})", lowest > 0.0 - 4.0 * math.LINEAR_SLOP)
+}
+
+const BIG_HEIGHT = 1000000.0
+
+// Each ground under the three spins: rolling nearly true (+148 rad/s,
+// the rim 6 m/s slower than the road), against the road (-148 rad/s, the
+// rim rubbing at 104 m/s) and tumbling about all three axes.
+torn_on(world_id: WorldId, ground: string) {
+    torn_wheel(world_id, "torn wheel on ${ground}, rolling", math.vec3(148.0, 0.0, 0.0), false)
+    torn_wheel(world_id, "torn wheel on ${ground}, against the road", math.vec3(0.0 - 148.0, 0.0, 0.0), false)
+    torn_wheel(world_id, "torn wheel on ${ground}, tumbling", math.vec3(148.0, 40.0, 60.0), false)
+    torn_wheel(world_id, "16-sided hull on ${ground}, rolling", math.vec3(148.0, 0.0, 0.0), true)
+    torn_wheel(world_id, "16-sided hull on ${ground}, against the road", math.vec3(0.0 - 148.0, 0.0, 0.0), true)
+    torn_wheel(world_id, "16-sided hull on ${ground}, tumbling", math.vec3(148.0, 40.0, 60.0), true)
+}
+
+torn_wheels() {
+    world_id = new_world()
+    add_ground_box(world_id, math.quat_identity())
+    torn_on(world_id, "a box")
+    dynamics.destroy_world(world_id)
+
+    // A compound's box child: the wheel is the contact's B, the pair
+    // flipped, so the manifold's round sides swap with it.
+    world_id = new_world()
+    hulls_block = calloc(1, sizeof(CompoundHullDef))
+    hulls = hulls_block as CompoundHullDef[]
+    slab = hull.make_offset_box_hull(200.0, 1.0, 200.0, math.vec3(0.0, 0.0 - 1.0, 0.0))
+    hulls[0] = CompoundHullDef { hull: slab, transform: math.transform_identity(), material: material.default_surface_material() }
+    cdef = compound.compound_def()
+    cdef.hulls = hulls_block
+    cdef.hull_count = 1
+    made = compound.create_compound(&cdef)
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_compound_shape(ground, &sdef, made)
+    torn_on(world_id, "a compound")
+    dynamics.destroy_world(world_id)
+    compound.destroy_compound(made)
+    hull.destroy_hull(slab)
+    free(hulls_block)
+
+    world_id = new_world()
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    grid = mesh.create_grid_mesh(40, 40, 4.0, 1, true)
+    dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+    torn_on(world_id, "a mesh")
+    dynamics.destroy_world(world_id)
+    mesh.destroy_mesh(grid)
+
+    world_id = new_world()
+    count = 41
+    heights_block = basics.alloc(count * count * 8)
+    heights = heights_block as float[]
+    i = 0
+    while i < count * count {
+        heights[i] = 0.0
+        i = i + 1
+    }
+    def = height_field.height_field_def()
+    def.heights = heights_block
+    def.count_x = count
+    def.count_z = count
+    def.scale = math.vec3(4.0, 1.0, 4.0)
+    def.global_minimum_height = 0.0 - 1.0
+    def.global_maximum_height = 1.0
+    field = height_field.create_height_field(&def)
+    bdef = dynamics.default_body_def()
+    bdef.position = math.vec3(0.0 - 80.0, 0.0, 0.0 - 80.0)
+    ground = dynamics.create_body(world_id, &bdef)
+    dynamics.create_height_field_shape(ground, &sdef, field)
+    torn_on(world_id, "a height field")
+    dynamics.destroy_world(world_id)
+    height_field.destroy_height_field(field)
+    basics.free_bytes(heights_block, count * count * 8)
+    hull.destroy_hull(polygon_hull())
+}
+
+// A snapshot and a recording carry the cylinder.
+carried() {
+    world_id = new_world()
+    add_ground_box(world_id, math.quat_identity())
+    body = add_wheel(world_id, math.vec3(0.0, R + 0.2, 0.0), about(math.vec3_axis_z(), 0.3), 0.6)
+    run(world_id, 0.5)
+    block, byte_count = snapshot.save_world(world_id)
+    ensure("snapshot: saved", block != null && byte_count > 0)
+    plain = dynamics.default_world_def()
+    loaded = snapshot.load_world(&plain, block, byte_count)
+    ensure("snapshot: loaded", dynamics.world_is_valid(loaded))
+    snapshot.free_snapshot(block, byte_count)
+    if dynamics.world_is_valid(loaded) == false {
+        dynamics.destroy_world(world_id)
+        return
+    }
+    run(world_id, 1.0)
+    run(loaded, 1.0)
+    a = dynamics.body_get_position(body)
+    twin = BodyId { index1: body.index1, world0: loaded.index1 - 1, generation: body.generation }
+    b = dynamics.body_get_position(twin)
+    close("snapshot: the same course", math.length(math.sub(a, b)), 0.0, 0.0)
+    dynamics.destroy_world(loaded)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    mass_and_bounds()
+    rays()
+    casts()
+    resting()
+    rolling()
+    torn_wheels()
+    carried()
+    if g_point != null { free(g_point) }
+    println("cylinder: ${checks - failures}/${checks} checks passed")
+    if failures > 0 { exit(1) }
+}

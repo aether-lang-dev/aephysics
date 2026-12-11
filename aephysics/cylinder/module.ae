@@ -1,0 +1,414 @@
+// aephysics.cylinder -- the cylinder (#305): a solid round cylinder given
+// as a Capsule's two cap centres and its radius, flat-capped where the
+// capsule is round. Its mass, its exact bounds, the ray against it, the
+// shape cast and the overlap, the character mover's plane, a proxy for
+// the time of impact, and the contact manifolds against the convex
+// shapes and a mesh's or height field's triangle.
+//
+// The contacts are PhysX 5.13's convex core (aephysics.convex_core,
+// GuConvexSupport.h, NVIDIA, BSD-3-Clause): the cylinder is a support
+// function with no face on its side, so lying on a face it touches along
+// the line under its axle, two points with the normal through the axle,
+// and a wheel rolls on it as a wheel and not as a polygon (a 16-sided
+// hull at 148 rad/s strikes the ground with its corners). Jolt's
+// CylinderShape and PhysX's PxConvexCoreCylinder are the same shape.
+//
+// Differences: the axis is the segment between the centres, anywhere in
+// the shape's frame (PhysX's is the core's x axis, Jolt's y); the time of
+// impact sweeps a 16-sided prism around the cylinder, a conservative
+// bound (it stops no later than the cylinder would), and the contacts
+// that follow are the exact shape's.
+import std.string
+import aephysics.math
+import aephysics.native
+import aephysics.basics
+import aephysics.distance
+import aephysics.manifold
+import aephysics.mesh
+import aephysics.hull
+import aephysics.sphere
+import aephysics.convex_core
+import aephysics.triangle_manifold
+
+exports (
+    PRISM_SIDES, PRISM_POINTS, FEATURE_OWNER,
+    half_length_of, axis_of, core_pose, core_of, is_valid_cylinder,
+    compute_cylinder_mass, compute_cylinder_aabb, compute_swept_cylinder_aabb, compute_cylinder_extent,
+    get_cylinder_area, get_cylinder_projected_area,
+    ray_cast_cylinder, shape_cast_cylinder, overlap_cylinder, collide_mover_and_cylinder,
+    proxy, proxy_into, proxy_core,
+    collide_cylinder_and_core, collide_triangle_and_cylinder, patch_to_manifold, reserve_scratch
+)
+
+// The time of impact's prism: 16 sides around the cylinder, its 32
+// corners on a circle of r / cos(pi / 16), so its sides touch the
+// cylinder and it holds it (a corner reaches 1.9% of the radius past it).
+const PRISM_SIDES = 16
+const PRISM_POINTS = 32
+// The manifold's feature ids carry this owner, apart from the reference
+// shapes' (0 and 1): a place on the cylinder, not a feature of a polygon.
+const FEATURE_OWNER = 7
+
+half_length_of(c: Capsule) -> float { return 0.5 * math.distance(c.center1, c.center2) }
+
+// The unit axis from the first centre to the second.
+axis_of(c: Capsule) -> Vec3 { return math.normalize(math.sub(c.center2, c.center1)) }
+
+// A cylinder needs a length and a radius; a zero-length one is a disc
+// of no volume, which has no mass to roll with.
+is_valid_cylinder(c: Capsule) -> bool {
+    return c.radius > 0.0 && math.distance(c.center1, c.center2) > 0.01 * math.LINEAR_SLOP
+}
+
+// The core's frame in the shape's: centred between the caps, its x axis
+// along the cylinder's.
+core_pose(c: Capsule) -> Transform {
+    return Transform { p: math.lerp(c.center1, c.center2, 0.5), q: math.compute_quat_between_unit_vectors(math.vec3_axis_x(), axis_of(c)) }
+}
+
+// The cylinder as a convex core under a transform (the shape's).
+core_of(c: Capsule, t: Transform) -> ConvexShape {
+    return convex_core.cylinder_core(half_length_of(c), c.radius, 0.0, math.mul_transforms(t, core_pose(c)))
+}
+
+// A proxy's points and radius as a convex core: one point and a radius is
+// a sphere, two a capsule, more a hull with its rounding.
+proxy_core(proxy: @keep ShapeProxy, t: Transform) -> ConvexShape {
+    return convex_core.points_core(proxy.points, proxy.count, proxy.radius, t)
+}
+
+// --- mass and bounds --------------------------------------------------------------------------------
+
+// A solid cylinder about its middle: m = rho pi r^2 L, I = m r^2 / 2
+// about the axis and m (3 r^2 + L^2) / 12 across it, turned from the y
+// axis (math.cylinder_inertia's) onto the cylinder's.
+compute_cylinder_mass(c: Capsule, density: float) -> MassData {
+    r = c.radius
+    length = math.distance(c.center1, c.center2)
+    mass = density * math.PI * r * r * length
+    inertia = math.cylinder_inertia(mass, r, length)
+    rotation = math.mat3_identity()
+    if length * length > 1000.0 * math.TINY {
+        q = math.compute_quat_between_unit_vectors(math.vec3_axis_y(), axis_of(c))
+        rotation = math.make_matrix_from_quat(q)
+    }
+    return MassData { mass: mass, center: math.lerp(c.center1, c.center2, 0.5),
+                      inertia: math.mul_mm(rotation, math.mul_mm(inertia, math.transpose(rotation))) }
+}
+
+// The exact bounds: along each world axis i the caps' circles reach
+// r sqrt(1 - a_i^2) past the centres, a the unit axis.
+compute_cylinder_aabb(c: Capsule, t: Transform) -> AABB {
+    p1 = math.transform_point(t, c.center1)
+    p2 = math.transform_point(t, c.center2)
+    a = math.normalize(math.sub(p2, p1))
+    r = c.radius
+    e = math.vec3(r * math.sqrt_float(math.max_float(0.0, 1.0 - a.x * a.x)),
+                  r * math.sqrt_float(math.max_float(0.0, 1.0 - a.y * a.y)),
+                  r * math.sqrt_float(math.max_float(0.0, 1.0 - a.z * a.z)))
+    return AABB { lower: math.sub(math.min_vec3(p1, p2), e), upper: math.add(math.max_vec3(p1, p2), e) }
+}
+
+compute_swept_cylinder_aabb(c: Capsule, xf1: Transform, xf2: Transform) -> AABB {
+    return math.aabb_union(compute_cylinder_aabb(c, xf1), compute_cylinder_aabb(c, xf2))
+}
+
+// The reach from a local centre: the least of the radius and the half
+// length (the thinner way through it), and the bounds' farthest corner.
+compute_cylinder_extent(c: Capsule, local_center: Vec3) -> ShapeExtent {
+    box = compute_cylinder_aabb(c, math.transform_identity())
+    p = math.vec3(math.max_float(math.abs_float(box.lower.x - local_center.x), math.abs_float(box.upper.x - local_center.x)),
+                  math.max_float(math.abs_float(box.lower.y - local_center.y), math.abs_float(box.upper.y - local_center.y)),
+                  math.max_float(math.abs_float(box.lower.z - local_center.z), math.abs_float(box.upper.z - local_center.z)))
+    return ShapeExtent { min_extent: math.min_float(c.radius, half_length_of(c)), max_extent: p }
+}
+
+// The surface: the side and the two caps.
+get_cylinder_area(c: Capsule) -> float {
+    r = c.radius
+    return 2.0 * math.PI * r * (math.distance(c.center1, c.center2) + r)
+}
+
+// The shadow on a plane: a cap's ellipse, pi r^2 |n.a|, and the side's
+// rectangle, 2 r L sqrt(1 - (n.a)^2).
+get_cylinder_projected_area(c: Capsule, plane_normal: Vec3) -> float {
+    r = c.radius
+    length = math.distance(c.center1, c.center2)
+    cosine = math.abs_float(math.dot(plane_normal, axis_of(c)))
+    return math.PI * r * r * cosine + 2.0 * r * length * math.sqrt_float(math.max_float(0.0, 1.0 - cosine * cosine))
+}
+
+// --- the ray ----------------------------------------------------------------------------------------
+
+// The ray against the cylinder in its core's frame (x along the axis): the
+// interval inside the slab between the caps and the interval inside the
+// infinite cylinder; it enters where the later of the two begins. A ray
+// starting inside hits at its origin with no normal, as every shape's.
+ray_cast_cylinder(c: Capsule, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
+    output = distance.empty_cast_output()
+    pose = core_pose(c)
+    h = half_length_of(c)
+    r = c.radius
+    o = math.inv_transform_point(pose, origin)
+    d = math.inv_rotate_vector(pose.q, translation)
+    if math.abs_float(o.x) <= h && o.y * o.y + o.z * o.z <= r * r {
+        output.hit = true
+        output.point = origin
+        return output
+    }
+    // The slab: x in [-h, h].
+    enter = 0.0
+    leave = max_fraction
+    enter_normal = math.vec3_zero()
+    if math.abs_float(d.x) < math.TINY {
+        if math.abs_float(o.x) > h { return output }
+    } else {
+        t1 = (0.0 - h - o.x) / d.x
+        t2 = (h - o.x) / d.x
+        n1 = math.vec3(0.0 - 1.0, 0.0, 0.0)
+        if t1 > t2 {
+            swap = t1
+            t1 = t2
+            t2 = swap
+            n1 = math.vec3_axis_x()
+        }
+        if t1 > enter {
+            enter = t1
+            enter_normal = n1
+        }
+        leave = math.min_float(leave, t2)
+    }
+    // The infinite cylinder: y^2 + z^2 <= r^2.
+    a = d.y * d.y + d.z * d.z
+    b = o.y * d.y + o.z * d.z
+    k = o.y * o.y + o.z * o.z - r * r
+    if a < math.TINY {
+        if k > 0.0 { return output }
+    } else {
+        disc = b * b - a * k
+        if disc < 0.0 { return output }
+        root = math.sqrt_float(disc)
+        s1 = (0.0 - b - root) / a
+        s2 = (0.0 - b + root) / a
+        if s1 > enter {
+            enter = s1
+            hit_point = math.add(o, math.mul_sv(s1, d))
+            enter_normal = math.normalize(math.vec3(0.0, hit_point.y, hit_point.z))
+        }
+        leave = math.min_float(leave, s2)
+    }
+    if enter > leave || enter > max_fraction || math.length_squared(enter_normal) == 0.0 { return output }
+    output.hit = true
+    output.fraction = enter
+    output.point = math.add(origin, math.mul_sv(enter, translation))
+    output.normal = math.rotate_vector(pose.q, enter_normal)
+    return output
+}
+
+// --- the shape cast, the overlap, the mover -----------------------------------------------------
+
+// A proxy swept against the cylinder by conservative advancement on the
+// convex core's GJK, the reference's shape_cast with the cylinder exact:
+// each step closes the gap to the target along the closest points' axis,
+// which a convex pair in linear motion never overshoots.
+shape_cast_cylinder(c: Capsule, proxy: @keep ShapeProxy, translation: Vec3, max_fraction: float, can_encroach: bool) -> CastOutput {
+    linear_slop = math.LINEAR_SLOP
+    target = math.max_float(linear_slop, proxy.radius - linear_slop)
+    tolerance = 0.25 * linear_slop
+    a = core_of(c, math.transform_identity())
+    b = proxy_core(proxy, math.transform_identity())
+    b.margin = 0.0
+    output = distance.empty_cast_output()
+    alpha = 0.0
+    iteration = 0
+    while iteration < 20 {
+        output.iterations = output.iterations + 1
+        b.pose = Transform { p: math.mul_sv(alpha, translation), q: math.quat_identity() }
+        d = convex_core.gjk_distance(&a, &b, 1.0e30)
+        if d.distance < target + tolerance {
+            if iteration == 0 {
+                if can_encroach && d.distance > 2.0 * linear_slop {
+                    target = d.distance - linear_slop
+                } else {
+                    output.hit = true
+                    output.point = math.lerp(d.point_a, math.mul_add(d.point_b, 0.0 - proxy.radius, d.axis), 0.5)
+                    return output
+                }
+            } else {
+                output.fraction = alpha
+                output.point = d.point_a
+                output.normal = d.axis
+                output.hit = true
+                return output
+            }
+        }
+        denominator = math.dot(translation, d.axis)
+        if denominator >= 0.0 { return output }
+        alpha = alpha + (target - d.distance) / denominator
+        if alpha >= max_fraction { return output }
+        iteration = iteration + 1
+    }
+    return output
+}
+
+// The proxy (in world space) against the cylinder under its transform.
+overlap_cylinder(c: Capsule, shape_transform: Transform, proxy: @keep ShapeProxy) -> bool {
+    a = core_of(c, shape_transform)
+    b = proxy_core(proxy, math.transform_identity())
+    d = convex_core.signed_distance(&a, &b)
+    return d.distance - proxy.radius < sphere.OVERLAP_SLOP
+}
+
+// The mover's plane against the cylinder: the normal between the closest
+// points of the cylinder and the mover's axis (EPA's when the axis is
+// inside), offset by how far the mover's radius reaches past it.
+collide_mover_and_cylinder(planes: PlaneResult[], c: Capsule, mover: Capsule) -> int {
+    a = core_of(c, math.transform_identity())
+    ends = proxy_points()
+    points = ends as Vec3[]
+    points[0] = mover.center1
+    points[1] = mover.center2
+    b = convex_core.points_core(ends, 2, 0.0, math.transform_identity())
+    d = convex_core.signed_distance(&a, &b)
+    if d.distance > mover.radius { return 0 }
+    planes[0] = PlaneResult { plane: Plane { normal: d.axis, offset: mover.radius - d.distance }, point: d.point_a,
+                              triangle_index: 0, child_index: 0, material_index: 0 }
+    return 1
+}
+
+// --- the proxy -------------------------------------------------------------------------------------
+
+var g_proxy: ptr = null     // Vec3[PRISM_POINTS] per worker: make_shape_proxy's
+var g_proxy_b: ptr = null   // Vec3[PRISM_POINTS] per worker: the time of impact's B, apart from A's
+proxy_points() -> ptr { return native.scratch(g_proxy, PRISM_POINTS * sizeof(Vec3)) }
+
+// Every scratch block of the module allocated now, on the calling thread.
+reserve_scratch() {
+    if g_proxy == null {
+        g_proxy = basics.alloc(native.MAX_WORKERS * (PRISM_POINTS * sizeof(Vec3)))
+        g_proxy_b = basics.alloc(native.MAX_WORKERS * (PRISM_POINTS * sizeof(Vec3)))
+    }
+}
+
+// The prism around the cylinder written into `block` (Vec3[PRISM_POINTS]).
+proxy_into(c: Capsule, block: @keep ptr) -> ShapeProxy {
+    pose = core_pose(c)
+    h = half_length_of(c)
+    // cos(pi / 16): the corners' circle holds the sides' tangent to the cylinder.
+    reach = c.radius / 0.98078528040323
+    points = block as Vec3[]
+    step = 2.0 * math.PI / (PRISM_SIDES as float)
+    i = 0
+    while i < PRISM_SIDES {
+        cs = math.compute_cos_sin((i as float) * step)
+        y = reach * cs.cosine
+        z = reach * cs.sine
+        points[2 * i] = math.transform_point(pose, math.vec3(0.0 - h, y, z))
+        points[2 * i + 1] = math.transform_point(pose, math.vec3(h, y, z))
+        i = i + 1
+    }
+    return distance.shape_proxy(block, PRISM_POINTS, 0.0)
+}
+
+// The prism as a proxy in the module's buffer until the next call; `b`
+// picks the time of impact's second buffer.
+proxy(c: Capsule, b: bool) -> ShapeProxy {
+    reserve_scratch()
+    if b { return proxy_into(c, native.scratch(g_proxy_b, PRISM_POINTS * sizeof(Vec3))) }
+    return proxy_into(c, proxy_points())
+}
+
+// --- contacts --------------------------------------------------------------------------------------
+
+// A place on the cylinder as a feature id, so a point keeps its warm start
+// while it stays there: which third of the length it is in, and on a cap
+// (the normal along the axis) which quarter of the cap's circle. A rolling
+// wheel's line contact is its two ends.
+place_id(point: Vec3, pose: Transform, h: float, on_cap: bool) -> int {
+    local = math.inv_transform_point(pose, point)
+    third = 1
+    if local.x < 0.0 - h / 3.0 { third = 0 }
+    if local.x > h / 3.0 { third = 2 }
+    quarter = 0
+    if on_cap {
+        if local.y >= 0.0 && local.z >= 0.0 { quarter = 1 }
+        else if local.y < 0.0 && local.z >= 0.0 { quarter = 2 }
+        else if local.y < 0.0 { quarter = 3 }
+        else { quarter = 4 }
+    }
+    return third * 8 + quarter
+}
+
+// The contact patch as a manifold: the points and their separations, the
+// normal, the feature ids from the places on the cylinder (`cylinder`
+// under `pose`, its half length `h`), made distinct.
+patch_to_manifold(m: *LocalManifold, capacity: int, patch: *ContactPatch, cylinder_pose_in_frame: Transform, h: float, flip: bool) {
+    m.point_count = 0
+    count = math.min_int(patch.points.n, capacity)
+    if count == 0 { return }
+    normal = patch.normal
+    if flip { normal = math.neg(normal) }
+    m.normal = normal
+    axis = math.rotate_vector(cylinder_pose_in_frame.q, math.vec3_axis_x())
+    on_cap = math.abs_float(math.dot(normal, axis)) > 0.7
+    i = 0
+    while i < count {
+        p = convex_core.patch_point(patch, i)
+        id = place_id(p, cylinder_pose_in_frame, h, on_cap)
+        // Distinct within the manifold.
+        j = 0
+        while j < i {
+            if manifold.point(m, j).pair.index1 == id {
+                id = id + 32
+                j = 0 - 1
+            }
+            j = j + 1
+        }
+        pair = FeaturePair { owner1: FEATURE_OWNER, index1: id, owner2: FEATURE_OWNER, index2: 0 }
+        manifold.set_manifold_point(m, i, LocalManifoldPoint { point: p, separation: convex_core.patch_depth(patch, i), pair: pair, triangle_index: manifold.NULL_INDEX })
+        m.point_count = i + 1
+        i = i + 1
+    }
+}
+
+// The cylinder (A, in its shape's frame) against another convex shape's
+// core given in the same frame: the patch within the speculative
+// distance, as a manifold in A's frame with the normal from A to B.
+collide_cylinder_and_core(m: *LocalManifold, capacity: int, c: Capsule, b: *ConvexShape) {
+    m.point_count = 0
+    a = core_of(c, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts(&a, b, manifold.speculative_distance(), math.vec3_zero(), &patch)
+    patch_to_manifold(m, capacity, &patch, a.pose, half_length_of(c), false)
+}
+
+// A mesh's or height field's triangle (A, its three corners in `triangle`,
+// Vec3[3] in the cylinder's shape frame) against the cylinder (B): the
+// patch within the speculative distance, the triangle's back side culled
+// (a patch whose normal points into it is dropped, PhysX's cull
+// direction), as a manifold in that frame with the normal from the
+// triangle to the cylinder. Along the triangle's normal it is a face
+// contact; otherwise it met an edge or a corner, which the mesh contact
+// keeps only off a flat edge another triangle already holds.
+collide_triangle_and_cylinder(m: *LocalManifold, capacity: int, triangle: @keep ptr, c: Capsule) {
+    m.point_count = 0
+    corners = triangle as Vec3[]
+    n = math.normalize(math.cross(math.sub(corners[1], corners[0]), math.sub(corners[2], corners[0])))
+    // Behind the triangle: its other side's business.
+    if math.dot(n, math.sub(math.lerp(c.center1, c.center2, 0.5), corners[0])) < 0.0 { return }
+    a = convex_core.points_core(triangle, 3, 0.0, math.transform_identity())
+    b = core_of(c, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts(&a, &b, manifold.speculative_distance(), n, &patch)
+    patch_to_manifold(m, capacity, &patch, b.pose, half_length_of(c), false)
+    if m.point_count == 0 { return }
+    deepest = manifold.point(m, 0).separation
+    i = 1
+    while i < m.point_count {
+        deepest = math.min_float(deepest, manifold.point(m, i).separation)
+        i = i + 1
+    }
+    m.squared_distance = math.max_float(deepest, 0.0) * math.max_float(deepest, 0.0)
+    if math.dot(m.normal, n) > 0.999 { m.feature = triangle_manifold.FEATURE_TRIANGLE_FACE }
+    else { m.feature = triangle_manifold.FEATURE_EDGE1 }
+}
