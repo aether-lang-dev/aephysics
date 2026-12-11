@@ -181,8 +181,8 @@ TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
 | tree, driven and limited | 0.135; **0.072** at 1 iteration a pass | 0.101 | 0.041 |
 | chain, every joint limited | 0.269; **0.159** at 1 iteration a pass | 0.191 | 0.083 |
 | heavy chain: 40 links, 100 kg tip | **0.671** (implicit) | 0.084, does not hold (#315) | 0.034, does not hold |
-| tree on the ground (torso box, capsule limbs) | 0.164 (0.376 before #271) | **0.139** | blew up at step 200 |
-| tree spread, colliding with itself | 0.210 (0.557 before #271, 0.258 before #324) | **0.152** | blew up at step 78 |
+| tree on the ground (torso box, capsule limbs) | 0.158 (0.376 before #271) | **0.139** | blew up at step 200 |
+| tree spread, colliding with itself | 0.205 (0.557 before #271, 0.258 before #324) | **0.152** | blew up at step 78 |
 | tree on the ground, driven and limited | 0.237; 0.175 at 1 iteration a pass (0.391 before #271) | **0.148** | 0.058 |
 
 | query on the tree (78 dofs), us a call | aephysics | PhysX |
@@ -210,7 +210,7 @@ What it says:
   link took that link's impulse response down and up the tree, where
   PhysX computes a link's response once a sub-step and shares it among
   its contacts. #271 took that, and at the like-for-like budget it is now
-  1.18 to 1.38 times (#324, measured again 2026-12-11; the driven tree at
+  1.14 to 1.35 times (#324, measured again 2026-12-11; the driven tree at
   one iteration a pass, as for the tree alone): the deferred impulse
   passes, the Omega pass and the joint rows' sweep are most of what is
   left.
@@ -295,6 +295,28 @@ energy within 200 steps, and its tree on the ground blows up at step 51
 default); its explicit step on the heavy chain gains 3,700 J over the
 500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
 at 1.5 ms (0.67 ms since, below).
+
+### A link's response from its Omega in closed form (2026-12-11, #324)
+
+Each contact or joint side on a link takes the link's world response
+(four 3x3 blocks about its centre of mass) from its Omega every sub-step.
+It took six test columns, each rotated into the link, shifted to its
+origin, through the 6x6 and back. With R the link's rotation and
+C = [com]x, the blocks are R A R^T, R (A C + B) R^T, R (L - C A) R^T and
+R (L C + D - C (A C + B)) R^T of Omega's [A B; L D]: twelve 3x3
+products. The responses agree with six test impulses within 1e-9
+(tests/test_articulation_dynamics.ae, as before); the world scenes' tips
+after 600 steps move by 0.3 um at most, the pile of 64 boxes (chaotic)
+by 0.6 mm.
+
+Best of five alternating runs, ms per step:
+
+| scene | before | after |
+|---|---|---|
+| tree in a world, on the ground | 0.165 | **0.158** |
+| tree in a world, colliding with itself | 0.213 | **0.205** |
+| tree in a world, under 64 boxes | 0.373 | **0.350** |
+| tree in a world, driven and limited, 1 iteration | 0.176 | 0.175 |
 
 ### The floating root's solve factored once a pose (2026-12-11, #324)
 
