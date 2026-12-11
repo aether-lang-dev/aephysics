@@ -1805,17 +1805,19 @@ at 256, the inertia alone back in double at 264.
 `bench/cylinder.ae`: 256 wheels (radius 0.33 m, 0.24 m wide) in a 16 by 16
 grid rolling at 10 m/s on a box, 600 steps of 1/60 s in 4 sub-steps, sleep
 off; then the same spinning against the road at 148 rad/s, a torn wheel's
-spin. "Off the ground" is a wheel's lowest point from the road over the
+spin, then lying on their sides at rest, as torn wheels end. "Off the ground" is a wheel's lowest point from the road over the
 last 300 steps. The 16-sided hull is what a game made its wheels of before
 the cylinder. `bench/cylinder_physx.cpp` is the scene on PhysX 5.13's
 convex core cylinder (MSVC, one thread). Measured 2026-12-11, AVX2:
 
 | | ms per step | off the ground, mean / worst | up at most |
 |---|---|---|---|
-| aephysics cylinder, rolling | 0.498 | 0.051 / 0.051 mm | 0 m/s |
+| aephysics cylinder, rolling | 0.465 | 0.051 / 0.051 mm | 0 m/s |
 | aephysics 16-sided hull, rolling | 0.275 | 2.96 / 17.1 mm | 0.59 m/s |
 | aephysics cylinder, spinning | 0.444 | 0.051 / 0.051 mm | 0 m/s |
 | aephysics 16-sided hull, spinning | 0.217 | 2.73 / 13.6 mm | 0.57 m/s |
+| aephysics cylinder, lying on its side | 0.192 | 0.077 / 0.077 mm | 0 m/s |
+| aephysics 16-sided hull, lying on its side | 0.104 | 0.097 / 0.097 mm | 0 m/s |
 | PhysX cylinder on the box, rolling (TGS 4/1) | 0.283 | 70 m / 502 m | 1.80 m/s |
 | PhysX cylinder on the box, spinning (TGS 4/1) | 0.299 | 52 m / 601 m | 11.1 m/s |
 | PhysX cylinder on a plane, rolling (TGS 4/1) | 0.148 | 0.003 / 0.011 mm | 0 m/s |
@@ -1830,8 +1832,9 @@ wheels are still thrown up at 1435 m/s, so its weld is not the whole
 cause. On a plane, at aephysics's budget (4 sub-steps of one iteration),
 PhysX takes 0.46 ms to aephysics's 0.50 ms on the box.
 
-The cylinder costs 1.8 times the hull rolling and 2.0 times spinning
-(2.4 and 3.1 before #307). Measured per part, the cost was not GJK's
+The cylinder costs 1.6 times the hull rolling and 2.1 times spinning
+(2.4 and 3.1 before #307; 1.8 rolling before GJK stopped at a stall,
+below). Measured per part, the cost was not GJK's
 supports (7 ns each) but EPA: a body rests a little into what holds it
 (the soft contact gives, 0.05 mm here), so the cores overlapped at rest
 and every wheel ran EPA on top of GJK, 24 supports and 1590 ns a contact
@@ -1859,6 +1862,29 @@ PhysX's clipNxN on a two-point face against the box's four), and the
 solver, which holds the cylinder's two points where the hull's corner
 mostly holds one (0.262 ms against 0.162 spinning, more than the hull's
 whole step).
+
+Then GJK itself stalled. When the point it adds brings the simplex no
+closer, the point is dropped, and the next pass has the same simplex, the
+same direction and the same support: it adds and drops that point until
+its iteration cap (100), and stops where it stood. PhysX's RefGjkEpa does
+the same. It now stops at the first drop, which is where the cap would
+have left it, bit for bit (the golden trace unchanged). A flat contact
+stalls like this, short of its tolerance, so it was not proven and also
+ran EPA: 2.6% of the rolling wheels' contacts, 9.3 us each in a
+microbenchmark of a wheel on its side on a 2 m box, 0.82 us now. Each
+face's own normal is then tried as the axis: the separation along any
+axis bounds the distance from below, and a face's normal is the exact
+axis of a flat contact, so every such contact is proven (a test of 512
+flat poses on a 10 m ground, the ground A or B).
+
+| per step, 256 wheels, best of 3 of 7 alternated | main | GJK stops | hull |
+|---|---|---|---|
+| cylinder, rolling | 0.506 | 0.465 | 0.283 |
+| cylinder, spinning against the road | 0.452 | 0.467 | 0.218 |
+| cylinder, lying on its side | 0.191 | 0.192 | 0.104 |
+
+Rolling gains 8%; spinning (6 stalled contacts in 600 steps) and lying (none)
+are the same within the noise.
 
 ## Build flags (inlining)
 
