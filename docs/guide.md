@@ -362,8 +362,15 @@ A material can also be compliant: rubber, foam, mud, a trampoline.
 `contact_hertz` and `contact_damping_ratio`. 0 hertz, the default, is the
 world's rigid contact; a ratio of 0 with a frequency set takes the world's
 ratio. Of two touching materials the softer spring wins, the one of lower
-frequency, with its ratio. A body rests sunk into a compliant surface by
-g / (2 pi f)^2: 10 mm at 5 Hz, 63 mm at 2 Hz. A lightly damped spring
+frequency, with its ratio. The spring is the whole contact's on the
+bodies' mass, whatever its points (#321): a body rests sunk into a
+compliant surface by g / (2 pi f)^2, 10 mm at 5 Hz and 63 mm at 2 Hz, a
+cube or a long box alike. A spring of k N/m on a body of m kg is
+f = sqrt(k / m) / (2 pi). A compliant contact does nothing until it
+touches: a body comes in with its speed and the spring takes it from
+the surface. A 600 kg box at 10 m/s into a wall of 2.43 Hz (140 kN/m)
+and ratio 0.7 goes 0.28 m deep at 20 g, where the spring-damper gives
+0.30 m and 21.8 g; a rigid wall stops it at its face at 61 g. A lightly damped spring
 throws a dropped body back up (ratio 0.05: 2.7 m/s back from a 4.47 m/s
 landing), a heavily damped one (ratio 2) absorbs it. The frequency is
 capped at an eighth of the sub-step rate, as the world's.
@@ -947,7 +954,7 @@ at 4 sub-steps). Against PhysX 5.13's articulations on the same scenes
 ([bench/RESULTS.md](../bench/RESULTS.md#articulations-against-physxs-2026-12-10-252)),
 a free tree's sub-step costs a half to a third of PhysX's TGS sub-step,
 while a tree on the ground cost about three times PhysX's until #271 made
-it 1.6 to 2 times, and PhysX's recommended single step blows up on the
+it 1.6 to 2 times and #320 1.3 to 1.7 times, and PhysX's recommended single step blows up on the
 ragdolls that four sub-steps hold.
 
 ### Joint limits, drives, friction and armature
@@ -1264,7 +1271,10 @@ articulation.articulation_mass_matrix(a, m)              // M, row-major
   `articulation_coriolis_compensation` the velocity terms,
   `articulation_generalized_external_force` the applied forces'.
 - `articulation_mass_matrix`: M by the composite rigid-body algorithm,
-  armature on the diagonal.
+  armature on the diagonal. It is taken in one frame, the world's axes
+  about the first link's origin, where a subtree's inertia is the sum of
+  its links' (ten numbers each) and each column's force needs no carrying
+  up its path (#317).
 - `articulation_jacobian`: 6 rows a link, its world angular velocity and
   its centre's world velocity per unit rate, so `J qdot` is
   `articulation_link_velocity`.
@@ -1294,8 +1304,9 @@ kind, fixed (with armature) and floating, posed and moving:
   mass, and `A qdd + A' qdot` is nil at the accelerations it takes.
 
 On the 25-link tree (78 degrees of freedom) a call takes 1.2 us for the
-inverse dynamics, 0.9 us for gravity compensation, 6 us for M and 5 us for
-the Jacobian (bench/articulation.ae).
+inverse dynamics, 0.9 us for gravity compensation, 3.3 us for M and 5 us
+for the Jacobian (bench/articulation.ae); PhysX's take 2.25, 0.87, 3.44 and
+4.95 us.
 
 ### Articulations in a world
 

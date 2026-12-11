@@ -28,7 +28,7 @@ import aephysics.articulation
 exports (
     StepContext, ManifoldConstraintPoint, ManifoldConstraint, ContactConstraint,
     MIN_FRICTION_WEIGHT,
-    default_step_context, compliant_softness, contact_constraint_at, manifold_constraint_at, constraint_point_at, state_at, sim_at, dummy_state, note_restitution,
+    default_step_context, compliant_softness, compliant_manifold_softness, contact_constraint_at, manifold_constraint_at, constraint_point_at, state_at, sim_at, dummy_state, note_restitution,
     prepare_contact, prepare_contacts, prepare_contacts_range, warm_start_contacts, solve_contacts, apply_restitution, store_impulses,
     prepare_articulated_contacts, refresh_articulated_contacts, warm_start_articulated_contacts, solve_articulated_contacts, apply_articulated_restitution,
     plain_side, contact_side, refresh_side, side_mass, push_side, twist_side, finish_side, defer_side, flush_side, side_velocity,
@@ -221,6 +221,23 @@ compliant_softness(ctx: *StepContext, hertz: float, damping_ratio: float) -> Sof
     return dynamics.make_soft(math.min_float(hertz, 0.125 * ctx.inv_h), ratio, ctx.h)
 }
 
+// The same spring for a whole manifold (#321): one of `hertz` and
+// `damping_ratio` on the bodies' mass M = 1 / (inv_mass_a + inv_mass_b),
+// whatever its point count and shape. Each point's soft constraint is a
+// spring on its own effective mass m_i, so n points side by side were a
+// spring of sum(m_i) w^2: 2.6 times the body's on a long box face on, as
+// much on a cube only by its symmetry. Scaled by r = M / sum(m_i) (the
+// frequency and the ratio each by sqrt(r)), the points' springs sum to
+// M w^2 and their dampers to 2 z M w: the contact is the material's spring
+// on the body, as a resting body's depth g / w^2 says.
+compliant_manifold_softness(ctx: *StepContext, hertz: float, damping_ratio: float, inv_mass_a: float, inv_mass_b: float, held: float) -> Softness {
+    ratio = damping_ratio
+    if ratio <= 0.0 { ratio = ctx.world.contact_damping_ratio }
+    scale = 1.0
+    if held > 0.0 && inv_mass_a + inv_mass_b > 0.0 { scale = math.sqrt_float(1.0 / ((inv_mass_a + inv_mass_b) * held)) }
+    return dynamics.make_soft(math.min_float(hertz * scale, 0.125 * ctx.inv_h), ratio * scale, ctx.h)
+}
+
 // One contact's constraint from its manifolds (b3PrepareContacts_Mesh's body).
 // The separation is split: s = base + dot(cB + rB - cA - rA, normal) with the
 // normal held fixed, so the sub-steps only need the bodies' deltas.
@@ -391,6 +408,21 @@ prepare_contact(ctx: *StepContext, c: *Contact, cc: *ContactConstraint, manifold
         constraint.rolling_impulse = math.mul_sv(warm_start_scale, math.widen3(manifold.rolling_impulse))
         manifold_index = manifold_index + 1
     }
+    // A compliant contact's spring is the manifold's whole (#321).
+    if cc.compliant {
+        held = 0.0
+        manifold_index = 0
+        while manifold_index < manifold_count {
+            constraint = manifold_constraint_at(manifolds, manifold_index)
+            point_index = 0
+            while point_index < constraint.point_count {
+                held = held + constraint_point_at(constraint, point_index).normal_mass
+                point_index = point_index + 1
+            }
+            manifold_index = manifold_index + 1
+        }
+        cc.softness = compliant_manifold_softness(ctx, c.contact_hertz as float, c.contact_damping_ratio as float, m_a, m_b, held)
+    }
 }
 
 // A colour's constraints prepared into its scratch arrays: the convex
@@ -532,7 +564,15 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
                 velocity_bias = 0.0
                 mass_scale = 1.0
                 impulse_scale = 0.0
-                if s > 0.0 {
+                if s > 0.0 && cc.compliant {
+                    // Apart, a spring does nothing (#321): the body comes
+                    // in with its speed and the spring takes it from
+                    // s = 0. The speculative bias would stop it rigidly
+                    // at the surface, and the spring would see none of
+                    // the impact. Its impulse relaxes to none.
+                    mass_scale = 0.0
+                    impulse_scale = 1.0
+                } else if s > 0.0 {
                     velocity_bias = s * inv_h
                 } else if cc.compliant {
                     // A compliant material's contact is a spring, as a
@@ -1241,7 +1281,11 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
             velocity_bias = 0.0
             mass_scale = 1.0
             impulse_scale = 0.0
-            if s > 0.0 {
+            if s > 0.0 && cc.compliant {
+                // Apart, a spring does nothing (#321), as solve_contact.
+                mass_scale = 0.0
+                impulse_scale = 1.0
+            } else if s > 0.0 {
                 velocity_bias = s * inv_h
             } else if cc.compliant {
                 velocity_bias = softness.mass_scale * softness.bias_rate * s

@@ -75,7 +75,7 @@ exports (
     articulation_omega_size, articulation_link_omegas, articulation_response_from_omega,
     articulation_begin_deferred, articulation_apply_deferred_world_impulse, articulation_deferred_link_velocity, articulation_flush_deferred,
     articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
-    articulation_integrate_velocities, articulation_integrate_positions,
+    articulation_integrate_velocities, articulation_integrate_velocities_placed, articulation_integrate_positions,
     articulation_link_transform, articulation_link_com, articulation_link_velocity,
     articulation_kinetic_energy, articulation_potential_energy, articulation_linear_momentum, articulation_angular_momentum,
     spatial_motion_cross, spatial_force_cross, spatial_dot, spatial_apply, plucker_apply_motion, plucker_apply_force_transpose,
@@ -1447,6 +1447,17 @@ moved_positions(a: *Articulation, h: float) {
 // with no step begun, it is taken every sub-step.
 articulation_integrate_velocities(a: *Articulation, h: float) {
     new_velocities(a, h, false, false)
+    update_velocities(a)
+}
+
+// The same with the articulated inertias already at these poses, as a
+// world's are: taken at its step's start (articulation_compute_accelerations)
+// and after each sub-step's positions (articulation_integrate_positions),
+// with nothing moving the poses between. Only the biases are passed up;
+// the inertias are the same numbers, so the step is the same to the bit
+// at a third of the articulated-body algorithm's cost (#320).
+articulation_integrate_velocities_placed(a: *Articulation, h: float) {
+    new_velocities(a, h, false, true)
     update_velocities(a)
 }
 
@@ -4435,8 +4446,17 @@ articulation_joint_force_for(a: *Articulation, qdd: ptr, out: ptr) { rnea(a, qdd
 // The joint-space mass matrix (dof_count x dof_count, row-major) by the
 // composite rigid-body algorithm (Featherstone table 6.2): each link's
 // composite inertia passed up, then for each of its degrees of freedom
-// F = Ic S carried up its path, M_ij = S_j^T F. The armature on the
-// diagonal. O(n d), d the depth.
+// F = Ic S, M_ij = S_j^T F over the degrees of freedom of the link and its
+// ancestors. The armature on the diagonal. O(n d), d the depth.
+//
+// Everything is taken in one frame, the world's axes about the first
+// link's origin (#317): there a composite inertia is the plain sum of its
+// subtree's and F needs no carrying up the path, where in each link's own
+// frame both took a full transform a level. PhysX's (calculateHFixBase)
+// works in world axes about each link, a translation a level; one point
+// for all needs none. The motions and the offsets are taken once a call
+// into a scratch block, as PhysX takes its composite inertias and F from
+// the cache's scratch allocator.
 articulation_mass_matrix(a: *Articulation, out: ptr) {
     articulation_update_kinematics(a)
     n = articulation_dof_count(a)
@@ -4445,20 +4465,49 @@ articulation_mass_matrix(a: *Articulation, out: ptr) {
         set_dof(out, k, 0.0)
         k = k + 1
     }
-    // Composite inertias in `ia_passed` (scratch, as the next step's
-    // accelerations write them again).
+    if a.count == 0 { return }
+    bytes = a.count * (8 + sizeof(CompositeInertia)) + n * sizeof(SpatialVector)
+    block = basics.alloc(bytes)
+    offsets = block as int[]
+    composites = (block + a.count * 8) as CompositeInertia[]
+    motions = block + a.count * (8 + sizeof(CompositeInertia))
+    origin = articulation_link(a, 0).world.p
+    // Each link's inertia about the origin, in world axes, and its degrees
+    // of freedom's motions there.
+    at = 0
     i = 0
     while i < a.count {
         link = articulation_link(a, i)
-        link.ia_passed = rigid_spatial_inertia(link.mass, link.com, link.inertia)
+        offsets[i] = at
+        q = link.world.q
+        p = math.sub(link.world.p, origin)
+        com = math.add(p, math.rotate_vector(q, link.com))
+        h = math.mul_sv(link.mass, com)
+        // About the origin: I_c + m (|c|^2 1 - c c^T).
+        r2 = math.dot(com, com)
+        about = math.rotate_inertia(q, link.inertia)
+        about = Matrix3 { cx: math.add(about.cx, math.vec3(link.mass * r2 - h.x * com.x, 0.0 - h.y * com.x, 0.0 - h.z * com.x)),
+                          cy: math.add(about.cy, math.vec3(0.0 - h.x * com.y, link.mass * r2 - h.y * com.y, 0.0 - h.z * com.y)),
+                          cz: math.add(about.cz, math.vec3(0.0 - h.x * com.z, 0.0 - h.y * com.z, link.mass * r2 - h.z * com.z)) }
+        composites[i] = CompositeInertia { inertia: about, h: h, mass: link.mass }
+        count = link_dofs(link)
+        c = 0
+        while c < count {
+            s = dof_motion(link, c)
+            w = math.rotate_vector(q, s.angular)
+            put_column(motions, at + c, SpatialVector { angular: w, linear: math.add(math.rotate_vector(q, s.linear), math.cross(p, w)) })
+            c = c + 1
+        }
+        at = at + count
         i = i + 1
     }
     i = a.count - 1
-    while i >= 0 {
-        link = articulation_link(a, i)
-        if link.parent >= 0 {
-            parent = articulation_link(a, link.parent)
-            parent.ia_passed = spatial_matrix_add(parent.ia_passed, plucker_transform_inertia(link.x_up, link.ia_passed))
+    while i > 0 {
+        above = articulation_link(a, i).parent
+        if above >= 0 {
+            mine = composites[i]
+            theirs = composites[above]
+            composites[above] = CompositeInertia { inertia: math.add_mm(theirs.inertia, mine.inertia), h: math.add(theirs.h, mine.h), mass: theirs.mass + mine.mass }
         }
         i = i - 1
     }
@@ -4466,15 +4515,15 @@ articulation_mass_matrix(a: *Articulation, out: ptr) {
     while i < a.count {
         link = articulation_link(a, i)
         count = link_dofs(link)
-        at = articulation_dof_offset(a, i)
+        at = offsets[i]
         c = 0
         while c < count {
             col = at + c
-            f = spatial_apply(link.ia_passed, dof_motion(link, c))
+            f = composite_apply(composites[i], column(motions, col))
             // Its own block, then its ancestors'.
             r = 0
             while r < count {
-                set_dof(out, (at + r) * n + col, spatial_dot(f, dof_motion(link, r)))
+                set_dof(out, (at + r) * n + col, spatial_dot(f, column(motions, at + r)))
                 r = r + 1
             }
             if a.rows != null && link.kind != JOINT_FREE {
@@ -4484,25 +4533,43 @@ articulation_mass_matrix(a: *Articulation, out: ptr) {
                 if c == 2 { extra = armature.z }
                 set_dof(out, col * n + col, dof_at(out, col * n + col) + extra)
             }
-            j = i
-            while articulation_link(a, j).parent >= 0 {
-                f = plucker_apply_force_transpose(articulation_link(a, j).x_up, f)
-                j = articulation_link(a, j).parent
+            j = link.parent
+            while j >= 0 {
                 up = articulation_link(a, j)
-                up_at = articulation_dof_offset(a, j)
+                up_at = offsets[j]
                 r = 0
                 while r < link_dofs(up) {
-                    value = spatial_dot(f, dof_motion(up, r))
+                    value = spatial_dot(f, column(motions, up_at + r))
                     set_dof(out, (up_at + r) * n + col, value)
                     set_dof(out, col * n + up_at + r, value)
                     r = r + 1
                 }
+                j = up.parent
             }
             c = c + 1
         }
         i = i + 1
     }
+    basics.free_bytes(block, bytes)
 }
+
+// A rigid body's spatial inertia about a point, its ten numbers: the
+// inertia about the point, the first moment h = m c, the mass. As a
+// spatial matrix, [[I, h x], [-h x, m 1]]; a subtree's is the sum of its
+// links'.
+struct CompositeInertia {
+    inertia: Matrix3
+    h: Vec3
+    mass: float
+}
+
+composite_apply(c: CompositeInertia, m: SpatialVector) -> SpatialVector {
+    return SpatialVector { angular: math.add(math.mul_mv(c.inertia, m.angular), math.cross(c.h, m.linear)),
+                           linear: math.sub(math.mul_sv(c.mass, m.linear), math.cross(c.h, m.angular)) }
+}
+
+column(motions: ptr, k: int) -> SpatialVector { return ((motions + k * sizeof(SpatialVector)) as SpatialVector[])[0] }
+put_column(motions: ptr, k: int, v: SpatialVector) { ((motions + k * sizeof(SpatialVector)) as SpatialVector[])[0] = v }
 
 // A degree of freedom's motion in its link's frame: a floating root's unit
 // motions, a joint's subspace column.
