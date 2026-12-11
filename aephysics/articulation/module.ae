@@ -63,7 +63,7 @@ exports (
     articulation_set_spatial_tendon_offset, articulation_set_attachment_rest_length, articulation_set_attachment_limits,
     articulation_set_attachment_point, articulation_get_attachment_length, articulation_get_attachment_impulse,
     articulation_get_attachment_limit_impulse, articulation_get_attachment_response,
-    articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
+    articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_refresh_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
     articulation_propagate_joint_impulse, articulation_joint_response, articulation_sweep_response_error,
     articulation_dof_count, articulation_dof_offset, articulation_get_dof_velocities, articulation_get_dof_accelerations,
     articulation_set_dof_forces, articulation_inverse_dynamics, articulation_gravity_compensation,
@@ -1389,9 +1389,15 @@ articulation_step(a: *Articulation, dt: float, sub_steps: int) {
         if rows { update_velocities(a) }
         // The joints' rows as a world solves its constraints (Box3D's soft
         // step): warm-started, solved with their bias, the positions moved,
-        // relaxed without it.
+        // relaxed without it. Their responses are taken once a step, on the
+        // first sub-step's articulated inertias, as a world's are and as
+        // PhysX's are (computeArticulatedResponseMatrix and
+        // setupInternalConstraints run once a step; its sub-steps reuse
+        // them): the impulses still go through the tree on each sub-step's
+        // inertias, so a tree's momentum holds, and a sub-step costs the
+        // rows' passes alone (#316).
         if rows {
-            articulation_prepare_joint_rows(a, h)
+            if step == 0 { articulation_prepare_joint_rows(a, h) } else { articulation_refresh_joint_rows(a) }
             articulation_warm_start_joint_rows(a)
             k = 0
             while k < a.joint_iterations {
@@ -1422,6 +1428,7 @@ articulation_step(a: *Articulation, dt: float, sub_steps: int) {
         }
         step = step + 1
     }
+    end_step(a)
     articulation_update_kinematics(a)
 }
 
@@ -1435,8 +1442,9 @@ moved_positions(a: *Articulation, h: float) {
 // A sub-step's two halves, for a world that solves its contacts between
 // them (#252 part B). The velocities: explicit or implicit, then the
 // guards; the links' velocities follow. A loop that drives the halves
-// itself begins each step with articulation_begin_step, as a world's
-// does: the implicit step keeps its dF/dq until then (#315).
+// itself may begin each step with articulation_begin_step, as a world's
+// does, for the implicit step to take its dF/dq once a step (#315);
+// with no step begun, it is taken every sub-step.
 articulation_integrate_velocities(a: *Articulation, h: float) {
     new_velocities(a, h, false, false)
     update_velocities(a)
@@ -2112,17 +2120,25 @@ implicit_scratch(a: *Articulation, n: int) -> ptr {
         if a.scratch != null { basics.free_bytes(a.scratch, a.scratch_bytes) }
         a.scratch = basics.alloc(bytes)
         a.scratch_bytes = bytes
-        (a.scratch as float[])[0] = 0.0
+        (a.scratch as float[])[0] = 0.0 - 1.0
     }
     return a.scratch
 }
 
-// The step's Jacobian forgotten (#315): the implicit step takes it again
-// at its first sub-step. Each step begins so (articulation_step, and a
-// world's step for its trees), so a change between steps (a pose set, a
-// mass, a drive) is always in it.
+// A step begun (#315): the implicit step takes its dF/dq at the first
+// sub-step and holds it to the step's end. Each step begins so
+// (articulation_step, and a world's step for its trees), so a change
+// between steps (a pose set, a mass, a drive) is always in it. Outside a
+// step (a tree new, or one whose halves are driven with no step begun)
+// it is taken every sub-step. The hold is a flag at the scratch's head:
+// -1 outside a step, 0 begun, 1 held.
 articulation_begin_step(a: *Articulation) {
-    if a.scratch != null && a.scratch_bytes >= 16 { (a.scratch as float[])[0] = 0.0 }
+    n = articulation_dof_count(a)
+    if a.implicit && n > 0 { (implicit_scratch(a, n) as float[])[0] = 0.0 }
+}
+
+end_step(a: *Articulation) {
+    if a.scratch != null && a.scratch_bytes >= 16 { (a.scratch as float[])[0] = 0.0 - 1.0 }
 }
 
 // Linearly implicit Euler: with f(q, v) the accelerations, the new velocity
@@ -2230,7 +2246,7 @@ implicit_velocities(a: *Articulation, h: float) {
             restore_positions(a, poses, root)
             k = k + 1
         }
-        held[0] = 1.0
+        if held[0] == 0.0 { held[0] = 1.0 }
         held[1] = h
     }
     k = 0
@@ -2999,16 +3015,29 @@ articulation_get_tendon_response(a: *Articulation, tendon: int) -> float {
     return tendon_at(a, tendon).response
 }
 
-// Each tendon's length at the sub-step's start and its response: the test
-// impulse J^T (c_i on each joint) up the joints' paths at once, the rates'
-// change down them, r = sum c_i dq_i, O(joints x depth), as a mimic
-// joint's. A limit's impulse is dropped when the length is inside it or
-// on the side it does not push from.
-prepare_tendons(a: *Articulation) {
+// Each tendon's length at the sub-step's start: a limit's impulse is
+// dropped when the length is inside it or on the side it does not push
+// from.
+tendon_positions(a: *Articulation) {
     i = 0
     while i < a.tendon_count {
         t = tendon_at(a, i)
         t.length = tendon_length(a, t)
+        if t.limit_stiffness <= 0.0 { t.limit_impulse = 0.0 }
+        if t.length <= t.high && t.limit_impulse < 0.0 { t.limit_impulse = 0.0 }
+        if t.length >= t.low && t.limit_impulse > 0.0 { t.limit_impulse = 0.0 }
+        i = i + 1
+    }
+}
+
+// Each tendon's length and its response: the test impulse J^T (c_i on
+// each joint) up the joints' paths at once, the rates' change down them,
+// r = sum c_i dq_i, O(joints x depth), as a mimic joint's.
+prepare_tendons(a: *Articulation) {
+    tendon_positions(a)
+    i = 0
+    while i < a.tendon_count {
+        t = tendon_at(a, i)
         j = t.first
         while j < t.first + t.count {
             clear_deferred_path(a, tendon_joint_at(a, j).link)
@@ -3033,9 +3062,6 @@ prepare_tendons(a: *Articulation) {
             j = j + 1
         }
         t.response = r
-        if t.limit_stiffness <= 0.0 { t.limit_impulse = 0.0 }
-        if t.length <= t.high && t.limit_impulse < 0.0 { t.limit_impulse = 0.0 }
-        if t.length >= t.low && t.limit_impulse > 0.0 { t.limit_impulse = 0.0 }
         i = i + 1
     }
     a.impulse_stamp = a.impulse_stamp + 1
@@ -3378,11 +3404,9 @@ clear_leaf_paths(a: *Articulation, t: *SpatialTendon, leaf: int) {
 }
 
 // Each segment's direction and length at the sub-step's start, and each
-// leaf's length and response: the test impulse J^T (one along its length)
-// over its path's segments, the points' rates' change, r = J dv,
-// O(segments x depth). A limit's impulse is dropped when the length is
-// inside it or on the side it does not push from; a former leaf's are.
-prepare_spatials(a: *Articulation) {
+// leaf's length. A limit's impulse is dropped when the length is inside it
+// or on the side it does not push from; a former leaf's are.
+spatial_positions(a: *Articulation) {
     i = 0
     while i < a.spatial_count {
         t = spatial_at(a, i)
@@ -3413,6 +3437,31 @@ prepare_spatials(a: *Articulation) {
                     k = here.parent
                 }
                 leaf.length = length
+                if t.limit_stiffness <= 0.0 { leaf.limit_impulse = 0.0 }
+                if leaf.length <= leaf.high && leaf.limit_impulse < 0.0 { leaf.limit_impulse = 0.0 }
+                if leaf.length >= leaf.low && leaf.limit_impulse > 0.0 { leaf.limit_impulse = 0.0 }
+            } else {
+                leaf.impulse = 0.0
+                leaf.limit_impulse = 0.0
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// Each leaf's response, the segments placed: the test impulse J^T (one
+// along its length) over its path's segments, the points' rates' change,
+// r = J dv, O(segments x depth).
+prepare_spatials(a: *Articulation) {
+    spatial_positions(a)
+    i = 0
+    while i < a.spatial_count {
+        t = spatial_at(a, i)
+        j = 1
+        while j < t.count {
+            leaf = attachment_at(a, t.first + j)
+            if leaf.children == 0 {
                 clear_leaf_paths(a, t, j)
                 k = j
                 while k > 0 {
@@ -3421,13 +3470,8 @@ prepare_spatials(a: *Articulation) {
                 }
                 leaf.response = leaf_rate(a, t, j, false, true)
                 clear_leaf_paths(a, t, j)
-                if t.limit_stiffness <= 0.0 { leaf.limit_impulse = 0.0 }
-                if leaf.length <= leaf.high && leaf.limit_impulse < 0.0 { leaf.limit_impulse = 0.0 }
-                if leaf.length >= leaf.low && leaf.limit_impulse > 0.0 { leaf.limit_impulse = 0.0 }
             } else {
                 leaf.response = 0.0
-                leaf.impulse = 0.0
-                leaf.limit_impulse = 0.0
             }
             j = j + 1
         }
@@ -3611,10 +3655,11 @@ articulation_joint_response(a: *Articulation, index: int) -> Matrix3 {
 
 sweep_link(a: *Articulation, index: int) -> *SweepLink { return (a.sweep + index * sizeof(SweepLink)) as *SweepLink }
 
-// Each sub-step, on the articulated inertias at its start: the joints'
+// Each step, on the articulated inertias at its start: the joints'
 // responses, a spherical joint's cone axis, the rows' impulses dropped
 // where they are off; the tree's children, the links the sweep visits, and
-// the responses it moves them by.
+// the responses it moves them by. The sub-steps after take the pose's part
+// again (articulation_refresh_joint_rows).
 articulation_prepare_joint_rows(a: *Articulation, h: float) {
     if a.rows == null { return }
     i = 0
@@ -3657,8 +3702,33 @@ articulation_prepare_joint_rows(a: *Articulation, h: float) {
         r = joint_row(a, i)
         sl = sweep_link(a, i)
         link = articulation_link(a, i)
-        if sl.needed {
-            take_responses(a, i, link, sl, r)
+        if sl.needed { take_responses(a, i, link, sl, r) }
+        i = i + 1
+    }
+    joint_row_positions(a)
+    prepare_tendons(a)
+    prepare_spatials(a)
+    prepare_mimics(a)
+}
+
+// What the rows take from the pose each sub-step, their responses held
+// from the step's start (#316): a spherical joint's cone axis, the
+// tendons' lengths and segments, and the impulses dropped of the rows
+// that are off. A world's sub-steps after its first, and
+// articulation_step's, take it so.
+articulation_refresh_joint_rows(a: *Articulation) {
+    if a.rows == null { return }
+    joint_row_positions(a)
+    tendon_positions(a)
+    spatial_positions(a)
+}
+
+joint_row_positions(a: *Articulation) {
+    i = 0
+    while i < a.count {
+        r = joint_row(a, i)
+        link = articulation_link(a, i)
+        if sweep_link(a, i).needed {
             if row_active(r) && row_joint(a, i) {
                 if link.dofs == 3 && r.limited {
                     // The swing axis in the child's frame: the parent's z
@@ -3677,9 +3747,6 @@ articulation_prepare_joint_rows(a: *Articulation, h: float) {
         }
         i = i + 1
     }
-    prepare_tendons(a)
-    prepare_spatials(a)
-    prepare_mimics(a)
 }
 
 unit_force(k: int) -> SpatialVector {
