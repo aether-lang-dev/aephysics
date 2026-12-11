@@ -2144,6 +2144,38 @@ flat poses on a 10 m ground, the ground A or B).
 Rolling gains 8%; spinning (6 stalled contacts in 600 steps) and lying (none)
 are the same within the noise.
 
+### The box's face (2026-12-11, #331)
+
+The patch's face search on the box was the point cloud's (PhysX's
+contactFace for ePOINTS): rank every corner along the axis, find the plane
+of the three deepest, then reduce the face's corners into a polygon one
+at a time. PhysX gives a box its own core and face (contactFace for eBOX),
+the face from the axis's largest component in three compares. A hull's
+eight points that are the corners of a box along its frame's axes now take
+that face; any other point cloud keeps the search. The patches are the
+same: 1200 random contacts of cylinders and capsules on an off-centre
+box's faces and edges, either way round, give the search's points, depths
+and normals within 1e-9 (`tests/test_convex_core.ae`, which breaking a
+face corner or an edge end fails, 48 and 32 of 1200), and the bench's
+heights, hops and rising speeds are the same to every digit printed.
+
+A sampling profile of 200000 contacts of a cylinder rolled through 64
+angles on a box (a microbenchmark, no GJK seed):
+
+| | samples in the face search | ns a contact (est.) |
+|---|---|---|
+| point search | 82 of 520 | 205 |
+| box face | 33 of 383 | 82 |
+
+In the bench (256 wheels, median of 5 alternated runs, ms per step) the
+saving is within its noise, as a face search's share of a step predicts:
+
+| per step | main | box face |
+|---|---|---|
+| cylinder, rolling | 0.506 | 0.491 |
+| cylinder, spinning against the road | 0.483 | 0.458 |
+| cylinder, lying on its side | 0.200 | 0.196 |
+
 ## Build flags (inlining)
 
 Since Aether 0.937.0 (aether#3779) `ae build` gives an optimising build
