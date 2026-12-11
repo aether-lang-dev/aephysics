@@ -67,8 +67,10 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   Joints take PhysX's limits (a spherical joint's cone and twist), implicit
   position and velocity drives, static, dynamic and viscous friction, and
   armature, solved in one exact sweep down the tree per pass; mimic
-  joints coupling two joints (gears, a rack and pinion) and fixed tendons
-  pulling on many (a cable curling a finger), both PhysX's. Inverse
+  joints coupling two joints (gears, a rack and pinion), fixed tendons
+  pulling on many (a cable curling a finger) and spatial tendons, cables
+  through points on links over pulleys (a muscle, a block and tackle), all
+  PhysX's. Inverse
   dynamics for motion control: the mass matrix, gravity and Coriolis
   compensation, Jacobians and the centroidal momentum matrix. A tree at
   rest sleeps whole and costs nothing until a contact, a joint or one of

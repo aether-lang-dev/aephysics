@@ -1,0 +1,481 @@
+// aephysics.articulation (#252 part F): spatial tendons, PhysX's
+// PxArticulationSpatialTendon, a cable through points on links: a leaf's
+// length is the offset plus each attachment's coefficient times its
+// distance from its parent's point, a spring pulls it to the leaf's rest
+// length and a limit spring holds it in the leaf's range. The leaf's
+// response against a pendulum's inertia and the cable's lever arm; a
+// weight hung on the cable settling where k (L - L0) carries it; a block
+// and tackle (coefficient 2) halving the pull; two leaves on one root each
+// holding their own weight at their own rest length; a limit that adds
+// nothing inside its range and holds the length at its bound to its give
+// past it; a floating tree whose cable moves no momentum; what a tendon
+// refuses; the state through bytes; the same in a world, snapshot,
+// recording, sleep and wake included.
+
+extern exit(code: int)
+
+import aephysics.math
+import aephysics.basics
+import aephysics.tyre
+import aephysics.articulation
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+import aephysics.recording
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("spatial tendons: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+at(p: Vec3) -> Transform { return Transform { p: p, q: math.quat_identity() } }
+
+const DT = 0.016666666666666666
+const G = 10.0
+const MASS = 2.0
+const OPEN = 1.0e30
+
+// A fixed frame (link 0) and `count` weights of MASS on vertical sliders
+// (prismatic along y), weight i at x = slots[i] and height q_i, each held
+// by a damping drive so it settles.
+sliders(count: int, x0: float, x1: float) -> *Articulation {
+    a = articulation.create_articulation(count + 1, false)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_y(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    i = 0
+    while i < count {
+        x = x0
+        if i == 1 { x = x1 }
+        articulation.add_link(a, 0, articulation.JOINT_PRISMATIC, math.vec3_axis_y(), at(math.vec3(x, 0.0, 0.0)), MASS, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+        articulation.set_joint_drive(a, i + 1, 0.0, 40.0, math.MAX_FLOAT, false)
+        i = i + 1
+    }
+    articulation.set_gravity(a, math.vec3(0.0, 0.0 - G, 0.0))
+    return a
+}
+
+settle(a: *Articulation, seconds: float) {
+    steps = (seconds / DT + 0.5) as int
+    k = 0
+    while k < steps {
+        articulation.step(a, DT, 4)
+        k = k + 1
+    }
+}
+
+// A pendulum (revolute about z at the origin, a unit point mass 1 m down)
+// under a fixed frame, the cable from a point on the frame to a point on
+// the pendulum off its centre: the leaf's response is c^2 (n . (z x p))^2
+// / I, the cable's lever arm about the pivot over the pendulum's inertia,
+// whatever the point's offset along the cable.
+test_response() {
+    a = articulation.create_articulation(2, false)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.set_gravity(a, math.vec3_zero())
+    anchor = math.vec3(2.0, 0.0 - 0.5, 0.0)
+    point = math.vec3(0.3, 0.0 - 1.0, 0.0)
+    c = 1.5
+    t = articulation.add_spatial_tendon(a, 100.0, 1.0, 0.0, 0.0)
+    ensure("response: the tendon made", t == 0)
+    ensure("response: its root", articulation.add_tendon_attachment(a, t, 0 - 1, 0, anchor, 1.0, 0.0, 0.0 - OPEN, OPEN) == 0)
+    d = math.length(math.sub(point, anchor))
+    ensure("response: its leaf", articulation.add_tendon_attachment(a, t, 0, 1, point, c, c * d, 0.0 - OPEN, OPEN) == 1)
+    ensure("response: the leaf is a leaf, the root not", articulation.attachment_is_leaf(a, t, 1) && articulation.attachment_is_leaf(a, t, 0) == false)
+    close("response: the length, c |p - anchor|", articulation.get_attachment_length(a, t, 1), c * d, 1e-12)
+    articulation.step(a, DT, 1)
+    n = math.normalize(math.sub(point, anchor))
+    arm = math.dot(n, math.cross(math.vec3_axis_z(), point))
+    expected = c * c * arm * arm / 1.0
+    close("response: J M^-1 J^T, the cable's lever arm over the inertia", articulation.get_attachment_response(a, t, 1), expected, 1e-12)
+    close("response: at its rest length it applies nothing", articulation.get_attachment_impulse(a, t, 1), 0.0, 1e-15)
+    close("response: nothing moved", articulation.get_joint_velocity(a, 1), 0.0, 1e-15)
+    articulation.destroy_articulation(a)
+}
+
+// `p` turned by `angle` about z, with the exact cosine and sine.
+turned(p: Vec3, angle: float) -> Vec3 {
+    c = tyre.exact_cos(angle)
+    s = tyre.exact_sin(angle)
+    return math.vec3(p.x * c - p.y * s, p.x * s + p.y * c, p.z)
+}
+
+// A cable between two pendulums (unit point masses 1 m down, pivots 2 m
+// apart) turned to 0.4 and -0.3 rad: both ends move and the two links'
+// frames differ. The response is c^2 ((n . (z x r1))^2 / I1 + (n . (z x
+// r2))^2 / I2), each point's lever arm about its pivot over its inertia,
+// and a pull along the cable turns both pendulums toward each other.
+test_response_between() {
+    a = articulation.create_articulation(3, false)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(2.0, 0.0, 0.0)), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.set_gravity(a, math.vec3_zero())
+    articulation.set_joint_position(a, 1, 0.4)
+    articulation.set_joint_position(a, 2, 0.0 - 0.3)
+    p1 = math.vec3(0.3, 0.0 - 1.0, 0.0)
+    p2 = math.vec3(0.0 - 0.2, 0.0 - 1.0, 0.0)
+    c = 1.5
+    r1 = turned(p1, 0.4)
+    r2 = turned(p2, 0.0 - 0.3)
+    w2 = math.add(math.vec3(2.0, 0.0, 0.0), r2)
+    d = math.length(math.sub(w2, r1))
+    t = articulation.add_spatial_tendon(a, 100.0, 0.0, 0.0, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 1, p1, 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 2, p2, c, c * (d - 0.5), 0.0 - OPEN, OPEN)
+    close("between: the length, c |w2 - w1|", articulation.get_attachment_length(a, t, 1), c * d, 1e-12)
+    articulation.step(a, DT, 1)
+    n = math.normalize(math.sub(w2, r1))
+    arm1 = math.dot(n, math.cross(math.vec3_axis_z(), r1))
+    arm2 = math.dot(n, math.cross(math.vec3_axis_z(), r2))
+    close("between: J M^-1 J^T, both ends' lever arms over their inertias", articulation.get_attachment_response(a, t, 1), c * c * (arm1 * arm1 + arm2 * arm2), 1e-12)
+    // Pulled 0.5 m short: each pendulum turns its point toward the other.
+    ensure("between: the first end turns along the cable (${articulation.get_joint_velocity(a, 1)})", articulation.get_joint_velocity(a, 1) * arm1 > 0.0)
+    ensure("between: the second against it (${articulation.get_joint_velocity(a, 2)})", articulation.get_joint_velocity(a, 2) * arm2 < 0.0)
+    articulation.destroy_articulation(a)
+}
+
+// A cable from a point on the frame through a point on the first
+// pendulum to one on the second (both turned): its length is |w1 - anchor|
+// + |w2 - w1|, so dL/dq1 = (n1 - n2) . (z x r1) and dL/dq2 = n2 . (z x
+// r2). Pulled short from rest, every impulse is along J, so the pendulums'
+// rates keep the ratio of those terms over their inertias, the segment
+// through the first pendulum's point included.
+test_through() {
+    a = articulation.create_articulation(3, false)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(2.0, 0.0, 0.0)), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.set_gravity(a, math.vec3_zero())
+    articulation.set_joint_position(a, 1, 0.4)
+    articulation.set_joint_position(a, 2, 0.0 - 0.3)
+    anchor = math.vec3(1.0, 1.0, 0.0)
+    p1 = math.vec3(0.3, 0.0 - 1.0, 0.0)
+    p2 = math.vec3(0.0 - 0.2, 0.0 - 1.0, 0.0)
+    r1 = turned(p1, 0.4)
+    r2 = turned(p2, 0.0 - 0.3)
+    w2 = math.add(math.vec3(2.0, 0.0, 0.0), r2)
+    n1 = math.normalize(math.sub(r1, anchor))
+    n2 = math.normalize(math.sub(w2, r1))
+    length = math.length(math.sub(r1, anchor)) + math.length(math.sub(w2, r1))
+    t = articulation.add_spatial_tendon(a, 100.0, 0.0, 0.0, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, anchor, 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 1, p1, 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 1, 2, p2, 1.0, length - 0.5, 0.0 - OPEN, OPEN)
+    close("through: the length over both segments", articulation.get_attachment_length(a, t, 2), length, 1e-12)
+    articulation.step(a, DT, 1)
+    g1 = math.dot(math.sub(n1, n2), math.cross(math.vec3_axis_z(), r1))
+    g2 = math.dot(n2, math.cross(math.vec3_axis_z(), r2))
+    close("through: J M^-1 J^T over both segments", articulation.get_attachment_response(a, t, 2), g1 * g1 + g2 * g2, 1e-12)
+    v1 = articulation.get_joint_velocity(a, 1)
+    v2 = articulation.get_joint_velocity(a, 2)
+    ensure("through: both pendulums moved (${v1}, ${v2})", v1 != 0.0 && v2 != 0.0)
+    close("through: their rates in the ratio of J's terms", v1 * g2, v2 * g1, 1e-12 * math.abs_float(v2 * g1))
+    articulation.destroy_articulation(a)
+}
+
+// A weight hung from a point 3 m over its slider by a cable of stiffness
+// k and rest length 1: at rest the cable carries it, k (L - 1) = m g, so
+// L = 1 + m g / k, and the leaf's impulse a sub-step is m g h.
+test_hanging() {
+    a = sliders(1, 0.0, 0.0)
+    k = 400.0
+    t = articulation.add_spatial_tendon(a, k, 0.0, 0.0, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(0.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 1, math.vec3_zero(), 1.0, 1.0, 0.0 - OPEN, OPEN)
+    settle(a, 10.0)
+    length = articulation.get_attachment_length(a, t, 1)
+    expected = 1.0 + MASS * G / k
+    println("hanging: the cable ${length} m long, k (L - L0) ${k * (length - 1.0)} N for a weight of ${MASS * G} N")
+    close("hanging: the cable carries the weight, L = L0 + m g / k", length, expected, 1e-6)
+    close("hanging: the weight's height, 3 - L", articulation.get_joint_position(a, 1), 3.0 - expected, 1e-6)
+    close("hanging: the leaf's impulse is the weight times h", articulation.get_attachment_impulse(a, t, 1) * 240.0, 0.0 - MASS * G, 1e-6)
+    close("hanging: at rest", articulation.get_joint_velocity(a, 1), 0.0, 1e-9)
+    articulation.destroy_articulation(a)
+}
+
+// A block and tackle: the cable from a point 1 m to the side over a
+// pulley 3 m over the weight (both on the frame), the last segment counted
+// twice, an offset of 0.25: L = 0.25 + 1 + 2 (3 - y), and the weight feels
+// twice the tension, 2 k (L - L0) = m g.
+test_tackle() {
+    a = sliders(1, 0.0, 0.0)
+    k = 400.0
+    rest = 4.0
+    t = articulation.add_spatial_tendon(a, k, 0.0, 0.0, 0.25)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(0.0 - 1.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 0, math.vec3(0.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 1, 1, math.vec3_zero(), 2.0, rest, 0.0 - OPEN, OPEN)
+    ensure("tackle: the pulley is not a leaf", articulation.attachment_is_leaf(a, t, 1) == false && articulation.attachment_is_leaf(a, t, 2))
+    settle(a, 10.0)
+    length = articulation.get_attachment_length(a, t, 2)
+    y = articulation.get_joint_position(a, 1)
+    close("tackle: the length counts the offset, the pulley's segment and twice the last", length, 0.25 + 1.0 + 2.0 * (3.0 - y), 1e-9)
+    close("tackle: the weight feels twice the tension, 2 k (L - L0) = m g", length, rest + MASS * G / (2.0 * k), 1e-6)
+    close("tackle: the leaf's impulse is half the weight times h", articulation.get_attachment_impulse(a, t, 2) * 240.0, 0.0 - 0.5 * MASS * G, 1e-6)
+    articulation.destroy_articulation(a)
+}
+
+// Two weights on one cable branching at its root over two pulleys, each
+// leaf its own rest length: each holds its own weight, L_i = L0_i + m g / k.
+test_branching() {
+    a = sliders(2, 0.0 - 1.0, 1.0)
+    k = 300.0
+    t = articulation.add_spatial_tendon(a, k, 0.0, 0.0, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(0.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 0, math.vec3(0.0 - 1.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 0, math.vec3(1.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    left = articulation.add_tendon_attachment(a, t, 1, 1, math.vec3_zero(), 1.0, 2.0, 0.0 - OPEN, OPEN)
+    right = articulation.add_tendon_attachment(a, t, 2, 2, math.vec3_zero(), 1.0, 2.5, 0.0 - OPEN, OPEN)
+    ensure("branching: two leaves", articulation.attachment_is_leaf(a, t, left) && articulation.attachment_is_leaf(a, t, right) && articulation.attachment_count(a, t) == 5)
+    settle(a, 10.0)
+    close("branching: the left leaf holds its weight", articulation.get_attachment_length(a, t, left), 2.0 + MASS * G / k, 1e-6)
+    close("branching: the right its own", articulation.get_attachment_length(a, t, right), 2.5 + MASS * G / k, 1e-6)
+    close("branching: so the right hangs 0.5 m lower", articulation.get_joint_position(a, 1) - articulation.get_joint_position(a, 2), 0.5, 1e-6)
+    articulation.destroy_articulation(a)
+}
+
+// No spring, a limit of stiffness k_l at [0, 2]: the weight starts 1 m
+// under the anchor and falls freely, the limit's impulse exactly 0 while
+// the cable is inside its range; past it the cable holds the weight at
+// 2 + m g / k_l.
+test_limit() {
+    a = sliders(1, 0.0, 0.0)
+    articulation.set_joint_drive(a, 1, 0.0, 0.0, math.MAX_FLOAT, false)
+    articulation.set_joint_position(a, 1, 2.0)
+    kl = 1000.0
+    t = articulation.add_spatial_tendon(a, 0.0, 30.0, kl, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(0.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 1, math.vec3_zero(), 1.0, 0.0, 0.0, 2.0)
+    inside = 0.0
+    k = 0
+    while k < 600 {
+        articulation.step(a, DT, 4)
+        if articulation.get_attachment_length(a, t, 1) < 1.9 { inside = math.max_float(inside, math.abs_float(articulation.get_attachment_limit_impulse(a, t, 1))) }
+        k = k + 1
+    }
+    ensure("limit: nothing inside the range", inside == 0.0)
+    close("limit: past it the cable holds the weight at its bound plus m g / k_l", articulation.get_attachment_length(a, t, 1), 2.0 + MASS * G / kl, 1e-6)
+    close("limit: its impulse carries the weight", articulation.get_attachment_limit_impulse(a, t, 1) * 240.0, 0.0 - MASS * G, 1e-6)
+    articulation.set_attachment_limits(a, t, 1, 0.0, 2.5)
+    settle(a, 10.0)
+    close("limit: moved, the weight follows", articulation.get_attachment_length(a, t, 1), 2.5 + MASS * G / kl, 1e-6)
+    articulation.destroy_articulation(a)
+}
+
+// A floating tree in no gravity, a root and a slider on it, pulled
+// together by a cable between a point on each off their centres: the cable
+// is internal, the tree's momentum stays nothing while the slider moves.
+// To the floating step's own drift (#309: a joint drive moving the same
+// slider drifts it by 3.3e-3, the cable by 7.4e-6); a cable that also
+// moved the tree's momentum (its two ends' impulses not opposite) is off
+// by the cable's whole impulse, about 1 N s here.
+test_floating() {
+    a = articulation.create_articulation(2, true)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_x(), at(math.vec3_zero()), 3.0, math.vec3(0.0, 0.1, 0.0), math.make_diagonal_matrix(0.4, 0.3, 0.5))
+    articulation.add_link(a, 0, articulation.JOINT_PRISMATIC, math.vec3_axis_x(), at(math.vec3(1.0, 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.set_gravity(a, math.vec3_zero())
+    t = articulation.add_spatial_tendon(a, 200.0, 2.0, 0.0, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(0.0 - 0.5, 0.2, 0.1), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 1, math.vec3(0.0, 0.3, 0.0 - 0.1), 1.0, 0.8, 0.0 - OPEN, OPEN)
+    worst = 0.0
+    k = 0
+    while k < 120 {
+        articulation.step(a, DT, 4)
+        p = math.vec3_zero()
+        i = 0
+        while i < 2 {
+            v = articulation.link_velocity(a, i)
+            m = 3.0
+            if i == 1 { m = 1.0 }
+            p = math.add(p, math.mul_sv(m, v.linear))
+            i = i + 1
+        }
+        worst = math.max_float(worst, math.length(p))
+        k = k + 1
+    }
+    moved = articulation.get_joint_position(a, 1)
+    println("floating: the slider moved ${moved} m, the tree's momentum at most ${worst}")
+    ensure("floating: the cable pulled the slider in", moved < 0.0 - 0.1)
+    close("floating: the cable moves no momentum, to the step's drift", worst, 0.0, 2e-5)
+    articulation.destroy_articulation(a)
+}
+
+test_refusals_and_state() {
+    a = sliders(2, 0.0 - 1.0, 1.0)
+    nan = math.sqrt_float(0.0 - 1.0)
+    ensure("refused: a negative stiffness", articulation.add_spatial_tendon(a, 0.0 - 1.0, 0.0, 0.0, 0.0) == 0 - 1)
+    ensure("refused: a negative damping", articulation.add_spatial_tendon(a, 1.0, 0.0 - 1.0, 0.0, 0.0) == 0 - 1)
+    ensure("refused: a negative limit stiffness", articulation.add_spatial_tendon(a, 1.0, 0.0, 0.0 - 1.0, 0.0) == 0 - 1)
+    ensure("refused: an offset not a number", articulation.add_spatial_tendon(a, 1.0, 0.0, 0.0, nan) == 0 - 1)
+    ensure("refused: nothing made", articulation.spatial_tendon_count(a) == 0)
+    first = articulation.add_spatial_tendon(a, 300.0, 5.0, 0.0, 0.0)
+    second = articulation.add_spatial_tendon(a, 200.0, 5.0, 0.0, 0.0)
+    ensure("made: two tendons", first == 0 && second == 1 && articulation.spatial_tendon_count(a) == 2)
+    top = math.vec3(0.0, 3.0, 0.0)
+    ensure("refused: a first attachment that is not the root", articulation.add_tendon_attachment(a, first, 0, 0, top, 1.0, 0.0, 0.0, 1.0) == 0 - 1)
+    ensure("refused: a link out of the tree", articulation.add_tendon_attachment(a, first, 0 - 1, 3, top, 1.0, 0.0, 0.0, 1.0) == 0 - 1)
+    ensure("refused: a tendon not there", articulation.add_tendon_attachment(a, 2, 0 - 1, 0, top, 1.0, 0.0, 0.0, 1.0) == 0 - 1)
+    ensure("refused: a point not a number", articulation.add_tendon_attachment(a, first, 0 - 1, 0, math.vec3(nan, 0.0, 0.0), 1.0, 0.0, 0.0, 1.0) == 0 - 1)
+    ensure("refused: low over high", articulation.add_tendon_attachment(a, first, 0 - 1, 0, top, 1.0, 0.0, 1.0, 0.0) == 0 - 1)
+    ensure("made: the second's root", articulation.add_tendon_attachment(a, second, 0 - 1, 0, top, 1.0, 0.0, 0.0 - OPEN, OPEN) == 0)
+    ensure("made: the first's root, after the second's", articulation.add_tendon_attachment(a, first, 0 - 1, 0, top, 1.0, 0.0, 0.0 - OPEN, OPEN) == 0)
+    ensure("refused: a second root", articulation.add_tendon_attachment(a, first, 0 - 1, 0, top, 1.0, 0.0, 0.0 - OPEN, OPEN) == 0 - 1)
+    ensure("refused: a parent not there yet", articulation.add_tendon_attachment(a, first, 1, 1, math.vec3_zero(), 1.0, 2.0, 0.0 - OPEN, OPEN) == 0 - 1)
+    ensure("made: the first's leaf", articulation.add_tendon_attachment(a, first, 0, 1, math.vec3_zero(), 1.0, 2.0, 0.0 - OPEN, OPEN) == 1)
+    ensure("made: the second's leaf", articulation.add_tendon_attachment(a, second, 0, 2, math.vec3_zero(), 1.0, 2.5, 0.0 - OPEN, OPEN) == 1)
+    ensure("made: the attachments counted", articulation.attachment_count(a, first) == 2 && articulation.attachment_count(a, second) == 2)
+    articulation.set_spatial_tendon_spring(a, first, 0.0 - 5.0, 1.0)
+    articulation.set_attachment_limits(a, first, 1, 1.0, 0.0)
+    articulation.set_attachment_rest_length(a, first, 1, nan)
+    articulation.clear_wake_request(a)
+    articulation.set_spatial_tendon_spring(a, first, 300.0, 5.0)
+    articulation.set_attachment_rest_length(a, first, 1, 2.0)
+    ensure("a setter that changes nothing wakes nothing", articulation.wake_requested(a) == false)
+    articulation.set_attachment_rest_length(a, first, 1, 1.5)
+    ensure("a setter that changes the tendon wakes the tree", articulation.wake_requested(a))
+    k = 0
+    while k < 20 {
+        articulation.step(a, DT, 4)
+        k = k + 1
+    }
+    ensure("the first tendon's spring is at work", articulation.get_attachment_impulse(a, first, 1) != 0.0)
+    ensure("and the second's", articulation.get_attachment_impulse(a, second, 1) != 0.0)
+    size = articulation.state_size(a)
+    block = basics.alloc(size)
+    articulation.save_state(a, block)
+    b = articulation.load_state(null, block, size)
+    ensure("state: loaded", b != null)
+    ensure("state: a short block refused", articulation.load_state(null, block, size - 1) == null)
+    same = b != null
+    if b != null { ensure("state: the tendons with it", articulation.spatial_tendon_count(b) == 2 && articulation.attachment_count(b, first) == 2) }
+    k = 0
+    while k < 60 && b != null {
+        articulation.step(a, DT, 4)
+        articulation.step(b, DT, 4)
+        i = 1
+        while i < 3 {
+            if articulation.get_joint_position(a, i) != articulation.get_joint_position(b, i) { same = false }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    ensure("state: the loaded tree steps on bit for bit", same)
+    // The block ends with the last attachment; its children count, 8 bytes
+    // after its high limit, set to 1 makes a tree add_tendon_attachment
+    // never makes.
+    articulation.save_state(a, block)
+    last = block + size - sizeof(TendonAttachment)
+    copy = last as *TendonAttachment
+    ensure("state: the last attachment ends the block", copy.link == 2 && copy.rest_length == 2.5)
+    copy.children = 1
+    ensure("state: a miscounted tree refused", articulation.load_state(null, block, size) == null)
+    copy.children = 0
+    copy.parent = 1
+    ensure("state: an attachment under itself refused", articulation.load_state(null, block, size) == null)
+    // Its parent made -2 and its tendon's root counted childless: the
+    // children agree, only the parent is wrong.
+    copy.parent = 0 - 2
+    root = (last - sizeof(TendonAttachment)) as *TendonAttachment
+    root.children = 0
+    ensure("state: an attachment under a parent not there refused", articulation.load_state(null, block, size) == null)
+    basics.free_bytes(block, size)
+    articulation.destroy_articulation(b)
+    articulation.destroy_articulation(a)
+}
+
+// In a world, recorded and saved: a weight hung on a cable, a snapshot
+// loaded mid-way steps on bit for bit, the recording (the cable reeled in
+// between steps) replays without diverging; at rest the tree sleeps, and
+// reeling the cable in wakes it.
+test_world() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = sliders(1, 0.0, 0.0)
+    t = articulation.add_spatial_tendon(a, 400.0, 0.0, 0.0, 0.0)
+    articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(0.0, 3.0, 0.0), 1.0, 0.0, 0.0 - OPEN, OPEN)
+    articulation.add_tendon_attachment(a, t, 0, 1, math.vec3_zero(), 1.0, 1.0, 0.0 - OPEN, OPEN)
+    index = dynamics.add_articulation(world_id, a)
+    r = recording.create_recording()
+    ensure("world: recording starts", recording.start_recording(world_id, r))
+    k = 0
+    while k < 30 {
+        physics_world.step(world_id, DT, 4)
+        k = k + 1
+    }
+    data, size = snapshot.save_world(world_id)
+    copy = snapshot.load_world(&def, data, size)
+    ensure("world: the snapshot loads", dynamics.world_is_valid(copy))
+    articulation.set_attachment_rest_length(a, t, 1, 0.5)
+    copied = dynamics.world_articulation(copy, index)
+    if copied != null { articulation.set_attachment_rest_length(copied, t, 1, 0.5) }
+    same = copied != null
+    while k < 600 {
+        physics_world.step(world_id, DT, 4)
+        physics_world.step(copy, DT, 4)
+        if copied != null && articulation.get_joint_position(a, 1) != articulation.get_joint_position(copied, 1) { same = false }
+        k = k + 1
+    }
+    ensure("world: the loaded copy steps on bit for bit", same)
+    length = articulation.get_attachment_length(a, t, 1)
+    println("world: reeled to 0.5, the cable ${length} m long")
+    close("world: the cable carries the weight at its new rest length", length, 0.5 + MASS * G / 400.0, 1e-4)
+    recording.stop_recording(world_id)
+    ensure("world: the recording replays without diverging", recording.validate_replay(recording.data(r), recording.size(r), 1))
+    recording.destroy_recording(r)
+    link = dynamics.articulation_link_body(world_id, index, 1)
+    ensure("world: at rest the tree sleeps", dynamics.body_is_awake(link) == false)
+    articulation.set_attachment_rest_length(a, t, 1, 1.0)
+    physics_world.step(world_id, DT, 4)
+    ensure("world: reeling the cable out wakes it", dynamics.body_is_awake(link))
+    ensure("world: and it pulls", articulation.get_attachment_impulse(a, t, 1) != 0.0)
+    snapshot.free_snapshot(data, size)
+    dynamics.destroy_world(copy)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+// The world's one-time allocations made before counting.
+warm_up() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = sliders(1, 0.0, 0.0)
+    index = dynamics.add_articulation(world_id, a)
+    physics_world.step(world_id, DT, 4)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    warm_up()
+    before = basics.alloc_count()
+    test_response()
+    test_response_between()
+    test_through()
+    test_hanging()
+    test_tackle()
+    test_branching()
+    test_limit()
+    test_floating()
+    test_refusals_and_state()
+    test_world()
+    ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
+    println("spatial tendons: ${checks} checks")
+    if failures == 0 {
+        println("spatial tendons: all checks passed")
+    } else {
+        println("spatial tendons: ${failures} failure(s)")
+        exit(1)
+    }
+}

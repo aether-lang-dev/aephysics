@@ -58,6 +58,11 @@ exports (
     articulation_add_fixed_tendon, articulation_add_fixed_tendon_joint, articulation_set_tendon_spring, articulation_set_tendon_rest_length,
     articulation_set_tendon_limits, articulation_get_tendon_length, articulation_get_tendon_impulse, articulation_get_tendon_limit_impulse,
     articulation_get_tendon_response, articulation_fixed_tendon_count, articulation_tendon_joint_count,
+    articulation_add_spatial_tendon, articulation_add_tendon_attachment, articulation_spatial_tendon_count, articulation_attachment_count,
+    articulation_attachment_is_leaf, articulation_set_spatial_tendon_spring, articulation_set_spatial_tendon_limit_stiffness,
+    articulation_set_spatial_tendon_offset, articulation_set_attachment_rest_length, articulation_set_attachment_limits,
+    articulation_set_attachment_point, articulation_get_attachment_length, articulation_get_attachment_impulse,
+    articulation_get_attachment_limit_impulse, articulation_get_attachment_response,
     articulation_has_joint_rows, articulation_prepare_joint_rows, articulation_warm_start_joint_rows, articulation_solve_joint_rows,
     articulation_propagate_joint_impulse, articulation_joint_response, articulation_sweep_response_error,
     articulation_dof_count, articulation_dof_offset, articulation_get_dof_velocities, articulation_get_dof_accelerations,
@@ -231,6 +236,15 @@ struct Articulation {
     tendon_joints: ptr
     tendon_joint_count: int
     tendon_joint_capacity: int
+    // The spatial tendons (#252 part F), SpatialTendon[spatial_capacity],
+    // and their attachments, TendonAttachment[attachment_capacity], each
+    // tendon's in one run; null until a spatial tendon is added.
+    spatials: ptr
+    spatial_count: int
+    spatial_capacity: int
+    attachments: ptr
+    attachment_count: int
+    attachment_capacity: int
 }
 
 // A fixed tendon (#252 part F, PhysX's PxArticulationFixedTendon): a
@@ -265,6 +279,53 @@ struct FixedTendon {
 struct TendonJoint {
     link: int
     coefficient: float
+}
+
+// A spatial tendon (#252 part F, PhysX's PxArticulationSpatialTendon): a
+// cable through points on links, a tree of attachments from one root. A
+// leaf's length is the tendon's `offset` plus, along its path from the
+// root, each attachment's `coefficient` times its distance from its
+// parent's point; a spring of `stiffness` and `damping` pulls it to the
+// leaf's rest length, and one of `limit_stiffness` (the same damping)
+// pushes it back into the leaf's [low, high] from outside. Muscles over a
+// joint, a cable over pulleys, a bungee between two limbs. Each leaf is
+// one row along the derivative of its length over every segment of its
+// path, J = sum c_i n_i (v_i - v_parent) at the points, so each link feels
+// the cable's tension along it at its point: the cable's energy, exactly
+// (PhysX's row runs from the root's link to the leaf's along the last
+// segment alone).
+struct SpatialTendon {
+    first: int
+    count: int
+    stiffness: float
+    damping: float
+    limit_stiffness: float
+    offset: float
+}
+
+// A spatial tendon's attachment: `point` in link `link`'s frame, under
+// attachment `parent` of the same tendon (its index in the tendon; -1 for
+// the root, which is the first). `rest_length`, `low` and `high` are its
+// sub-tendon's when it is a leaf (no children). The sub-step's: the
+// segment from the parent's point as unit directions in the two links'
+// frames and its length, and for a leaf its length, its row's response and
+// the spring's and the limit's accumulated impulses.
+struct TendonAttachment {
+    parent: int
+    link: int
+    point: Vec3
+    coefficient: float
+    rest_length: float
+    low: float
+    high: float
+    children: int
+    normal: Vec3            // from the parent's point to this one, in this link's frame
+    parent_normal: Vec3     // the same in the parent's link's frame
+    distance: float
+    length: float
+    response: float
+    impulse: float
+    limit_impulse: float
 }
 
 // A mimic joint (#290, PhysX's PxArticulationMimicJoint): two 1-dof joints
@@ -484,6 +545,12 @@ create_articulation(capacity: int, floating: bool) -> *Articulation {
     a.tendon_joints = null
     a.tendon_joint_count = 0
     a.tendon_joint_capacity = 0
+    a.spatials = null
+    a.spatial_count = 0
+    a.spatial_capacity = 0
+    a.attachments = null
+    a.attachment_count = 0
+    a.attachment_capacity = 0
     return a
 }
 
@@ -512,6 +579,7 @@ const STATE_HAS_DRAG = 1
 const STATE_HAS_ROWS = 2
 const STATE_HAS_MIMICS = 4
 const STATE_HAS_TENDONS = 8
+const STATE_HAS_SPATIALS = 16
 const STATE_HEADER = 16
 
 articulation_state_size(a: *Articulation) -> int {
@@ -520,6 +588,7 @@ articulation_state_size(a: *Articulation) -> int {
     if a.rows != null { n = n + a.count * (sizeof(JointRow) + sizeof(SweepLink)) }
     if a.mimic_count > 0 { n = n + a.mimic_count * sizeof(MimicJoint) }
     if a.tendon_count > 0 { n = n + a.tendon_count * sizeof(FixedTendon) + a.tendon_joint_count * sizeof(TendonJoint) }
+    if a.spatial_count > 0 { n = n + a.spatial_count * sizeof(SpatialTendon) + a.attachment_count * sizeof(TendonAttachment) }
     return n
 }
 
@@ -530,6 +599,7 @@ articulation_save_state(a: *Articulation, dst: ptr) {
     if a.rows != null { flags = flags | STATE_HAS_ROWS }
     if a.mimic_count > 0 { flags = flags | STATE_HAS_MIMICS }
     if a.tendon_count > 0 { flags = flags | STATE_HAS_TENDONS }
+    if a.spatial_count > 0 { flags = flags | STATE_HAS_SPATIALS }
     header = dst as int[]
     header[0] = STATE_MAGIC
     header[1] = a.capacity
@@ -550,6 +620,10 @@ articulation_save_state(a: *Articulation, dst: ptr) {
     copy.tendon_capacity = copy.tendon_count
     copy.tendon_joints = null
     copy.tendon_joint_capacity = copy.tendon_joint_count
+    copy.spatials = null
+    copy.spatial_capacity = copy.spatial_count
+    copy.attachments = null
+    copy.attachment_capacity = copy.attachment_count
     at = at + sizeof(Articulation)
     memcpy(dst + at, a.links, a.count * sizeof(ArticulationLink))
     at = at + a.count * sizeof(ArticulationLink)
@@ -571,6 +645,12 @@ articulation_save_state(a: *Articulation, dst: ptr) {
         memcpy(dst + at, a.tendons, a.tendon_count * sizeof(FixedTendon))
         at = at + a.tendon_count * sizeof(FixedTendon)
         if a.tendon_joint_count > 0 { memcpy(dst + at, a.tendon_joints, a.tendon_joint_count * sizeof(TendonJoint)) }
+        at = at + a.tendon_joint_count * sizeof(TendonJoint)
+    }
+    if a.spatial_count > 0 {
+        memcpy(dst + at, a.spatials, a.spatial_count * sizeof(SpatialTendon))
+        at = at + a.spatial_count * sizeof(SpatialTendon)
+        if a.attachment_count > 0 { memcpy(dst + at, a.attachments, a.attachment_count * sizeof(TendonAttachment)) }
     }
 }
 
@@ -610,7 +690,7 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
     capacity = header[1]
     count = header[2]
     flags = header[3]
-    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 15 { return null }
+    if header[0] != STATE_MAGIC || count < 1 || capacity < count || flags < 0 || flags > 31 { return null }
     expected = STATE_HEADER + sizeof(Articulation) + count * sizeof(ArticulationLink)
     if (flags & STATE_HAS_DRAG) != 0 { expected = expected + count * sizeof(LinkDrag) }
     if (flags & STATE_HAS_ROWS) != 0 { expected = expected + count * (sizeof(JointRow) + sizeof(SweepLink)) }
@@ -635,6 +715,18 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         if tendon_joint_count > (size - expected) / sizeof(TendonJoint) { return null }
         expected = expected + tendon_joint_count * sizeof(TendonJoint)
     }
+    // And spatial tendons, their attachments in one run a tendon.
+    spatial_count = 0
+    attachment_count = 0
+    if (flags & STATE_HAS_SPATIALS) != 0 {
+        spatial_count = saved.spatial_count
+        attachment_count = saved.attachment_count
+        if spatial_count < 1 || attachment_count < 0 || (flags & STATE_HAS_ROWS) == 0 { return null }
+        if spatial_count > (size - expected) / sizeof(SpatialTendon) { return null }
+        expected = expected + spatial_count * sizeof(SpatialTendon)
+        if attachment_count > (size - expected) / sizeof(TendonAttachment) { return null }
+        expected = expected + attachment_count * sizeof(TendonAttachment)
+    }
     if size != expected { return null }
     links = src + STATE_HEADER + sizeof(Articulation)
     i = 0
@@ -648,10 +740,13 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         i = i + 1
     }
     if saved.floating && (links as *ArticulationLink).kind != JOINT_FREE { return null }
-    tendon_joints = src + expected - tendon_joint_count * sizeof(TendonJoint)
+    attachments = src + expected - attachment_count * sizeof(TendonAttachment)
+    spatials = attachments - spatial_count * sizeof(SpatialTendon)
+    tendon_joints = spatials - tendon_joint_count * sizeof(TendonJoint)
     tendons = tendon_joints - tendon_count * sizeof(FixedTendon)
     mimics = tendons - mimic_count * sizeof(MimicJoint)
     if tendons_fit(links, count, tendons, tendon_count, tendon_joints, tendon_joint_count) == false { return null }
+    if spatials_fit(count, spatials, spatial_count, attachments, attachment_count) == false { return null }
     i = 0
     while i < mimic_count {
         m = (mimics + i * sizeof(MimicJoint)) as *MimicJoint
@@ -718,7 +813,55 @@ articulation_load_state(into: *Articulation, src: ptr, size: int) -> *Articulati
         a.tendon_joints = basics.alloc(tendon_joint_count * sizeof(TendonJoint))
         memcpy(a.tendon_joints, tendon_joints, tendon_joint_count * sizeof(TendonJoint))
     }
+    a.spatials = null
+    a.spatial_count = spatial_count
+    a.spatial_capacity = spatial_count
+    a.attachments = null
+    a.attachment_count = attachment_count
+    a.attachment_capacity = attachment_count
+    if spatial_count > 0 {
+        a.spatials = basics.alloc(spatial_count * sizeof(SpatialTendon))
+        memcpy(a.spatials, spatials, spatial_count * sizeof(SpatialTendon))
+    }
+    if attachment_count > 0 {
+        a.attachments = basics.alloc(attachment_count * sizeof(TendonAttachment))
+        memcpy(a.attachments, attachments, attachment_count * sizeof(TendonAttachment))
+    }
     return a
+}
+
+// Whether saved spatial tendons are ones add_spatial_tendon and
+// add_tendon_attachment could make on `count` links: each tendon's
+// attachments the run after the one before's, its first the root and each
+// other under an earlier one, the children counted right, every link in
+// the tree, every value one the setters take.
+spatials_fit(count: int, spatials: ptr, spatial_count: int, attachments: ptr, attachment_count: int) -> bool {
+    next = 0
+    i = 0
+    while i < spatial_count {
+        t = (spatials + i * sizeof(SpatialTendon)) as *SpatialTendon
+        if t.first != next || t.count < 0 || t.count > attachment_count - next { return false }
+        if tendon_values_valid(t.stiffness, t.damping, t.limit_stiffness, 0.0, 0.0, 0.0, t.offset) == false { return false }
+        j = 0
+        while j < t.count {
+            at = (attachments + (t.first + j) * sizeof(TendonAttachment)) as *TendonAttachment
+            if j == 0 && at.parent != 0 - 1 { return false }
+            if j > 0 && (at.parent < 0 || at.parent >= j) { return false }
+            if at.link < 0 || at.link >= count { return false }
+            if attachment_values_valid(at.point, at.coefficient, at.rest_length, at.low, at.high) == false { return false }
+            children = 0
+            k = j + 1
+            while k < t.count {
+                if ((attachments + (t.first + k) * sizeof(TendonAttachment)) as *TendonAttachment).parent == j { children = children + 1 }
+                k = k + 1
+            }
+            if at.children != children { return false }
+            j = j + 1
+        }
+        next = next + t.count
+        i = i + 1
+    }
+    return next == attachment_count
 }
 
 // Whether saved tendons are ones add_fixed_tendon and add_fixed_tendon_joint
@@ -1237,6 +1380,10 @@ articulation_step(a: *Articulation, dt: float, sub_steps: int) {
     while step < n {
         // A floating tree's projection leaves the kinematics current.
         new_velocities(a, h, step > 0 && is_floating(a))
+        // The links' velocities from the new rates, as a world's sub-step
+        // takes them (articulation_integrate_velocities): the rows that read
+        // a link's velocity (a spatial tendon's points) see this sub-step's.
+        if rows { update_velocities(a) }
         // The joints' rows as a world solves its constraints (Box3D's soft
         // step): warm-started, solved with their bias, the positions moved,
         // relaxed without it.
@@ -1519,12 +1666,19 @@ articulation_begin_deferred(a: *Articulation) {
 articulation_apply_deferred_world_impulse(a: *Articulation, index: int, impulse: Vec3, angular_impulse: Vec3) {
     if index < 0 || index >= a.count { return }
     a.wake_request = true
-    a.impulse_stamp = a.impulse_stamp + 1
     link = articulation_link(a, index)
     p = world_force_in_link(link, impulse, angular_impulse)
     if is_floating(a) {
         a.held_momentum = SpatialVector { angular: math.vec3_zero(), linear: math.add(a.held_momentum.linear, math.rotate_vector(link.world.q, p.linear)) }
     }
+    deferred_link_impulse(a, index, p)
+}
+
+// A spatial impulse `p` on link `index` (in its frame, about its origin),
+// gathered up its path: internal to the tree, so a floating tree's held
+// momentum is not moved (a spatial tendon's ends, whose sum is none).
+deferred_link_impulse(a: *Articulation, index: int, p: SpatialVector) {
+    a.impulse_stamp = a.impulse_stamp + 1
     bias = spatial_scale(0.0 - 1.0, p)
     i = index
     while i >= 0 {
@@ -2537,9 +2691,9 @@ prepare_mimics(a: *Articulation) {
 // spring in both, as a drive is. The tendons go first (solve_tendons),
 // in the same deferred pass, one flush for both.
 solve_couplings(a: *Articulation, h: float, use_bias: bool) {
-    if a.mimic_count == 0 && a.tendon_joint_count == 0 { return }
+    if a.mimic_count == 0 && a.tendon_joint_count == 0 && a.attachment_count == 0 { return }
     articulation_begin_deferred(a)
-    moved = solve_tendons(a, h)
+    moved = solve_spatials(a, h, solve_tendons(a, h))
     if solve_mimics(a, h, use_bias, moved) { moved = true }
     if moved { articulation_flush_deferred(a) }
 }
@@ -2597,8 +2751,12 @@ tendon_joint_at(a: *Articulation, index: int) -> *TendonJoint { return (a.tendon
 free_tendons(a: *Articulation) {
     if a.tendons != null { basics.free_bytes(a.tendons, a.tendon_capacity * sizeof(FixedTendon)) }
     if a.tendon_joints != null { basics.free_bytes(a.tendon_joints, a.tendon_joint_capacity * sizeof(TendonJoint)) }
+    if a.spatials != null { basics.free_bytes(a.spatials, a.spatial_capacity * sizeof(SpatialTendon)) }
+    if a.attachments != null { basics.free_bytes(a.attachments, a.attachment_capacity * sizeof(TendonAttachment)) }
     a.tendons = null
     a.tendon_joints = null
+    a.spatials = null
+    a.attachments = null
 }
 
 tendon_values_valid(stiffness: float, damping: float, limit_stiffness: float, rest_length: float, low: float, high: float, offset: float) -> bool {
@@ -2862,11 +3020,423 @@ solve_tendons(a: *Articulation, h: float) -> bool {
     return moved
 }
 
+// --- spatial tendons (#252 part F, PhysX's PxArticulationSpatialTendon) ------------------------
+
+spatial_at(a: *Articulation, index: int) -> *SpatialTendon { return (a.spatials + index * sizeof(SpatialTendon)) as *SpatialTendon }
+attachment_at(a: *Articulation, index: int) -> *TendonAttachment { return (a.attachments + index * sizeof(TendonAttachment)) as *TendonAttachment }
+
+// Attachment `index` of spatial tendon `tendon`, or null.
+attachment_in(a: *Articulation, tendon: int, index: int) -> *TendonAttachment {
+    if tendon < 0 || tendon >= a.spatial_count { return null as *TendonAttachment }
+    t = spatial_at(a, tendon)
+    if index < 0 || index >= t.count { return null as *TendonAttachment }
+    return attachment_at(a, t.first + index)
+}
+
+attachment_values_valid(point: Vec3, coefficient: float, rest_length: float, low: float, high: float) -> bool {
+    if math.is_valid_float(point.x) == false || math.is_valid_float(point.y) == false || math.is_valid_float(point.z) == false { return false }
+    if math.is_valid_float(coefficient) == false || math.is_valid_float(rest_length) == false { return false }
+    if math.is_valid_float(low) == false || math.is_valid_float(high) == false { return false }
+    return low <= high
+}
+
+// A spatial tendon of no attachments yet: a spring of `stiffness` (N/m)
+// and `damping` pulling each leaf's length to its rest length, one of
+// `limit_stiffness` back into each leaf's limits (0: none), `offset` added
+// to every leaf's length. Its attachments come with
+// articulation_add_tendon_attachment, the root first. The tendon's index,
+// or -1.
+articulation_add_spatial_tendon(a: *Articulation, stiffness: float, damping: float, limit_stiffness: float, offset: float) -> int {
+    if tendon_values_valid(stiffness, damping, limit_stiffness, 0.0, 0.0, 0.0, offset) == false { return 0 - 1 }
+    ensure_rows(a)
+    if a.spatial_count == a.spatial_capacity {
+        grown = math.max_int(4, 2 * a.spatial_capacity)
+        fresh = basics.alloc(grown * sizeof(SpatialTendon))
+        if a.spatials != null {
+            memcpy(fresh, a.spatials, a.spatial_count * sizeof(SpatialTendon))
+            basics.free_bytes(a.spatials, a.spatial_capacity * sizeof(SpatialTendon))
+        }
+        a.spatials = fresh
+        a.spatial_capacity = grown
+    }
+    index = a.spatial_count
+    a.spatial_count = a.spatial_count + 1
+    t = spatial_at(a, index)
+    t.first = a.attachment_count
+    t.count = 0
+    t.stiffness = stiffness
+    t.damping = damping
+    t.limit_stiffness = limit_stiffness
+    t.offset = offset
+    a.wake_request = true
+    return index
+}
+
+// An attachment of spatial tendon `tendon`: `point` in link `link`'s
+// frame, under attachment `parent` (its index in the tendon; -1 for the
+// root, which must come first and only once). `coefficient` counts its
+// distance from its parent's point into the length; `rest_length` and
+// [low, high] are its sub-tendon's, from the root to it, while it is a
+// leaf (the root's are not used). Its index in the tendon, or -1.
+articulation_add_tendon_attachment(a: *Articulation, tendon: int, parent: int, link: int, point: Vec3, coefficient: float, rest_length: float, low: float, high: float) -> int {
+    if tendon < 0 || tendon >= a.spatial_count || link < 0 || link >= a.count { return 0 - 1 }
+    if attachment_values_valid(point, coefficient, rest_length, low, high) == false { return 0 - 1 }
+    t = spatial_at(a, tendon)
+    if t.count == 0 && parent != 0 - 1 { return 0 - 1 }
+    if t.count > 0 && (parent < 0 || parent >= t.count) { return 0 - 1 }
+    if a.attachment_count == a.attachment_capacity {
+        grown = math.max_int(8, 2 * a.attachment_capacity)
+        fresh = basics.alloc(grown * sizeof(TendonAttachment))
+        if a.attachments != null {
+            memcpy(fresh, a.attachments, a.attachment_count * sizeof(TendonAttachment))
+            basics.free_bytes(a.attachments, a.attachment_capacity * sizeof(TendonAttachment))
+        }
+        a.attachments = fresh
+        a.attachment_capacity = grown
+    }
+    // Into the tendon's run: the later tendons' attachments move up one.
+    at = t.first + t.count
+    j = a.attachment_count
+    while j > at {
+        memcpy(attachment_at(a, j) as ptr, attachment_at(a, j - 1) as ptr, sizeof(TendonAttachment))
+        j = j - 1
+    }
+    a.attachment_count = a.attachment_count + 1
+    i = tendon + 1
+    while i < a.spatial_count {
+        later = spatial_at(a, i)
+        later.first = later.first + 1
+        i = i + 1
+    }
+    made = attachment_at(a, at)
+    made.parent = parent
+    made.link = link
+    made.point = point
+    made.coefficient = coefficient
+    made.rest_length = rest_length
+    made.low = low
+    made.high = high
+    made.children = 0
+    made.normal = math.vec3_zero()
+    made.parent_normal = math.vec3_zero()
+    made.distance = 0.0
+    made.length = 0.0
+    made.response = 0.0
+    made.impulse = 0.0
+    made.limit_impulse = 0.0
+    if parent >= 0 {
+        above = attachment_at(a, t.first + parent)
+        above.children = above.children + 1
+    }
+    t.count = t.count + 1
+    a.wake_request = true
+    return t.count - 1
+}
+
+articulation_spatial_tendon_count(a: *Articulation) -> int { return a.spatial_count }
+
+articulation_attachment_count(a: *Articulation, tendon: int) -> int {
+    if tendon < 0 || tendon >= a.spatial_count { return 0 }
+    return spatial_at(a, tendon).count
+}
+
+// Whether the attachment is a leaf: no attachment under it, so a row.
+articulation_attachment_is_leaf(a: *Articulation, tendon: int, index: int) -> bool {
+    at = attachment_in(a, tendon, index)
+    if at == null || index == 0 { return false }
+    return at.children == 0
+}
+
+// A new spring, from the next step.
+articulation_set_spatial_tendon_spring(a: *Articulation, tendon: int, stiffness: float, damping: float) {
+    if tendon < 0 || tendon >= a.spatial_count { return }
+    t = spatial_at(a, tendon)
+    if tendon_values_valid(stiffness, damping, t.limit_stiffness, 0.0, 0.0, 0.0, t.offset) == false { return }
+    if t.stiffness != stiffness || t.damping != damping { a.wake_request = true }
+    t.stiffness = stiffness
+    t.damping = damping
+}
+
+// A new limit spring (0: none) and offset, from the next step.
+articulation_set_spatial_tendon_limit_stiffness(a: *Articulation, tendon: int, limit_stiffness: float) {
+    if tendon < 0 || tendon >= a.spatial_count { return }
+    t = spatial_at(a, tendon)
+    if tendon_values_valid(t.stiffness, t.damping, limit_stiffness, 0.0, 0.0, 0.0, t.offset) == false { return }
+    if t.limit_stiffness != limit_stiffness { a.wake_request = true }
+    t.limit_stiffness = limit_stiffness
+}
+
+articulation_set_spatial_tendon_offset(a: *Articulation, tendon: int, offset: float) {
+    if tendon < 0 || tendon >= a.spatial_count { return }
+    t = spatial_at(a, tendon)
+    if math.is_valid_float(offset) == false { return }
+    if t.offset != offset { a.wake_request = true }
+    t.offset = offset
+}
+
+// A leaf's new rest length (a cable reeled in), from the next step.
+articulation_set_attachment_rest_length(a: *Articulation, tendon: int, index: int, rest_length: float) {
+    at = attachment_in(a, tendon, index)
+    if at == null || math.is_valid_float(rest_length) == false { return }
+    if at.rest_length != rest_length { a.wake_request = true }
+    at.rest_length = rest_length
+}
+
+// A leaf's new limits, from the next step.
+articulation_set_attachment_limits(a: *Articulation, tendon: int, index: int, low: float, high: float) {
+    at = attachment_in(a, tendon, index)
+    if at == null || attachment_values_valid(at.point, at.coefficient, at.rest_length, low, high) == false { return }
+    if at.low != low || at.high != high { a.wake_request = true }
+    at.low = low
+    at.high = high
+}
+
+// A new point on the attachment's link and coefficient, from the next step.
+articulation_set_attachment_point(a: *Articulation, tendon: int, index: int, point: Vec3, coefficient: float) {
+    at = attachment_in(a, tendon, index)
+    if at == null || attachment_values_valid(point, coefficient, at.rest_length, at.low, at.high) == false { return }
+    if at.point.x != point.x || at.point.y != point.y || at.point.z != point.z || at.coefficient != coefficient { a.wake_request = true }
+    at.point = point
+    at.coefficient = coefficient
+}
+
+// Link `index`'s world pose from the joint positions as they are now (a
+// position set since the last step included), each joint's pose on its
+// parent's: link.world as the next step's kinematics will make it.
+pose_now(a: *Articulation, index: int) -> Transform {
+    link = articulation_link(a, index)
+    local = local_pose(a, link)
+    if link.parent < 0 { return local }
+    return math.mul_transforms(pose_now(a, link.parent), local)
+}
+
+// The attachment's point in the world now.
+attachment_world_point(a: *Articulation, at: *TendonAttachment) -> Vec3 {
+    return math.transform_point(pose_now(a, at.link), at.point)
+}
+
+// The sub-tendon's length from the root to the attachment now: the
+// offset and each coefficient times its segment, from the joint positions
+// as they are (as a fixed tendon's length is).
+articulation_get_attachment_length(a: *Articulation, tendon: int, index: int) -> float {
+    at = attachment_in(a, tendon, index)
+    if at == null { return 0.0 }
+    t = spatial_at(a, tendon)
+    length = t.offset
+    k = index
+    while k > 0 {
+        here = attachment_at(a, t.first + k)
+        above = attachment_at(a, t.first + here.parent)
+        length = length + here.coefficient * math.length(math.sub(attachment_world_point(a, here), attachment_world_point(a, above)))
+        k = here.parent
+    }
+    return length
+}
+
+// The impulse a leaf's spring applied along its length over the last
+// sub-step (each segment's two ends took its coefficient times it); its
+// limit's apart.
+articulation_get_attachment_impulse(a: *Articulation, tendon: int, index: int) -> float {
+    at = attachment_in(a, tendon, index)
+    if at == null { return 0.0 }
+    return at.impulse
+}
+
+articulation_get_attachment_limit_impulse(a: *Articulation, tendon: int, index: int) -> float {
+    at = attachment_in(a, tendon, index)
+    if at == null { return 0.0 }
+    return at.limit_impulse
+}
+
+// A leaf's response at the last prepare: J M^-1 J^T along its length.
+articulation_get_attachment_response(a: *Articulation, tendon: int, index: int) -> float {
+    at = attachment_in(a, tendon, index)
+    if at == null { return 0.0 }
+    return at.response
+}
+
+// An impulse `lambda` along attachment k's segment (its index in the
+// tendon): its coefficient times lambda along the segment on its point,
+// the opposite on its parent's, gathered up both links' paths.
+segment_impulse(a: *Articulation, t: *SpatialTendon, k: int, lambda: float) {
+    here = attachment_at(a, t.first + k)
+    above = attachment_at(a, t.first + here.parent)
+    f = math.mul_sv(here.coefficient * lambda, here.normal)
+    deferred_link_impulse(a, here.link, SpatialVector { angular: math.cross(here.point, f), linear: f })
+    g = math.mul_sv(0.0 - here.coefficient * lambda, here.parent_normal)
+    deferred_link_impulse(a, above.link, SpatialVector { angular: math.cross(above.point, g), linear: g })
+}
+
+// A point's velocity in its link's frame: the link's (with `now`), plus
+// the deferred impulses' change (with `moved`).
+point_velocity_in_link(a: *Articulation, index: int, point: Vec3, now: bool, moved: bool) -> Vec3 {
+    m = spatial_zero()
+    if now { m = articulation_link(a, index).v }
+    if moved { m = spatial_add(m, deferred_delta_v(a, index)) }
+    return math.add(m.linear, math.cross(m.angular, point))
+}
+
+// A leaf's rate dL/dt over its path's segments.
+leaf_rate(a: *Articulation, t: *SpatialTendon, leaf: int, now: bool, moved: bool) -> float {
+    v = 0.0
+    k = leaf
+    while k > 0 {
+        here = attachment_at(a, t.first + k)
+        above = attachment_at(a, t.first + here.parent)
+        vc = point_velocity_in_link(a, here.link, here.point, now, moved)
+        vp = point_velocity_in_link(a, above.link, above.point, now, moved)
+        v = v + here.coefficient * (math.dot(here.normal, vc) - math.dot(here.parent_normal, vp))
+        k = here.parent
+    }
+    return v
+}
+
+clear_leaf_paths(a: *Articulation, t: *SpatialTendon, leaf: int) {
+    k = leaf
+    while k > 0 {
+        here = attachment_at(a, t.first + k)
+        clear_deferred_path(a, here.link)
+        clear_deferred_path(a, attachment_at(a, t.first + here.parent).link)
+        k = here.parent
+    }
+}
+
+// Each segment's direction and length at the sub-step's start, and each
+// leaf's length and response: the test impulse J^T (one along its length)
+// over its path's segments, the points' rates' change, r = J dv,
+// O(segments x depth). A limit's impulse is dropped when the length is
+// inside it or on the side it does not push from; a former leaf's are.
+prepare_spatials(a: *Articulation) {
+    i = 0
+    while i < a.spatial_count {
+        t = spatial_at(a, i)
+        j = 1
+        while j < t.count {
+            here = attachment_at(a, t.first + j)
+            above = attachment_at(a, t.first + here.parent)
+            child_link = articulation_link(a, here.link)
+            parent_link = articulation_link(a, above.link)
+            d = math.sub(math.transform_point(child_link.world, here.point), math.transform_point(parent_link.world, above.point))
+            distance = math.length(d)
+            n = math.vec3_zero()
+            if distance > 0.0 { n = math.mul_sv(1.0 / distance, d) }
+            here.normal = math.inv_rotate_vector(child_link.world.q, n)
+            here.parent_normal = math.inv_rotate_vector(parent_link.world.q, n)
+            here.distance = distance
+            j = j + 1
+        }
+        j = 1
+        while j < t.count {
+            leaf = attachment_at(a, t.first + j)
+            if leaf.children == 0 {
+                length = t.offset
+                k = j
+                while k > 0 {
+                    here = attachment_at(a, t.first + k)
+                    length = length + here.coefficient * here.distance
+                    k = here.parent
+                }
+                leaf.length = length
+                clear_leaf_paths(a, t, j)
+                k = j
+                while k > 0 {
+                    segment_impulse(a, t, k, 1.0)
+                    k = attachment_at(a, t.first + k).parent
+                }
+                leaf.response = leaf_rate(a, t, j, false, true)
+                clear_leaf_paths(a, t, j)
+                if t.limit_stiffness <= 0.0 { leaf.limit_impulse = 0.0 }
+                if leaf.length <= leaf.high && leaf.limit_impulse < 0.0 { leaf.limit_impulse = 0.0 }
+                if leaf.length >= leaf.low && leaf.limit_impulse > 0.0 { leaf.limit_impulse = 0.0 }
+            } else {
+                leaf.response = 0.0
+                leaf.impulse = 0.0
+                leaf.limit_impulse = 0.0
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    a.impulse_stamp = a.impulse_stamp + 1
+}
+
+// One pass over the spatial tendons' leaves, after the fixed tendons,
+// Gauss-Seidel in the deferred pass as theirs: each leaf's rate read
+// through the impulses before it, its spring's then its limit's impulse,
+// the change sent along every segment of its path.
+solve_spatials(a: *Articulation, h: float, moved_before: bool) -> bool {
+    moved = moved_before
+    i = 0
+    while i < a.spatial_count {
+        t = spatial_at(a, i)
+        j = 1
+        while j < t.count {
+            leaf = attachment_at(a, t.first + j)
+            if leaf.children == 0 && leaf.response > 0.0 {
+                v = leaf_rate(a, t, j, true, moved)
+                spring = tendon_spring(h, t.stiffness, t.damping, leaf.rest_length - leaf.length, v, leaf.response, leaf.impulse)
+                delta = spring - leaf.impulse
+                leaf.impulse = spring
+                v = v + leaf.response * delta
+                limit = 0.0
+                if t.limit_stiffness > 0.0 && leaf.length > leaf.high {
+                    limit = math.min_float(tendon_spring(h, t.limit_stiffness, t.damping, leaf.high - leaf.length, v, leaf.response, leaf.limit_impulse), 0.0)
+                } else if t.limit_stiffness > 0.0 && leaf.length < leaf.low {
+                    limit = math.max_float(tendon_spring(h, t.limit_stiffness, t.damping, leaf.low - leaf.length, v, leaf.response, leaf.limit_impulse), 0.0)
+                }
+                delta = delta + limit - leaf.limit_impulse
+                leaf.limit_impulse = limit
+                if delta != 0.0 {
+                    k = j
+                    while k > 0 {
+                        segment_impulse(a, t, k, delta)
+                        k = attachment_at(a, t.first + k).parent
+                    }
+                    moved = true
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return moved
+}
+
+// The leaves' impulses of the last sub-step applied again (the warm
+// start), in one deferred pass.
+warm_start_spatials(a: *Articulation) {
+    if a.spatial_count == 0 { return }
+    began = false
+    i = 0
+    while i < a.spatial_count {
+        t = spatial_at(a, i)
+        j = 1
+        while j < t.count {
+            leaf = attachment_at(a, t.first + j)
+            total = leaf.impulse + leaf.limit_impulse
+            if leaf.children == 0 && total != 0.0 {
+                if began == false {
+                    articulation_begin_deferred(a)
+                    began = true
+                }
+                k = j
+                while k > 0 {
+                    segment_impulse(a, t, k, total)
+                    k = attachment_at(a, t.first + k).parent
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if began { articulation_flush_deferred(a) }
+}
+
 // Whether any joint has a limit, a drive or friction on, a mimic joint
 // couples two, or a tendon pulls on any (armature alone needs no rows).
 articulation_has_joint_rows(a: *Articulation) -> bool {
     if a.rows == null { return false }
-    if a.mimic_count > 0 || a.tendon_joint_count > 0 { return true }
+    if a.mimic_count > 0 || a.tendon_joint_count > 0 || a.attachment_count > 0 { return true }
     i = 0
     while i < a.count {
         if row_active(joint_row(a, i)) { return true }
@@ -3032,6 +3602,7 @@ articulation_prepare_joint_rows(a: *Articulation, h: float) {
         i = i + 1
     }
     prepare_tendons(a)
+    prepare_spatials(a)
     prepare_mimics(a)
 }
 
@@ -3290,6 +3861,7 @@ articulation_warm_start_joint_rows(a: *Articulation) {
         i = i + 1
     }
     if any { apply_joint_impulses(a) }
+    warm_start_spatials(a)
 }
 
 // A row along `j` (a unit direction over the joint's rates): its response.

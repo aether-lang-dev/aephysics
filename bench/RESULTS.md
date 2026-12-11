@@ -322,6 +322,40 @@ against 0.0798: the same within the run-to-run noise, and every
 checksum (tip heights, the gear train's angles and coupling) the same
 to the bit.
 
+### Spatial tendons against PhysX's (2026-12-11, #252 part F)
+
+A block and tackle: 32 weights of 1 kg on vertical sliders, each hung on
+its own spatial tendon from a point on the frame 1 m to its side over a
+pulley 3 m above it, the last segment's coefficient 2, a spring of
+1000 N/m and rest length 4, the slider's drive damping it critically, 600
+steps of 1/60 (bench/articulation.ae and bench/articulation_physx.cpp,
+the same scene). At rest each weight feels twice the tension, so
+L = 4 + m g / (2 k) = 4.005. The worst |L - 4.005| over the weights at
+the end, and ms per step.
+
+| | ms per step | worst error at rest |
+|---|---|---|
+| aephysics, 4 sub-steps, 4/4 iterations | 0.109 | 8.9e-16 m |
+| PhysX TGS, 1 sub-step, 4/1 (its default) | 0.034 | 3.07e-3 m |
+| PhysX TGS, 4 sub-steps, 1/1 | 0.086 | 4.24e-5 m |
+| PhysX TGS, 4 sub-steps, 4/1 | 0.138 | 3.01e-3 m |
+
+aephysics holds the length the spring gives to round-off; PhysX ends
+3 mm (60% of the spring's 5 mm stretch) off at its default and at 4/1
+iterations, and 0.04 mm off at 1/1 (not traced). Here each leaf is one row
+along the gradient of its length over every segment, where PhysX's row
+runs from the root's link to the leaf's along the last segment. At the
+same sub-steps aephysics is 1.3 times faster than PhysX at 4/1 and 0.8
+times its speed at 1/1, while doing 4 and 4.
+
+The branch against main on the other articulation scenes, best of 3 (the
+standalone step now refreshes the links' velocities after the joint rates
+each sub-step when a tree has rows, as a world's sub-step already did):
+the 100-link chain with every joint limited 0.301 against 0.298 ms, the
+tree driven and limited 0.136 against 0.134, the gear train 0.0809
+against 0.0805, the fixed tendon train 0.0887 against 0.0884: within the
+run-to-run noise (about 1%), and every checksum the same to the bit.
+
 Not measured: Bullet (an older sequential-impulse design without sub-stepping, the
 collision library under GTA IV/V's RAGE -- Euphoria sat on it, but the
 solver is not where the field is today). Rapier is Rust and its idioms
