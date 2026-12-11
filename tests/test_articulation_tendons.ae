@@ -1,0 +1,525 @@
+// aephysics.articulation (#252 part F): fixed tendons, PhysX's
+// PxArticulationFixedTendon, a length L = sum c_i q_i + offset over 1-dof
+// joints of a tree, a spring pulling it to its rest length and a limit
+// spring holding it in a range. The tendon's response against a double
+// pendulum's mass matrix; two wheels tied by a stiff tendon turning as one
+// with the spring's static deflection between them; an arm hung on a
+// tendon under gravity settling where each joint's gravity torque is
+// c_i k (L0 - L); a limit that adds nothing inside its range and holds the
+// length at its bound to the limit spring's give past it; what a tendon
+// refuses; the state through bytes; the same in a world, snapshot,
+// recording, sleep and wake included.
+
+extern exit(code: int)
+
+import aephysics.math
+import aephysics.basics
+import aephysics.tyre
+import aephysics.articulation
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+import aephysics.recording
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("tendons: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+at(p: Vec3) -> Transform { return Transform { p: p, q: math.quat_identity() } }
+
+const I_A = 0.5
+const I_B = 2.0
+const DT = 0.016666666666666666
+
+// A fixed carrier with two wheels about z through their centres (gravity
+// gives them no torque): A of inertia I_A, B of I_B.
+wheels() -> *Articulation {
+    a = articulation.create_articulation(3, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0 - 1.0, 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(I_A, I_A, I_A))
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(1.0, 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(I_B, I_B, I_B))
+    return a
+}
+
+// A double pendulum of unit point masses on unit links, hanging down.
+pendulum() -> *Articulation {
+    a = articulation.create_articulation(2, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0, 0.0 - 1.0, 0.0)), 1.0, math.vec3(0.0, 0.0 - 1.0, 0.0), math.mat3_zero())
+    return a
+}
+
+// A tendon of the given spring, open limits.
+tendon(a: *Articulation, stiffness: float, damping: float, rest_length: float) -> int {
+    return articulation.articulation_add_fixed_tendon(a, stiffness, damping, 0.0, rest_length, 0.0 - math.MAX_FLOAT, math.MAX_FLOAT, 0.0)
+}
+
+// The response J M^-1 J^T, J = c: on the pendulum, M = [[3 + 2 cos q2,
+// 1 + cos q2], [1 + cos q2, 1]]. A tendon at its rest length applies nothing.
+test_response() {
+    a = pendulum()
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    articulation.articulation_set_joint_position(a, 1, 0.3)
+    c0 = 0.7
+    c1 = 0.0 - 1.3
+    t = tendon(a, 100.0, 1.0, c1 * 0.3)
+    ensure("response: the tendon made", t == 0)
+    ensure("response: its first joint", articulation.articulation_add_fixed_tendon_joint(a, t, 0, c0) == 0)
+    ensure("response: its second", articulation.articulation_add_fixed_tendon_joint(a, t, 1, c1) == 1)
+    close("response: the length, sum c_i q_i", articulation.articulation_get_tendon_length(a, t), c1 * 0.3, 1e-15)
+    articulation.articulation_step(a, DT, 1)
+    c = tyre.exact_cos(0.3)
+    m11 = 3.0 + 2.0 * c
+    m12 = 1.0 + c
+    det = m11 - m12 * m12
+    expected = (c0 * c0 - 2.0 * c0 * c1 * m12 + c1 * c1 * m11) / det
+    close("response: J M^-1 J^T from the mass matrix", articulation.articulation_get_tendon_response(a, t), expected, 1e-12)
+    close("response: a tendon at rest length applies nothing", articulation.articulation_get_tendon_impulse(a, t), 0.0, 1e-15)
+    close("response: nothing moved", articulation.articulation_get_joint_velocity(a, 0), 0.0, 1e-15)
+    articulation.destroy_articulation(a)
+}
+
+// A torque on A, B tied to it by a tendon L = q_a - q_b of stiffness k:
+// the pair turns as one inertia, I_A wa + I_B wb = tau t to round-off (the
+// tendon is internal), and B lags by the spring's static deflection, the
+// torque B needs over k: I_B tau / ((I_A + I_B) k). Critically damped,
+// the transient has died by 1 s.
+test_coupling() {
+    a = wheels()
+    k = 200.0
+    mu = 1.0 / (1.0 / I_A + 1.0 / I_B)
+    d = 2.0 * math.sqrt_float(k * mu)
+    t = tendon(a, k, d, 0.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 1, 1.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 2, 0.0 - 1.0)
+    articulation.articulation_set_joint_force(a, 1, math.vec3(1.0, 0.0, 0.0))
+    steps = 0
+    while steps < 60 {
+        articulation.articulation_step(a, DT, 4)
+        steps = steps + 1
+    }
+    lag = articulation.articulation_get_tendon_length(a, t)
+    expected = I_B * 1.0 / ((I_A + I_B) * k)
+    momentum = I_A * articulation.articulation_get_joint_velocity(a, 1) + I_B * articulation.articulation_get_joint_velocity(a, 2)
+    println("coupling: after 1 s B lags A by ${lag} rad (static deflection ${expected}), momentum ${momentum}")
+    close("coupling: B lags by the static deflection", lag, expected, 0.01 * expected)
+    close("coupling: the tendon is internal, momentum tau t", momentum, 1.0, 1e-9)
+    alpha = 1.0 / (I_A + I_B)
+    close("coupling: B turns as the pair's inertia gives", articulation.articulation_get_joint_position(a, 2), 0.5 * alpha, 0.01 * 0.5 * alpha)
+    // The tendon's impulse over a sub-step is the force B needs, times h.
+    close("coupling: its impulse is B's share of the torque", articulation.articulation_get_tendon_impulse(a, t) * 240.0, 0.0 - I_B * alpha, 0.01 * I_B * alpha)
+    articulation.destroy_articulation(a)
+}
+
+// The pendulum under gravity hung on a tendon L = q0 + 0.5 q1 pulled to
+// 0.4, damped by velocity drives on both joints: at rest each joint's
+// gravity torque is the tendon's, c_i k (L0 - L), what gravity
+// compensation asks of it.
+test_statics() {
+    a = pendulum()
+    k = 40.0
+    t = tendon(a, k, 0.0, 0.4)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 0, 1.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 1, 0.5)
+    i = 0
+    while i < 2 {
+        articulation.articulation_set_joint_drive(a, i, 0.0, 6.0, math.MAX_FLOAT, false)
+        i = i + 1
+    }
+    steps = 0
+    while steps < 1800 {
+        articulation.articulation_step(a, DT, 4)
+        steps = steps + 1
+    }
+    g = basics.alloc(16)
+    articulation.articulation_gravity_compensation(a, g)
+    length = articulation.articulation_get_tendon_length(a, t)
+    pull = k * (0.4 - length)
+    q0 = articulation.articulation_get_joint_position(a, 0)
+    q1 = articulation.articulation_get_joint_position(a, 1)
+    println("statics: at q = (${q0}, ${q1}) the tendon pulls ${pull} N m, gravity asks (${(g as float[])[0]}, ${(g as float[])[1]})")
+    ensure("statics: the arm swung off the vertical (${q0})", q0 > 0.05)
+    close("statics: joint 0 holds gravity by c_0 k (L0 - L)", (g as float[])[0], pull, 1e-4)
+    close("statics: joint 1 holds gravity by c_1 k (L0 - L)", (g as float[])[1], 0.5 * pull, 1e-4)
+    close("statics: the spring's impulse is k (L0 - L) h", articulation.articulation_get_tendon_impulse(a, t) * 240.0, pull, 1e-4)
+    close("statics: at rest", articulation.articulation_get_joint_velocity(a, 0), 0.0, 1e-6)
+    basics.free_bytes(g, 16)
+    articulation.destroy_articulation(a)
+}
+
+// One wheel under a torque, damped by a velocity drive, a tendon L = q
+// with no spring (a tendon's damping damps its length everywhere, as
+// PhysX's) and a limit of stiffness k_l at [-0.2, 0.2]: inside it the wheel
+// turns as one with no tendon, the limit's impulse exactly 0; past it the
+// wheel comes to rest at 0.2 + tau / k_l. Without the limit's spring the
+// limit is off.
+one_wheel() -> *Articulation {
+    a = articulation.create_articulation(2, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(1.0, 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(I_A, I_A, I_A))
+    articulation.articulation_set_joint_force(a, 1, math.vec3(1.0, 0.0, 0.0))
+    articulation.articulation_set_joint_drive(a, 1, 0.0, 1.0, math.MAX_FLOAT, false)
+    return a
+}
+
+test_limit() {
+    a = one_wheel()
+    free = one_wheel()
+    kl = 500.0
+    t = articulation.articulation_add_fixed_tendon(a, 0.0, 0.0, kl, 0.0, 0.0 - 0.2, 0.2, 0.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 1, 1.0)
+    inside = true
+    steps = 0
+    while articulation.articulation_get_joint_position(free, 1) < 0.15 {
+        articulation.articulation_step(a, DT, 4)
+        articulation.articulation_step(free, DT, 4)
+        if articulation.articulation_get_tendon_limit_impulse(a, t) != 0.0 || articulation.articulation_get_tendon_impulse(a, t) != 0.0 { inside = false }
+        if articulation.articulation_get_joint_position(a, 1) != articulation.articulation_get_joint_position(free, 1) { inside = false }
+        steps = steps + 1
+    }
+    ensure("limit: inside its range the tendon adds nothing, the wheel turns as a free one, to the bit (${steps} steps)", inside && steps > 5)
+    while steps < 900 {
+        articulation.articulation_step(a, DT, 4)
+        steps = steps + 1
+    }
+    q = articulation.articulation_get_joint_position(a, 1)
+    println("limit: at rest past 0.2 at ${q} rad, limit impulse ${articulation.articulation_get_tendon_limit_impulse(a, t)}")
+    close("limit: held at 0.2 + tau / k_l", q, 0.2 + 1.0 / kl, 1e-6)
+    close("limit: its impulse is the torque's, tau h, pushing back", articulation.articulation_get_tendon_limit_impulse(a, t) * 240.0, 0.0 - 1.0, 1e-6)
+    // Its spring at 0: the limit is off, the wheel runs on.
+    articulation.articulation_set_tendon_limits(a, t, 0.0 - 0.2, 0.2, 0.0)
+    steps = 0
+    while steps < 30 {
+        articulation.articulation_step(a, DT, 4)
+        steps = steps + 1
+    }
+    ensure("limit: no spring, no limit (${articulation.articulation_get_joint_position(a, 1)})", articulation.articulation_get_joint_position(a, 1) > 0.3 && articulation.articulation_get_tendon_limit_impulse(a, t) == 0.0)
+    // The low side pushes the other way.
+    articulation.articulation_set_tendon_limits(a, t, 0.5, 1.0e6, kl)
+    articulation.articulation_set_joint_force(a, 1, math.vec3(0.0 - 1.0, 0.0, 0.0))
+    steps = 0
+    while steps < 900 {
+        articulation.articulation_step(a, DT, 4)
+        steps = steps + 1
+    }
+    close("limit: the low side holds at 0.5 - tau / k_l", articulation.articulation_get_joint_position(a, 1), 0.5 - 1.0 / kl, 1e-6)
+    articulation.destroy_articulation(a)
+    articulation.destroy_articulation(free)
+}
+
+// A limit spring only pushes back: a wheel past the high bound moving
+// back in fast, its tendon damped, never has the limit pull it out (the
+// damping alone would); nor past the low bound. With the limit's spring at
+// 0 the limit applies nothing even then. And past the bound with the
+// rest-length spring on too, one iteration a step: the two springs solved
+// one after the other, the second reading the first's change, come within
+// 0.5% of the implicit step of their sum (without, 1.9%).
+test_limit_pushes_only() {
+    a = one_wheel()
+    articulation.articulation_set_joint_force(a, 1, math.vec3_zero())
+    articulation.articulation_set_gravity(a, math.vec3_zero())
+    t = articulation.articulation_add_fixed_tendon(a, 0.0, 20.0, 100.0, 0.0, 0.0 - 0.2, 0.2, 0.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 1, 1.0)
+    articulation.articulation_set_joint_position(a, 1, 0.3)
+    articulation.articulation_set_joint_velocity(a, 1, 0.0 - 5.0)
+    pulled = false
+    k = 0
+    while k < 3 {
+        articulation.articulation_step(a, DT, 4)
+        if articulation.articulation_get_tendon_limit_impulse(a, t) > 0.0 { pulled = true }
+        k = k + 1
+    }
+    ensure("limit: past the high bound it never pulls", pulled == false)
+    articulation.articulation_set_joint_position(a, 1, 0.0 - 0.3)
+    articulation.articulation_set_joint_velocity(a, 1, 5.0)
+    k = 0
+    while k < 3 {
+        articulation.articulation_step(a, DT, 4)
+        if articulation.articulation_get_tendon_limit_impulse(a, t) < 0.0 { pulled = true }
+        k = k + 1
+    }
+    ensure("limit: past the low bound it never pulls", pulled == false)
+    articulation.articulation_set_tendon_limits(a, t, 0.0 - 0.2, 0.2, 0.0)
+    articulation.articulation_set_joint_position(a, 1, 0.3)
+    articulation.articulation_set_joint_velocity(a, 1, 5.0)
+    articulation.articulation_step(a, DT, 4)
+    ensure("limit: a spring of 0, a damped tendon running out past its bound, no limit", articulation.articulation_get_tendon_limit_impulse(a, t) == 0.0)
+    articulation.destroy_articulation(a)
+    b = one_wheel()
+    articulation.articulation_set_joint_drive(b, 1, 0.0, 0.0, math.MAX_FLOAT, false)
+    articulation.articulation_set_joint_force(b, 1, math.vec3_zero())
+    articulation.articulation_set_gravity(b, math.vec3_zero())
+    articulation.articulation_set_joint_iterations(b, 1)
+    u = articulation.articulation_add_fixed_tendon(b, 100.0, 0.0, 1000.0, 0.0, 0.0 - 0.2, 0.2, 0.0)
+    articulation.articulation_add_fixed_tendon_joint(b, u, 1, 1.0)
+    articulation.articulation_set_joint_position(b, 1, 0.5)
+    articulation.articulation_step(b, DT, 1)
+    exact = DT * (100.0 * (0.0 - 0.5) + 1000.0 * (0.2 - 0.5)) / I_A / (1.0 + DT * DT * 1100.0 / I_A)
+    v = articulation.articulation_get_joint_velocity(b, 1)
+    println("limit: spring and limit at one iteration, ${v} rad/s against the implicit step's ${exact}")
+    close("limit: spring then limit, within 0.5% of the implicit step of both", v, exact, 0.005 * math.abs_float(exact))
+    // Put back inside its range at rest, the limit's impulse is not warm
+    // started: the spring alone, at one iteration, is its implicit step.
+    articulation.articulation_set_joint_position(b, 1, 0.1)
+    articulation.articulation_set_joint_velocity(b, 1, 0.0)
+    articulation.articulation_step(b, DT, 1)
+    alone = DT * 100.0 * (0.0 - 0.1) / I_A / (1.0 + DT * DT * 100.0 / I_A)
+    close("limit: back inside, the spring alone, its implicit step", articulation.articulation_get_joint_velocity(b, 1), alone, 1e-12)
+    articulation.destroy_articulation(b)
+}
+
+// A train of wheels on a carrier, gravity's no matter.
+train(count: int) -> *Articulation {
+    a = articulation.create_articulation(count + 1, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    k = 0
+    while k < count {
+        articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.5 * (k as float), 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.5, 0.5, 0.5))
+        k = k + 1
+    }
+    return a
+}
+
+tie(a: *Articulation, j: int) {
+    t = articulation.articulation_add_fixed_tendon(a, 1.0e6, 0.0, 0.0, 0.0, 0.0 - math.MAX_FLOAT, math.MAX_FLOAT, 0.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, j, 1.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, j + 1, 0.0 - 1.0)
+}
+
+worst_share(a: *Articulation, count: int, share: float) -> float {
+    worst = 0.0
+    k = 1
+    while k <= count {
+        worst = math.max_float(worst, math.abs_float(articulation.articulation_get_joint_velocity(a, k) - share) / share)
+        k = k + 1
+    }
+    return worst
+}
+
+// A jolt shared out in one step: 8 wheels tied by stiff tendons, 5 rad/s
+// on the first, momentum kept to round-off and each wheel within 80% of
+// its 5/8 (Gauss-Seidel over 7 tendons in a chain, 59%; reading each
+// tendon's rate without the impulses before it in the pass, 120%). A
+// mimic joint and a tendon sharing a wheel, 1 iteration: the tendons
+// first, the mimic joint reading their impulses, within 25% of the
+// even share (13%; tendons after the mimic joints, 50%).
+test_convergence() {
+    a = train(8)
+    k = 1
+    while k < 8 {
+        tie(a, k)
+        k = k + 1
+    }
+    articulation.articulation_set_joint_velocity(a, 1, 5.0)
+    articulation.articulation_step(a, DT, 1)
+    momentum = 0.0
+    k = 1
+    while k <= 8 {
+        momentum = momentum + articulation.articulation_get_joint_velocity(a, k)
+        k = k + 1
+    }
+    spread = worst_share(a, 8, 5.0 / 8.0)
+    println("convergence: a jolt through 7 tendons in one step, the worst wheel ${spread} off its share")
+    close("convergence: the jolt's momentum kept", momentum, 5.0, 1e-9)
+    ensure("convergence: shared within 80% in one step (${spread})", spread < 0.8)
+    articulation.destroy_articulation(a)
+    c = train(3)
+    articulation.articulation_set_joint_iterations(c, 1)
+    articulation.articulation_add_mimic_joint(c, 1, 2, 0.0 - 1.0, 0.0)
+    tie(c, 2)
+    articulation.articulation_set_joint_velocity(c, 3, 3.0)
+    articulation.articulation_step(c, DT, 1)
+    spread = worst_share(c, 3, 1.0)
+    println("convergence: a mimic joint and a tendon on a shared wheel, the worst wheel ${spread} off its share")
+    ensure("convergence: tendons then mimic joints, within 25% (${spread})", spread < 0.25)
+    articulation.destroy_articulation(c)
+}
+
+// What a tendon refuses: a joint with no coordinate (fixed, spherical), a
+// link out of the tree, a joint twice, a coefficient of 0 or not a number,
+// a tendon that is not there, a negative spring, low over high; and the
+// state through bytes, joints added to the first tendon after the second
+// was made, stepping on bit for bit; a block whose tendon is not one the
+// API could make is refused.
+test_refusals_and_state() {
+    a = articulation.create_articulation(4, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.0 - 1.0, 0.0, 0.0)), 1.0, math.vec3(0.0, 0.0 - 0.5, 0.0), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(1.0, 0.0, 0.0)), 2.0, math.vec3(0.0, 0.0 - 0.5, 0.0), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.articulation_add_link(a, 0, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(math.vec3(0.0, 1.0, 0.0)), 1.0, math.vec3(0.0, 0.5, 0.0), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    nan = math.sqrt_float(0.0 - 1.0)
+    ensure("refused: a negative stiffness", articulation.articulation_add_fixed_tendon(a, 0.0 - 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0) == 0 - 1)
+    ensure("refused: a negative damping", articulation.articulation_add_fixed_tendon(a, 1.0, 0.0 - 1.0, 0.0, 0.0, 0.0, 1.0, 0.0) == 0 - 1)
+    ensure("refused: a negative limit stiffness", articulation.articulation_add_fixed_tendon(a, 1.0, 0.0, 0.0 - 1.0, 0.0, 0.0, 1.0, 0.0) == 0 - 1)
+    ensure("refused: low over high", articulation.articulation_add_fixed_tendon(a, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0) == 0 - 1)
+    ensure("refused: a rest length not a number", articulation.articulation_add_fixed_tendon(a, 1.0, 0.0, 0.0, nan, 0.0, 1.0, 0.0) == 0 - 1)
+    ensure("refused: nothing made", articulation.articulation_fixed_tendon_count(a) == 0)
+    first = tendon(a, 30.0, 1.0, 0.0)
+    second = tendon(a, 10.0, 0.5, 0.2)
+    ensure("made: two tendons", first == 0 && second == 1 && articulation.articulation_fixed_tendon_count(a) == 2)
+    ensure("refused: a fixed joint", articulation.articulation_add_fixed_tendon_joint(a, first, 0, 1.0) == 0 - 1)
+    ensure("refused: a spherical joint", articulation.articulation_add_fixed_tendon_joint(a, first, 3, 1.0) == 0 - 1)
+    ensure("refused: a link out of the tree", articulation.articulation_add_fixed_tendon_joint(a, first, 4, 1.0) == 0 - 1)
+    ensure("refused: a tendon not there", articulation.articulation_add_fixed_tendon_joint(a, 2, 1, 1.0) == 0 - 1)
+    ensure("refused: a coefficient of 0", articulation.articulation_add_fixed_tendon_joint(a, first, 1, 0.0) == 0 - 1)
+    ensure("refused: a coefficient not a number", articulation.articulation_add_fixed_tendon_joint(a, first, 1, nan) == 0 - 1)
+    ensure("made: the second's joint", articulation.articulation_add_fixed_tendon_joint(a, second, 2, 1.0) == 0)
+    ensure("made: the first's, after the second's", articulation.articulation_add_fixed_tendon_joint(a, first, 1, 1.0) == 0 && articulation.articulation_add_fixed_tendon_joint(a, first, 2, 0.0 - 1.0) == 1)
+    ensure("refused: a joint twice", articulation.articulation_add_fixed_tendon_joint(a, first, 2, 2.0) == 0 - 1)
+    ensure("made: the joints counted", articulation.articulation_tendon_joint_count(a, first) == 2 && articulation.articulation_tendon_joint_count(a, second) == 1)
+    articulation.articulation_set_tendon_spring(a, first, 0.0 - 5.0, 1.0)
+    articulation.articulation_set_tendon_limits(a, second, 1.0, 0.0, 10.0)
+    articulation.articulation_set_tendon_rest_length(a, first, nan, 0.0)
+    articulation.articulation_clear_wake_request(a)
+    articulation.articulation_set_tendon_spring(a, first, 30.0, 1.0)
+    ensure("a setter that changes nothing wakes nothing", articulation.articulation_wake_requested(a) == false)
+    articulation.articulation_set_tendon_rest_length(a, first, 0.1, 0.0)
+    ensure("a setter that changes the tendon wakes the tree", articulation.articulation_wake_requested(a))
+    // The pendulums swing, the first tendon pulling them level.
+    articulation.articulation_set_joint_position(a, 1, 0.5)
+    k = 0
+    while k < 20 {
+        articulation.articulation_step(a, DT, 4)
+        k = k + 1
+    }
+    ensure("the first tendon's spring is at work", articulation.articulation_get_tendon_impulse(a, first) != 0.0)
+    ensure("and the second's", articulation.articulation_get_tendon_impulse(a, second) != 0.0)
+    size = articulation.articulation_state_size(a)
+    block = basics.alloc(size)
+    articulation.articulation_save_state(a, block)
+    b = articulation.articulation_load_state(null, block, size)
+    ensure("state: loaded", b != null)
+    ensure("state: a short block refused", articulation.articulation_load_state(null, block, size - 1) == null)
+    same = b != null
+    if b != null { ensure("state: the tendons with it", articulation.articulation_fixed_tendon_count(b) == 2 && articulation.articulation_tendon_joint_count(b, first) == 2) }
+    k = 0
+    while k < 60 && b != null {
+        articulation.articulation_step(a, DT, 4)
+        articulation.articulation_step(b, DT, 4)
+        i = 1
+        while i < 3 {
+            if articulation.articulation_get_joint_position(a, i) != articulation.articulation_get_joint_position(b, i) { same = false }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    ensure("state: the loaded tree steps on bit for bit", same)
+    // The last joint's coefficient is the block's last 8 bytes: 0 there,
+    // the tendon is not one the API makes.
+    articulation.articulation_save_state(a, block)
+    last = (block + size - 8) as float[]
+    close("state: the last joint's coefficient ends the block", last[0], 1.0, 0.0)
+    last[0] = 0.0
+    ensure("state: a joint of coefficient 0 refused", articulation.articulation_load_state(null, block, size) == null)
+    basics.free_bytes(block, size)
+    articulation.destroy_articulation(b)
+    articulation.destroy_articulation(a)
+}
+
+// In a world, recorded and saved: the wheels tied by a tendon turn as one
+// under a torque, a snapshot loaded mid-way steps on bit for bit, the
+// recording (a rest length reeled in between steps) replays without
+// diverging; stopped, the tree sleeps, and reeling the tendon in wakes it.
+test_world() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = wheels()
+    t = tendon(a, 200.0, 18.0, 0.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 1, 1.0)
+    articulation.articulation_add_fixed_tendon_joint(a, t, 2, 0.0 - 1.0)
+    articulation.articulation_set_joint_force(a, 1, math.vec3(1.0, 0.0, 0.0))
+    index = dynamics.add_articulation(world_id, a)
+    r = recording.create_recording()
+    ensure("world: recording starts", recording.start_recording(world_id, r))
+    k = 0
+    while k < 30 {
+        physics_world.step(world_id, DT, 4)
+        k = k + 1
+    }
+    data, size = snapshot.save_world(world_id)
+    copy = snapshot.load_world(&def, data, size)
+    ensure("world: the snapshot loads", dynamics.world_is_valid(copy))
+    articulation.articulation_set_tendon_rest_length(a, t, 0.3, 0.0)
+    copied = dynamics.world_articulation(copy, index)
+    if copied != null { articulation.articulation_set_tendon_rest_length(copied, t, 0.3, 0.0) }
+    same = copied != null
+    while k < 60 {
+        physics_world.step(world_id, DT, 4)
+        physics_world.step(copy, DT, 4)
+        if copied != null && articulation.articulation_get_joint_position(a, 2) != articulation.articulation_get_joint_position(copied, 2) { same = false }
+        k = k + 1
+    }
+    ensure("world: the loaded copy steps on bit for bit", same)
+    lag = articulation.articulation_get_tendon_length(a, t)
+    println("world: after 1 s, reeled to 0.3, the tendon's length ${lag}")
+    close("world: the tendon pulls B to the new rest length, less its deflection", lag, 0.3 + I_B / ((I_A + I_B) * 200.0), 0.01)
+    recording.stop_recording(world_id)
+    ensure("world: the recording replays without diverging", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 1))
+    recording.destroy_recording(r)
+    // Stopped, it sleeps; reeled in, it wakes.
+    articulation.articulation_set_joint_force(a, 1, math.vec3_zero())
+    articulation.articulation_set_tendon_rest_length(a, t, 0.0, 0.0)
+    articulation.articulation_set_joint_position(a, 2, articulation.articulation_get_joint_position(a, 1))
+    articulation.articulation_set_joint_velocity(a, 1, 0.0)
+    articulation.articulation_set_joint_velocity(a, 2, 0.0)
+    k = 0
+    while k < 120 {
+        physics_world.step(world_id, DT, 4)
+        k = k + 1
+    }
+    wheel = dynamics.articulation_link_body(world_id, index, 2)
+    ensure("world: the stopped tree sleeps", dynamics.body_is_awake(wheel) == false)
+    articulation.articulation_set_tendon_rest_length(a, t, 0.5, 0.0)
+    physics_world.step(world_id, DT, 4)
+    ensure("world: reeling the tendon in wakes it", dynamics.body_is_awake(wheel))
+    ensure("world: and it pulls", articulation.articulation_get_tendon_impulse(a, t) != 0.0)
+    snapshot.free_snapshot(data, size)
+    dynamics.destroy_world(copy)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+// The world's one-time allocations made before counting.
+warm_up() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    a = wheels()
+    index = dynamics.add_articulation(world_id, a)
+    physics_world.step(world_id, DT, 4)
+    dynamics.remove_articulation(world_id, index)
+    articulation.destroy_articulation(a)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    warm_up()
+    before = basics.alloc_count()
+    test_response()
+    test_coupling()
+    test_statics()
+    test_limit()
+    test_limit_pushes_only()
+    test_convergence()
+    test_refusals_and_state()
+    test_world()
+    ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
+    println("tendons: ${checks} checks")
+    if failures == 0 {
+        println("tendons: all checks passed")
+    } else {
+        println("tendons: ${failures} failure(s)")
+        exit(1)
+    }
+}

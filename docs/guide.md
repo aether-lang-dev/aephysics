@@ -1023,6 +1023,67 @@ Measured in tests/test_articulation_mimic.ae:
   it never passes zero.
 - The same in a world, and through bytes bit for bit.
 
+### Fixed tendons
+
+A fixed tendon (#252 part F, PhysX's `PxArticulationFixedTendon`) is a
+length over revolute and prismatic joints of one tree,
+`L = sum c_i q_i + offset`. A spring pulls it to a rest length, and a
+second spring pushes it back into a range from outside. Uses: fingers
+that curl together off one cable, a car's linked steering, a wire-driven
+arm.
+
+```aether
+t = articulation.articulation_add_fixed_tendon(a, stiffness, damping, limit_stiffness, rest_length, low, high, offset)
+articulation.articulation_add_fixed_tendon_joint(a, t, knuckle, 1.0)    // c = 1
+articulation.articulation_add_fixed_tendon_joint(a, t, middle, 0.6)     // the next joint curls 0.6 as far
+articulation.articulation_set_tendon_rest_length(a, t, 0.8, 0.0)        // reel the cable in
+articulation.articulation_set_tendon_limits(a, t, 0.0, 1.5, 2000.0)     // 0 stiffness: no limit
+length = articulation.articulation_get_tendon_length(a, t)
+impulse = articulation.articulation_get_tendon_impulse(a, t)            // along L over the last sub-step; c_i times it on joint i
+```
+
+- It is one row along J = c over the joints' rates. The joints feel
+  tau_i = -c_i (k (L - L0) + d dL/dt): the cable's energy, exactly.
+  PhysX splits a tendon into one row per joint, each with its own
+  response and a user-given 1 / c_i, and averages the length error over
+  the joints. Here a tendon at rest holds each joint's gravity torque to
+  c_i k (L0 - L), and the stiffness means the same thing however many
+  joints the tendon has.
+- The spring is the drives' implicit spring (PhysX's
+  `computeSpringParams`). The limit is the same spring with
+  `limit_stiffness` and the tendon's damping, outside [low, high] only,
+  and it only pushes back. Inside the range it applies nothing, to the
+  bit. With `limit_stiffness` 0 there is no limit, as in PhysX.
+- The damping acts on dL/dt everywhere, as PhysX's does, not only near
+  the rest length.
+- The tendons are solved with the joint rows, ahead of the mimic joints
+  and of friction, drives and limits, in PhysX's order. They share the
+  mimic joints' deferred pass: each tendon reads dL/dt through the
+  impulses before it, and its response r = J M^-1 J^T is one test impulse
+  up every joint's path, O(joints x depth).
+- PhysX makes a tendon a tree of tendon joints that follows the
+  articulation's tree, with a root joint whose coordinate does not count.
+  That tree is how its solver walks the joints; the length depends only
+  on the set of joints and coefficients, so here a tendon is a flat list.
+- A spherical joint takes none: its position is a rotation, not an angle
+  about an axis. Tendons are in the articulation's state, so snapshots,
+  body sets and recordings carry them.
+
+Measured in tests/test_articulation_tendons.ae:
+- The response equals J M^-1 J^T from a double pendulum's mass matrix to
+  1e-12.
+- Two wheels tied by a tendon of 200 N m/rad under a torque on one: B
+  lags A by the spring's static deflection, I_B tau / ((I_A + I_B) k), to
+  1%. Momentum stays at tau t to 1e-9, so the tendon is internal.
+- A double pendulum hung on a tendon L = q0 + 0.5 q1 settles where each
+  joint's gravity torque is c_i k (L0 - L), to 1e-4 N m.
+- A limit of 500 N m/rad at [-0.2, 0.2] leaves a wheel turning bit for bit
+  as one with no tendon until it reaches 0.2, then holds it at
+  0.2 + tau / k_l to 1e-6. The low side holds the other way.
+- The same in a world: through a snapshot bit for bit, recorded with a
+  rest length reeled in, and replayed without diverging. Stopped, the
+  tree sleeps, and reeling the tendon in wakes it.
+
 ### Inverse dynamics
 
 For motion control (#252 part D, PhysX's `computeJointForce`,

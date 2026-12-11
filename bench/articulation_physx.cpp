@@ -372,6 +372,74 @@ static void gears_run( int count )
 	scene->release();
 }
 
+// bench/articulation.ae's tendon train (#252 part F): the gear train with
+// a fixed tendon for each mimic joint, L = q_k + q_k+1 pulled to 0 by a
+// spring of `stiffness` N m/rad, critically damped for two wheels. The
+// tendon's root joint sits on the carrier (it adds no length), the two
+// wheels its children, coefficient and its reciprocal 1.
+static void tendons_run( int count, float stiffness )
+{
+	PxScene* scene = make_scene();
+	PxArticulationReducedCoordinate* a = new_articulation( true );
+	PxArticulationLink* carrier = a->createLink( nullptr, PxTransform( PxIdentity ) );
+	set_mass( carrier, 1.0f, PxVec3( 0.0f ), PxVec3( 0.1f ) );
+	std::vector<PxArticulationLink*> wheels;
+	for ( int k = 0; k < count; ++k )
+	{
+		PxArticulationLink* link = a->createLink( carrier, PxTransform( PxVec3( 0.5f * k, 0.0f, 0.0f ) ) );
+		set_mass( link, 1.0f, PxVec3( 0.0f ), PxVec3( 0.5f ) );
+		link->setLinearDamping( 0.0f );
+		link->setAngularDamping( 0.0f );
+		link->setMaxLinearVelocity( 1e16f );
+		link->setMaxAngularVelocity( 1e16f );
+		PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
+		joint->setJointType( PxArticulationJointType::eREVOLUTE );
+		joint->setMotion( PxArticulationAxis::eTWIST, PxArticulationMotion::eFREE );
+		joint->setParentPose( PxTransform( PxVec3( 0.5f * k, 0.0f, 0.0f ), x_to_z() ) );
+		joint->setChildPose( PxTransform( PxVec3( 0.0f ), x_to_z() ) );
+		wheels.push_back( link );
+	}
+	float damping = 2.0f * PxSqrt( stiffness * 0.25f );
+	// Before the articulation is in a scene: PhysX refuses a tendon made after.
+	for ( int k = 0; k + 1 < count; ++k )
+	{
+		PxArticulationFixedTendon* t = a->createFixedTendon();
+		t->setStiffness( stiffness );
+		t->setDamping( damping );
+		t->setLimitStiffness( 0.0f );
+		t->setRestLength( 0.0f );
+		t->setOffset( 0.0f );
+		PxArticulationTendonJoint* root = t->createTendonJoint( nullptr, PxArticulationAxis::eTWIST, 1.0f, 1.0f, carrier );
+		t->createTendonJoint( root, PxArticulationAxis::eTWIST, 1.0f, 1.0f, wheels[k] );
+		t->createTendonJoint( root, PxArticulationAxis::eTWIST, 1.0f, 1.0f, wheels[k + 1] );
+	}
+	scene->addArticulation( *a );
+	PxArticulationCache* cache = a->createCache();
+	for ( PxU32 d = 0; d < a->getDofs(); ++d ) cache->jointForce[d] = 0.0f;
+	cache->jointForce[wheels[0]->getLinkIndex() - 1] = 1.0f;
+	a->applyCache( *cache, PxArticulationCacheFlag::eFORCE );
+	float dt = 1.0f / 60.0f / (float)g_substeps;
+	float worst = 0.0f, first = 0.0f;
+	double start = now_ms();
+	for ( int i = 0; i < STEPS; ++i )
+	{
+		for ( int s = 0; s < g_substeps; ++s )
+		{
+			scene->simulate( dt );
+			scene->fetchResults( true );
+		}
+		if ( i == 59 ) first = wheels[0]->getInboundJoint()->getJointPosition( PxArticulationAxis::eTWIST );
+		for ( int k = 0; k + 1 < count; ++k )
+			worst = PxMax( worst, PxAbs( wheels[k]->getInboundJoint()->getJointPosition( PxArticulationAxis::eTWIST ) +
+										  wheels[k + 1]->getInboundJoint()->getJointPosition( PxArticulationAxis::eTWIST ) ) );
+	}
+	double took = now_ms() - start;
+	printf( "physx articulation: tendon train: %d wheels, %d fixed tendons of %g N m/rad, %d steps %.3f ms, %.6f ms per step (first wheel at 1 s %.6f rad, closed form %.6f; worst |L| %g rad, static deflection %g)\n",
+			count, count - 1, stiffness, STEPS, took, took / STEPS, first, 0.5f / ( 0.5f * count ), worst, (float)( count - 1 ) / (float)count / stiffness );
+	cache->release();
+	scene->release();
+}
+
 int main( int argc, char** argv )
 {
 	setvbuf( stdout, nullptr, _IONBF, 0 );
@@ -395,6 +463,7 @@ int main( int argc, char** argv )
 	time_calls();
 	scene_run( "tree in a world, driven and limited", tree_ground_driven, true );
 	gears_run( 32 );
+	tendons_run( 32, 10000.0f );
 
 	g_dispatcher->release();
 	g_physics->release();
