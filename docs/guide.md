@@ -1084,6 +1084,11 @@ Measured in tests/test_articulation_tendons.ae:
   rest length reeled in, and replayed without diverging. Stopped, the
   tree sleeps, and reeling the tendon in wakes it.
 
+On the gear train of 32 wheels with a tendon for each mesh (bench/RESULTS.md),
+a step costs 0.087 ms against PhysX's 0.098 at the same 4 sub-steps, and
+the tendons stretch to 1.03 times their static deflection against
+PhysX's 1.85.
+
 ### Inverse dynamics
 
 For motion control (#252 part D, PhysX's `computeJointForce`,
