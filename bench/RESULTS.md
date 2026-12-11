@@ -182,8 +182,8 @@ TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
 | chain, every joint limited | 0.269; **0.159** at 1 iteration a pass | 0.191 | 0.083 |
 | heavy chain: 40 links, 100 kg tip | **0.671** (implicit) | 0.084, does not hold (#315) | 0.034, does not hold |
 | tree on the ground (torso box, capsule limbs) | 0.172 (0.376 before #271) | **0.139** | blew up at step 200 |
-| tree spread, colliding with itself | 0.239 (0.557 before #271, 0.258 before #324) | **0.152** | blew up at step 78 |
-| tree on the ground, driven and limited | 0.245 (0.391 before #271) | **0.148** | 0.058 |
+| tree spread, colliding with itself | 0.219 (0.557 before #271, 0.258 before #324) | **0.152** | blew up at step 78 |
+| tree on the ground, driven and limited | 0.245; 0.181 at 1 iteration a pass (0.391 before #271) | **0.148** | 0.058 |
 
 | query on the tree (78 dofs), us a call | aephysics | PhysX |
 |---|---|---|
@@ -209,9 +209,11 @@ What it says:
 - In a world aephysics was 2.7 to 3.7 times PhysX: each contact with a
   link took that link's impulse response down and up the tree, where
   PhysX computes a link's response once a sub-step and shares it among
-  its contacts. #271 took that, and it is now 1.24 to 1.65 times (#324,
-  measured again 2026-12-11): the joint rows' sweep and the deferred
-  impulse passes are most of what is left.
+  its contacts. #271 took that, and at the like-for-like budget it is now
+  1.2 to 1.45 times (#324, measured again 2026-12-11; the driven tree at
+  one iteration a pass, as for the tree alone): the deferred impulse
+  passes, the Omega pass and the joint rows' sweep are most of what is
+  left.
 - The heavy chain needs aephysics's implicit step (the explicit one gains
   energy at a 100 kg tip on 0.1 kg links). PhysX does not hold it at all
   (#315, below): its poses stay bounded only because its joints' speed
@@ -293,6 +295,25 @@ energy within 200 steps, and its tree on the ground blows up at step 51
 default); its explicit step on the heavy chain gains 3,700 J over the
 500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
 at 1.5 ms (0.67 ms since, below).
+
+### Coupled contacts taken once a pose (2026-12-11, #324)
+
+A contact between two links of one tree takes its responses again after
+each sub-step's positions (#267), and took them once more at the next
+sub-step's velocities' half with every other contact on a link, at the
+same pose and inertias. The velocities' half now takes the uncoupled
+ones alone; the joints on links likewise. Bit-identical (every checksum
+of the articulation bench, the golden trace). The bench gains the world's
+driven tree at one iteration a pass, PhysX's like-for-like budget, as
+#316 gave the tree alone.
+
+Best of three alternating runs, ms per step:
+
+| scene | before | after | PhysX TGS 4 sub-steps 1/1 |
+|---|---|---|---|
+| tree in a world, colliding with itself | 0.236 | **0.219** | 0.152 |
+| tree in a world, under 64 boxes | 0.370 | **0.360** | |
+| tree in a world, driven and limited, 1 iteration | | 0.181 | 0.148 |
 
 ### Omegas and link responses kept while the poses hold (2026-12-11, #324)
 
