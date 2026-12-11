@@ -577,8 +577,24 @@ wing or a towed arm: the vehicle's impulses then move the whole tree. A
 car on a lone root, or on a root with 60 kg of its mass on a second
 link, launches within 0.02 mm of the same car on a body
 (tests/test_vehicle.ae). Each step a listener casts
-a ray down each wheel's suspension. The vehicle is then a custom joint,
+down each wheel's suspension. The vehicle is then a custom joint,
 solved with the other constraints in every sub-step:
+
+- **Wheel casts (#249):** a ray by default, or the tyre's own shape
+  (`VehicleWheelDef.cast`): a sphere of its radius or a cylinder of its
+  radius and `width`, as Jolt's vehicle collision testers. A shape meets
+  a kerb or a step at the tyre's edge, ahead of the hub, where a ray
+  meets it only with the hub over its face and the wheel's length jumps
+  by its height in one step. On a 5 cm kerb at 1 m/s a sphere or
+  cylinder touches with the hub 0.167 m before the face (the tyre's edge
+  is at 0.175; the cast sees it once a step) and the length moves 7 mm a
+  step at most, where the ray's jumps 5 cm. The length is taken from the
+  hit point (the hub where the tyre's circle, or sphere, passes through
+  it), exact where the cast itself stops a slop short; a cylinder's
+  contact is in the wheel's middle plane. On flat ground every cast rests
+  at the same length and ride height. `VehicleDef.max_slope` (80 degrees
+  by default, Jolt's) leaves out a hit steeper than that to the
+  suspension: a wall the tyre's side touches, the far face of a kerb.
 
 - **Suspension:** a spring along the contact normal, with the wheel rate
   and damping given as data. It only pushes, and a bump stop limits it.
