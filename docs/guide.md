@@ -362,8 +362,15 @@ A material can also be compliant: rubber, foam, mud, a trampoline.
 `contact_hertz` and `contact_damping_ratio`. 0 hertz, the default, is the
 world's rigid contact; a ratio of 0 with a frequency set takes the world's
 ratio. Of two touching materials the softer spring wins, the one of lower
-frequency, with its ratio. A body rests sunk into a compliant surface by
-g / (2 pi f)^2: 10 mm at 5 Hz, 63 mm at 2 Hz. A lightly damped spring
+frequency, with its ratio. The spring is the whole contact's on the
+bodies' mass, whatever its points (#321): a body rests sunk into a
+compliant surface by g / (2 pi f)^2, 10 mm at 5 Hz and 63 mm at 2 Hz, a
+cube or a long box alike. A spring of k N/m on a body of m kg is
+f = sqrt(k / m) / (2 pi). A compliant contact does nothing until it
+touches: a body comes in with its speed and the spring takes it from
+the surface. A 600 kg box at 10 m/s into a wall of 2.43 Hz (140 kN/m)
+and ratio 0.7 goes 0.28 m deep at 20 g, where the spring-damper gives
+0.30 m and 21.8 g; a rigid wall stops it at its face at 61 g. A lightly damped spring
 throws a dropped body back up (ratio 0.05: 2.7 m/s back from a 4.47 m/s
 landing), a heavily damped one (ratio 2) absorbs it. The frequency is
 capped at an eighth of the sub-step rate, as the world's.
