@@ -977,7 +977,9 @@ articulation.articulation_set_joint_armature(a, elbow, math.vec3(0.02, 0.0, 0.0)
   pushed out softly with Box3D's joint softness (60 Hz, damping ratio 2,
   `articulation_set_limit_tuning`), then relaxed without the push. A
   spherical joint's cone holds the angle between the joint frame's z and
-  the child's; its twist range holds the turn about the child's z.
+  the child's; its twist range holds the turn about the child's z, each
+  row along its angle's own gradient (the twist's is the child's z only
+  while the joint is not swung, #329).
 - **Drives** are PhysX's implicit springs: the impulse that, with the rate
   it leaves, meets `k (target - q) + c (target rate - rate)`, so a drive a
   thousand times stiffer than the step could follow explicitly lands on
@@ -1026,7 +1028,10 @@ Measured in tests/test_articulation_rows.ae:
   wobble, and swings back lower. A block sliding down a slope rests on its
   stop within 2 mm, its impulse m g sin 45 a sub-step.
 - A spherical joint's 0.6 rad cone holds a falling link below 0.61 rad,
-  and its 0.2 rad twist range holds a spinning one below 0.205 rad.
+  and its 0.2 rad twist range holds a spinning one below 0.205 rad, swung
+  0.8 rad too. A limp ragdoll (25 links, a 1 rad cone and a 0.5 rad twist
+  on every ball joint, no drive) falls for 10 s on its limits with no
+  energy made and every cone within 0.05 rad.
 - A drive follows the damped spring's closed form to 14 mrad over 2 s at
   8 sub-steps, halving at 16 (first order, as an implicit drive is); at
   k = 1e7 it lands on its target with no overshoot.

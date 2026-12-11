@@ -296,6 +296,31 @@ default); its explicit step on the heavy chain gains 3,700 J over the
 500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
 at 1.5 ms (0.67 ms since, below).
 
+### The twist limit along its angle's gradient (2026-12-11, #329)
+
+A limp ragdoll (the bench's tree, a 1 rad cone and a 0.5 rad twist on
+every ball joint, no drive, its joints spinning at the start) blew up on
+its limits: NaN at step 160 alone, 122 in a world in free fall, 43
+landing on the ground. The twist row pushed along the child's z, which is
+the twist angle's gradient only while the joint is not swung; it is now
+along t = (qx qz - qw qy, qw qx + qy qz, qw^2 + qz^2) / (qw^2 + qz^2),
+taken with the cone's axis each sub-step. Measured on the same tree:
+
+| case | before | after: worst cone / twist overshoot |
+|---|---|---|
+| alone, 1 joint iteration | NaN at step 160 | 0.020 rad cone |
+| alone, 4 joint iterations | NaN at step 232 | 0.008 rad cone |
+| in a world, free fall | NaN at step 122 | 0.013 / 0.013 rad |
+| in a world, landing, 1 iteration | NaN at step 43 | 0.20 / 0.41 rad (the impact) |
+| in a world, landing, 4 iterations | NaN at step 40 | 0.15 / 0.23 rad (the impact) |
+
+Every scene of the articulation bench gives the same checksums (their
+drives keep their joints off their limits), at the same cost. The
+landing rows are why a tree's joint rows keep four iterations a pass in
+a world by default where the world's contacts take one: on impact the
+limits hold about twice as tight (0.23 against 0.41 rad of twist) for
+35% of the driven tree's step (0.237 against 0.175 ms).
+
 ### A link's response from its Omega in closed form (2026-12-11, #324)
 
 Each contact or joint side on a link takes the link's world response
