@@ -11,6 +11,24 @@ cd "$root"
 export AETHER_AEPHYSICS_CFLAGS="${AETHER_AEPHYSICS_CFLAGS:-}"
 mkdir -p target
 failures=0
+# The builds run AE_TEST_JOBS at a time (the machine's cores by default):
+# one at a time they were most of the Windows leg's 45 minutes, about a
+# minute a program. The programs then run one after another, in order, as
+# before. xargs -P, not wait -n: macOS's bash is 3.2.
+jobs="${AE_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
+# build_all PREFIX SOURCE...: each SOURCE built into target/PREFIX<name>,
+# its log beside it, and target/PREFIX<name>.built made when it built.
+build_all() {
+    prefix="$1"
+    shift
+    for source in "$@"; do
+        rm -f "target/$prefix$(basename "$source" .ae).built"
+        printf '%s\n' "$source"
+    done | AETHER_LIB_DIR="$root" xargs -P "$jobs" -I{} sh -c '
+        name="$(basename "$1" .ae)"
+        if ae build "$1" -o "target/$2$name" >"target/$2$name.log" 2>&1; then : >"target/$2$name.built"; fi
+    ' sh {} "$prefix"
+}
 # Every module checked whole first, and a warning fails it too. A module
 # checked on its own once passed what a program importing it was refused
 # (aether#2683, fixed in 0.806.0), so each is also checked as an import:
@@ -28,17 +46,19 @@ done
 # The benchmarks are built, not run (scripts/bench.sh runs them against
 # the reference): nothing else builds them, so an API change could leave
 # one behind unseen (bench/broad_phase.ae was, past AABBf).
+build_all bench_ bench/*.ae
 for bench in bench/*.ae; do
     name="$(basename "$bench" .ae)"
-    if ! AETHER_LIB_DIR="$root" ae build "$bench" -o "target/bench_$name" >"target/bench_$name.log" 2>&1; then
+    if [ ! -f "target/bench_$name.built" ]; then
         echo "FAIL  bench $name (build)"
         grep -A3 "error" "target/bench_$name.log" | head -12
         failures=$((failures + 1))
     fi
 done
+build_all "" tests/test_*.ae
 for test in tests/test_*.ae; do
     name="$(basename "$test" .ae)"
-    if ! AETHER_LIB_DIR="$root" ae build "$test" -o "target/$name" >"target/$name.log" 2>&1; then
+    if [ ! -f "target/$name.built" ]; then
         echo "FAIL  $name (build)"
         grep -i "error" "target/$name.log" | head -5
         failures=$((failures + 1))
@@ -55,9 +75,10 @@ for test in tests/test_*.ae; do
 done
 # The examples the README and docs/guide.md point to, built and run, so
 # the documentation's programs keep working.
+build_all example_ examples/*.ae
 for example in examples/*.ae; do
     name="$(basename "$example" .ae)"
-    if ! AETHER_LIB_DIR="$root" ae build "$example" -o "target/example_$name" >"target/example_$name.log" 2>&1; then
+    if [ ! -f "target/example_$name.built" ]; then
         echo "FAIL  example $name (build)"
         grep -i "error" "target/example_$name.log" | head -5
         failures=$((failures + 1))
