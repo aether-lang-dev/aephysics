@@ -292,6 +292,40 @@ default); its explicit step on the heavy chain gains 3,700 J over the
 500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
 at 1.5 ms (0.67 ms since, below).
 
+### The implicit step's two full passes a sub-step (2026-12-11, #315)
+
+The implicit step took two full passes of the articulated-body algorithm
+every sub-step, around its n dF/dv probes: one for f at the start and
+one after the solve for the accelerations it leaves readable. Neither
+moves the poses. The kinematics are current on entry, and in a world
+(`articulation_integrate_velocities_placed`) the articulated inertias
+are too, so f's pass now passes only the biases up there. The pass after
+the solve is a bias pass on every held sub-step; on the first, dF/dq's
+probes leave the inertias at their last pose, and it stays a full one.
+The numbers are the same to the bit (tip and energy, every row of the
+articulation bench, the golden trace); a new test holds the accelerations
+left after a held sub-step to a full pass's, exactly.
+
+Best of three alternating runs, ms per step:
+
+| scene | before | after |
+|---|---|---|
+| heavy chain, implicit (40 dofs) | 0.685 | **0.661** |
+| tree, implicit (78 dofs) | 1.268 | 1.256 |
+
+Profile of the implicit tree after it: the dense LU and the right side's
+products 30%, the n dF/dv probes (bias passes) about 35%, dF/dq's n full
+passes once a step most of the rest. Holding dF/dv and the factored
+matrix for the step as well takes the heavy chain to 0.41 ms (energy
+-179.163 against -179.165 J) but leaves a tree resting on the ground
+0.17 J from rest: a contact's impulse changes the velocities between
+sub-steps, so dF/dv stays per sub-step. What remains is structural: in
+generalized forces, M - h dQ/dv - h^2 dQ/dq has the tree's branch-induced
+sparsity (two limbs couple only through their common ancestors), which a
+factorization from the leaves up solves with no fill-in, and each probe
+touches only its subtree and its path to the root. Nothing in ae3d or
+Paddock turns the implicit step on today.
+
 ### The implicit step's dF/dq once a step; the rows' responses once a step (2026-12-11, #315, #316)
 
 The implicit step took dF/dq (the joint forces' change with the pose,
