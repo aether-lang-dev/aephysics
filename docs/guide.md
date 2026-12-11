@@ -257,7 +257,11 @@ meet the exact cylinder (the cast by conservative advancement on the
 convex core's GJK), and it overlaps, senses and blocks the character mover
 as itself. Only the continuous collision sweeps a 16-sided prism around
 it, which stops no later than the cylinder would; the contacts that follow
-are the cylinder's. Its rolling resistance takes its radius. A cylinder of
+are the cylinder's. A resting cylinder skips EPA (#307): GJK on the
+cylinder rounded inside itself and the separation along its axis bound
+the distance from both sides, and when they meet (a side or a cap on a
+face) that is EPA's answer at 1.8 times a 16-sided hull's cost, 2.4
+before; a tilted rim on an edge still takes EPA. Its rolling resistance takes its radius. A cylinder of
 no length or no radius is refused; unlike a capsule, a short one is not
 made a sphere. `shape_get_capsule` reads its centres and radius back, and
 `shape_set_cylinder` changes them.

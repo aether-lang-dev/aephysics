@@ -1812,9 +1812,9 @@ convex core cylinder (MSVC, one thread). Measured 2026-12-11, AVX2:
 
 | | ms per step | off the ground, mean / worst | up at most |
 |---|---|---|---|
-| aephysics cylinder, rolling | 0.664 | 0.051 / 0.051 mm | 0 m/s |
+| aephysics cylinder, rolling | 0.498 | 0.051 / 0.051 mm | 0 m/s |
 | aephysics 16-sided hull, rolling | 0.275 | 2.96 / 17.1 mm | 0.59 m/s |
-| aephysics cylinder, spinning | 0.666 | 0.051 / 0.051 mm | 0 m/s |
+| aephysics cylinder, spinning | 0.444 | 0.051 / 0.051 mm | 0 m/s |
 | aephysics 16-sided hull, spinning | 0.217 | 2.73 / 13.6 mm | 0.57 m/s |
 | PhysX cylinder on the box, rolling (TGS 4/1) | 0.283 | 70 m / 502 m | 1.80 m/s |
 | PhysX cylinder on the box, spinning (TGS 4/1) | 0.299 | 52 m / 601 m | 11.1 m/s |
@@ -1828,13 +1828,37 @@ shape's widest extent (4 m on this box, twice its thickness; aephysics
 takes the thinnest), and on a box 20 m thick, where fewer fall through,
 wheels are still thrown up at 1435 m/s, so its weld is not the whole
 cause. On a plane, at aephysics's budget (4 sub-steps of one iteration),
-PhysX takes 0.46 ms to aephysics's 0.66 ms on the box.
+PhysX takes 0.46 ms to aephysics's 0.50 ms on the box.
 
-The cylinder costs 2.4 times the hull: about 1.5 us a wheel a step in its
-contact, GJK (6 to 8 supports, 100 ns each) and the patch. GJK starts from
-the pair's last normal; from the line between the centres it took 0.72 ms
-(the microbenchmark: 1008 ns a contact, 740 ns with the hint). Its cost a
-support is the next step (#307).
+The cylinder costs 1.8 times the hull rolling and 2.0 times spinning
+(2.4 and 3.1 before #307). Measured per part, the cost was not GJK's
+supports (7 ns each) but EPA: a body rests a little into what holds it
+(the soft contact gives, 0.05 mm here), so the cores overlapped at rest
+and every wheel ran EPA on top of GJK, 24 supports and 1590 ns a contact
+(GJK 474 ns, EPA 726 ns, the patch 280 ns). Now GJK runs on the cylinder
+rounded inside itself (its radius and half length less the linear slop or
+a quarter of the thinner, which it gets back as a margin), which a resting
+overlap leaves apart;
+the rounded shapes' distance bounds the cylinder's from above, the
+separation along GJK's axis from the exact supports bounds it from below,
+and when the two meet within GJK's own tolerance (a side or a cap on a
+face) that is the distance EPA would find, so EPA runs on 1% of the
+contacts; a tilted rim still goes to EPA. GJK then starts from where the
+pair's last one ended (the directions of its simplex, in the contact's
+unused convex cache), 8 supports instead of 12, and the cylinder's
+support takes one square root, not two. A contact in the
+microbenchmark: 913 ns before, 532 ns after.
+
+| per step, 256 wheels, best of 5 | main | #307 | hull |
+|---|---|---|---|
+| cylinder, rolling | 0.675 | 0.498 | 0.278 |
+| cylinder, spinning against the road | 0.678 | 0.444 | 0.217 |
+
+What is left of the 1.5 times #307 asked for: the patch (about 230 ns,
+PhysX's clipNxN on a two-point face against the box's four), and the
+solver, which holds the cylinder's two points where the hull's corner
+mostly holds one (0.262 ms against 0.162 spinning, more than the hull's
+whole step).
 
 ## Build flags (inlining)
 
