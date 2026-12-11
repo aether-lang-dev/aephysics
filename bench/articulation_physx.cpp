@@ -220,6 +220,22 @@ static Model tree( PxScene* scene, bool spread, bool shapes, bool driven, bool s
 	return m;
 }
 
+// The tree's kinetic and potential energy.
+static double energy( PxScene* scene, const Model& m )
+{
+	double e = 0.0;
+	PxVec3 g = scene->getGravity();
+	for ( PxArticulationLink* link : m.links )
+	{
+		PxTransform c = link->getGlobalPose() * link->getCMassLocalPose();
+		PxVec3 v = link->getLinearVelocity();
+		PxVec3 w = c.q.rotateInv( link->getAngularVelocity() );
+		PxVec3 inertia = link->getMassSpaceInertiaTensor();
+		e += 0.5 * link->getMass() * v.dot( v ) + 0.5 * ( inertia.x * w.x * w.x + inertia.y * w.y * w.y + inertia.z * w.z * w.z ) - link->getMass() * g.dot( c.p );
+	}
+	return e;
+}
+
 static void run( const char* name, PxScene* scene, Model m )
 {
 	float dt = 1.0f / 60.0f / (float)g_substeps;
@@ -239,6 +255,10 @@ static void run( const char* name, PxScene* scene, Model m )
 	// A tree that blows up is stopped at the first pose that is not finite
 	// (stepped on, PhysX's broad phase faults on it).
 	int failed = -1;
+	// The energy after the first 100 steps and at the end (#315): a tree
+	// held only by the joints' speed cap (100 rad/s by default, left on
+	// here as PhysX ships it) gains energy that its poses do not show.
+	double early = 0.0;
 	for ( int i = 0; i < STEPS && failed < 0; ++i )
 		for ( int s = 0; s < g_substeps && failed < 0; ++s )
 		{
@@ -246,6 +266,7 @@ static void run( const char* name, PxScene* scene, Model m )
 			scene->fetchResults( true );
 			for ( PxArticulationLink* link : m.links )
 				if ( !link->getGlobalPose().p.isFinite() || link->getGlobalPose().p.magnitude() > 1e6f ) failed = i;
+			if ( i == 99 && s == g_substeps - 1 ) early = energy( scene, m );
 		}
 	double took = now_ms() - start;
 	if ( failed >= 0 )
@@ -255,8 +276,8 @@ static void run( const char* name, PxScene* scene, Model m )
 	}
 	PxArticulationLink* tip = m.links.back();
 	float height = ( tip->getGlobalPose() * tip->getCMassLocalPose() ).p.y;
-	printf( "physx articulation: %s: %d links, %d steps %.3f ms, %.6f ms per step, %.2f ns per link per sub-step (tip height %.6f)\n", name, links, STEPS,
-			took, took / STEPS, 1e6 * took / ( (double)STEPS * g_substeps * links ), height );
+	printf( "physx articulation: %s: %d links, %d steps %.3f ms, %.6f ms per step, %.2f ns per link per sub-step (tip height %.6f; energy gained after step 100 %.6g J)\n", name, links, STEPS,
+			took, took / STEPS, 1e6 * took / ( (double)STEPS * g_substeps * links ), height, energy( scene, m ) - early );
 }
 
 static void scene_run( const char* name, Model ( *build )( PxScene* ), bool with_ground )
