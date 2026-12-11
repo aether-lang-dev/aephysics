@@ -440,6 +440,77 @@ static void tendons_run( int count, float stiffness )
 	scene->release();
 }
 
+// bench/articulation.ae's block and tackle: `count` weights of 1 kg on
+// vertical sliders (prismatic, the joint's x turned onto y), each hung on
+// its own spatial tendon from a point on the carrier 1 m to its side over
+// a pulley 3 m above it, the last segment's coefficient 2, rest length 4;
+// the slider's drive damps it critically. At rest L = 4 + m g / (2 k).
+// PhysX's leaf row runs from the root's link to the leaf's along the last
+// segment, so where the cable turns over a pulley its pull is not the
+// length's gradient.
+static void spatial_run( int count, float stiffness )
+{
+	PxScene* scene = make_scene();
+	PxArticulationReducedCoordinate* a = new_articulation( true );
+	PxArticulationLink* carrier = a->createLink( nullptr, PxTransform( PxIdentity ) );
+	set_mass( carrier, 1.0f, PxVec3( 0.0f ), PxVec3( 0.1f ) );
+	PxQuat x_to_y( PxHalfPi, PxVec3( 0.0f, 0.0f, 1.0f ) );
+	float damping = 2.0f * PxSqrt( 4.0f * stiffness * 1.0f );
+	std::vector<PxArticulationLink*> weights;
+	for ( int k = 0; k < count; ++k )
+	{
+		float x = 0.5f * k;
+		PxArticulationLink* link = a->createLink( carrier, PxTransform( PxVec3( x, 0.0f, 0.0f ) ) );
+		set_mass( link, 1.0f, PxVec3( 0.0f ), PxVec3( 0.1f ) );
+		link->setLinearDamping( 0.0f );
+		link->setAngularDamping( 0.0f );
+		link->setMaxLinearVelocity( 1e16f );
+		link->setMaxAngularVelocity( 1e16f );
+		PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
+		joint->setJointType( PxArticulationJointType::ePRISMATIC );
+		joint->setMotion( PxArticulationAxis::eX, PxArticulationMotion::eFREE );
+		joint->setParentPose( PxTransform( PxVec3( x, 0.0f, 0.0f ), x_to_y ) );
+		joint->setChildPose( PxTransform( PxVec3( 0.0f ), x_to_y ) );
+		joint->setDriveParams( PxArticulationAxis::eX, PxArticulationDrive( 0.0f, damping, PxPerformanceEnvelope( 1e30f ), PxArticulationDriveType::eFORCE ) );
+		weights.push_back( link );
+	}
+	for ( int k = 0; k < count; ++k )
+	{
+		float x = 0.5f * k;
+		PxArticulationSpatialTendon* t = a->createSpatialTendon();
+		t->setStiffness( stiffness );
+		t->setDamping( 0.0f );
+		t->setLimitStiffness( 0.0f );
+		t->setOffset( 0.0f );
+		PxArticulationAttachment* root = t->createAttachment( nullptr, 1.0f, PxVec3( x - 1.0f, 3.0f, 0.0f ), carrier );
+		PxArticulationAttachment* pulley = t->createAttachment( root, 1.0f, PxVec3( x, 3.0f, 0.0f ), carrier );
+		PxArticulationAttachment* leaf = t->createAttachment( pulley, 2.0f, PxVec3( 0.0f ), weights[k] );
+		leaf->setRestLength( 4.0f );
+		leaf->setLimitParameters( PxArticulationTendonLimit{ -1e30f, 1e30f } );
+	}
+	scene->addArticulation( *a );
+	float dt = 1.0f / 60.0f / (float)g_substeps;
+	double start = now_ms();
+	for ( int i = 0; i < STEPS; ++i )
+		for ( int s = 0; s < g_substeps; ++s )
+		{
+			scene->simulate( dt );
+			scene->fetchResults( true );
+		}
+	double took = now_ms() - start;
+	float expected = 4.0f + 10.0f / ( 2.0f * stiffness );
+	float worst = 0.0f;
+	for ( int k = 0; k < count; ++k )
+	{
+		PxVec3 w = weights[k]->getGlobalPose().p;
+		float length = 1.0f + 2.0f * ( PxVec3( 0.5f * k, 3.0f, 0.0f ) - w ).magnitude();
+		worst = PxMax( worst, PxAbs( length - expected ) );
+	}
+	printf( "physx articulation: block and tackle: %d weights on spatial tendons of %g N/m, %d steps %.3f ms, %.6f ms per step (length at rest %g, worst error %g m)\n",
+			count, stiffness, STEPS, took, took / STEPS, expected, worst );
+	scene->release();
+}
+
 int main( int argc, char** argv )
 {
 	setvbuf( stdout, nullptr, _IONBF, 0 );
@@ -464,6 +535,7 @@ int main( int argc, char** argv )
 	scene_run( "tree in a world, driven and limited", tree_ground_driven, true );
 	gears_run( 32 );
 	tendons_run( 32, 10000.0f );
+	spatial_run( 32, 1000.0f );
 
 	g_dispatcher->release();
 	g_physics->release();

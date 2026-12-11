@@ -1132,6 +1132,75 @@ a step costs 0.087 ms against PhysX's 0.098 at the same 4 sub-steps, and
 the tendons stretch to 1.03 times their static deflection against
 PhysX's 1.85.
 
+### Spatial tendons
+
+A spatial tendon (#252 part F, PhysX's `PxArticulationSpatialTendon`) is
+a cable through points on links of one tree: a tree of attachments from
+one root, each a point in its link's frame with a coefficient. A leaf's
+length is the tendon's offset plus, along its path from the root, each
+attachment's coefficient times its distance from its parent's point. A
+spring pulls each leaf's length to its own rest length, and a second
+spring pushes it back into the leaf's range from outside. Uses: a muscle
+over a joint, a cable over pulleys (a coefficient of 2 is a block and
+tackle), a bungee between two limbs.
+
+```aether
+t = articulation.add_spatial_tendon(a, stiffness, damping, limit_stiffness, offset)
+root = articulation.add_tendon_attachment(a, t, 0 - 1, frame, anchor, 1.0, 0.0, low, high)   // the root first
+pulley = articulation.add_tendon_attachment(a, t, root, frame, wheel_top, 1.0, 0.0, low, high)
+leaf = articulation.add_tendon_attachment(a, t, pulley, hook, eye, 2.0, 4.0, low, high)        // counted twice, rest 4 m
+articulation.set_attachment_rest_length(a, t, leaf, 3.5)                                       // reel it in
+length = articulation.get_attachment_length(a, t, leaf)     // from the joint positions as they are
+impulse = articulation.get_attachment_impulse(a, t, leaf)     // along the leaf's length over the last sub-step
+```
+
+- Each leaf is one row along the derivative of its length over every
+  segment of its path, J = sum c_i n_i (v_i - v_parent) at the points, so
+  each link feels the cable's tension along the cable at its point: the
+  cable's energy, exactly. PhysX's row runs from the root's link to the
+  leaf's link along the last segment only, which is the same for a
+  straight cable and not for one that turns over a pulley.
+- The spring, the limit and the damping are the fixed tendons' (the
+  drives' implicit spring), with the tendon's stiffness, damping and
+  limit stiffness and the leaf's rest length and [low, high]. The root's
+  rest length and range are not used, and nor is an attachment's while
+  it has attachments under it.
+- The leaves are solved after the fixed tendons, in the same deferred
+  pass: each leaf reads its rate through the impulses before it, and its
+  response is one test impulse along every segment of its path,
+  O(segments x depth). Leaves of one tendon that share segments are
+  solved one after another, Gauss-Seidel.
+- The offset counts once, whatever the root's coefficient (PhysX
+  multiplies it by the root's).
+- Spatial tendons are in the articulation's state, so snapshots, body
+  sets and recordings carry them.
+
+Measured in tests/test_articulation_spatial_tendons.ae:
+- A cable from a frame to a point off a pendulum's centre: the leaf's
+  response is c^2 (n . (z x p))^2 / I, the cable's lever arm over the
+  pendulum's inertia, to 1e-12. Between two pendulums turned to 0.4 and
+  -0.3 rad, both ends' lever arms over their inertias, to 1e-12, and a
+  cable pulled short turns them toward each other.
+- A 2 kg weight on a slider hung on a cable of 400 N/m settles where
+  k (L - L0) = m g, to 1e-6 m, and the leaf's impulse is m g h.
+- A block and tackle (the last segment counted twice, an offset of 0.25)
+  holds the weight at 2 k (L - L0) = m g, to 1e-6 m.
+- Two leaves of one cable with rest lengths 2 and 2.5 each hold their own
+  weight, 0.5 m apart, to 1e-6 m.
+- A limit of 1000 N/m at [0, 2] applies nothing, to the bit, while the
+  falling weight's cable is inside it, then holds it at 2 + m g / k_l.
+- A floating tree pulled together by a cable between off-centre points
+  keeps its momentum to the floating step's own drift (7.4e-6; a joint
+  drive moving the same slider drifts it by 3.3e-3, #309).
+- The same in a world: through a snapshot bit for bit, recorded with the
+  cable reeled in, replayed without diverging, asleep at rest and woken
+  by a new rest length.
+
+On 32 weights each hung on a block and tackle (bench/RESULTS.md), a step
+costs 0.109 ms and each cable settles to the length its spring gives to
+round-off; PhysX's ends 3 mm off at its default (0.034 ms) and at
+4 sub-steps of 4/1 iterations (0.138 ms).
+
 ### Inverse dynamics
 
 For motion control (#252 part D, PhysX's `computeJointForce`,
