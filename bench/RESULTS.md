@@ -180,7 +180,7 @@ TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
 | tree: 25 links, ball joints, floating root | **0.031** | 0.090 | 0.033 |
 | tree, driven and limited | 0.141 | **0.101** | 0.041 |
 | chain, every joint limited | 0.298 | **0.191** | 0.083 |
-| heavy chain: 40 links, 100 kg tip | 1.49 (implicit) | **0.084** | 0.034 |
+| heavy chain: 40 links, 100 kg tip | **1.49** (implicit) | 0.084, does not hold (#315) | 0.034, does not hold |
 | tree on the ground (torso box, capsule limbs) | 0.376 | **0.137** | blew up at step 200 |
 | tree spread, colliding with itself | 0.557 | **0.152** | blew up at step 78 |
 | tree on the ground, driven and limited | 0.391 | **0.147** | 0.058 |
@@ -207,8 +207,9 @@ What it says:
   computes a link's response once a sub-step and shares it among its
   contacts. That is #271, filed from this table and next.
 - The heavy chain needs aephysics's implicit step (the explicit one gains
-  energy at a 100 kg tip on 1 kg links), at 18 times PhysX's TGS cost.
-  PhysX's TGS holds it with its velocity-level rows in the solver.
+  energy at a 100 kg tip on 0.1 kg links). PhysX does not hold it at all
+  (#315, below): its poses stay bounded only because its joints' speed
+  is capped at 100 rad/s by default, and it gains half a million joules.
 - PhysX's recommended one-step setting is not stable on these ragdolls:
   the tree on the ground blows up at step 200 (2 kg capsule links, light
   about their axes) and the self-colliding tree at step 78. With the
@@ -224,6 +225,31 @@ What it says:
 `scripts/build_physx.sh` builds it into `target/articulation_physx.exe`;
 run it with no arguments for PhysX's recommended setting, or
 `4 tgs 1 1` for aephysics's budget.
+
+### Energy: what holds and what is only bounded (2026-12-11, #315)
+
+Both benches now print each standalone tree's energy gained between step
+100 and step 600 (kinetic and potential, every link). PhysX's runs keep
+its joints' default speed cap of 100 rad/s, as it ships; the table
+above had zeroed its link damping and link speed caps but not this one.
+Energy gained, J:
+
+| scene | aephysics, 4 sub-steps | PhysX TGS, 4 sub-steps 1/1 | PhysX TGS, 1 step 4/1 |
+|---|---|---|---|
+| chain: 100 revolute links | 16 | 42 | 64,270 |
+| tree: 25 links, ball joints, floating root | -101 | -108 | 58 |
+| heavy chain: 40 links, 100 kg tip | -179 (implicit) | 490,843 | 2,025,000 |
+| tree, driven and limited | -96 | -104 | -105 |
+| chain, every joint limited | -148 | -206 | 17,246 |
+
+The heavy chain's tip weighs 981 N, so half a million joules is not a
+chain being simulated. With the cap lifted PhysX's chain goes to infinite
+energy within 200 steps, and its tree on the ground blows up at step 51
+(it held with the cap). aephysics has the same cap (100 rad/s by
+default); its explicit step on the heavy chain gains 3,700 J over the
+500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
+at 1.5 ms. What is left of #315 is the implicit step's
+cost (finite differences of the articulated-body algorithm, O(n^2)).
 
 ### Contacts on links: deferred impulses and Omegas (2026-12-10, #271)
 
