@@ -926,11 +926,17 @@ sub-steps, gains energy without end. Two answers, as PhysX gives:
   Euler in the joint coordinates, its derivatives by finite differences of
   the articulated-body algorithm. The heavy chain at 4 sub-steps holds for
   10 s with its energy never above where it started, and every joint where
-  its frame puts it. It costs 2 n + 1 accelerations and an n x n solve per
-  sub-step for n degrees of freedom, n + 1 of them the velocity terms
-  alone. The 40-link heavy chain takes 1.6 ms per step, and a 25-link
-  tree (78 degrees of freedom) 2.7 ms, against 0.03 to 0.09 ms explicit.
-  Use it for the rigs that need it. Its position stiffness is taken at
+  its frame puts it. It costs n + 1 accelerations and an n x n solve per
+  sub-step for n degrees of freedom (the velocity terms), and n more a
+  step: the position terms depend on the pose alone and are taken at a
+  step's first sub-step and held to its end (#315), as PhysX takes its
+  articulated inertias once a step. The 40-link heavy chain takes 0.67 ms
+  per step, and a 25-link tree (78 degrees of freedom) 1.25 ms, against
+  0.03 to 0.09 ms explicit. Use it for the rigs that need it. A loop that
+  drives a sub-step's halves itself (`articulation_integrate_velocities`,
+  `articulation_integrate_positions`) begins each step with
+  `articulation_begin_step`, as `articulation_step` and a world do, to
+  hold them; with no step begun they are taken every sub-step. Its position stiffness is taken at
   rest: the velocity terms' change with position is centrifugal, which
   the implicit step turns into a growth of 1 / (1 - (h w)^2), and a tree
   whose legs struck the ground at a run blew up through it.
@@ -1028,10 +1034,20 @@ Measured in tests/test_articulation_rows.ae:
 
 The standalone step solves the rows four times with their push and four
 without (`articulation_set_joint_iterations`). A powered ragdoll (25
-links, a drive, a cone and a twist on every joint) takes 0.14 ms per step
+links, a drive, a cone and a twist on every joint) takes 0.135 ms per step
 at 4 sub-steps, against 0.03 ms unpowered, and a 100-link chain with a
-limit on every joint 0.30 ms against 0.09 ms (bench/articulation.ae;
-before the sweep, 0.51 and 0.69 ms).
+limit on every joint 0.27 ms against 0.09 ms (bench/articulation.ae;
+before the sweep, 0.51 and 0.69 ms). At one iteration a pass, PhysX's
+like-for-like budget, they take 0.072 and 0.159 ms, less than PhysX's
+TGS at 4 sub-steps (0.101 and 0.191 ms, #316).
+
+The rows' responses are taken once a step, on the articulated inertias at
+its start, by `articulation_prepare_joint_rows`, as a world's are and as
+PhysX's are; the impulses still go through the tree on each sub-step's
+inertias, so a tree's momentum holds. What the rows read from the pose (a
+spherical joint's cone axis, a tendon's length, a spatial tendon's
+segments) is taken each sub-step after the first by
+`articulation_refresh_joint_rows`.
 
 ### Mimic joints
 

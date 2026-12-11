@@ -178,9 +178,9 @@ TGS, one `simulate` a frame, 4 position and 1 velocity iterations.
 |---|---|---|---|
 | chain: 100 revolute links | **0.090** | 0.187 | 0.079 |
 | tree: 25 links, ball joints, floating root | **0.031** | 0.090 | 0.033 |
-| tree, driven and limited | 0.141 | **0.101** | 0.041 |
-| chain, every joint limited | 0.298 | **0.191** | 0.083 |
-| heavy chain: 40 links, 100 kg tip | **1.49** (implicit) | 0.084, does not hold (#315) | 0.034, does not hold |
+| tree, driven and limited | 0.135; **0.072** at 1 iteration a pass | 0.101 | 0.041 |
+| chain, every joint limited | 0.269; **0.159** at 1 iteration a pass | 0.191 | 0.083 |
+| heavy chain: 40 links, 100 kg tip | **0.671** (implicit) | 0.084, does not hold (#315) | 0.034, does not hold |
 | tree on the ground (torso box, capsule limbs) | 0.376 | **0.137** | blew up at step 200 |
 | tree spread, colliding with itself | 0.557 | **0.152** | blew up at step 78 |
 | tree on the ground, driven and limited | 0.391 | **0.147** | 0.058 |
@@ -199,9 +199,13 @@ What it says:
   limits and contacts, a sub-step costs 0.2 to 0.3 us a link, two to three
   times less than PhysX's TGS sub-step and level with PhysX's whole
   recommended frame.
-- Limits and drives cost more in aephysics: 4.5 times the free tree's
-  step against PhysX's 1.1 times (#279 already made them one exact sweep a
-  pass; PhysX solves them in the same sweep as its other rows).
+- Limits and drives: at PhysX's like-for-like budget, one iteration a
+  pass, aephysics is faster than PhysX's TGS on both scenes (0.072
+  against 0.101 ms, 0.159 against 0.191 ms; #316). Its default is four
+  iterations a pass, four solve and four relax sweeps a sub-step against
+  PhysX's one position and one velocity iteration, which is most of what
+  the rows cost at the default (2.4 and 1.8 times the free tree's step
+  at one iteration, 4.5 and 3.0 times at four).
 - In a world aephysics is 2.7 to 3.7 times PhysX. Each contact with a link
   takes that link's impulse response down and up the tree, where PhysX
   computes a link's response once a sub-step and shares it among its
@@ -278,7 +282,7 @@ Energy gained, J:
 | tree: 25 links, ball joints, floating root | -101 | -108 | 58 |
 | heavy chain: 40 links, 100 kg tip | -179 (implicit) | 490,843 | 2,025,000 |
 | tree, driven and limited | -96 | -104 | -105 |
-| chain, every joint limited | -148 | -206 | 17,246 |
+| chain, every joint limited | -148 (-100 since, below; -248 at 1 iteration a pass) | -206 | 17,246 |
 
 The heavy chain's tip weighs 981 N, so half a million joules is not a
 chain being simulated. With the cap lifted PhysX's chain goes to infinite
@@ -286,8 +290,46 @@ energy within 200 steps, and its tree on the ground blows up at step 51
 (it held with the cap). aephysics has the same cap (100 rad/s by
 default); its explicit step on the heavy chain gains 3,700 J over the
 500 steps and stays finite, at 0.038 ms; the implicit step loses 179 J,
-at 1.5 ms. What is left of #315 is the implicit step's
-cost (finite differences of the articulated-body algorithm, O(n^2)).
+at 1.5 ms (0.67 ms since, below).
+
+### The implicit step's dF/dq once a step; the rows' responses once a step (2026-12-11, #315, #316)
+
+The implicit step took dF/dq (the joint forces' change with the pose,
+n passes of the articulated-body algorithm by finite differences) every
+sub-step. It depends on the pose alone, which a step moves little, so it
+is now taken at a step's first sub-step and held to the step's end, as
+PhysX takes its articulated inertias once a step for its TGS sub-steps.
+dF/dv is still taken every sub-step, since a contact's impulse changes
+the velocities (holding it too, 0.45 ms, left a tree in a world 0.17 J
+from rest). A tree whose halves are driven with no step begun takes
+both every sub-step, as before. Held against taken every sub-step: the
+heavy chain's energy 0.097 J apart over 300 steps, its tip 0.2 mm.
+
+`articulation_step` took the joint rows' responses (the articulated
+response recursion) every sub-step; a world takes them once a step, as
+PhysX does (`computeArticulatedResponseMatrix` and
+`setupInternalConstraints` once a step), and now `articulation_step`
+does too. What the rows read from the pose (a cone's axis, a tendon's
+length, a spatial tendon's segments) is taken every sub-step, in a world
+too: a world had taken a tendon's length once a step, so its sub-steps
+after the first pulled from a stale length. A wheel on a tendon spring in
+a world was 0.87 rad from the same wheel stepped alone; it is now the
+same, bit for bit.
+
+Best of three alternating runs, ms per step:
+
+| scene | before | after | energy gained after step 100, J, before / after |
+|---|---|---|---|
+| heavy chain, implicit | 1.486 | **0.671** | -179.06 / -179.17 |
+| tree, implicit | 2.562 | **1.249** | -102.57 / -102.57 |
+| tree, driven and limited | 0.152 | **0.135** | -95.76 / -95.76 |
+| chain, every joint limited | 0.298 | **0.269** | -147.8 / -99.7 |
+| block and tackle (32 spatial tendons) | 0.119 | **0.098** | |
+| gear train (31 mimic joints) | 0.081 | 0.078 | |
+| the world scenes | | unchanged | |
+
+What is left of #315 is the O(n^2) dense solve and the n dF/dv probes a
+sub-step; PhysX's heavy chain does not hold at any cost.
 
 ### Contacts on links: deferred impulses and Omegas (2026-12-10, #271)
 
