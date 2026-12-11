@@ -261,7 +261,9 @@ are the cylinder's. A resting cylinder skips EPA (#307): GJK on the
 cylinder rounded inside itself and the separation along its axis bound
 the distance from both sides, and when they meet (a side or a cap on a
 face) that is EPA's answer at 1.8 times a 16-sided hull's cost, 2.4
-before; a tilted rim on an edge still takes EPA. Its rolling resistance takes its radius. A cylinder of
+before; a tilted rim on an edge still takes EPA. A box's face is PhysX's
+box face (#331): from the axis's largest component, not a search of its
+corners, the same patch at less than half the cost. Its rolling resistance takes its radius. A cylinder of
 no length or no radius is refused; unlike a capsule, a short one is not
 made a sphere. `shape_get_capsule` reads its centres and radius back, and
 `shape_set_cylinder` changes them.
@@ -975,7 +977,13 @@ articulation.articulation_set_joint_armature(a, elbow, math.vec3(0.02, 0.0, 0.0)
 - **Limits** push only, and are speculative while open: a joint may close
   on its stop by the gap a sub-step and no further. A violated one is
   pushed out softly with Box3D's joint softness (60 Hz, damping ratio 2,
-  `articulation_set_limit_tuning`), then relaxed without the push. A
+  `articulation_set_limit_tuning`), then relaxed without the push. Soft
+  means a spring under load: a limp 25-link ragdoll (cone 1 rad, twist
+  0.5) landing on its 10 kg torso goes past its limits by up to 0.23 rad
+  for about four frames and is within 0.01 rad after 2 s. More
+  iterations hardly change it (0.18 rad at 64): the rows converge, and
+  the spring yields as the load over its stiffness. At 120 Hz it is
+  0.09 rad. A
   spherical joint's cone holds the angle between the joint frame's z and
   the child's; its twist range holds the turn about the child's z, each
   row along its angle's own gradient (the twist's is the child's z only
