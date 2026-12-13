@@ -30,7 +30,7 @@ import aephysics.triangle_manifold
 
 exports (
     reserve_scratch,
-    MeshDef, MeshData, MeshNode, MeshTriangle, Mesh, Triangle, PlaneResult,
+    MeshDef, MeshData, MeshNode, MeshTriangle, Mesh, Triangle, RayFrame, PlaneResult,
     MESH_VERSION, NULL_INDEX, MESH_STACK_SIZE, LEAF_NODE,
     mesh_def, mesh, mesh_nodes, mesh_vertices, mesh_triangles, mesh_material_indices, mesh_flags,
     create_mesh, destroy_mesh, is_valid_mesh, mesh_bytes_valid, get_height,
@@ -38,12 +38,13 @@ exports (
     create_platform_mesh,
     overlap_mesh, compute_mesh_aabb, ray_cast_mesh, shape_cast_mesh, get_mesh_triangle,
     collide_mover_and_mesh, collide_mover_and_hull, query_mesh,
-    test_bounds_triangle_overlap, intersect_ray_triangle, make_local_proxy, compute_proxy_aabb
+    test_bounds_triangle_overlap, intersect_ray_triangle, ray_frame, intersect_ray_frame_triangle, make_local_proxy, compute_proxy_aabb
 )
 
 extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 extern memset(block: ptr, value: int, size: int) -> ptr
 extern floor(x: float) -> float
+extern fma(x: float, y: float, z: float) -> float
 
 const NULL_INDEX = 0 - 1
 const MESH_VERSION = 0x2AAB9A01
@@ -137,6 +138,18 @@ struct Triangle {
     i2: int
     i3: int
     flags: int
+}
+
+// A ray in the frame the watertight ray-triangle test works in
+// (ray_frame): its start, its dominant axis kz and whether it runs down
+// it, and the shear taking it onto kz (x, y) with 1 over its length
+// along kz (z). Not valid for a ray of no length.
+struct RayFrame {
+    start: Vec3
+    shear: Vec3
+    kz: int
+    flip: bool
+    valid: bool
 }
 
 // A plane the character mover found: outward, with the closest point.
@@ -1375,24 +1388,101 @@ edge_separates(edge: Vec3, a: Vec3, b: Vec3, other_edge: Vec3, extent: Vec3) -> 
 }
 
 // The fraction along the ray at which it hits the front of the triangle,
-// or 1 for a miss: the edge-volume test, then the plane.
+// or 1 for a miss. Watertight (Woop, Benthin and Wald, "Watertight
+// Ray/Triangle Intersection", JCGT 2013): the vertices are taken into the
+// ray's own frame, the ray along its dominant axis kz and sheared onto
+// it, so the ray is the origin of the plane kx, ky; there each edge's
+// side is the 2D cross product of its two ends. Each vertex is moved the
+// same whatever triangle it is read for, and a shared edge's function is
+// the same products subtracted the other way, so two triangles answer
+// exactly opposite on an edge and consistently around a vertex: a ray
+// through an edge or a vertex hits one of the triangles sharing it. Each
+// sign is exact: a difference of two rounded products is zero only when
+// the rounded products are equal, and then the sign is the difference of
+// their rounding errors, which fma gives exactly. The front, where the
+// winding is counter-clockwise, has all three non-negative; all three
+// zero is a triangle seen edge on, a miss.
 intersect_ray_triangle(ray_start: Vec3, ray_delta: Vec3, vertex1: Vec3, vertex2: Vec3, vertex3: Vec3) -> float {
-    edge1 = math.sub(vertex3, vertex2)
-    edge2 = math.sub(vertex1, vertex3)
-    edge3 = math.sub(vertex2, vertex1)
-    mid1 = math.mul_sv(0.5, math.add(vertex2, vertex3))
-    mid2 = math.mul_sv(0.5, math.add(vertex3, vertex1))
-    mid3 = math.mul_sv(0.5, math.add(vertex1, vertex2))
-    n1 = math.cross(edge1, math.sub(mid1, ray_start))
-    n2 = math.cross(edge2, math.sub(mid2, ray_start))
-    n3 = math.cross(edge3, math.sub(mid3, ray_start))
-    if math.dot(n1, ray_delta) < 0.0 || math.dot(n2, ray_delta) < 0.0 || math.dot(n3, ray_delta) < 0.0 { return 1.0 }
-    normal = math.cross(math.sub(vertex2, vertex1), math.sub(vertex3, vertex1))
-    denominator = math.dot(normal, ray_delta)
-    if denominator >= 0.0 { return 1.0 }
-    lambda = math.dot(normal, math.sub(vertex1, ray_start)) / denominator
-    if lambda <= 0.0 { return 1.0 }
-    return math.min_float(lambda, 1.0)
+    return intersect_ray_frame_triangle(ray_frame(ray_start, ray_delta), vertex1, vertex2, vertex3)
+}
+
+// The ray's frame, made once for every triangle a cast tests: its
+// dominant axis, whether it runs down it, and the shear onto it.
+ray_frame(ray_start: Vec3, ray_delta: Vec3) -> RayFrame {
+    abs_delta = math.abs_vec3(ray_delta)
+    kz = 0
+    if abs_delta.y > abs_delta.x { kz = 1 }
+    if abs_delta.z > axis_of(abs_delta, kz) { kz = 2 }
+    // Looking down a negative axis mirrors the plane: swapped back, the
+    // front's winding reads counter-clockwise whichever way the ray goes.
+    flip = axis_of(ray_delta, kz) < 0.0
+    d = ray_axes(ray_delta, kz, flip)
+    frame = RayFrame { start: ray_start, shear: math.vec3_zero(), kz: kz, flip: flip, valid: d.z != 0.0 }
+    if frame.valid {
+        shear_z = 1.0 / d.z
+        frame.shear = math.vec3(d.x * shear_z, d.y * shear_z, shear_z)
+    }
+    return frame
+}
+
+// intersect_ray_triangle in a frame ray_frame made.
+intersect_ray_frame_triangle(frame: RayFrame, vertex1: Vec3, vertex2: Vec3, vertex3: Vec3) -> float {
+    if !frame.valid { return 1.0 }
+    a = ray_axes(math.sub(vertex1, frame.start), frame.kz, frame.flip)
+    b = ray_axes(math.sub(vertex2, frame.start), frame.kz, frame.flip)
+    c = ray_axes(math.sub(vertex3, frame.start), frame.kz, frame.flip)
+    shear_x = frame.shear.x
+    shear_y = frame.shear.y
+    az = a.z
+    bz = b.z
+    cz = c.z
+    ax = a.x - shear_x * az
+    ay = a.y - shear_y * az
+    bx = b.x - shear_x * bz
+    by = b.y - shear_y * bz
+    cx = c.x - shear_x * cz
+    cy = c.y - shear_y * cz
+    u = cx * by - cy * bx
+    if u < 0.0 { return 1.0 }
+    v = ax * cy - ay * cx
+    if v < 0.0 { return 1.0 }
+    w = bx * ay - by * ax
+    if w < 0.0 { return 1.0 }
+    if u == 0.0 && exact_product_difference_sign(cx, by, cy, bx) < 0 { return 1.0 }
+    if v == 0.0 && exact_product_difference_sign(ax, cy, ay, cx) < 0 { return 1.0 }
+    if w == 0.0 && exact_product_difference_sign(bx, ay, by, ax) < 0 { return 1.0 }
+    determinant = u + v + w
+    if determinant <= 0.0 { return 1.0 }
+    t = (u * az + v * bz + w * cz) * frame.shear.z / determinant
+    // Not past the start (a NaN is no hit either).
+    if !(t > 0.0) { return 1.0 }
+    return math.min_float(t, 1.0)
+}
+
+// A vector in the ray's frame: (kx, ky, kz), kz the ray's dominant axis
+// and kx, ky the two after it in turn, swapped when the ray runs down kz.
+ray_axes(v: Vec3, kz: int, flip: bool) -> Vec3 {
+    if kz == 0 {
+        if flip { return Vec3 { x: v.z, y: v.y, z: v.x } }
+        return Vec3 { x: v.y, y: v.z, z: v.x }
+    }
+    if kz == 1 {
+        if flip { return Vec3 { x: v.x, y: v.z, z: v.y } }
+        return Vec3 { x: v.z, y: v.x, z: v.y }
+    }
+    if flip { return Vec3 { x: v.y, y: v.x, z: v.z } }
+    return Vec3 { x: v.x, y: v.y, z: v.z }
+}
+
+// The sign of p * q - r * s, exactly, given that the two products round
+// to the same double: the sign of the difference of their rounding errors.
+exact_product_difference_sign(p: float, q: float, r: float, s: float) -> int {
+    first = p * q
+    second = r * s
+    error = fma(p, q, 0.0 - first) - fma(r, s, 0.0 - second)
+    if error > 0.0 { return 1 }
+    if error < 0.0 { return 0 - 1 }
+    return 0
 }
 
 // --- proxies ------------------------------------------------------------------------------------
@@ -1535,6 +1625,7 @@ ray_cast_mesh_on(stack_block: ptr, sh: Mesh, origin: Vec3, translation: Vec3, ma
     tri = triangle_points() as Vec3[]
     nodes = mesh_nodes(m)
     materials = mesh_material_indices(m)
+    frame = ray_frame(origin, translation)
     count = 0
     index = 0
     while true {
@@ -1545,7 +1636,7 @@ ray_cast_mesh_on(stack_block: ptr, sh: Mesh, origin: Vec3, translation: Vec3, ma
                 while i < node_count(n) {
                     triangle_index = n.triangle_offset + i
                     scaled_triangle(m, triangle_index, scale, ccw, tri)
-                    alpha = intersect_ray_triangle(origin, translation, tri[0], tri[1], tri[2])
+                    alpha = intersect_ray_frame_triangle(frame, tri[0], tri[1], tri[2])
                     if alpha < best.fraction {
                         best.normal = math.normalize(math.cross(math.sub(tri[1], tri[0]), math.sub(tri[2], tri[0])))
                         best.point = math.mul_add(origin, alpha, translation)

@@ -50,6 +50,7 @@ unoptimized build.
 | `test_triangle_manifold` | the triangle parts of Box3D's test_manifold.c |
 | `test_mesh` | Box3D's test_mesh.c: strided, welded and clockwise meshes; rays and casts against analytic hits |
 | `test_height_field` | Box3D's test_height_field.c, casts against a brute force over a wave, its files read and written in Box3D's own format |
+| `test_watertight_rays` | rays along a grid's row, column and diagonal lines and through its points, on a mesh and a height field, every one a hit where it was aimed; 200,000 random rays answered as the edge-volume test answered |
 | `test_compound` | Box3D's test_compound.c, the byte round trip, ten corruptions refused |
 | `test_shape` | Box3D's test_shape.c: masses, bounds, rays, the far-origin precision |
 | `test_collision` | Box3D's test_collision.c: box validity, a ray against a box in every case, fat bounds at 10,000 km |
