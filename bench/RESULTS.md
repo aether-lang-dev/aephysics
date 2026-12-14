@@ -2276,6 +2276,40 @@ every speed and budget. (The 10 and 30 m/s rows of PhysX's sweep CCD
 with 4 frames are its contacts, not its sweep: the box is not fast enough
 for one there.) The response runs once per hit, off the per-step path.
 
+## Ellipsoid (2026-12-14, #342)
+
+`bench/ellipsoid.ae`: 256 eggs of radii 0.3, 0.2 and 0.2 m (500 kg/m^3) in
+a 16 by 16 grid on a box ground, 600 steps of 1/60 s in 4 sub-steps, sleep
+off. Rolling: lying along x, rolling along z at 3 m/s about their long axis;
+the egg's lowest point from the ground over the last 300 steps. Resting:
+lying still. Pile: four layers dropped 0.5 m apart, each egg turned, 1024 in
+all; the lowest centre (0.2 is lying on the ground). Against the 42-cornered
+hull of the same egg (the ellipsoid's sweep polytope brought back onto its
+surface), and `bench/ellipsoid_physx.cpp` on PhysX 5.13's convex core
+ellipsoid (TGS, single thread; 4 position and 1 velocity iterations a frame,
+or 4 frames of a quarter step at 1/1, aephysics's budget; on a plane, as its
+eggs fall through the 800 m box, the convex core weld of
+`bench/cylinder_physx.cpp`). MSVC builds PhysX, GCC aephysics.
+
+| scene | ellipsoid | 42-cornered hull | PhysX, default | PhysX, 4 x 1/1 |
+|---|---|---|---|---|
+| rolling, ms per step | 0.459 | 0.114 | 0.144 | 0.415 |
+| rolling, off the ground | 0.44 mm | 11.4 mm (stopped on a facet) | 0.000 mm | 0.000 mm |
+| resting, ms per step | 0.555 | 0.720 | 0.130 | 0.402 |
+| pile of 1024, ms per step | 1.64 | 1.24 | 9.31 | 40.1 |
+| pile, lowest centre | 0.199 m | 0.162 m | 0.199 m | 0.200 m |
+
+The hull egg does not roll: it stops on a facet within the first steps and
+slides to rest, so its rolling run is a resting run (cheaper). The
+ellipsoid rolls the whole run on its circle, 0.44 mm in the ground (the
+soft contact's sag at the round contact's prediction). At rest it is 23%
+cheaper than the hull: one contact point proven by the rolling ball
+against four clipped from facets. In the pile it is 32% dearer than the
+hull (one point a pair, but GJK on two curved supports where the hull's
+SAT is cached) and 5.7 times quicker than PhysX at its defaults, 24 times
+on the same budget; the hull pile settles 4 cm into the facets' flats,
+lower than an egg can lie.
+
 ## Build flags (inlining)
 
 Since Aether 0.937.0 (aether#3779) `ae build` gives an optimising build

@@ -213,13 +213,15 @@ dynamics.create_sphere_shape(body, &shape_def, manifold.sphere(math.vec3_zero(),
 dynamics.create_capsule_shape(body, &shape_def, manifold.capsule(math.vec3(0.0, 0.0 - 0.5, 0.0), math.vec3(0.0, 0.5, 0.0), 0.25))
 // A wheel: a cylinder between two cap centres, flat-capped.
 dynamics.create_cylinder_shape(body, &shape_def, manifold.capsule(math.vec3(0.0 - 0.12, 0.0, 0.0), math.vec3(0.12, 0.0, 0.0), 0.33))
+// An egg: a centre and its radii along the body's x, y and z.
+dynamics.create_ellipsoid_shape(body, &shape_def, ellipsoid.ellipsoid(math.vec3_zero(), math.vec3(0.2, 0.3, 0.2)))
 
 box = hull.make_box_hull(0.5, 0.25, 1.0)       // half extents
 dynamics.create_hull_shape(body, &shape_def, box)
 hull.destroy_hull(box)                          // the world kept its own copy
 ```
 
-The seven kinds:
+The eight kinds:
 
 | kind | geometry | made with |
 |---|---|---|
@@ -227,13 +229,14 @@ The seven kinds:
 | capsule | two centres and a radius | `manifold.capsule(center1, center2, radius)` |
 | cylinder | its caps' two centres and a radius, flat-capped | `manifold.capsule(center1, center2, radius)` to `create_cylinder_shape` |
 | rounded cylinder | a cylinder with its rims rounded by a margin | the same capsule and the rounding to `create_rounded_cylinder_shape` |
+| ellipsoid | a centre and three radii along the body's axes | `ellipsoid.ellipsoid(center, radii)` to `create_ellipsoid_shape` |
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
 | compound | spheres, capsules, hulls, meshes and cylinders baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
-spheres, capsules, hulls and cylinders, never with each other, so they
+spheres, capsules, hulls, cylinders and ellipsoids, never with each other, so they
 belong on static and kinematic bodies. A compound's children are spheres,
 capsules, hulls, meshes and cylinders.
 
@@ -308,6 +311,40 @@ cylinder's length and less than its radius; zero is the sharp cylinder.
 A compound takes one through `CompoundCylinderDef.rounding`.
 `shape_set_rounded_cylinder` changes it and `shape_get_cylinder_rounding`
 reads it back (`tests/test_rounded_cylinder.ae`).
+
+**Ellipsoids (#342).** `create_ellipsoid_shape(body, &def, e)` takes
+`ellipsoid.ellipsoid(center, radii)`: a solid ellipsoid with its radii
+along the body's x, y and z (a turned one is a body turned). It is PhysX
+5.13's ellipsoid convex core: a support function with no face, so it
+touches at one point with the normal of its surface there, where a hull
+made of its points touches on facets and tips from face to face. Its mass
+is the solid's (m = ρ4/3πabc, I = m(b² + c²)/5 and its turns), its bounds
+are exact under any rotation, its area is the surface's (within a part in
+10⁸ of the spheroids' closed forms, by a fixed integral with no libm), and
+rays, shape casts, overlaps and the mover's planes meet the exact surface.
+
+A resting ellipsoid skips EPA. The ball of radius least²/most fits inside
+it at every point of its surface (Blaschke's rolling theorem), so along an
+axis n the ball tangent at the ellipsoid's support bounds the distance to
+the other shape from above (GJK of the ball's centre against it), and the
+supports' separation along n bounds it from below; when the two meet within
+GJK's tolerance that is the distance and n its axis. It is not only
+cheaper: under plain GJK and EPA a box resting on an ellipsoid pad sinks
+2.8 cm into it. Two ellipsoids use both balls. A contact deeper than the
+ball falls back to GJK and EPA.
+
+Its contact is predicted through the sub-steps from the centre of the ball
+that fits its surface where it touches (its radius of curvature there,
+abc / |Rn|²), as a wheel's is from its axle. The continuous sweep takes a
+42-cornered polytope around it (an icosphere's corners and edge middles
+scaled by the radii and pushed out by the icosphere's inradius, at most 7%
+past it), so a fast one stops no later than it would: thrown at a 2 cm
+wall at 120 m/s an egg stops where it touches. Ellipsoids are not yet a
+compound's children. `shape_get_ellipsoid` reads it back and
+`shape_set_ellipsoid` changes it (`tests/test_ellipsoid.ae`).
+
+A body rocking on a curved bottom gains energy in the soft step, an egg as
+much as a ball with a weight in it; Box3D does the same (#346).
 
 A round surface's contact points are predicted through the sub-steps from
 the shape's core (its axle), which turns with the body, not from the
@@ -1841,6 +1878,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Rounded cylinders** (`create_rounded_cylinder_shape`), PhysX's cylinder
   core with a margin: rims that ride over a lip a sharp rim stops on. See
   [Shapes](#shapes).
+- **Ellipsoids** (`create_ellipsoid_shape`), PhysX's ellipsoid core: an
+  egg that touches at one point with its surface's normal there, rocks and
+  rolls as an egg, and rests without EPA by the ball that rolls inside it.
+  See [Shapes](#shapes).
 - **Round contacts** (`enable_round_contacts`, `WorldDef.enable_round_contacts`):
   a sphere's or capsule's contact predicted through the sub-steps from its
   core, as a cylinder's always is. Box3D predicts it from the contact point,

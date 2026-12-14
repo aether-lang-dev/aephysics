@@ -25,8 +25,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   and PhysX's per-body contact controls: dominance groups (one-way
   contacts), a cap on the push-out speed and a cap on the contact impulse.
 - **Shapes:** spheres, capsules, cylinders (PhysX's convex core: a wheel
-  rolls on a line, not on a polygon's corners) and rounded cylinders
-  (PhysX's core with a margin), convex hulls (quickhull),
+  rolls on a line, not on a polygon's corners), rounded cylinders
+  (PhysX's core with a margin) and ellipsoids (PhysX's core: an egg
+  touches at one point with its surface's normal there), convex hulls (quickhull),
   triangle meshes, height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces

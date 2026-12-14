@@ -21,9 +21,9 @@
 import aephysics.math
 
 exports (
-    CORE_POINT, CORE_SEGMENT, CORE_CYLINDER, CORE_POINTS, MAX_CONTACTS,
+    CORE_POINT, CORE_SEGMENT, CORE_CYLINDER, CORE_POINTS, CORE_ELLIPSOID, MAX_CONTACTS,
     ConvexShape, ContactPatch, GjkResult, GjkSeed, empty_seed,
-    convex_shape, point_core, segment_core, cylinder_core, points_core,
+    convex_shape, point_core, segment_core, cylinder_core, points_core, ellipsoid_core, ellipsoid_ball_radius,
     convex_support, support_local, convex_bounds_lower, convex_bounds_upper,
     gjk_distance, gjk_distance_from, gjk_distance_seeded, signed_distance, rounded_inside, certified_distance,
     generate_contacts, generate_contacts_from, generate_contacts_seeded, generate_plane_contacts, patch_point, patch_depth
@@ -33,6 +33,9 @@ const CORE_POINT = 0
 const CORE_SEGMENT = 1
 const CORE_CYLINDER = 2
 const CORE_POINTS = 3
+// An ellipsoid of three radii along the frame's axes (#342, PhysX's
+// PxConvexCore::Ellipsoid).
+const CORE_ELLIPSOID = 4
 
 const MAX_CONTACTS = 4
 const MAX_FACE_POINTS = 4
@@ -51,6 +54,7 @@ struct ConvexShape {
     kind: int
     half_length: float     // a segment's or a cylinder's, along x
     radius: float          // a cylinder's
+    radii: Vec3            // an ellipsoid's, along x, y and z
     points: ptr            // Vec3[count] for CORE_POINTS, in the shape's frame
     count: int
     margin: float
@@ -58,13 +62,29 @@ struct ConvexShape {
 }
 
 convex_shape(kind: int, half_length: float, radius: float, points: @keep ptr, count: int, margin: float, pose: Transform) -> ConvexShape {
-    return ConvexShape { kind: kind, half_length: half_length, radius: radius, points: points, count: count, margin: margin, pose: pose }
+    return ConvexShape { kind: kind, half_length: half_length, radius: radius, radii: math.vec3_zero(), points: points, count: count, margin: margin, pose: pose }
 }
 
 point_core(margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_POINT, 0.0, 0.0, null, 0, margin, pose) }
 segment_core(half_length: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_SEGMENT, half_length, 0.0, null, 0, margin, pose) }
 cylinder_core(half_length: float, radius: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_CYLINDER, half_length, radius, null, 0, margin, pose) }
 points_core(points: @keep ptr, count: int, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_POINTS, 0.0, 0.0, points, count, margin, pose) }
+ellipsoid_core(radii: Vec3, margin: float, pose: Transform) -> ConvexShape {
+    s = convex_shape(CORE_ELLIPSOID, 0.0, 0.0, null, 0, margin, pose)
+    s.radii = radii
+    return s
+}
+
+// The radius of the ball that rolls freely inside an ellipsoid's core
+// (#342): its smallest radius of curvature, c^2 / a for radii a >= b >= c,
+// at the ends of its longest axis. By Blaschke's rolling theorem the ball
+// of that radius tangent inside at any point of the surface lies inside.
+ellipsoid_ball_radius(radii: Vec3) -> float {
+    least = math.min_float(radii.x, math.min_float(radii.y, radii.z))
+    most = math.max_float(radii.x, math.max_float(radii.y, radii.z))
+    if most <= 0.0 { return 0.0 }
+    return least * least / most
+}
 
 sign1(x: float) -> float {
     if x >= 0.0 { return 1.0 }
@@ -84,6 +104,15 @@ support_local(s: *ConvexShape, dir: Vec3) -> Vec3 {
         if across < 0.0000000001 * (across + dir.x * dir.x) { return math.vec3(sign1(dir.x) * s.half_length, s.radius, 0.0) }
         k = s.radius / math.sqrt_float(across)
         return math.vec3(sign1(dir.x) * s.half_length, k * dir.y, k * dir.z)
+    }
+    if s.kind == CORE_ELLIPSOID {
+        // The point whose normal is `dir`: R (R d) / |R d| (PhysX's localSupport).
+        r = s.radii
+        scaled = math.vec3(r.x * dir.x, r.y * dir.y, r.z * dir.z)
+        length = math.length(scaled)
+        if length == 0.0 { return math.vec3(r.x, 0.0, 0.0) }
+        k = 1.0 / length
+        return math.vec3(k * r.x * scaled.x, k * r.y * scaled.y, k * r.z * scaled.z)
     }
     if s.kind == CORE_POINTS {
         if s.points == null || s.count == 0 { return math.vec3_zero() }
@@ -1458,6 +1487,7 @@ separation_along(a: *ConvexShape, b: *ConvexShape, n: Vec3) -> float {
 // they do not meet, or neither is a cylinder.
 certified_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3, seed: *GjkSeed) -> GjkResult {
     out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG, tolerance: 0.0 }
+    if a.kind == CORE_ELLIPSOID || b.kind == CORE_ELLIPSOID { return ellipsoid_certified(a, b, max_distance, hint) }
     if a.kind != CORE_CYLINDER && b.kind != CORE_CYLINDER { return out }
     ra = rounded_inside(a)
     rb = rounded_inside(b)
@@ -1504,6 +1534,93 @@ certified_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: 
     out.axis = n
     out.distance = lower
     out.tolerance = r.tolerance
+    return out
+}
+
+// The cores' signed distance with an ellipsoid on either side, without EPA
+// when it can be proven (#342). Along an axis n (A to B), an ellipsoid's
+// support p has n for its normal, and the ball of its rolling radius
+// tangent inside at p (ellipsoid_ball_radius) lies inside it, so the
+// distance from that ball to the other core (GJK of the ball's centre
+// against it, or the two balls' when both are ellipsoids) bounds the
+// cores' signed distance from above, while the separation along n from
+// the exact supports bounds it from below. When they meet within GJK's
+// tolerance that is the signed distance and n its axis; otherwise n turns
+// to the direction the ball's closest point gave and the bounds are taken
+// again (they meet in a few turns on a face, an edge or a curve, the ball
+// touching the ellipsoid where the other core does). BIG when they do not
+// meet, or the overlap is deeper than the ball (its centre inside the
+// other core): GJK and EPA then.
+ellipsoid_certified(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3) -> GjkResult {
+    out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG, tolerance: 0.0 }
+    va = new_verts(a)
+    vb = new_verts(b)
+    tolerance = 0.01 * math.min_float(va.accuracy, vb.accuracy)
+    n = math.normalize(hint)
+    if math.length_squared(n) == 0.0 { n = math.normalize(math.sub(core_center(b), core_center(a))) }
+    if math.length_squared(n) == 0.0 { n = math.vec3_axis_x() }
+    ellipsoid_a = a.kind == CORE_ELLIPSOID
+    ellipsoid_b = b.kind == CORE_ELLIPSOID
+    rho_a = 0.0
+    if ellipsoid_a { rho_a = ellipsoid_ball_radius(a.radii) }
+    rho_b = 0.0
+    if ellipsoid_b { rho_b = ellipsoid_ball_radius(b.radii) }
+    turn = 0
+    while turn < 8 {
+        turn = turn + 1
+        pa = math.transform_point(a.pose, support_local(a, math.inv_rotate_vector(a.pose.q, n)))
+        pb = math.transform_point(b.pose, support_local(b, math.inv_rotate_vector(b.pose.q, math.neg(n))))
+        lower = math.dot(n, math.sub(pb, pa))
+        // Apart by more than asked: no contact, proven.
+        if lower > max_distance {
+            out.distance = lower
+            out.axis = n
+            out.point_a = pa
+            out.point_b = pb
+            return out
+        }
+        upper = BIG
+        next = n
+        if ellipsoid_a && ellipsoid_b {
+            oa = math.mul_sub(pa, rho_a, n)
+            ob = math.mul_add(pb, rho_b, n)
+            between = math.sub(ob, oa)
+            length = math.length(between)
+            if length <= rho_a + rho_b { return out }
+            upper = length - rho_a - rho_b
+            next = math.mul_sv(1.0 / length, between)
+        } else if ellipsoid_a {
+            oa = math.mul_sub(pa, rho_a, n)
+            ball = point_core(0.0, Transform { p: oa, q: math.quat_identity() })
+            r = gjk_distance_from(&ball, b, BIG, n)
+            if r.distance < FLT_EPS || r.distance == BIG { return out }
+            upper = r.distance - rho_a
+            next = r.axis
+        } else {
+            ob = math.mul_add(pb, rho_b, n)
+            ball = point_core(0.0, Transform { p: ob, q: math.quat_identity() })
+            r = gjk_distance_from(a, &ball, BIG, n)
+            if r.distance < FLT_EPS || r.distance == BIG { return out }
+            upper = r.distance - rho_b
+            next = r.axis
+        }
+        if upper - lower <= tolerance {
+            out.axis = n
+            out.distance = lower
+            out.tolerance = tolerance
+            // The closest points along n: on the ellipsoid its support, on
+            // the other its point across the gap.
+            if ellipsoid_a {
+                out.point_a = pa
+                out.point_b = math.mul_add(pa, lower, n)
+            } else {
+                out.point_b = pb
+                out.point_a = math.mul_sub(pb, lower, n)
+            }
+            return out
+        }
+        n = next
+    }
     return out
 }
 
