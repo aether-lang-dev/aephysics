@@ -394,9 +394,11 @@ wall at 120 m/s an egg stops where it touches. A compound takes them as
 children (#347, above). `shape_get_ellipsoid` reads it back and
 `shape_set_ellipsoid` changes it (`tests/test_ellipsoid.ae`).
 
-A contact with a curved side (a sphere, capsule, cylinder, cone, ellipsoid
-or rounded box, or a compound's such child) is recycled by rolling its
-points (#346). Recycling, the reference's persistent-manifold shortcut,
+A contact with a curved side (a cylinder, cone, ellipsoid or rounded box,
+a sphere or capsule with `enable_round_contacts`, or a compound's such
+child) is recycled by rolling its points (#346); off, a sphere's and a
+capsule's keep Box3D's recycling, so that Box3D's scenes keep Box3D's
+results. Recycling, the reference's persistent-manifold shortcut,
 keeps a manifold's points as material points and moves only their
 separations: exact for a hull's corners and faces, but the true point of a
 ball or a wheel runs over its surface as it turns. A kept point lifts off
@@ -407,8 +409,8 @@ ball's radius every way, a capsule's, cylinder's or cone's across its axis
 only (a cone's growing from 0 at the apex to r / cos at the rim), an
 ellipsoid's from its shape operator, a rounded box's rounding on its edges
 and corners and nothing on its faces. A flat side meets it at the same
-point. The rolled points are the narrow phase's: a rocker tipped 3 degrees
-swings at its curvature's period (0.8165 s against 0.815) and keeps its
+point. The rolled points are the narrow phase's: a rocker (two balls, round
+contacts on) tipped 3 degrees swings at its curvature's period (0.8165 s against 0.815) and keeps its
 amplitude within 20% over 10 s at 480 Hz (it reached 0.51 rad, from
 0.052), and a cone rolling round its apex keeps its base level within
 0.01 mm (1.1 mm before). At 60 Hz the soft step's friction still pumps the
@@ -2328,7 +2330,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   within the step: a 0.25 m ball rolling at 8 m/s rides 5 mm into the
   ground and loses 0.023 m/s in 10 s with no rolling resistance, where with
   this it rides 0.07 mm in and loses 0.0003 m/s; spinning at 148 rad/s it
-  sinks 6 cm (a 0.2 m capsule 3.5 cm), with this 0.08 mm at most.
+  sinks 6 cm (a 0.2 m capsule 3.5 cm), with this 0.08 mm at most. A
+  recycled contact's points then roll over the ball's surface too, as the
+  narrow phase would find them, where Box3D keeps them as material points
+  that turn up off the ground (#346): a rocker on a ball swings at its
+  curvature's period instead of gaining 8 times its swing in 10 s.
   `physics_world.enable_round_contacts(world_id, flag)` turns it on or off
   on a live world.
 - **Impact response** (`enable_impact_response`, `WorldDef.enable_impact_response`):

@@ -2754,17 +2754,20 @@ Asking again costs 128 ns on the cubes.
 A rocker (#346): a light ball of radius 0.45 m whose centre sits 0.25
 above a heavy ball, which is the centre of mass. It rests on a slab,
 settled upright, tipped 3 degrees (0.0524 rad) with sleep off, and runs
-for 10 s at 4 sub-steps. The egg is an ellipsoid of radii 0.3, 0.2, 0.2
-lying on its side, tipped the same way.
+for 10 s at 4 sub-steps, with round contacts on (`enable_round_contacts`:
+a sphere's and a capsule's points roll only with it, so that Box3D's
+scenes keep Box3D's results; off, the rocker is main's bit for bit). The
+egg is an ellipsoid of radii 0.3, 0.2, 0.2 lying on its side, tipped the
+same way; the shapes aephysics adds always roll.
 
 The table gives the peak angle in the 1st, 5th and 10th second (rad). A
 conservative rocker keeps 0.0524.
 
 | case | main | recycling off | rolled recycling |
 |---|---|---|---|
-| rocker, 60 Hz | 0.118, 0.298, 0.402 | 0.0556, 0.104, 0.194 | 0.0556, 0.104, 0.194 |
-| rocker, 480 Hz | 0.134, 0.366, 0.509 | 0.0522, 0.0561, 0.0628 | 0.0522, 0.0561, 0.0628 |
-| rocker, frictionless, 60 Hz | 0.117, 0.143, 0.303 | 0.117, 0.117, 0.156 | 0.117, 0.117, 0.154 |
+| rocker, 60 Hz | 0.121, 0.300, 0.403 | 0.0556, 0.105, 0.195 | 0.0556, 0.105, 0.195 |
+| rocker, 480 Hz | 0.134, 0.360, 0.508 | 0.0522, 0.0561, 0.0628 | 0.0522, 0.0561, 0.0628 |
+| rocker, frictionless, 60 Hz | 0.135, 0.138, 0.252 | 0.136, 0.136, 0.151 | 0.136, 0.136, 0.151 |
 | egg, 60 Hz | 0.108, 0.370, 0.610 | 0.0582, 0.0892, 0.160 | 0.0582, 0.0890, 0.159 |
 | egg, frictionless, 60 Hz | 0.145, 0.454, 0.658 | 0.0694, 0.205, 0.496 | 0.0694, 0.204, 0.495 |
 | egg, 480 Hz | 0.094, 0.339, 0.574 | | 0.0526, 0.0558, 0.0602 |
@@ -2813,6 +2816,6 @@ dropped. It made the same rockers, but the pile's micro-jitter then
 refused most contacts: 5.92 ms a step with a 0.05 mm bound, 1.82 with a
 5 mm one, and at 5 mm the rockers pumped again (0.29 rad).
 
-Box3D's suite (`bench/suite.ae`) is the same: convex pile, junkyard and
-washer recycle no curved contact (their height sums are bit for bit), and
-the spinner is within 1 to 4%.
+Box3D's suite (`bench/suite.ae`) is bit for bit: its spheres and capsules
+roll only with round contacts on, and its spinner's height sum is main's
+(18761.2), at the same time.
