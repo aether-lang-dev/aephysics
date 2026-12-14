@@ -2601,3 +2601,26 @@ sub-steps vary by about 0.3 ms between runs. With no callback, the
 rounded box bench against main (944318d), best of three: rounded pile
 0.924 against 0.925 ms, sharp 0.883 against 0.885, hull 0.662 against
 0.658, the same lowest centres; the golden trace is bit for bit.
+
+## Speed caps (2026-12-14, #369)
+
+`bench/max_velocity.ae` against `bench/max_velocity_physx.cpp` on PhysX
+5.13 (TGS, one `simulate()` a frame, 4/1 iterations; aephysics 4
+sub-steps), 60 Hz:
+
+| scene | aephysics | PhysX | closed form |
+|---|---|---|---|
+| ball spun at 300 rad/s, capped at 50, after 10 steps | 50 rad/s | 50 rad/s | 50 |
+| falling under 10 m/s^2 capped at 3 m/s: speed after 1 s | 3 m/s | 3.167 m/s | 3 |
+| the same: fall in 1 s | 2.556 m | 2.629 m | 2.55 |
+| 65.4 kg pushed by 1000 N capped at 2 m/s: speed after 2 s | 2 m/s | 2.255 m/s | 2 |
+
+PhysX clamps in its unconstrained velocity, before the solve, so the
+step's acceleration lands on top of the cap (g/60 = 0.167 m/s, F/m/60 =
+0.255 m/s). aephysics clamps after the solve, each sub-step, where the
+world's `maximum_linear_speed` is clamped, so the cap holds as set.
+
+The cost, on the pile of 1024 rounded boxes (600 steps, best of three,
+ms per step): no caps 0.925, every box capped at 100 m/s and 100 rad/s
+(never reached, the same pile, the same lowest centre) 0.939; PhysX
+3.301 and 3.309. With no caps the golden trace is bit for bit.

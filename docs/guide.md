@@ -709,6 +709,38 @@ scalar paths:
   10.7, the cube sinks into the ground at -0.625 m/s after 0.1 s, the
   6.25 m/s^2 the difference gives.
 
+### Speed caps
+
+PhysX's `setMaxLinearVelocity` and `setMaxAngularVelocity` (#369):
+`BodyDef.max_linear_velocity` (m/s) and `max_angular_velocity` (rad/s),
+unlimited by default, with `body_set_max_linear_velocity`,
+`body_set_max_angular_velocity` and their getters, recorded and kept in
+snapshots. Each sub-step, after the solve, a velocity past its cap is
+scaled back onto it, as the world's `maximum_linear_speed` is: the smaller
+of the two holds. A body that allows fast rotation is still held to its
+own angular cap. On an articulation's link the tree holds it, as PhysX's
+does, once a step, so a step's acceleration may pass it. A body that sets
+neither costs nothing: the integration reads the caps only for a body
+that sets one.
+
+```aether
+def.max_angular_velocity = 20.0           // debris that never spins into a blur
+dynamics.body_set_max_linear_velocity(crate, 8.0)
+```
+
+Measured in tests/test_speed_caps.ae and bench/max_velocity.ae against
+PhysX 5.13 (bench/max_velocity_physx.cpp):
+- **Spin:** a ball spun at 300 rad/s and capped at 50 holds 50, as in
+  PhysX.
+- **Fall:** a ball falling under 10 m/s^2 and capped at 3 m/s holds 3 m/s
+  and falls 2.556 m in 1 s (2.55 the closed form). PhysX clamps before
+  its solve, so a step's gravity passes the cap: 3.167 m/s and 2.629 m.
+- **Push:** a 65 kg ball pushed by 1000 N and capped at 2 m/s holds 2 m/s
+  (PhysX 2.255).
+- **Rolling:** slid at 4 m/s on a floor, a ball rolls on at 5/7 of 4
+  (2.857 m/s); capped at 5 rad/s, friction slows it toward the 1.25 m/s
+  that spin rolls at, on the wide and scalar paths alike.
+
 ### Contact modification
 
 PhysX's contact modify callback (`PxContactModifyCallback`, #367). Each
@@ -2121,6 +2153,8 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Combine modes** (`friction_combine`, `restitution_combine` and `flags`
   on a `SurfaceMaterial`): PhysX's average, min, multiply and max per
   material, the larger mode winning, and its disabled friction (#363).
+- **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a
+  body): PhysX's per-body caps on its speeds (#369).
 - **Contact modification** (`set_contact_modify_callback`,
   `enable_contact_modification` on a shape): PhysX's contact modify
   callback, a step's friction, restitution, target speed, impulse cap, mass

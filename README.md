@@ -57,6 +57,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   PhysX's GJK ray cast's 545, `bench/rounded_rays.ae`).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
+- **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a
+  body): PhysX's per-body caps, held each sub-step with the world's
+  (#369). See [Speed caps](docs/guide.md#speed-caps).
 - **Contact modification** (`physics_world.set_contact_modify_callback`,
   `enable_contact_modification` on a shape): PhysX's contact modify
   callback. Each step it may change a contact's friction, restitution,
