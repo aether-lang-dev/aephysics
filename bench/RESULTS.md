@@ -2239,6 +2239,43 @@ rounded ones. A rounded puck thrown at 120 m/s at a 2 cm wall stops at
 it (`tests/test_rounded_cylinder.ae`; with continuous off it ends at
 x = 30 m).
 
+## Impact response (2026-12-13, #343)
+
+`bench/impact.ae`: a box (0.2 x 0.6 x 0.6 m, 500 kg/m^3) thrown at a
+static wall 2 cm thick (near face at x = 3), no gravity, no restitution,
+40 steps of 1/60 s; where it ends, x / vx. `bench/impact_box3d.c` is the
+scene on Box3D (single precision), `bench/impact_physx.cpp` on PhysX 5.13
+(TGS; 4 position and 1 velocity iterations a frame, or 4 frames of a
+quarter step at 1/1, aephysics's budget).
+
+| speed, sub-steps | aephysics | Box3D | aephysics, impact response | PhysX sweep CCD | PhysX speculative CCD |
+|---|---|---|---|---|---|
+| 10 m/s, 4 | 2.841 / -0.163 | 2.841 / -0.163 | 2.895 / 0 | 2.863 / -0.103 | 2.885 / -0.042 |
+| 30 m/s, 4 | 2.400 / -0.893 | 2.400 / -0.893 | 2.895 / 0 | 2.709 / -0.357 | 2.865 / -0.063 |
+| 60 m/s, 4 | 1.236 / -2.732 | 1.236 / -2.732 | 2.895 / 0 | 2.900 / 0 | 2.698 / -0.348 |
+| 120 m/s, 4 | -2.524 / -8.670 | -2.524 / -8.670 | 2.895 / 0 | 2.900 / 0 | 2.636 / -0.441 |
+| 240 m/s, 4 | -10.65 / -21.11 | -10.65 / -21.11 | 2.895 / 0 | 2.900 / 0 | 2.338 / -0.958 |
+| 10 m/s, 1 | 2.777 / -0.371 | 2.777 / -0.371 | 2.895 / 0 | 2.900 / 0 | 2.862 / -0.105 |
+| 30 m/s, 1 | 4.021 / 1.779 (through) | 4.030 / 1.779 (through) | 2.895 / 0 | 2.900 / 0 | 2.754 / -0.271 |
+| 60 m/s, 1 | 5.130 / 3.236 (through) | 5.130 / 3.236 (through) | 2.895 / 0 | 2.900 / 0 | 2.755 / -0.248 |
+| 120 m/s, 1 | 8.378 / 7.963 (through) | 8.378 / 7.963 (through) | 2.895 / 0 | 2.900 / 0 | 4.293 / 1.866 (through) |
+| 240 m/s, 1 | 15.22 / 17.67 (through) | 15.22 / 17.67 (through) | 2.895 / 0 | 2.900 / 0 | 12.38 / 14.12 (through) |
+
+Box3D and aephysics agree to the digits shown. The sweep stops the body at
+the wall and keeps its velocity; the next step's speculative contact stops
+it rigidly in one sub-step, and the next warm-starts that whole impulse
+into a soft contact that one pass over four corners cannot take back (a
+rebound of 3% of the speed at 30 m/s, 7% at 120); with one sub-step a
+single pass over the four coupled corners takes only 4033 of the 4309 N s
+needed at 120 m/s, and the box integrates through the wall. PhysX's sweep
+CCD resolves the impact at the hit and leaves the box at rest (with no CCD
+on 1 sub-step it lets the box through from 60 m/s, and 4 sub-steps at 1/1
+from 60 m/s too). The impact response does what PhysX's sweep CCD does,
+at the time of impact the sweep already finds: at rest at the wall at
+every speed and budget. (The 10 and 30 m/s rows of PhysX's sweep CCD
+with 4 frames are its contacts, not its sweep: the box is not fast enough
+for one there.) The response runs once per hit, off the per-step path.
+
 ## Build flags (inlining)
 
 Since Aether 0.937.0 (aether#3779) `ae build` gives an optimising build
