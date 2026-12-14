@@ -29,7 +29,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   (PhysX's core with a margin), ellipsoids (PhysX's core: an egg
   touches at one point with its surface's normal there) and cones, sharp
   or rounded (PhysX's core: a cone lies along its side and rolls round
-  its apex), convex hulls (quickhull),
+  its apex), rounded boxes (PhysX's box core with a margin: flat faces
+  that rest and stack, round edges that slide over a step a sharp box
+  stops at), convex hulls (quickhull),
   triangle meshes, height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
