@@ -409,6 +409,56 @@ answers per pair. A pre-solve callback (`set_pre_solve_callback`) sees each
 contact of a shape with `enable_pre_solve_events` before it is solved and
 can switch it off for that step: one-way platforms.
 
+### Dominance, push-out speed and contact impulse
+
+Three per-body controls from PhysX 5.13 change what a contact does to a
+body. Each is in `BodyDef` and has a setter and a getter; all three are
+recorded and kept in snapshots. A body that sets none costs nothing: the
+contact prepares look at them only when one of a pair's bodies sets one.
+
+- **Dominance groups** (`dominance_group`, 0 to 31, default 0). A body is
+  pushed by bodies of its own group or a lower one, and not by bodies of a
+  higher one: put a car in group 0 and the ragdolls and debris it hits in
+  group 1, and they cannot slow or turn it while it shoves them. In a
+  contact the held side acts as if its mass were infinite.
+  `world_set_dominance_group_pair(world, a, b, a_pushed, b_pushed)` sets a
+  pair of groups otherwise: (true, true) to make them even, or the other way
+  round from the default. The reverse pair follows, a group with itself stays
+  even and (false, false) is refused, as in PhysX. Dominance acts only
+  between two dynamic bodies: a static or kinematic body never moves
+  anyway, and a body is never let through a floor of a higher group.
+- **Maximum depenetration velocity** (`max_depenetration_velocity`, m/s,
+  0 for the world's `contact_speed`, 3 m/s by default). It caps how fast a
+  contact pushes the body out of an overlap: 0.5 eases a ragdoll that was
+  spawned or snapped into the ground out gently, where 3 m/s pops it. A pair
+  takes the smaller value set on either body, the world's when neither sets
+  one, so a body may also go faster than the world's.
+- **Maximum contact impulse** (`max_contact_impulse`, N s, unlimited by
+  default). It caps the impulse each contact point applies over a step, the
+  pair's the smaller of its bodies'. The contact then gives way: a fence a
+  car breaks through, or a prop that cannot hold more than its own weight.
+
+```
+def = dynamics.default_body_def()
+def.kind = dynamics.BODY_DYNAMIC
+def.dominance_group = 1                 // the car (group 0) is not pushed back
+def.max_depenetration_velocity = 0.5    // out of an overlap at 0.5 m/s
+id = dynamics.create_body(world_id, &def)
+dynamics.body_set_max_contact_impulse(post, 20.0)   // gives way past 20 N s
+```
+
+Measured in tests/test_contact_controls.ae, the same in the wide and
+scalar paths:
+- **Dominance:** a 64 kg cube at 5 m/s into an equal one at rest normally
+  leaves both at 2.5 m/s. If the moving cube dominates, it keeps 5 m/s
+  exactly and the other is shoved ahead. If the resting one dominates, it
+  does not move.
+- **Push-out:** a cube spawned 0.2 m deep rises at 2.93 m/s under the
+  world's 3 m/s, 0.49 under a 0.5 cap and 4.96 under a 10 cap.
+- **Contact impulse:** capped at 1 N s a point, 4 N s a step against its
+  10.7, the cube sinks into the ground at -0.625 m/s after 0.1 s, the
+  6.25 m/s^2 the difference gives.
+
 ## Joints
 
 A joint ties two bodies. Each kind has a definition whose `base` holds what
@@ -1735,6 +1785,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   `SurfaceMaterial`): a surface with its own contact spring that a body
   sinks into and bounces off as its frequency and ratio say, as PhysX's
   compliant contacts. See [Materials and filtering](#materials-and-filtering).
+- **Per-body contact controls** (`dominance_group`,
+  `max_depenetration_velocity`, `max_contact_impulse` on a body, and
+  `world_set_dominance_group_pair`): PhysX's one-way contacts between
+  groups, its push-out speed per body and its contact impulse cap. See
+  [Materials and filtering](#materials-and-filtering).
 - **A rest offset per mesh** (`ShapeDef.rest_offset`,
   `shape_set_rest_offset`): the gap a body rests at over a mesh or height
   field, Box3D's fixed 5 mm by default, set per shape as PhysX's rest

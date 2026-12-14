@@ -74,6 +74,7 @@ unoptimized build.
 |---|---|
 | `test_contact_solver` | a cube on a slab, the solver's passes run by hand with Box3D's numbers |
 | `test_contact_solver_wide` | one scene solved one contact at a time and eight at a time lands in the same place |
+| `test_contact_controls` | PhysX's per-body contact controls (#337, #338, #339), wide and scalar: dominance groups one way and reversed, a static floor of a higher group; push-out capped at 0.5 and raised to 10 m/s; a capped cube sinking at the closed form's 6.25 m/s^2; the settings refused out of range |
 | `test_joint_solver` | every kind's accessors as Box3D's test_joint.c uses them, every accessor asked of the wrong kind or a stale id, each kind solved by hand |
 | `test_gear_joint` | gear joints (#335): two cubes geared -2 through 1000 turns without drift, either side of each hinge, a rack and pinion, a shift of ratio, a hinge destroyed, bad definitions refused |
 | `test_joint_frames` | five joint kinds with their frames turned every way on both bodies, 60 of each, every one held |

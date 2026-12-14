@@ -237,6 +237,12 @@ struct WideConstraint {
     restitution: f32x8
     manifolds: PtrW                // *Manifold per lane, null in a spare lane
     hit_lanes: int                 // bit l: lane l's contact wants hit events
+    // PhysX's per-body controls (#338, #339): minus each pair's push-out
+    // speed, the soft bias's floor; the most impulse a point applies in one
+    // sub-step; whether any lane caps it (the solve clamps only then).
+    push_floor: f32x8
+    max_impulse: f32x8
+    limited: int
     point0: WideConstraintPoint
     point1: WideConstraintPoint
     point2: WideConstraintPoint
@@ -521,6 +527,51 @@ blend_vec3_w(a: Vec3W, b: Vec3W, m: i32x8) -> Vec3W {
     return Vec3W { x: blend_w(a.x, b.x, m), y: blend_w(a.y, b.y, m), z: blend_w(a.z, b.z, m) }
 }
 
+// The lanes' PhysX controls (#337, #338, #339) from their moving bodies'
+// sims, as contact_solver.contact_limits: a side dominance holds gets a
+// zero in `keep_a` or `keep_b`, each lane its push-out floor and cap.
+limit_lanes(ctx: *StepContext, c: *WideConstraint, keep_a: ptr, keep_b: ptr) {
+    w = ctx.world
+    floors = ((&c.push_floor) as ptr) as f32[]
+    caps = ((&c.max_impulse) as ptr) as f32[]
+    kept_a = keep_a as f32[]
+    kept_b = keep_b as f32[]
+    steps = ctx.sub_step_count as float
+    lane = 0
+    while lane < WIDTH {
+        index_a1 = int_lane(&c.index_a, lane)
+        index_b1 = int_lane(&c.index_b, lane)
+        sim_a = null as *BodySim
+        flags_a = 0
+        if index_a1 != 0 {
+            sim_a = contact_solver.sim_at(ctx.sims, index_a1 - 1)
+            flags_a = sim_a.flags
+        }
+        sim_b = null as *BodySim
+        flags_b = 0
+        if index_b1 != 0 {
+            sim_b = contact_solver.sim_at(ctx.sims, index_b1 - 1)
+            flags_b = sim_b.flags
+        }
+        if ((flags_a | flags_b) & dynamics.HAS_CONTACT_LIMITS) != 0 {
+            held = dynamics.contact_held_sides(w, flags_a, flags_b)
+            if (held & 1) != 0 { kept_a[lane] = 0.0 }
+            if (held & 2) != 0 { kept_b[lane] = 0.0 }
+            floors[lane] = (0.0 - dynamics.pair_contact_speed(w, sim_a, sim_b)) as f32
+            cap = dynamics.pair_max_contact_impulse(sim_a, sim_b)
+            if cap < math.MAX_FLOAT {
+                caps[lane] = (cap / steps) as f32
+                c.limited = 1
+            }
+        }
+        lane = lane + 1
+    }
+}
+
+scale_sym_w(m: SymMatrix3W, s: f32x8) -> SymMatrix3W {
+    return SymMatrix3W { cxx: mul_w(m.cxx, s), cxy: mul_w(m.cxy, s), cxz: mul_w(m.cxz, s), cyy: mul_w(m.cyy, s), cyz: mul_w(m.cyz, s), czz: mul_w(m.czz, s) }
+}
+
 // One slot's eight convex contacts gathered into lanes and prepared eight
 // at a time (b3PrepareContacts_Convex): the contacts at `slot * WIDTH`
 // on, a lane past `end` spare and zero throughout.
@@ -570,6 +621,22 @@ prepare_wide_slot(ctx: *StepContext, color: *GraphColor, slot: int, end: int) {
     m_b = lanes.f32x8(sb0.inv_mass, sb1.inv_mass, sb2.inv_mass, sb3.inv_mass, sb4.inv_mass, sb5.inv_mass, sb6.inv_mass, sb7.inv_mass)
     i_a = gather_inertia(sa0, sa1, sa2, sa3, sa4, sa5, sa6, sa7)
     i_b = gather_inertia(sb0, sb1, sb2, sb3, sb4, sb5, sb6, sb7)
+    // PhysX's per-body controls (#337, #338, #339), lane by lane only when
+    // a lane's body sets one; the softness below reads the bodies' own masses.
+    c.push_floor = splat_w(0.0 - ctx.world.contact_speed)
+    c.max_impulse = splat_w(math.MAX_FLOAT as f32)
+    c.limited = 0
+    any_flags = sa0.flags | sa1.flags | sa2.flags | sa3.flags | sa4.flags | sa5.flags | sa6.flags | sa7.flags |
+                sb0.flags | sb1.flags | sb2.flags | sb3.flags | sb4.flags | sb5.flags | sb6.flags | sb7.flags
+    if (any_flags & dynamics.HAS_CONTACT_LIMITS) != 0 {
+        keep_a = splat_w(1.0)
+        keep_b = splat_w(1.0)
+        limit_lanes(ctx, c, (&keep_a) as ptr, (&keep_b) as ptr)
+        m_a = mul_w(m_a, keep_a)
+        m_b = mul_w(m_b, keep_b)
+        i_a = scale_sym_w(i_a, keep_a)
+        i_b = scale_sym_w(i_b, keep_b)
+    }
     c.inv_mass_a = m_a
     c.inv_mass_b = m_b
     c.inv_inertia_a = i_a
@@ -636,6 +703,7 @@ prepare_wide_slot(ctx: *StepContext, color: *GraphColor, slot: int, end: int) {
         cp.anchor_b = r_b
         cp.base_separation = sub_w(s, dot_w(sub_v_w(r_b, r_a), normal))
         cp.normal_impulse = mul_w(warm_start_scale, blend_w(zero, g.normal_impulse, has_point))
+        if c.limited != 0 { cp.normal_impulse = min_w(cp.normal_impulse, c.max_impulse) }
         cp.total_normal_impulse = zero
         cp.restitution_impulse = zero
         rn_a = cross_w(r_a, normal)
@@ -845,7 +913,6 @@ warm_start_wide_contacts(ctx: *StepContext, constraints: ptr, count: int) {
 solve_wide_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) {
     states = ctx.states
     inv_h = splat_w(ctx.inv_h)
-    contact_speed = splat_w(0.0 - ctx.world.contact_speed)
     one = splat_w(1.0)
     zero = zero_w()
     epsilon = splat_w(math.EPSILON)
@@ -855,6 +922,7 @@ solve_wide_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: b
         point_count = max_point_count(c)
         b_a = gather_bodies(states, &c.index_a)
         b_b = gather_bodies(states, &c.index_b)
+        contact_speed = c.push_floor
         bias_rate = zero
         mass_scale = one
         impulse_scale = zero
@@ -915,6 +983,7 @@ solve_wide_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: b
             vn = dot_w(sub_v_w(vr_b, vr_a), c.normal)
             neg_impulse = add_w(mul_w(cp.normal_mass, add_w(mul_w(point_mass_scale, vn), bias)), mul_w(point_impulse_scale, cp.normal_impulse))
             new_impulse = max_w(sub_w(cp.normal_impulse, neg_impulse), zero)
+            if c.limited != 0 { new_impulse = min_w(new_impulse, c.max_impulse) }
             delta_impulse = sub_w(new_impulse, cp.normal_impulse)
             cp.normal_impulse = new_impulse
             // The pushing pass is not counted: the total is what the relaxed
@@ -1024,6 +1093,7 @@ apply_wide_restitution(ctx: *StepContext, constraints: ptr, count: int) {
                 vn = dot_w(sub_v_w(vr_b, vr_a), c.normal)
                 neg_impulse = mul_w(normal_mass, add_w(vn, velocity_bias))
                 new_impulse = max_w(sub_w(cp.normal_impulse, neg_impulse), zero)
+                if c.limited != 0 { new_impulse = min_w(new_impulse, c.max_impulse) }
                 impulse = sub_w(new_impulse, cp.normal_impulse)
                 approach = min_w(max_w(neg_w(mul_w(normal_mass, vn)), zero), max_w(impulse, zero))
                 // Poisson's kinetic restitution: no energy gained.
