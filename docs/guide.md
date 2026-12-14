@@ -1101,8 +1101,15 @@ where their bodies are; `compute_penetration` takes geometry and poses.
   mesh contacts use. The shape is moved out by it and checked again until
   nothing is left inside, at most 8 passes. A face's points are predicted
   exactly under the move, so a shape on a floor takes one pass.
-- **Not answered:** two meshes, a mesh and a height field, and a
-  compound give no overlap. PhysX answers no mesh pair either.
+- **Compounds** (#375): every part of A against every part of B. A is
+  moved out by the deepest answer and checked again, at most 8 passes.
+  A pair is asked again unless the move proves it clear: its bounds are
+  apart, or it is a convex pair whose answer the move went past. A pair
+  on a mesh or height field has no such bound, so it is always asked
+  again. PhysX has no compound geometry: there a caller loops over an
+  actor's shapes.
+- **Not answered:** two meshes, and a mesh and a height field, give no
+  overlap. PhysX answers no mesh pair either.
 
 ```aether
 r = dynamics.shape_compute_penetration(crate_shape, wall_shape)
@@ -1123,6 +1130,10 @@ PhysX 5.13 (bench/penetration_physx.cpp):
 - **Cost:** a cube and a slab take 291 ns a query (PhysX's box-specific
   test 146), a ball and a cube 90 to 117 (46), a cube in a mesh floor
   2345 (2002).
+- **Compounds:** two cubes, one 0.15 m into a slab, take 875 ns. A cube
+  in a compound's corner takes 1121 ns over two passes, out of both.
+  A cube pushed up into a ledge, and a ball moved out of a slope back
+  into a crease, are each asked again and come out exact.
 
 ## Threads
 
@@ -2262,7 +2273,7 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   pressed, or let go (#371).
 - **Penetration depth** (`shape_compute_penetration`,
   `compute_penetration`): PhysX's computePenetration, how far and which
-  way to move one shape out of another (#372).
+  way to move one shape out of another (#372), compounds too (#375).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between

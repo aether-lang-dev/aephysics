@@ -2674,3 +2674,23 @@ a contact needs: 322 to 291 ns. On meshes, three changes:
 
 PhysX's cube and slab are `PxBoxGeometry` with a box-specific test;
 aephysics's are general hulls.
+
+### Compounds (#375)
+
+PhysX has no compound geometry, so these have no PhysX column: a PhysX
+caller loops over an actor's shapes and combines the answers.
+
+| pose | aephysics | closed form |
+|---|---|---|
+| two cubes, one 0.15 m into a slab | 0.15 up, 875 ns | 0.15 up |
+| cube 0.1 into a compound's floor, 0.2 into its wall | 0.2236 along (0.894, 0.447), 1121 ns | the same |
+
+A pair is asked again after a move unless the move proves it clear. A
+first version kept every pair's answer and asked none again once every
+answer was moved past. That took 748 ns for the cubes, but it was wrong
+in two ways that the tests now catch:
+- A move can push A into a part it was clear of.
+- A mesh pair's answer sums several moves, so moving past it does not
+  clear it.
+
+Asking again costs 128 ns on the cubes.
