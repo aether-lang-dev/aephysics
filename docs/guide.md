@@ -608,6 +608,24 @@ triangles'. A ball of radius 0.1 m spun at 20 rad/s with a minimum of
 and stops without turning back. 0 and 0, the default, is Box3D's twist,
 bit for bit (`tests/test_torsional_friction.ae`).
 
+A material can tell sticking from sliding (#360): `static_friction` beside
+`friction`, PhysX's two coefficients. `friction` is then the sliding one.
+While the friction a contact asks stays within static friction times its
+normal impulse, the contact sticks; past it, the friction is held to
+min(friction x normal impulse, what it asks), as PhysX's solver does. A
+contact mixes the static coefficients with the world's friction callback,
+as it mixes the friction, a material without one counting its friction.
+With 0 on both, the default, the contact has one coefficient and runs as
+Box3D's, bit for bit. A box with sliding 0.4 and static 0.6 holds on a
+28 degree ramp (atan 0.6 is 31.0 degrees) that it slides down at
+g (sin - 0.4 cos) with one coefficient; at 35 degrees it slides at that
+rate with both; tilted back to 15 degrees it slows at g (0.4 cos - sin),
+stops and stays (`tests/test_static_friction.ae`). A load that comes on at
+once, as gravity tilted in one step, unloads the soft contact for a few
+sub-steps as it springs back from its deeper rest, and near the static
+limit the box can slip and slide on: at 28 degrees it does, as PhysX's
+does; at 25 degrees it holds, where PhysX's slides.
+
 A shape's `Filter` decides what it collides with: `category_bits` (what it
 is), `mask_bits` (what it collides with) and `group_index`. Two shapes
 collide when each one's category is in the other's mask. A shared positive
@@ -2002,6 +2020,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   `min_torsional_patch_radius` on a `SurfaceMaterial`): PhysX's torsional
   patch, the twist of a one-point contact held as a patch of that radius
   holds it, so a ball spun in place slows and stops (#357).
+- **Static friction** (`static_friction` on a `SurfaceMaterial`): PhysX's
+  static and dynamic coefficients, a contact sticks under the static one
+  and slides at `friction` (#360).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between
