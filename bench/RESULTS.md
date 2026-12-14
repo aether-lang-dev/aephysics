@@ -614,6 +614,34 @@ tree driven and limited 0.136 against 0.134, the gear train 0.0809
 against 0.0805, the fixed tendon train 0.0887 against 0.0884: within the
 run-to-run noise (about 1%), and every checksum the same to the bit.
 
+### Gear joints against PhysX's (2026-12-13, #335)
+
+The gear train again, as free bodies: 32 wheels of mass 1 and 0.5 kg m^2,
+each on a revolute joint to the world, each geared to the next by a gear
+joint (aephysics ratio -1, PhysX's PxGearJoint ratio +1 with its hinges
+set: both turn neighbours opposite ways), a torque of 1 N m on the first,
+600 steps of 1/60 (bench/articulation.ae and bench/articulation_physx.cpp,
+the same scene). Angles unwound outside the timing; ms per step is the
+step alone, best and worst of 2 to 3 runs.
+
+| | ms per step | first wheel at 1 s | worst coupling |
+|---|---|---|---|
+| aephysics gear joints, 4 sub-steps, 4/4 iterations | 0.037 to 0.040 | 0.031667 | 2.8e-5 |
+| aephysics mimic joints in a tree (above, same run) | 0.090 to 0.094 | 0.0316665 | 2.75e-5 |
+| PhysX TGS, 1 sub-step, 4/1 (its default) | 0.040 to 0.043 | 0.032153 | 1.54e-3 |
+| PhysX TGS, 4 sub-steps, 1/1 | 0.140 to 0.144 | 0.031727 | 1.54e-3 |
+| PhysX TGS, 4 sub-steps, 4/1 | 0.172 to 0.175 | 0.031319 | 1.69e-3 |
+
+At the same sub-steps aephysics's gear joints are 3.5 to 4.4 times faster
+than PhysX's, and as fast as PhysX at its one sub-step default, with the
+coupling held 55 times tighter (PhysX's 1.5e-3 rad is the same at every
+setting, so it is in the joint's own error, not the iterations: not
+traced). Against the same train as mimic joints in one articulation, free
+bodies on gear joints cost 0.42 times as much here: the mimic rows go
+through the tree's factorisation, the gear rows touch two bodies each.
+A tree still wins where the wheels carry other loads the tree must keep
+exact (#290's scene); a gear between two free hinges is now one row.
+
 Not measured: Bullet (an older sequential-impulse design without sub-stepping, the
 collision library under GTA IV/V's RAGE -- Euphoria sat on it, but the
 solver is not where the field is today). Rapier is Rust and its idioms

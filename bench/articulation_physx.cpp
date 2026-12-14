@@ -393,6 +393,71 @@ static void gears_run( int count )
 	scene->release();
 }
 
+// bench/articulation.ae's gear train of free bodies (#335): the same
+// wheels as rigid bodies on revolute joints to the world, each geared to
+// the next by a PxGearJoint (its hinges set), a torque of 1 N m on the
+// first (PhysX's ratio +1 turns these neighbours opposite ways, as
+// aephysics's -1 does); the angles unwound, the first's after 1 s, the worst coupling
+// over the run, the cost of the simulate calls per step.
+static void gears_rigid_run( int count, float ratio )
+{
+	PxScene* scene = make_scene();
+	std::vector<PxRigidDynamic*> wheels;
+	std::vector<PxRevoluteJoint*> hinges;
+	for ( int k = 0; k < count; ++k )
+	{
+		PxRigidDynamic* wheel = g_physics->createRigidDynamic( PxTransform( PxVec3( 0.5f * k, 0.0f, 0.0f ) ) );
+		wheel->setMass( 1.0f );
+		wheel->setMassSpaceInertiaTensor( PxVec3( 0.5f ) );
+		wheel->setLinearDamping( 0.0f );
+		wheel->setAngularDamping( 0.0f );
+		wheel->setMaxAngularVelocity( 1e16f );
+		wheel->setSleepThreshold( 0.0f );
+		wheel->setSolverIterationCounts( g_position_iterations, g_velocity_iterations );
+		scene->addActor( *wheel );
+		PxRevoluteJoint* hinge = PxRevoluteJointCreate( *g_physics, nullptr, PxTransform( PxVec3( 0.5f * k, 0.0f, 0.0f ), x_to_z() ), wheel, PxTransform( PxVec3( 0.0f ), x_to_z() ) );
+		if ( k > 0 )
+		{
+			PxGearJoint* gear = PxGearJointCreate( *g_physics, wheels[k - 1], PxTransform( PxVec3( 0.0f ), x_to_z() ), wheel, PxTransform( PxVec3( 0.0f ), x_to_z() ) );
+			gear->setHinges( hinges[k - 1], hinge );
+			gear->setGearRatio( ratio );
+		}
+		wheels.push_back( wheel );
+		hinges.push_back( hinge );
+	}
+	std::vector<float> total( count, 0.0f ), seen( count );
+	for ( int k = 0; k < count; ++k ) seen[k] = hinges[k]->getAngle();
+	float dt = 1.0f / 60.0f / (float)g_substeps;
+	float worst = 0.0f, first = 0.0f;
+	double took = 0.0;
+	for ( int i = 0; i < STEPS; ++i )
+	{
+		double start = now_ms();
+		for ( int s = 0; s < g_substeps; ++s )
+		{
+			wheels[0]->addTorque( PxVec3( 0.0f, 0.0f, 1.0f ) );
+			scene->simulate( dt );
+			scene->fetchResults( true );
+		}
+		took += now_ms() - start;
+		for ( int k = 0; k < count; ++k )
+		{
+			float now = hinges[k]->getAngle();
+			float d = now - seen[k];
+			if ( d > PxPi ) d -= PxTwoPi;
+			if ( d < -PxPi ) d += PxTwoPi;
+			total[k] += d;
+			seen[k] = now;
+		}
+		if ( i == 59 ) first = total[0];
+		for ( int k = 0; k + 1 < count; ++k )
+			worst = PxMax( worst, PxAbs( total[k] + total[k + 1] ) );
+	}
+	printf( "physx joints: gear train of free bodies: %d wheels, %d gear joints (ratio %g), %d steps %.3f ms, %.6f ms per step (first wheel at 1 s %.6f rad, closed form %.6f; worst coupling %g rad)\n",
+			count, count - 1, ratio, STEPS, took, took / STEPS, first, 0.5f / ( 0.5f * count ), worst );
+	scene->release();
+}
+
 // bench/articulation.ae's tendon train (#252 part F): the gear train with
 // a fixed tendon for each mimic joint, L = q_k + q_k+1 pulled to 0 by a
 // spring of `stiffness` N m/rad, critically damped for two wheels. The
@@ -555,6 +620,7 @@ int main( int argc, char** argv )
 	time_calls();
 	scene_run( "tree in a world, driven and limited", tree_ground_driven, true );
 	gears_run( 32 );
+	gears_rigid_run( 32, 1.0f );
 	tendons_run( 32, 10000.0f );
 	spatial_run( 32, 1000.0f );
 
