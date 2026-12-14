@@ -116,7 +116,7 @@ The world definition's fields, with their defaults:
 | `restitution_threshold` | 1 | approach speed below which nothing bounces |
 | `hit_event_threshold` | 1 | approach speed that makes a hit event |
 | `maximum_linear_speed` | 400 | m/s |
-| `friction_callback`, `restitution_callback` | geometric mean, maximum | how two materials mix |
+| `friction_callback`, `restitution_callback` | geometric mean, maximum | how two materials mix, unless a material sets a combine mode |
 | `enable_kinematic_static_softness`, `enable_kinematic_speculation`, `enable_travel_speculation`, `enable_round_contacts`, `enable_impact_response`, `canonical_begin_order`, `loaded_contacts`, `loaded_limits` | false | see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d) |
 
 Most settings can change between steps through `physics_world`:
@@ -625,6 +625,22 @@ once, as gravity tilted in one step, unloads the soft contact for a few
 sub-steps as it springs back from its deeper rest, and near the static
 limit the box can slip and slide on: at 28 degrees it does, as PhysX's
 does; at 25 degrees it holds, where PhysX's slides.
+
+A material can say how its coefficients combine with the other
+material's (#363), as PhysX's `PxCombineMode`: `friction_combine` and
+`restitution_combine`, each `material.COMBINE_WORLD` (the default, the
+world's `friction_callback` or `restitution_callback`),
+`COMBINE_AVERAGE` ((a + b) / 2), `COMBINE_MIN`, `COMBINE_MULTIPLY` (a b)
+or `COMBINE_MAX`. A pair takes the larger of its two materials' modes in
+that order, so ice set to `COMBINE_MIN` stays slippery against any
+material that keeps the world's mixing, and rubber set to `COMBINE_MAX`
+grips whatever it meets. Static friction combines in the friction's mode.
+A material's `flags` may hold `material.DISABLE_FRICTION`
+(`PxMaterialFlag::eDISABLE_FRICTION`): its contacts have no friction and
+no static friction, whatever the other material says. A mesh's
+per-triangle materials follow the same rules, triangle by triangle. With
+every material at `COMBINE_WORLD` and no flags, the default, mixing is
+Box3D's, bit for bit (`tests/test_combine_modes.ae`).
 
 A shape's `Filter` decides what it collides with: `category_bits` (what it
 is), `mask_bits` (what it collides with) and `group_index`. Two shapes
@@ -2023,6 +2039,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Static friction** (`static_friction` on a `SurfaceMaterial`): PhysX's
   static and dynamic coefficients, a contact sticks under the static one
   and slides at `friction` (#360).
+- **Combine modes** (`friction_combine`, `restitution_combine` and `flags`
+  on a `SurfaceMaterial`): PhysX's average, min, multiply and max per
+  material, the larger mode winning, and its disabled friction (#363).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between
