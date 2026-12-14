@@ -240,12 +240,12 @@ The ten kinds:
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
-| compound | spheres, capsules, hulls, meshes, cylinders and ellipsoids baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
+| compound | spheres, capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
 spheres, capsules, hulls, cylinders, ellipsoids, cones and rounded boxes, never with each
 other, so they belong on static and kinematic bodies. A compound's children are spheres,
-capsules, hulls, meshes, cylinders and ellipsoids (cone and rounded box children are #353).
+capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes.
 
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
@@ -275,6 +275,27 @@ a 5 cm ball at 300 m/s stops on a flat one 4 cm thick
 (`tests/test_compound_ellipsoid.ae`). A compound's bytes carry them, and a
 block whose ellipsoid is flat or off the numbers, or whose material is past
 the table, is refused.
+
+**A compound's cones and rounded boxes (#353).** `CompoundConeDef { cone,
+material, rounding }` in the definition's `cones` and `cone_count` (the
+cone as a cone shape takes it: its base's centre, its apex and its base's
+radius in the compound's frame) and `CompoundRoundedBoxDef { box,
+material, rounding }` in `boxes` and `box_count` (a `RoundedBox`: its
+centre and rotation in the compound's frame and its outer half extents),
+each with its rounding, 0 for sharp. They come last in the child order,
+the cones after the ellipsoids, then the boxes: a track's traffic cones,
+crates and barrier blocks baked into one static shape. A cone or box child
+is the lone shape in every query and contact: rays, a cast ball, overlaps
+and the mover's planes give what the lone one gives, to the bit, with the
+child's index and material; a box set on a compound's crate or upturned
+cone runs the course it runs on the lone one, to the bit, and dropped on
+it, within 2e-15 m (a compound's child pair begins when the other shape's
+fat box meets the child's own box, a step after a lone static shape's
+would, so GJK starts from a different warm start); a 5 cm ball at 300 m/s
+stops on a rounded slab 4 cm thick (`tests/test_compound_cone_box.ae`). A
+compound's bytes carry them, and a block whose cone or box is flat, rounded
+past its core, off the numbers or not a unit rotation, or whose material
+is past the table, is refused.
 
 **Cylinders (#305).** A cylinder rolls as a wheel rolls. Its contacts are
 PhysX 5.13's convex core (`aephysics.convex_core`, from PhysX's
