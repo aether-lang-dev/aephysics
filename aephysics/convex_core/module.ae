@@ -27,7 +27,7 @@ exports (
     ConvexShape, ContactPatch, GjkResult, GjkSeed, empty_seed,
     convex_shape, point_core, segment_core, cylinder_core, cone_core, cone_sine, cone_inset, points_core, box_core, ellipsoid_core, ellipsoid_ball_radius,
     convex_support, support_local, convex_bounds_lower, convex_bounds_upper,
-    gjk_distance, gjk_distance_from, gjk_distance_seeded, signed_distance, rounded_inside, certified_distance,
+    gjk_distance, gjk_distance_from, gjk_distance_seeded, signed_distance, rounded_inside, certified_distance, ray_enter_torus,
     generate_contacts, generate_contacts_from, generate_contacts_seeded, generate_plane_contacts, patch_point, patch_depth
 )
 
@@ -1774,4 +1774,226 @@ generate_plane_contacts(n: Vec3, d: float, b: *ConvexShape, contact_distance: fl
         poly_push(&out.points, math.sub(p, math.mul_sv(0.5 * di, n)), di)
         i = i + 1
     }
+}
+
+// --- rays against round pieces (#355) ---------------------------------------------------------------
+
+// A polynomial of degree four or less in u: c0 + c1 u + ... + c4 u^4.
+struct Quartic {
+    c0: float
+    c1: float
+    c2: float
+    c3: float
+    c4: float
+}
+
+quartic_at(q: Quartic, u: float) -> float {
+    return (((q.c4 * u + q.c3) * u + q.c2) * u + q.c1) * u + q.c0
+}
+
+quartic_derivative(q: Quartic) -> Quartic {
+    return Quartic { c0: q.c1, c1: 2.0 * q.c2, c2: 3.0 * q.c3, c3: 4.0 * q.c4, c4: 0.0 }
+}
+
+// Up to four roots, ascending.
+struct Roots {
+    count: int
+    r0: float
+    r1: float
+    r2: float
+    r3: float
+}
+
+roots_get(r: *Roots, i: int) -> float {
+    if i == 0 { return r.r0 }
+    if i == 1 { return r.r1 }
+    if i == 2 { return r.r2 }
+    return r.r3
+}
+
+roots_push(r: *Roots, value: float) {
+    if r.count == 0 { r.r0 = value }
+    else if r.count == 1 { r.r1 = value }
+    else if r.count == 2 { r.r2 = value }
+    else { r.r3 = value }
+    r.count = r.count + 1
+}
+
+// The root of q between a and b, where q changes sign (or q(b) is 0):
+// Newton's steps from the middle, each kept inside the bracket the signs
+// so far leave (halving it when a step would leave it), until a step
+// moves less than a part in 10^15.
+quartic_solve(q: Quartic, a: float, b: float) -> float {
+    dq = quartic_derivative(q)
+    lo = a
+    hi = b
+    positive = quartic_at(q, lo) > 0.0
+    u = 0.5 * (lo + hi)
+    i = 0
+    while i < 100 {
+        f = quartic_at(q, u)
+        if f == 0.0 { return u }
+        if (f > 0.0) == positive { lo = u } else { hi = u }
+        slope = quartic_at(dq, u)
+        next = 0.5 * (lo + hi)
+        if slope != 0.0 {
+            step = u - f / slope
+            if step > lo && step < hi { next = step }
+        }
+        if math.abs_float(next - u) <= 1.0e-15 * (1.0 + math.abs_float(u)) { return next }
+        u = next
+        i = i + 1
+    }
+    return u
+}
+
+// q's roots strictly between lo and hi, ascending, for q of degree
+// `degree` at most: a quadratic's in closed form; a higher one's between
+// consecutive roots of its derivative, where q is monotone, so each piece
+// holds at most one root, found where q changes sign (quartic_solve), or
+// at a piece's end where q is zero (a double root, a tangent). No closed
+// form past the quadratic: Ferrari's quartic loses the grazing roots.
+quartic_roots(q: Quartic, degree: int, lo: float, hi: float) -> Roots {
+    out = Roots { count: 0, r0: 0.0, r1: 0.0, r2: 0.0, r3: 0.0 }
+    if degree <= 0 { return out }
+    if degree == 1 || (degree == 2 && q.c2 == 0.0) {
+        if q.c1 != 0.0 {
+            u = (0.0 - q.c0) / q.c1
+            if u > lo && u < hi { roots_push(&out, u) }
+        }
+        return out
+    }
+    if degree == 2 {
+        disc = q.c1 * q.c1 - 4.0 * q.c2 * q.c0
+        if disc < 0.0 { return out }
+        // The pair without cancellation: w = -(c1 + sign(c1) sqrt) / 2.
+        w = 0.0 - 0.5 * (q.c1 + math.sqrt_float(disc))
+        if q.c1 < 0.0 { w = 0.0 - 0.5 * (q.c1 - math.sqrt_float(disc)) }
+        u1 = w / q.c2
+        u2 = u1
+        if w != 0.0 { u2 = q.c0 / w }
+        if u2 < u1 {
+            swap = u1
+            u1 = u2
+            u2 = swap
+        }
+        if u1 > lo && u1 < hi { roots_push(&out, u1) }
+        if u2 > lo && u2 < hi && u2 != u1 { roots_push(&out, u2) }
+        return out
+    }
+    turns = quartic_roots(quartic_derivative(q), degree - 1, lo, hi)
+    a = lo
+    fa = quartic_at(q, a)
+    i = 0
+    while i <= turns.count {
+        b = hi
+        if i < turns.count { b = roots_get(&turns, i) }
+        fb = quartic_at(q, b)
+        if (fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0) { roots_push(&out, quartic_solve(q, a, b)) }
+        else if fb == 0.0 && b < hi { roots_push(&out, b) }
+        a = b
+        fa = fb
+        i = i + 1
+    }
+    return out
+}
+
+// Where a ray o + t d, t in [0, best], first enters the solid torus about
+// the x axis centred at x = cx, its tube of radius `minor` around the
+// circle of radius `major`: the first t at which
+// F = (|p|^2 + major^2 - minor^2)^2 - 4 major^2 (p.y^2 + p.z^2) <= 0, p
+// the point from the centre. The quartic is set up from where the ray
+// enters the torus's bounding ball, slab and cylinder, so its
+// coefficients are of the torus's size and not the ray's, and F's first fall to zero is found on
+// its monotone pieces (quartic_roots), a grazing ray's included. -1 when
+// it does not enter.
+ray_enter_torus(o: Vec3, d: Vec3, cx: float, major: float, minor: float, best: float) -> float {
+    dd = math.dot(d, d)
+    if dd < math.TINY * math.TINY { return 0.0 - 1.0 }
+    p = math.vec3(o.x - cx, o.y, o.z)
+    reach = major + minor
+    half_b = math.dot(p, d)
+    c = math.dot(p, p) - reach * reach
+    disc = half_b * half_b - dd * c
+    if disc < 0.0 { return 0.0 - 1.0 }
+    root = math.sqrt_float(disc)
+    start = 0.0
+    if c > 0.0 {
+        if half_b >= 0.0 { return 0.0 - 1.0 }
+        start = c / (root - half_b)
+    }
+    leave = (root - half_b) / dd
+    // And within the slab |p.x| <= minor and the cylinder of radius
+    // major + minor about the axis that also hold the torus.
+    if math.abs_float(d.x) < math.TINY {
+        if math.abs_float(p.x) > minor { return 0.0 - 1.0 }
+    } else {
+        t1 = (0.0 - minor - p.x) / d.x
+        t2 = (minor - p.x) / d.x
+        start = math.max_float(start, math.min_float(t1, t2))
+        leave = math.min_float(leave, math.max_float(t1, t2))
+    }
+    a = d.y * d.y + d.z * d.z
+    if a >= math.TINY * math.TINY {
+        b = p.y * d.y + p.z * d.z
+        k = p.y * p.y + p.z * p.z - reach * reach
+        across = b * b - a * k
+        if across < 0.0 { return 0.0 - 1.0 }
+        r = math.sqrt_float(across)
+        start = math.max_float(start, (0.0 - b - r) / a)
+        leave = math.min_float(leave, (r - b) / a)
+    }
+    if start > best || start > leave { return 0.0 - 1.0 }
+    hi = math.min_float(best, leave) - start
+    q = math.mul_add(p, start, d)
+    // F along q + u d.
+    g2 = dd
+    g1 = 2.0 * math.dot(q, d)
+    g0 = math.dot(q, q) + major * major - minor * minor
+    e2 = d.y * d.y + d.z * d.z
+    e1 = q.y * d.y + q.z * d.z
+    e0 = q.y * q.y + q.z * q.z
+    k = 4.0 * major * major
+    f = Quartic {
+        c0: g0 * g0 - k * e0,
+        c1: 2.0 * g1 * g0 - 2.0 * k * e1,
+        c2: g1 * g1 + 2.0 * g2 * g0 - k * e2,
+        c3: 2.0 * g2 * g1,
+        c4: g2 * g2
+    }
+    if quartic_at(f, 0.0) <= 0.0 { return start }
+    if hi <= 0.0 { return 0.0 - 1.0 }
+    u = first_fall(f, hi)
+    if u < 0.0 { return 0.0 - 1.0 }
+    return start + u
+}
+
+// The first u in [0, hi] where f, positive at 0, falls to zero, or -1:
+// along f's monotone pieces in order, each turning point (a root of f's
+// cubic derivative, itself found between the roots of its quadratic
+// derivative) found only when the pieces before it stayed positive.
+first_fall(f: Quartic, hi: float) -> float {
+    g = quartic_derivative(f)
+    turns = quartic_roots(quartic_derivative(g), 2, 0.0, hi)
+    last = 0.0
+    a = 0.0
+    ga = quartic_at(g, a)
+    i = 0
+    while i <= turns.count {
+        b = hi
+        if i < turns.count { b = roots_get(&turns, i) }
+        gb = quartic_at(g, b)
+        turn = 0.0 - 1.0
+        if (ga < 0.0 && gb > 0.0) || (ga > 0.0 && gb < 0.0) { turn = quartic_solve(g, a, b) }
+        else if gb == 0.0 && b < hi { turn = b }
+        if turn >= 0.0 {
+            if quartic_at(f, turn) <= 0.0 { return quartic_solve(f, last, turn) }
+            last = turn
+        }
+        a = b
+        ga = gb
+        i = i + 1
+    }
+    if quartic_at(f, hi) <= 0.0 { return quartic_solve(f, last, hi) }
+    return 0.0 - 1.0
 }

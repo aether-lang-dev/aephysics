@@ -345,7 +345,13 @@ reaches x = 3.17 m on top of the step when rounded by 5 cm. Its mass is the
 rounded solid's (Steiner's volume: 54.60 kg at density 1000 against the
 sharp cylinder's 56.55), its moments the solid's sliced along its axis.
 Rays meet the rim on its torus, 7 mm past the sharp corner along the
-diagonal. The continuous sweep takes its sharp outline, which
+diagonal. A rounded ray is exact (#355): the caps' planes and the side in
+closed form, and only when neither takes the ray (their planes and
+cylinder bound the solid, so a hit on them is the first) each rim's
+torus, its quartic solved on its monotone pieces, so a ray grazing a rim
+a micrometre inside its outline hits its tube and a micrometre outside
+misses, within 5e-16 m of marching the solid, at 94 ns a ray against
+PhysX's GJK ray cast's 545 (`bench/rounded_rays.ae`). The continuous sweep takes its sharp outline, which
 holds it, so a fast one stops no later than it would and a rolling one
 costs what a sharp one does. A rounding must be at least zero and less than half the
 cylinder's length and less than its radius; zero is the sharp cylinder.
@@ -409,9 +415,10 @@ I = 3/10 mr² about its axis and m(3/20 r² + 3/80 h²) across; a rounded
 cone's by the profile's discs, within a part in 10⁶ of slicing it. Its
 bounds are exact under any rotation (the base's disc and the apex), its
 area and its shadow are the closed forms (a rounded cone's the core's
-grown by the rounding, Steiner's sum), rays meet the exact surface
-(sphere tracing on the core for a rounded one), and shape casts, overlaps
-and the mover's planes run GJK on the core.
+grown by the rounding, Steiner's sum), rays meet the exact surface (a
+rounded one's base, band, rim torus and apex ball, as the rounded
+cylinder's), and shape casts, overlaps and the mover's planes run GJK on
+the core.
 
 Its contact is predicted through the sub-steps from the points moved back
 along the normal by the surface's radius of curvature where they touch:
