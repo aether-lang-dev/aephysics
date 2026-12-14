@@ -102,6 +102,8 @@ exports (
     body_set_max_depenetration_velocity, body_get_max_depenetration_velocity, body_set_max_contact_impulse, body_get_max_contact_impulse,
     HAS_SPEED_LIMITS, body_set_max_linear_velocity, body_get_max_linear_velocity, body_set_max_angular_velocity, body_get_max_angular_velocity,
     OP_BODY_SET_MAX_LINEAR_VELOCITY, OP_BODY_SET_MAX_ANGULAR_VELOCITY,
+    HAS_FORCE_THRESHOLD, body_set_contact_force_threshold, body_get_contact_force_threshold, OP_BODY_SET_CONTACT_FORCE_THRESHOLD,
+    ContactForceEvent, FORCE_BEGIN, FORCE_PERSIST, FORCE_END, report_force_events, world_contact_force_event_count, world_contact_force_event,
     world_set_dominance_group_pair, world_get_dominance_group_pair, is_pushed_by, contact_held_sides, pair_contact_speed, pair_max_contact_impulse,
     body_is_awake, body_set_awake, body_reset_sleep_time, body_is_enabled, body_is_sleep_enabled, body_enable_sleep,
     body_set_sleep_threshold, body_get_sleep_threshold, body_set_order_key, body_get_order_key, body_get_shape_count, body_get_shapes, body_compute_aabb,
@@ -291,6 +293,10 @@ const DOMINANCE_SHIFT = 20
 // PhysX's per-body speed caps (#369): a body that sets either carries
 // HAS_SPEED_LIMITS, so the integration reads its caps only then.
 const HAS_SPEED_LIMITS = 0x00040000
+// PhysX's contact force threshold (#371): a body that sets one carries
+// HAS_FORCE_THRESHOLD, and the world's list of such bodies is walked after
+// each step for the force events.
+const HAS_FORCE_THRESHOLD = 0x00080000
 const DOMINANCE_MASK = 0x01F00000
 const DOMINANCE_GROUPS = 32
 const FIXED_ROTATION = 0x00000038
@@ -467,6 +473,11 @@ struct BodyDef {
     // holds a body that allows fast rotation too.
     max_linear_velocity: float
     max_angular_velocity: float
+    // PhysX's contact report threshold (#371), N: the world reports when
+    // the mean force of the contacts between this body and another over a
+    // step passes it (the smaller of the two bodies'), and when it falls
+    // back. MAX_FLOAT for none.
+    contact_force_threshold: float
 }
 
 struct ShapeDef {
@@ -1022,7 +1033,7 @@ default_body_def() -> BodyDef {
                      motion_locks: MotionLocks { linear_x: false, linear_y: false, linear_z: false, angular_x: false, angular_y: false, angular_z: false },
                      enable_sleep: true, is_awake: true, is_bullet: false, is_enabled: true, allow_fast_rotation: false, enable_contact_recycling: true, order_key: 0 - 1,
                      dominance_group: 0, max_depenetration_velocity: 0.0, max_contact_impulse: math.MAX_FLOAT,
-                     max_linear_velocity: math.MAX_FLOAT, max_angular_velocity: math.MAX_FLOAT }
+                     max_linear_velocity: math.MAX_FLOAT, max_angular_velocity: math.MAX_FLOAT, contact_force_threshold: math.MAX_FLOAT }
 }
 
 default_shape_def() -> ShapeDef {
@@ -1132,6 +1143,7 @@ struct BodySim {
     max_contact_impulse: f32        // a point's in one step (#339)
     max_linear_velocity: f32        // m/s (#369)
     max_angular_velocity: f32       // rad/s (#369)
+    contact_force_threshold: f32    // N (#371)
 }
 
 // A shape in the world: its geometry (the shape module's Shape, with
@@ -2143,6 +2155,11 @@ struct World {
     modify_table: Buffer           // int by contact id: the contact's record
     body_move_events: Buffer       // BodyMoveEvent, one per awake body after a step
     contact_hit_events: Buffer     // ContactHitEvent
+    contact_force_events: Buffer   // ContactForceEvent (#371)
+    force_bodies: Buffer           // int: the bodies with a contact force threshold, in id order
+    force_bodies_dirty: bool       // a threshold or the bodies changed since force_bodies was taken
+    force_pairs: Buffer            // ForcePair: the last step's pairs past their threshold, in (A, B) order
+    force_pairs_next: Buffer       // ForcePair: this step's, being taken
     joint_events: Buffer           // JointEvent
     step_listeners: Buffer         // StepListener, called at each step's start (aephysics.physics_world)
     listener_depth: int            // how many calls of the listeners are under way
@@ -2530,6 +2547,11 @@ init_world_contents(w: *World, def: *WorldDef) {
     w.sensor_event_bits = basics.bitset_create(64)
     w.body_move_events = basics.buffer_create(sizeof(BodyMoveEvent), math.max_int(16, def.dynamic_body_count))
     w.contact_hit_events = basics.buffer_create(sizeof(ContactHitEvent), 4)
+    w.contact_force_events = basics.buffer_create(sizeof(ContactForceEvent), 4)
+    w.force_bodies = basics.buffer_create(sizeof(int), 4)
+    w.force_bodies_dirty = true
+    w.force_pairs = basics.buffer_create(sizeof(ForcePair), 4)
+    w.force_pairs_next = basics.buffer_create(sizeof(ForcePair), 4)
     w.modify_records = basics.buffer_create(sizeof(ContactModify), 0)
     w.modify_manifolds = basics.buffer_create(sizeof(Manifold), 0)
     w.modify_points = basics.buffer_create(sizeof(PointModify), 0)
@@ -2654,6 +2676,10 @@ free_world_contents(w: *World) {
     basics.bitset_destroy(&w.sensor_event_bits)
     basics.buffer_destroy(&w.body_move_events)
     basics.buffer_destroy(&w.contact_hit_events)
+    basics.buffer_destroy(&w.contact_force_events)
+    basics.buffer_destroy(&w.force_bodies)
+    basics.buffer_destroy(&w.force_pairs)
+    basics.buffer_destroy(&w.force_pairs_next)
     basics.buffer_destroy(&w.modify_records)
     basics.buffer_destroy(&w.modify_manifolds)
     basics.buffer_destroy(&w.modify_points)
@@ -2991,6 +3017,7 @@ valid_body_def(def: *BodyDef) -> bool {
     if def.dominance_group < 0 || def.dominance_group >= DOMINANCE_GROUPS { return false }
     if valid_nonnegative(def.max_depenetration_velocity) == false || valid_contact_impulse(def.max_contact_impulse) == false { return false }
     if valid_contact_impulse(def.max_linear_velocity) == false || valid_contact_impulse(def.max_angular_velocity) == false { return false }
+    if valid_contact_impulse(def.contact_force_threshold) == false { return false }
     return math.is_valid_float(def.gravity_scale)
 }
 
@@ -3058,7 +3085,12 @@ create_body_internal(world_id: WorldId, def: *BodyDef) -> BodyId {
     sim.max_contact_impulse = def.max_contact_impulse as f32
     sim.max_linear_velocity = math.min_float(def.max_linear_velocity, math.MAX_FLOAT) as f32
     sim.max_angular_velocity = math.min_float(def.max_angular_velocity, math.MAX_FLOAT) as f32
+    sim.contact_force_threshold = math.min_float(def.contact_force_threshold, math.MAX_FLOAT) as f32
     flags = lock_flags | contact_limit_flags(def.dominance_group, sim) | speed_limit_flags(sim)
+    if (sim.contact_force_threshold as float) < math.MAX_FLOAT {
+        flags = flags | HAS_FORCE_THRESHOLD
+        w.force_bodies_dirty = true
+    }
     if def.is_bullet { flags = flags | IS_BULLET }
     if def.allow_fast_rotation { flags = flags | ALLOW_FAST_ROTATION }
     if def.kind == BODY_DYNAMIC { flags = flags | DYNAMIC_FLAG }
@@ -3135,6 +3167,7 @@ destroy_body_unrecorded(id: BodyId) {
     if w.locked { return }
     w.locked = true
     body = body_at(w, id.index1 - 1)
+    if (body.flags & HAS_FORCE_THRESHOLD) != 0 { w.force_bodies_dirty = true }
     // Bodies attached through joints or contacts wake, even when this one is static.
     key = body.head_joint_key
     while key != NULL_INDEX {
@@ -3623,7 +3656,7 @@ struct RecordedGeometry {
 // is one older players cannot read; a new minor version only adds records,
 // which older players skip.
 const RECORDING_MAGIC = 0x43525041    // "APRC", little-endian
-const RECORDING_MAJOR_VERSION = 10      // 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232); 4: a shape definition its rest offset (#254); 5: a body definition its contact controls (#337); 6: a material its torsional patch radii (#357); 7: a material its static friction (#360); 8: a material its combine modes and flags (#363); 9: a shape definition its contact modification flag (#367); 10: a body definition its speed caps (#369)
+const RECORDING_MAJOR_VERSION = 11      // 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232); 4: a shape definition its rest offset (#254); 5: a body definition its contact controls (#337); 6: a material its torsional patch radii (#357); 7: a material its static friction (#360); 8: a material its combine modes and flags (#363); 9: a shape definition its contact modification flag (#367); 10: a body definition its speed caps (#369); 11: its contact force threshold (#371)
 const RECORDING_MINOR_VERSION = 3       // 1: articulations (#270); 2: a joint's serial flag (#248); 3: vehicles (#247)
 const RECORDING_HEADER_BYTES = 32
 
@@ -3847,6 +3880,7 @@ const OP_SHAPE_SET_ROUNDED_BOX = 217
 const OP_SHAPE_ENABLE_CONTACT_MODIFICATION = 218
 const OP_BODY_SET_MAX_LINEAR_VELOCITY = 219
 const OP_BODY_SET_MAX_ANGULAR_VELOCITY = 220
+const OP_BODY_SET_CONTACT_FORCE_THRESHOLD = 221
 
 // The world's recording set aside while a call makes or frees what its
 // own record stands for (a vehicle's anchor and joint, #247), so a replay
@@ -4252,6 +4286,7 @@ rec_body_def(r: *Recording, v: *BodyDef) {
     rec_float(r, v.max_contact_impulse)
     rec_float(r, v.max_linear_velocity)
     rec_float(r, v.max_angular_velocity)
+    rec_float(r, v.contact_force_threshold)
 }
 rec_body_def_value(r: *Recording, v: BodyDef) { rec_body_def(r, &v) }
 
@@ -5847,6 +5882,265 @@ body_set_max_angular_velocity(id: BodyId, speed: float) {
     refresh_speed_limits(w, body)
 }
 body_get_max_angular_velocity(id: BodyId) -> float { w = body_world(id); return get_body_sim(w, get_body_full_id(w, id)).max_angular_velocity as float }
+
+// --- PhysX's contact force threshold events (#371) ----------------------------
+
+// PhysX's PxRigidBody::setContactReportThreshold: N, MAX_FLOAT for none.
+body_set_contact_force_threshold(id: BodyId, force: float) {
+    if recording_on(id.world0) { recorder = rec_begin(id.world0, OP_BODY_SET_CONTACT_FORCE_THRESHOLD); rec_id(recorder, id.index1, id.generation); rec_float(recorder, force); rec_end(recorder) }
+    if valid_contact_impulse(force) == false { return }
+    w = body_world(id)
+    body = get_body_full_id(w, id)
+    get_body_sim(w, body).contact_force_threshold = math.min_float(force, math.MAX_FLOAT) as f32
+    body.flags = body.flags & (0 - 1 - HAS_FORCE_THRESHOLD)
+    if force < math.MAX_FLOAT { body.flags = body.flags | HAS_FORCE_THRESHOLD }
+    sync_body_flags(w, body)
+    w.force_bodies_dirty = true
+}
+body_get_contact_force_threshold(id: BodyId) -> float { w = body_world(id); return get_body_sim(w, get_body_full_id(w, id)).contact_force_threshold as float }
+
+const FORCE_BEGIN = 0       // the pair's force passed the threshold this step (PhysX's eNOTIFY_THRESHOLD_FORCE_FOUND)
+const FORCE_PERSIST = 1     // and stayed past it (_PERSISTS)
+const FORCE_END = 2         // fell back below it, or the pair stopped touching or slept (_LOST)
+
+// A pair of bodies whose contacts' mean force over the last step passed
+// the smaller of their thresholds, or fell back. `force` is that mean
+// force (N), 0 in an end event whose pair no longer touches; `point` the
+// point that carried most of it and `normal` the contact's normal there,
+// from body A to body B; the shapes, the first touching contact's.
+struct ContactForceEvent {
+    kind: int
+    body_id_a: BodyId
+    body_id_b: BodyId
+    shape_id_a: ShapeId
+    shape_id_b: ShapeId
+    force: float
+    point: Vec3
+    normal: Vec3
+}
+
+// A pair of bodies over one step (body_a < body_b).
+struct ForcePair {
+    body_a: int
+    body_b: int
+    event: ContactForceEvent
+    impulse: float
+    threshold: float
+    best: float
+}
+
+world_contact_force_event_count(w: *World) -> int { return w.contact_force_events.count }
+world_contact_force_event(w: *World, index: int) -> ContactForceEvent { return (w.contact_force_events.data as ContactForceEvent[])[index] }
+
+force_pair_at(b: *Buffer, index: int) -> *ForcePair { return (b.data + index * sizeof(ForcePair)) as *ForcePair }
+
+// The bodies with a threshold, in id order, taken again only after one
+// changed (a threshold set, a body made or destroyed, a world loaded).
+rebuild_force_bodies(w: *World) {
+    basics.buffer_clear(&w.force_bodies)
+    i = 0
+    while i < w.bodies.count {
+        body = body_at(w, i)
+        if body.id == i && (body.flags & HAS_FORCE_THRESHOLD) != 0 {
+            // The push first, then the block it may have moved: in one
+            // expression C may read the old block before the push (clang
+            // did, on macOS).
+            slot = basics.buffer_push(&w.force_bodies)
+            (w.force_bodies.data as int[])[slot] = i
+        }
+        i = i + 1
+    }
+    w.force_bodies_dirty = false
+}
+
+// The pair's contacts' normal impulse over the step, added to `p`, and the
+// point that carried most of it; `flip` when the contact's shape A is on
+// the pair's body B.
+add_contact_force(w: *World, c: *Contact, p: *ForcePair, flip: bool) {
+    k = 0
+    while k < c.manifold_count {
+        m = manifold_at(c, k)
+        j = 0
+        while j < m.point_count {
+            mp = manifold_point_at(m, j)
+            impulse = mp.total_normal_impulse as float
+            p.impulse = p.impulse + impulse
+            if impulse > p.best {
+                p.best = impulse
+                sim_a = get_body_sim(w, body_at(w, c.edge_a.body_id))
+                sim_b = get_body_sim(w, body_at(w, c.edge_b.body_id))
+                p.event.point = math.add(math.lerp(sim_a.center, sim_b.center, 0.5), math.lerp(math.widen3(mp.anchor_a), math.widen3(mp.anchor_b), 0.5))
+                p.event.normal = math.widen3(m.normal)
+                if flip { p.event.normal = math.neg(p.event.normal) }
+            }
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+// After a step of `dt`: each pair of touching bodies, one of which sets a
+// threshold and one of which is awake, its contacts' normal impulse over
+// the step summed across their shapes (PhysX's ThresholdTable), and the
+// pairs whose mean force passed the smaller threshold compared with the
+// last step's (PxsForceThresholdTask, checkForceThresholdContactEvents).
+report_force_events(w: *World, dt: float) {
+    basics.buffer_clear(&w.contact_force_events)
+    if w.force_bodies_dirty { rebuild_force_bodies(w) }
+    if w.force_bodies.count == 0 && w.force_pairs.count == 0 { return }
+    current = &w.force_pairs_next
+    basics.buffer_clear(current)
+    ids = w.force_bodies.data as int[]
+    n = 0
+    while n < w.force_bodies.count {
+        body_id = ids[n]
+        body = body_at(w, body_id)
+        threshold = get_body_sim(w, body).contact_force_threshold as float
+        first = current.count
+        key = body.head_contact_key
+        while key != NULL_INDEX {
+            c = contact_at(w, key >> 1)
+            on_b = (key & 1) != 0
+            key = contact_edge_next(w, key)
+            if (c.flags & CONTACT_TOUCHING) == 0 { continue }
+            other_id = c.edge_b.body_id
+            if on_b { other_id = c.edge_a.body_id }
+            other = body_at(w, other_id)
+            if body.set_index != AWAKE_SET && other.set_index != AWAKE_SET { continue }
+            // A pair of two such bodies is the lower one's.
+            if (other.flags & HAS_FORCE_THRESHOLD) != 0 && other_id < body_id { continue }
+            pair_threshold = threshold
+            if (other.flags & HAS_FORCE_THRESHOLD) != 0 { pair_threshold = math.min_float(threshold, get_body_sim(w, other).contact_force_threshold as float) }
+            index = first
+            while index < current.count && force_pair_at(current, index).body_b + force_pair_at(current, index).body_a - body_id != other_id { index = index + 1 }
+            if index == current.count {
+                basics.buffer_push(current)
+                p = force_pair_at(current, index)
+                p.body_a = math.min_int(body_id, other_id)
+                p.body_b = math.max_int(body_id, other_id)
+                p.impulse = 0.0
+                p.best = 0.0 - 1.0
+                p.threshold = pair_threshold
+                p.event.kind = FORCE_BEGIN
+                p.event.body_id_a = make_body_id(w, p.body_a)
+                p.event.body_id_b = make_body_id(w, p.body_b)
+                shape_a = world_shape_at(w, c.shape_id_a)
+                shape_b = world_shape_at(w, c.shape_id_b)
+                if shape_a.body_id == p.body_a {
+                    p.event.shape_id_a = make_shape_id(w, shape_a)
+                    p.event.shape_id_b = make_shape_id(w, shape_b)
+                } else {
+                    p.event.shape_id_a = make_shape_id(w, shape_b)
+                    p.event.shape_id_b = make_shape_id(w, shape_a)
+                }
+                p.event.point = math.vec3_zero()
+                p.event.normal = math.vec3_zero()
+            }
+            p = force_pair_at(current, index)
+            add_contact_force(w, c, p, c.edge_a.body_id != p.body_a)
+        }
+        n = n + 1
+    }
+    // Only the pairs past their threshold stay, in (A, B) order.
+    kept = 0
+    i = 0
+    while i < current.count {
+        p = force_pair_at(current, i)
+        if p.impulse > p.threshold * dt {
+            p.event.force = p.impulse / dt
+            if kept != i { memcpy(force_pair_at(current, kept) as ptr, p as ptr, sizeof(ForcePair)) }
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    current.count = kept
+    if kept > 1 { sort_force_pairs(current, 0, kept - 1) }
+    // Against the last step's: begin, persist, end.
+    before = &w.force_pairs
+    a = 0
+    b = 0
+    while a < current.count || b < before.count {
+        take_new = b >= before.count || (a < current.count && force_pair_less(force_pair_at(current, a), force_pair_at(before, b)))
+        take_old = a >= current.count || (b < before.count && force_pair_less(force_pair_at(before, b), force_pair_at(current, a)))
+        index = basics.buffer_push(&w.contact_force_events)
+        events = w.contact_force_events.data as ContactForceEvent[]
+        if take_new {
+            events[index] = force_pair_at(current, a).event
+            events[index].kind = FORCE_BEGIN
+            a = a + 1
+        } else if take_old {
+            events[index] = force_pair_at(before, b).event
+            events[index].kind = FORCE_END
+            events[index].force = 0.0
+            b = b + 1
+        } else {
+            events[index] = force_pair_at(current, a).event
+            events[index].kind = FORCE_PERSIST
+            a = a + 1
+            b = b + 1
+        }
+    }
+    held_pairs = w.force_pairs
+    w.force_pairs = w.force_pairs_next
+    w.force_pairs_next = held_pairs
+}
+
+force_pair_less(x: *ForcePair, y: *ForcePair) -> bool {
+    if x.body_a != y.body_a { return x.body_a < y.body_a }
+    return x.body_b < y.body_b
+}
+
+swap_force_pairs(b: *Buffer, i: int, j: int) {
+    held = force_pair_at(b, i)[0]
+    force_pair_at(b, i)[0] = force_pair_at(b, j)[0]
+    force_pair_at(b, j)[0] = held
+}
+
+// The pairs in (A, B) order: they are gathered body by body, so a floor's
+// pairs (0, i) interleave with each body's own; a quicksort as
+// basics.sort_ints, insertion below 16, the smaller side recursed.
+sort_force_pairs(b: *Buffer, low: int, high: int) {
+    while low < high {
+        if high - low < 16 {
+            i = low + 1
+            while i <= high {
+                j = i
+                while j > low && force_pair_less(force_pair_at(b, j), force_pair_at(b, j - 1)) {
+                    swap_force_pairs(b, j, j - 1)
+                    j = j - 1
+                }
+                i = i + 1
+            }
+            return
+        }
+        mid = low + (high - low) / 2
+        pivot_a = force_pair_at(b, mid).body_a
+        pivot_b = force_pair_at(b, mid).body_b
+        i = low
+        j = high
+        while i <= j {
+            while force_pair_key_less(force_pair_at(b, i).body_a, force_pair_at(b, i).body_b, pivot_a, pivot_b) { i = i + 1 }
+            while force_pair_key_less(pivot_a, pivot_b, force_pair_at(b, j).body_a, force_pair_at(b, j).body_b) { j = j - 1 }
+            if i <= j {
+                if i != j { swap_force_pairs(b, i, j) }
+                i = i + 1
+                j = j - 1
+            }
+        }
+        if j - low < high - i {
+            sort_force_pairs(b, low, j)
+            low = i
+        } else {
+            sort_force_pairs(b, i, high)
+            high = j
+        }
+    }
+}
+
+force_pair_key_less(a0: int, b0: int, a1: int, b1: int) -> bool {
+    if a0 != a1 { return a0 < a1 }
+    return b0 < b1
+}
 
 // PhysX's PxScene::setDominanceGroupPair: whether a body of group_a is
 // pushed by one of group_b and the other way round, (true, true),
