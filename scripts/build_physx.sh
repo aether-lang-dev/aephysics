@@ -13,7 +13,8 @@
 # target/rounded_box_physx.exe, and the rounded rays bench
 # bench/rounded_rays_physx.cpp into target/rounded_rays_physx.exe, and the
 # static friction ramps bench/static_friction_physx.cpp into
-# target/static_friction_physx.exe.
+# target/static_friction_physx.exe, and the contact modify pile
+# bench/contact_modify_physx.cpp into target/contact_modify_physx.exe.
 # Windows only: PhysX does not support MinGW.
 #
 #   scripts/build_physx.sh
@@ -61,6 +62,7 @@ cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/rounded_box_physx.cpp /Fetarget/rounded_box_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/rounded_rays_physx.cpp /Fetarget/rounded_rays_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/static_friction_physx.cpp /Fetarget/static_friction_physx.exe /Fotarget/ /link $libs
+cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/contact_modify_physx.cpp /Fetarget/contact_modify_physx.exe /Fotarget/ /link $libs
 BAT
 cmd //c "target\build_bake_physx.bat" >/dev/null
 echo "physx built: $PHYSX_REF, target/bake_physx.exe, target/articulation_physx.exe"

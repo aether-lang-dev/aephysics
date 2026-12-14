@@ -124,8 +124,10 @@ Most settings can change between steps through `physics_world`:
 `set_gravity`, `set_contact_tuning`, `set_restitution_threshold`,
 `set_hit_event_threshold`, `set_maximum_linear_speed`,
 `set_worker_count`, and the callbacks `set_friction_callback`,
-`set_restitution_callback`, `set_custom_filter_callback` and
-`set_pre_solve_callback`.
+`set_restitution_callback`, `set_custom_filter_callback`,
+`set_pre_solve_callback` and `set_contact_modify_callback` (see
+[Contact modification](#contact-modification)), cleared by
+`clear_contact_modify_callback`.
 
 `physics_world.get_counters(world)` reports the world's sizes (bodies,
 shapes, contacts, joints, islands, the bytes it holds, the tasks it ran),
@@ -486,7 +488,8 @@ The shape definition's fields: `density` (kg/m³, default 1000),
 `base_material` (or `materials` and `material_count` for a mesh's
 per-triangle materials), `filter`, `is_sensor`, the event switches
 `enable_contact_events`, `enable_hit_events`, `enable_sensor_events` and
-`enable_pre_solve_events` (all off by default), `enable_custom_filtering`,
+`enable_pre_solve_events` (all off by default), `enable_contact_modification`
+(off; see [Contact modification](#contact-modification)), `enable_custom_filtering`,
 `update_body_mass`, `rest_offset`, `name` and `user_data`.
 
 **A mesh's rest offset (#254).** A body rests `rest_offset` above a mesh
@@ -705,6 +708,82 @@ scalar paths:
 - **Contact impulse:** capped at 1 N s a point, 4 N s a step against its
   10.7, the cube sinks into the ground at -0.625 m/s after 0.1 s, the
   6.25 m/s^2 the difference gives.
+
+### Contact modification
+
+PhysX's contact modify callback (`PxContactModifyCallback`, #367). Each
+step, after the contacts are found and before they are solved, a world's
+callback is handed every touching contact of a shape with
+`enable_contact_modification` (in `ShapeDef`, or
+`dynamics.shape_enable_contact_modification(shape, flag)` at any time),
+one `ContactModify` at a time, and may change for that step alone:
+
+- the pair's `friction`, `static_friction`, `restitution` and
+  `tangent_velocity` (a conveyor's target speed along the surface);
+- `max_impulse`, the most impulse each of the contact's points applies
+  over the step, as a body's `max_contact_impulse`;
+- the sides' `inv_mass_scale_a`, `inv_inertia_scale_a`,
+  `inv_mass_scale_b` and `inv_inertia_scale_b`: 0 holds a side as if it
+  were infinitely heavy, as dominance does, and 0.5 makes it act twice as
+  heavy;
+- each manifold's normal (`contact_modify_normal`,
+  `contact_modify_set_normal`), and each point's `point` (in world
+  coordinates), `separation`, and `ignored`
+  (`contact_modify_point(m, manifold, index)`).
+
+The record also names the two shapes (`shape_a`, `shape_b`). The contact
+itself is left as it was: the next step the callback sees its own values
+again, and the impulses the step applied are kept on the contact for the
+next warm start, none for an ignored point.
+
+```aether
+// A one-way platform: nothing stops a body coming up from below.
+one_way(m: *ContactModify, context: ptr) {
+    platform = (context as *ShapeId)[0]
+    k = 0
+    while k < dynamics.contact_modify_manifold_count(m) {
+        n = dynamics.contact_modify_normal(m, k)   // from shape A to shape B
+        upward = n.y
+        if m.shape_b.index1 == platform.index1 { upward = 0.0 - n.y }
+        j = 0
+        while j < dynamics.contact_modify_point_count(m, k) {
+            p = dynamics.contact_modify_point(m, k, j)
+            if upward < 0.5 { p.ignored = true }
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+physics_world.set_contact_modify_callback(world_id, one_way, (&platform_shape) as ptr)
+```
+
+A world without a callback, or whose shapes leave the flag off, does no
+work for it and steps bit for bit as before. A callback that changes
+nothing gives bit for bit the same steps as none, and a friction, a
+restitution, a target speed or an impulse cap set by the callback gives
+bit for bit what the same value set on the materials or the body gives.
+On an articulation's link, whose response is its whole tree's, a side
+takes only a zero scale (held); other scales leave a link as it is.
+Unlike PhysX, a normal speed target is not offered: the separation is the
+same lever, and a contact's own push out is `max_depenetration_velocity`.
+The callback runs on the stepping thread, in the order of the contacts'
+ids, so the result does not depend on the worker count. A recording keeps
+the shapes' flags but not the callback, as with the other callbacks:
+wire the same one into the player's world to replay it bit for bit.
+
+Measured in `tests/test_contact_modify.ae`, the same in the wide (hull
+floor) and scalar (mesh floor) paths:
+- every point ignored, a ball dropped from 2 m is 3 m below the floor
+  1 s later;
+- separations 10 cm larger, a box rests 10 cm lower (0.1500 against
+  0.2499);
+- a normal tilted by 0.25 along x, a frictionless box slides at 2.4 m/s
+  after 1 s;
+- a ball's point moved 5 cm off its centre line spins it at 15 rad/s;
+- a box's corner ignored, the other three carry its 500 kg, pressing
+  within 6 micrometres of under its centre;
+- the pusher's side scaled to zero is bit for bit a dominance group.
 
 ## Joints
 
@@ -2042,6 +2121,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Combine modes** (`friction_combine`, `restitution_combine` and `flags`
   on a `SurfaceMaterial`): PhysX's average, min, multiply and max per
   material, the larger mode winning, and its disabled friction (#363).
+- **Contact modification** (`set_contact_modify_callback`,
+  `enable_contact_modification` on a shape): PhysX's contact modify
+  callback, a step's friction, restitution, target speed, impulse cap, mass
+  scales, normals, points and separations per contact, and points ignored
+  (#367).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between

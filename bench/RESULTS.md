@@ -2573,3 +2573,31 @@ friction asked passes the static limit there, and the box slides on at
 the sliding rate: PhysX's contact does the same, at a lower angle. With
 static friction 0 on both materials, the default, the golden trace is bit
 for bit.
+
+## Contact modification (2026-12-14, #367)
+
+`bench/contact_modify.ae` against `bench/contact_modify_physx.cpp` on
+PhysX 5.13 (CPU, one thread): `bench/rounded_box.ae`'s pile of 1024
+rounded boxes, 600 steps of 1/60 s with sleep off, aephysics in 4
+sub-steps. Each run: no callback; every box flagged and a callback that
+changes nothing; and one that sets each contact's friction to 0.6, the
+value its materials already give (so the same pile, through the
+prepares' modified path). Best of three, ms per step:
+
+| run | aephysics | contacts handed over a step | PhysX TGS 1 sub-step 4/1 | PhysX TGS 4 sub-steps 1/1 |
+|---|---|---|---|---|
+| no callback | 0.926 | 0 | 3.175 | 11.420 |
+| a callback that changes nothing | 1.040 (+0.114) | 1835 | 3.310 (+0.136, 2294 pairs) | 11.819 (+0.399, 8532 pairs) |
+| a callback that sets the friction | 1.111 (+0.185) | 1835 | 3.345 (+0.171) | 11.543 (+0.122) |
+
+Handing a contact over costs aephysics 62 ns (the record, a copy of its
+manifolds and the call), and a changed contact 39 ns more in the
+prepares. A contact the callback leaves as it was is solved as its own,
+with no modified path. aephysics hands each contact over once a step,
+before the sub-steps; PhysX once a `simulate()`, so at the same budget it
+hands over four times as many. The lowest centre is the same in all
+three runs of each engine (0.1496 m and 0.1499 m); PhysX's runs at 4
+sub-steps vary by about 0.3 ms between runs. With no callback, the
+rounded box bench against main (944318d), best of three: rounded pile
+0.924 against 0.925 ms, sharp 0.883 against 0.885, hull 0.662 against
+0.658, the same lowest centres; the golden trace is bit for bit.
