@@ -2790,8 +2790,8 @@ phase gives, to three or four digits:
 - A cone needs each point's own radius. With one radius for the whole line
   its base bumped 1.8 mm.
 
-What remains at 60 Hz (0.19 rad after 10 s) is the soft step's friction
-against the push-out, the part #346 still tracks.
+What remained at 60 Hz (0.19 rad after 10 s) was the solver's levers,
+below.
 
 `bench/cone.ae` (256 cones rolling round their apexes, 1024 in a pile),
 best of 2 runs:
@@ -2819,3 +2819,76 @@ refused most contacts: 5.92 ms a step with a 0.05 mm bound, 1.82 with a
 Box3D's suite (`bench/suite.ae`) is bit for bit: its spheres and capsules
 roll only with round contacts on, and its spinner's height sum is main's
 (18761.2), at the same time.
+
+### Turned levers (#346, part 2)
+
+A round contact's point is predicted from its side's core (#305), and that
+core turns with the body through the sub-steps. The lever the normal row
+pushes at was held where the step began. Where the core is a point of the
+body (a ball's centre, a capsule's segment, a cylinder's axis under its
+side) the solver now turns that lever with the body too, in the normal
+rows, the warm start and restitution, on the scalar, wide and articulated
+paths. The friction centre stays: turning it changed nothing measurable.
+
+Peak angle in the 1st, 5th and 10th second (rad), round contacts on, from
+0.0524:
+
+| case | rolled points | and turned levers |
+|---|---|---|
+| rocker, 60 Hz | 0.0556, 0.105, 0.195 | 0.0494, 0.0486, 0.0482 |
+| rocker, 60 Hz, 8 sub-steps | 0.0587, 0.128, 0.264 | 0.0505, 0.0500, 0.0503 |
+| rocker, 480 Hz | 0.0522, 0.0561, 0.0628 | 0.0522, 0.0504, 0.0508 |
+| rocker, frictionless, 60 Hz | 0.136, 0.136, 0.151 | 0.0510, 0.0403, 0.0327 |
+| wheel rocker, 60 Hz (10th s) | 0.217 | 0.0483 |
+| capsule rocker, 60 Hz (10th s) | 0.212 | 0.0494 |
+| egg, 60 Hz | 0.0582, 0.0890, 0.159 | the same |
+
+The frictionless rocker's loss shrinks with the step (0.0446 at 240 Hz,
+0.0479 at 480 Hz after 10 s): the soft contact's damping, not a pump. The
+scalar path gives the wide one's to 6 digits, and round contacts off leave
+the rocker bit for bit.
+
+A cone's side, an ellipsoid's ball of curvature and a face keep their
+levers. Their core is one length for a line or a patch, not a point of the
+body, and turning it was worse: a rolling cone kept 105.7% of its energy
+after 10 s (90.5% held) and the egg bounced at 0.034 m/s. The egg's
+remaining gain is #346's.
+
+Cost, best of 2 to 4 runs on a loaded machine:
+
+| scene | rolled points | and turned levers |
+|---|---|---|
+| `bench/cylinder.ae`, 256 wheels rolling, ms per step | 0.464 | 0.468 |
+| wheels spinning against the road | 0.456 | 0.450 |
+| wheels rolling, off the ground | 0.0510 mm | 0.0510 mm |
+| suite: convex pile | 9.94 | 9.89 |
+| suite: junkyard | 20.69 | 21.00 |
+| suite: spinner | 3.45 | 3.49 |
+| suite: washer | 16.00 | 16.14 |
+
+The suite's height sums, contact and awake counts are bit for bit: a
+Box3D scene has no turning side unless round contacts are on. A wide
+constraint carries the slot's turning sides in one int beside its limit
+flag, so it is no larger.
+
+## Mesh edges by default (2026-12-14, #380)
+
+A box 1.4 by 0.06 by 3 m (505 kg) glides at 72 m/s, no gravity, over a
+flat mesh of 0.4875 by 4 m cells, 5 lateral places by 5 gaps, at 240 Hz in
+4 sub-steps (Paddock's repro, `repro/hull_over_flat_mesh.ae`, here
+straight on aephysics):
+
+| gap | edges not identified | identified (now the default) |
+|---|---|---|
+| 42 and 20 mm | 0 of 10 thrown | 0 of 10 |
+| 15 mm | 5 of 5: up to 2.27 m/s up, down to 68.5 m/s | 0 of 5 |
+| 10 mm | 5 of 5: up to 3.20 m/s up, down to 65.9 m/s | 0 of 5 |
+| 5 mm | 5 of 5: up to 4.16 m/s up, down to 65.4 m/s | 0 of 5 |
+
+The throw is one contact at the box's front corner against a lone
+triangle's edge: normal (0.78, 0.62, -0.09), 19 mm off, closing at
+6.8 m/s along it, 1347 N s in one step. Box3D does the same with its
+default `b3MeshDef`. PhysX's cooking computes active edges unless
+`eDISABLE_ACTIVE_EDGES_PRECOMPUTE` is set, and `mesh_def()` now does the
+same. Box3D's grid, box and wave meshes pass the flag themselves and are
+unchanged.

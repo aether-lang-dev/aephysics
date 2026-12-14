@@ -118,6 +118,8 @@ struct ManifoldConstraint {
     point2: ManifoldConstraintPoint
     point3: ManifoldConstraintPoint
     point_count: int
+    // The sides whose levers turn with their bodies (#346): dynamics.TURN_A, TURN_B.
+    turns: int
     normal: Vec3
     tangent1: Vec3
     tangent2: Vec3
@@ -455,7 +457,16 @@ prepare_contact(ctx: *StepContext, c: *Contact, cc: *ContactConstraint, manifold
         // friction centre and the twist's arms above are the points'.
         round_a = manifold.round_a as float
         round_b = manifold.round_b as float
+        constraint.turns = 0
         if round_a > 0.0 || round_b > 0.0 {
+            // And where that core is the body's own point (a ball's centre,
+            // a capsule's segment, a cylinder's axis), its lever turns with
+            // the body through the sub-steps (#346), as the point the
+            // separation follows does: held where the step began, the row
+            // pushed a swinging rocker at a lever a sub-step behind, which
+            // pumped it.
+            if round_a > 0.0 { constraint.turns = manifold.turns & dynamics.TURN_A }
+            if round_b > 0.0 { constraint.turns = constraint.turns | (manifold.turns & dynamics.TURN_B) }
             point_index = 0
             while point_index < point_count {
                 cp = constraint_point_at(constraint, point_index)
@@ -531,6 +542,14 @@ prepare_contacts_range(ctx: *StepContext, color: *GraphColor, with_convex: bool,
     }
 }
 
+// A side's lever through the sub-steps (#346): turned by its body's
+// rotation since the step began when the side's core is the body's own
+// point (`side` in the manifold's turns).
+turned_lever(r: Vec3, state: *BodyState, turns: int, side: int) -> Vec3 {
+    if (turns & side) != 0 { return math.rotate_vector(math.widen_quat(state.dq), r) }
+    return r
+}
+
 // Last step's impulses applied before solving.
 warm_start_contacts(ctx: *StepContext, constraints: ptr, count: int) {
     states = ctx.states
@@ -554,13 +573,20 @@ warm_start_contacts(ctx: *StepContext, constraints: ptr, count: int) {
         while manifold_index < cc.manifold_count {
             constraint = manifold_constraint_at(cc.constraints, manifold_index)
             normal = constraint.normal
+            turns = constraint.turns
             j = 0
             while j < constraint.point_count {
                 cp = constraint_point_at(constraint, j)
+                r_a = cp.r_a
+                r_b = cp.r_b
+                if turns != 0 {
+                    r_a = turned_lever(r_a, state_a, turns, dynamics.TURN_A)
+                    r_b = turned_lever(r_b, state_b, turns, dynamics.TURN_B)
+                }
                 impulse = math.mul_sv(cp.normal_impulse, normal)
-                w_a = math.sub(w_a, math.mul_mv(i_a, math.cross(cp.r_a, impulse)))
+                w_a = math.sub(w_a, math.mul_mv(i_a, math.cross(r_a, impulse)))
                 v_a = math.mul_sub(v_a, m_a, impulse)
-                w_b = math.add(w_b, math.mul_mv(i_b, math.cross(cp.r_b, impulse)))
+                w_b = math.add(w_b, math.mul_mv(i_b, math.cross(r_b, impulse)))
                 v_b = math.mul_add(v_b, m_b, impulse)
                 j = j + 1
             }
@@ -631,13 +657,20 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
             normal = constraint.normal
             total_normal_impulse = 0.0
             total_twist_limit = 0.0
+            turns = constraint.turns
             point_index = 0
             while point_index < point_count {
                 cp = constraint_point_at(constraint, point_index)
                 r_a = cp.r_a
                 r_b = cp.r_b
-                ds = math.add(dp, math.sub(math.rotate_vector(dq_b, r_b), math.rotate_vector(dq_a, r_a)))
+                rs_a = math.rotate_vector(dq_a, r_a)
+                rs_b = math.rotate_vector(dq_b, r_b)
+                ds = math.add(dp, math.sub(rs_b, rs_a))
                 s = math.dot(ds, normal) + cp.base_separation
+                if turns != 0 {
+                    if (turns & dynamics.TURN_A) != 0 { r_a = rs_a }
+                    if (turns & dynamics.TURN_B) != 0 { r_b = rs_b }
+                }
                 velocity_bias = 0.0
                 mass_scale = 1.0
                 impulse_scale = 0.0
@@ -805,11 +838,16 @@ apply_restitution(ctx: *StepContext, constraints: ptr, count: int) {
             while manifold_index < cc.manifold_count {
                 constraint = manifold_constraint_at(cc.constraints, manifold_index)
                 normal = constraint.normal
+                turns = constraint.turns
                 point_index = 0
                 while point_index < constraint.point_count {
                     cp = constraint_point_at(constraint, point_index)
                     r_a = cp.r_a
                     r_b = cp.r_b
+                    if turns != 0 {
+                        r_a = turned_lever(r_a, state_a, turns, dynamics.TURN_A)
+                        r_b = turned_lever(r_b, state_b, turns, dynamics.TURN_B)
+                    }
                     // A speculative point's total is zero: not armed.
                     compression = cp.total_normal_impulse - cp.restitution_impulse
                     armed = restitution > 0.0 && cp.relative_velocity < 0.0 - threshold && compression > 0.0
@@ -817,7 +855,7 @@ apply_restitution(ctx: *StepContext, constraints: ptr, count: int) {
                     if armed {
                         velocity_bias = restitution * cp.relative_velocity
                     } else {
-                        ds = math.add(dp, math.sub(math.rotate_vector(dq_b, r_b), math.rotate_vector(dq_a, r_a)))
+                        ds = math.add(dp, math.sub(math.rotate_vector(dq_b, cp.r_b), math.rotate_vector(dq_a, cp.r_a)))
                         s = math.dot(ds, normal) + cp.base_separation
                         if s > 0.0 { velocity_bias = s * inv_h }
                     }
@@ -1349,7 +1387,8 @@ warm_start_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articulat
         while j < constraint.point_count {
             cp = constraint_point_at(constraint, j)
             p = math.mul_sv(cp.normal_impulse, normal)
-            push_pair(sa, sb, p, cp.r_a, cp.r_b, &v_a, &w_a, &v_b, &w_b)
+            push_pair(sa, sb, p, turned_lever(cp.r_a, state_a, constraint.turns, dynamics.TURN_A),
+                      turned_lever(cp.r_b, state_b, constraint.turns, dynamics.TURN_B), &v_a, &w_a, &v_b, &w_b)
             j = j + 1
         }
         friction = math.blend2(constraint.friction_impulse.x, constraint.tangent1, constraint.friction_impulse.y, constraint.tangent2)
@@ -1396,8 +1435,12 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
             cp = constraint_point_at(constraint, j)
             r_a = cp.r_a
             r_b = cp.r_b
-            ds = math.add(dp, math.sub(math.rotate_vector(dq_b, r_b), math.rotate_vector(dq_a, r_a)))
+            rs_a = math.rotate_vector(dq_a, r_a)
+            rs_b = math.rotate_vector(dq_b, r_b)
+            ds = math.add(dp, math.sub(rs_b, rs_a))
             s = math.dot(ds, normal) + cp.base_separation
+            if (constraint.turns & dynamics.TURN_A) != 0 { r_a = rs_a }
+            if (constraint.turns & dynamics.TURN_B) != 0 { r_b = rs_b }
             velocity_bias = 0.0
             mass_scale = 1.0
             impulse_scale = 0.0
@@ -1508,15 +1551,15 @@ restitution_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articula
         j = 0
         while j < constraint.point_count {
             cp = constraint_point_at(constraint, j)
-            r_a = cp.r_a
-            r_b = cp.r_b
+            r_a = turned_lever(cp.r_a, state_a, constraint.turns, dynamics.TURN_A)
+            r_b = turned_lever(cp.r_b, state_b, constraint.turns, dynamics.TURN_B)
             compression = cp.total_normal_impulse - cp.restitution_impulse
             armed = restitution > 0.0 && cp.relative_velocity < 0.0 - threshold && compression > 0.0
             velocity_bias = 0.0
             if armed {
                 velocity_bias = restitution * cp.relative_velocity
             } else {
-                ds = math.add(dp, math.sub(math.rotate_vector(dq_b, r_b), math.rotate_vector(dq_a, r_a)))
+                ds = math.add(dp, math.sub(math.rotate_vector(dq_b, cp.r_b), math.rotate_vector(dq_a, cp.r_a)))
                 s = math.dot(ds, normal) + cp.base_separation
                 if s > 0.0 { velocity_bias = s * inv_h }
             }

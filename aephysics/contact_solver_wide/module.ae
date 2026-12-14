@@ -244,6 +244,9 @@ struct WideConstraint {
     push_floor: f32x8
     max_impulse: f32x8
     limited: int
+    // The lanes whose side's lever turns with its body (#346): bit l for
+    // lane l's A side, bit 8 + l for its B side; 0 in most slots.
+    turns: int
     point0: WideConstraintPoint
     point1: WideConstraintPoint
     point2: WideConstraintPoint
@@ -882,10 +885,15 @@ prepare_wide_slot(ctx: *StepContext, color: *GraphColor, slot: int, end: int) {
     // it was, bit for bit.
     round_a = lanes.f32x8(m0.round_a, m1.round_a, m2.round_a, m3.round_a, m4.round_a, m5.round_a, m6.round_a, m7.round_a)
     round_b = lanes.f32x8(m0.round_b, m1.round_b, m2.round_b, m3.round_b, m4.round_b, m5.round_b, m6.round_b, m7.round_b)
+    c.turns = 0
     if all_zero_w(round_a) == false || all_zero_w(round_b) == false {
         half = splat_w(0.5)
         is_round_a = greater_w(round_a, zero)
         is_round_b = greater_w(round_b, zero)
+        // And the lanes whose core is the body's own point turn its lever
+        // with the body (#346), as the scalar prepare.
+        c.turns = turn_bits(m0, 0) | turn_bits(m1, 1) | turn_bits(m2, 2) | turn_bits(m3, 3)
+        c.turns = c.turns | turn_bits(m4, 4) | turn_bits(m5, 5) | turn_bits(m6, 6) | turn_bits(m7, 7)
         point_index = 0
         while point_index < dynamics.MAX_MANIFOLD_POINTS {
             has_point = greater_w(point_counts, splat_w(point_index as float))
@@ -925,6 +933,32 @@ prepare_wide_slot(ctx: *StepContext, color: *GraphColor, slot: int, end: int) {
     } else {
         c.rolling_mass = invert_sym_w(i_ab)
     }
+}
+
+// A lane's sides that turn their levers (#346), as the slot's bits: only
+// a round side's (a spare lane's record has none).
+turn_bits(m: *Manifold, lane: int) -> int {
+    bits = 0
+    if (m.turns & dynamics.TURN_A) != 0 && m.round_a > (0.0 as f32) { bits = 1 << lane }
+    if (m.turns & dynamics.TURN_B) != 0 && m.round_b > (0.0 as f32) { bits = bits | (1 << (8 + lane)) }
+    return bits
+}
+
+// The lanes whose bit is set in `bits` from `first` on, as a mask.
+lane_mask(bits: int, first: int) -> i32x8 {
+    on = lanes.f32x8(lane_flag(bits, first), lane_flag(bits, first + 1), lane_flag(bits, first + 2), lane_flag(bits, first + 3),
+                     lane_flag(bits, first + 4), lane_flag(bits, first + 5), lane_flag(bits, first + 6), lane_flag(bits, first + 7))
+    return greater_w(on, zero_w())
+}
+
+lane_flag(bits: int, bit: int) -> f32 {
+    if (bits & (1 << bit)) != 0 { return 1.0 as f32 }
+    return 0.0 as f32
+}
+
+// Per lane: b where the mask is set, else a.
+blend_v_w(a: Vec3W, b: Vec3W, mask: i32x8) -> Vec3W {
+    return Vec3W { x: blend_w(a.x, b.x, mask), y: blend_w(a.y, b.y, mask), z: blend_w(a.z, b.z, mask) }
 }
 
 // A colour's convex contacts into its wide constraints, eight to a slot
@@ -985,6 +1019,11 @@ warm_start_wide_contacts(ctx: *StepContext, constraints: ptr, count: int) {
             moment_a = mul_add_sv_w(moment_a, cp.normal_impulse, cp.anchor_a)
             moment_b = mul_add_sv_w(moment_b, cp.normal_impulse, cp.anchor_b)
             j = j + 1
+        }
+        // Turned levers (#346): the moment's sum turns as each lever would.
+        if c.turns != 0 {
+            moment_a = blend_v_w(moment_a, rotate_vector_w(b_a.dq, moment_a), lane_mask(c.turns, 0))
+            moment_b = blend_v_w(moment_b, rotate_vector_w(b_b.dq, moment_b), lane_mask(c.turns, 8))
         }
         normal = c.normal
         tangent2 = cross_w(c.tangent1, normal)
@@ -1052,6 +1091,10 @@ solve_wide_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: b
             rs_b = rotate_vector_w(b_b.dq, r_b)
             ds = add_v_w(dp, sub_v_w(rs_b, rs_a))
             s = add_w(dot_w(c.normal, ds), cp.base_separation)
+            if c.turns != 0 {
+                r_a = blend_v_w(r_a, rs_a, lane_mask(c.turns, 0))
+                r_b = blend_v_w(r_b, rs_b, lane_mask(c.turns, 8))
+            }
             apart = greater_w(s, zero)
             spec_bias = mul_w(s, inv_h)
             soft_bias = max_w(mul_w(bias_rate, s), contact_speed)
@@ -1194,8 +1237,14 @@ apply_wide_restitution(ctx: *StepContext, constraints: ptr, count: int) {
                 if propagate == false { normal_mass = blend_w(zero, cp.normal_mass, has_restitution) }
                 compression = sub_w(cp.total_normal_impulse, cp.restitution_impulse)
                 armed = lanes.mask8_and(lanes.mask8_and(has_restitution, greater_w(neg_threshold, cp.relative_velocity)), greater_w(compression, zero))
-                ds = add_v_w(dp, sub_v_w(rotate_vector_w(b_b.dq, r_b), rotate_vector_w(b_a.dq, r_a)))
+                rs_a = rotate_vector_w(b_a.dq, r_a)
+                rs_b = rotate_vector_w(b_b.dq, r_b)
+                ds = add_v_w(dp, sub_v_w(rs_b, rs_a))
                 s = add_w(dot_w(c.normal, ds), cp.base_separation)
+                if c.turns != 0 {
+                    r_a = blend_v_w(r_a, rs_a, lane_mask(c.turns, 0))
+                    r_b = blend_v_w(r_b, rs_b, lane_mask(c.turns, 8))
+                }
                 spec_bias = max_w(zero, mul_w(s, inv_h))
                 velocity_bias = blend_w(spec_bias, mul_w(c.restitution, cp.relative_velocity), armed)
                 vr_a = add_v_w(b_a.v, cross_w(b_a.w, r_a))

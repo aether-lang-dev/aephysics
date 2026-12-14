@@ -249,6 +249,18 @@ spheres, capsules, hulls, cylinders, ellipsoids, cones and rounded boxes, never 
 other, so they belong on static and kinematic bodies. A compound's children are spheres,
 capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes.
 
+**A mesh's edges (#380).** `mesh_def()` identifies a mesh's edges by
+default (`identify_edges`), as PhysX's cooking computes a mesh's active
+edges unless told not to: each edge learns whether its two triangles meet
+flat, convex or concave, and contacts on a flat or concave inner edge are
+taken on the faces. Without it each triangle is alone, Box3D's default
+(`b3MeshDef` starts with it off), and its inner edges are convex edges: a
+box gliding at 72 m/s 15 mm over a flat road mesh caught one with its
+corner, a normal 51 degrees from up closing at 6.8 m/s, and left the road
+at 2.3 m/s up. Edges pair by vertex index, so a mesh whose triangles carry
+their own copies of a vertex wants `weld_vertices` with a small
+`weld_tolerance` too (`tests/test_edge_cases.ae`).
+
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
 cylinder given as a cylinder shape takes it (its caps' centres and its
@@ -410,11 +422,23 @@ only (a cone's growing from 0 at the apex to r / cos at the rim), an
 ellipsoid's from its shape operator, a rounded box's rounding on its edges
 and corners and nothing on its faces. A flat side meets it at the same
 point. The rolled points are the narrow phase's: a rocker (two balls, round
-contacts on) tipped 3 degrees swings at its curvature's period (0.8165 s against 0.815) and keeps its
-amplitude within 20% over 10 s at 480 Hz (it reached 0.51 rad, from
-0.052), and a cone rolling round its apex keeps its base level within
-0.01 mm (1.1 mm before). At 60 Hz the soft step's friction still pumps the
-rocker, more slowly: 0.19 rad after 10 s (0.40 before)
+contacts on) tipped 3 degrees swings at its curvature's period (0.8165 s against 0.815), and a cone
+rolling round its apex keeps its base level within 0.01 mm (1.1 mm
+before).
+
+The solver turns a side's lever with its body through the sub-steps
+where that side's core is a point of the body: a ball's centre, a
+capsule's segment, a cylinder's axis under its side. Round contacts
+(#305) already predict the separation from that core, which turns with
+the body; the lever the normal row pushes at was held where the step
+began, a sub-step behind, and it pumped the rocker to 0.19 rad in 10 s at
+60 Hz (0.40 with stale points). Turned, the rocker never swings past its
+start: 0.048 rad after 10 s at 60 Hz and 0.051 at 480 Hz, from 0.052, and
+a wheel's or a capsule's rocker the same. A cone's side, an ellipsoid's
+ball of curvature and a face keep their levers: their core is one length
+for a line or a patch, not a point of the body, and turned with the body
+it pumped a rolling cone (106% of its energy after 10 s) and bounced the
+egg. The egg still gains, 0.16 rad after 10 s at 60 Hz
 (`tests/test_rolling_contact.ae`).
 
 **Cones (#350).** `create_cone_shape(body, &def, c, rounding)` takes a
@@ -2333,8 +2357,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   sinks 6 cm (a 0.2 m capsule 3.5 cm), with this 0.08 mm at most. A
   recycled contact's points then roll over the ball's surface too, as the
   narrow phase would find them, where Box3D keeps them as material points
-  that turn up off the ground (#346): a rocker on a ball swings at its
-  curvature's period instead of gaining 8 times its swing in 10 s.
+  that turn up off the ground (#346), and the lever the solver pushes at
+  turns with the ball through the sub-steps: a rocker on a ball swings at
+  its curvature's period and keeps its swing, where it gained 8 times its
+  swing in 10 s.
   `physics_world.enable_round_contacts(world_id, flag)` turns it on or off
   on a live world.
 - **Impact response** (`enable_impact_response`, `WorldDef.enable_impact_response`):
