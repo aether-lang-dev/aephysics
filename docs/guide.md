@@ -281,7 +281,9 @@ reaches x = 3.17 m on top of the step when rounded by 5 cm. Its mass is the
 rounded solid's (Steiner's volume: 54.60 kg at density 1000 against the
 sharp cylinder's 56.55), its moments the solid's sliced along its axis.
 Rays meet the rim on its torus, 7 mm past the sharp corner along the
-diagonal. A rounding must be at least zero and less than half the
+diagonal. The continuous sweep takes its sharp outline, which
+holds it, so a fast one stops no later than it would and a rolling one
+costs what a sharp one does. A rounding must be at least zero and less than half the
 cylinder's length and less than its radius; zero is the sharp cylinder.
 A compound takes one through `CompoundCylinderDef.rounding`.
 `shape_set_rounded_cylinder` changes it and `shape_get_cylinder_rounding`
