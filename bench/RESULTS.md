@@ -2491,7 +2491,52 @@ contacts sink (0.7 to 1 mm each) and wander a tenth as far as PhysX's.
 
 The rounded box's rays are exact: the faces' slabs, the edges' cylinders
 and the corners' balls in closed form, the first hit of any of them, within
-3e-15 m of marching the solid (`tests/test_rounded_box.ae`). The sphere
-tracing the rounded cylinder and cone still use (#355) stops 64 steps short on a ray
-that grazes the solid: a grid of 90,000 parallel rays saw the rounded
-box's shadow 0.33% small that way, and 0.03% off exactly.
+3e-15 m of marching the solid (`tests/test_rounded_box.ae`). Sphere
+tracing, which the rounded cylinder and cone used until #355, stops 64
+steps short on a ray that grazes the solid: a grid of 90,000 parallel rays
+saw the rounded box's shadow 0.33% small that way, and 0.03% off exactly
+(see "Rounded rays" below).
+
+## Rounded rays (2026-12-14, #355)
+
+`bench/rounded_rays.ae`: 100,000 rays at each of a puck (radius 0.3 m,
+half length 0.1 m, rims rounded by 5 cm), a cone (height 0.4 m, radius
+0.2 m, rounded by 3 cm) and a box (half extents 0.3, 0.2 and 0.15 m,
+rounded by 4 cm), each from a point on a ball of radius 1 m around the
+shape at a point inside 70% of its bounds, to twice that; and their
+sharp forms. Against `bench/rounded_rays_physx.cpp` on PhysX 5.13, whose
+`PxGeometryQuery::raycast` casts a convex core by GJK
+(`PxGjkQuery::raycast`) with or without a margin, and its `PxBoxGeometry`
+in closed form. Nanoseconds a ray (MSVC against GCC), the rays that hit,
+and the hits' fractions summed.
+
+| shape | aephysics before (sphere tracing) | aephysics exact | PhysX core |
+|---|---|---|---|
+| rounded cylinder, ns | 2215 | 94 | 545 |
+| rounded cylinder, hits | 99,819 | 100,000 | 100,000 |
+| rounded cylinder, fractions | 40470.8 | 40536.4 | 40528.6 |
+| rounded cone, ns | 2399 | 85 | 566 |
+| rounded cone, hits | 71,665 | 72,673 | 72,731 |
+| rounded cone, fractions | 31783 | 32280.4 | 32302.1 |
+| rounded box, ns | 119 | 60 | 295 |
+| sharp cylinder, ns | 24 | 24 | 594 |
+| sharp cone, ns | 26 | 26 | 655 |
+| sharp box, ns | 33 | 33 | 277 (35 as `PxBoxGeometry`) |
+
+The rounded cylinder's and cone's rays are exact now: the pieces of the
+solid in closed form (the caps or base, the side or the band, the core's
+side moved out by the rounding), and only when none of those takes the
+ray (they bound the solid, so a hit on them is the first) the rims' tori,
+each a quartic solved on its monotone pieces (Newton's steps kept inside
+the bracket), and the cone's apex ball. Within 5e-16 m (cylinder) and
+4e-15 m (cone) of marching the solid, where sphere tracing was 6.3e-6 and
+3.0e-6 m off and missed 181 and 1,008 of the rays outright (each grazing
+a rim, and out of steps); a ray grazing a rim or the apex a micrometre
+inside the outline hits and a micrometre outside misses. A grid of
+90,000 rays sees the rounded cylinder's shadow 0.026% off the closed form
+and the cone's 0.048% (sphere tracing: 0.6% and 1.1% small). The rounded
+box skips its edges and corners when a face takes the ray, for the same
+reason: half the time a ray. PhysX's GJK ray cast is 5.8, 6.7 and 4.9
+times slower on the rounded shapes, ends 0.1 mm short of the surface on
+average (its fractions 2e-4 under these), and counts 58 cone rays as hits
+that pass within its tolerance of it.

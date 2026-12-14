@@ -511,43 +511,167 @@ ray_cast_cone(c: Capsule, rounding: float, origin: Vec3, translation: Vec3, max_
     return output
 }
 
-// A rounded cone's ray by sphere tracing on the core, as the rounded
-// cylinder's: the distance from a point to the rounded solid is never more
-// than the distance along the ray to it, so each step moves the point
-// that far and never through it. It stops within a micrometre.
+// A rounded cone's ray, exact (#355), as the rounded cylinder's: in the
+// core's frame (apex at x = hc, base of radius rc at x = -hc) the solid
+// is the union of the core's base radius from the base's plane less the
+// rounding up to where the side's band starts, the band (the core's side
+// moved out by the rounding along its normal, filled to the axis), the
+// rim's torus and the apex's ball, each inside the solid. Its surface is
+// the base's disc, the band's cone, the torus and the ball, so the ray's
+// first entering crossing of them is its first into the solid. The disc,
+// the cone and the ball are closed form, the torus a quartic
+// (convex_core.ray_enter_torus); the normal is from the core's closest
+// point. No iteration, and a grazing ray as exact as any other.
 ray_cast_rounded(c: Capsule, rounding: float, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
     output = distance.empty_cast_output()
-    core = core_of(c, rounding, math.transform_identity())
-    length = math.length(translation)
-    if length < math.TINY { return output }
-    direction = math.mul_sv(1.0 / length, translation)
-    fraction = 0.0
-    iteration = 0
-    while iteration < 64 {
-        p = math.mul_add(origin, fraction, translation)
-        at = convex_core.point_core(0.0, Transform { p: p, q: math.quat_identity() })
-        r = convex_core.gjk_distance(&core, &at, math.MAX_FLOAT)
-        gap = r.distance - rounding
-        if iteration == 0 && gap <= 0.0 {
-            output.hit = true
-            output.point = origin
-            return output
-        }
-        if gap < 1.0e-6 {
-            normal = math.normalize(math.sub(p, r.point_a))
-            output.hit = true
-            output.fraction = fraction
-            output.point = math.mul_add(r.point_a, rounding, normal)
-            output.normal = normal
-            output.iterations = iteration + 1
-            return output
-        }
-        if math.dot(direction, math.sub(p, r.point_a)) >= 0.0 && iteration > 0 { return output }
-        fraction = fraction + gap / length
-        if fraction > max_fraction { return output }
-        iteration = iteration + 1
+    pose = core_pose(c, rounding)
+    inset = inset_of(c, rounding)
+    hc = inset.half_length
+    rc = inset.radius
+    m = rounding
+    o = math.inv_transform_point(pose, origin)
+    d = math.inv_rotate_vector(pose.q, translation)
+    if math.distance_squared(o, closest_on_core(o, hc, rc)) <= m * m {
+        output.hit = true
+        output.point = origin
+        return output
     }
+    best = max_fraction
+    found = false
+    // The base: the plane x = -hc - m entered going up the axis, the hit
+    // within the core's base radius.
+    if d.x > 0.0 {
+        t = (0.0 - hc - m - o.x) / d.x
+        if t >= 0.0 && t <= best {
+            y = o.y + t * d.y
+            z = o.z + t * d.z
+            if y * y + z * z <= rc * rc {
+                best = t
+                found = true
+            }
+        }
+    }
+    // The band: the side's line moved out by m along its normal n (n.x,
+    // n.s), the radius w = alpha + beta x on it between the normals from
+    // the rim and the apex; y^2 + z^2 = w^2 along the ray is
+    // A t^2 + 2 B t + C = 0, entered against its outward gradient.
+    slant = math.sqrt_float(4.0 * hc * hc + rc * rc)
+    nx = rc / slant
+    ns = 2.0 * hc / slant
+    beta = (0.0 - rc) / (2.0 * hc)
+    alpha = m * ns - beta * (hc + m * nx)
+    low = 0.0 - hc + m * nx
+    high = hc + m * nx
+    w0 = alpha + beta * o.x
+    w1 = beta * d.x
+    qa = d.y * d.y + d.z * d.z - w1 * w1
+    qb = o.y * d.y + o.z * d.z - w0 * w1
+    qc = o.y * o.y + o.z * o.z - w0 * w0
+    roots = 0
+    t1 = 0.0
+    t2 = 0.0
+    if math.abs_float(qa) < math.TINY * math.TINY {
+        if math.abs_float(qb) >= math.TINY * math.TINY {
+            t1 = (0.0 - qc) / (2.0 * qb)
+            roots = 1
+        }
+    } else {
+        disc = qb * qb - qa * qc
+        if disc >= 0.0 {
+            // The pair without cancellation: q = -(B + sign(B) sqrt).
+            root = math.sqrt_float(disc)
+            q = 0.0 - qb - root
+            if qb < 0.0 { q = root - qb }
+            if q != 0.0 {
+                t1 = q / qa
+                t2 = qc / q
+                roots = 2
+            } else {
+                t1 = 0.0
+                roots = 1
+            }
+        }
+    }
+    j = 0
+    while j < roots {
+        t = t1
+        if j == 1 { t = t2 }
+        if t >= 0.0 && t <= best {
+            p = math.mul_add(o, t, d)
+            w = alpha + beta * p.x
+            if p.x >= low && p.x <= high && w >= 0.0 {
+                gradient = math.vec3(0.0 - beta * w, p.y, p.z)
+                if math.dot(gradient, d) < 0.0 {
+                    best = t
+                    found = true
+                }
+            }
+        }
+        j = j + 1
+    }
+    // The rim and the apex, when neither the base nor the band took the
+    // ray: the base's plane and the band's cone bound the solid, so a ray
+    // entering one of them where it is the solid's surface had not met
+    // the solid before.
+    bounded = found
+    if bounded == false {
+        t = convex_core.ray_enter_torus(o, d, 0.0 - hc, rc, m, best)
+        if t >= 0.0 {
+            best = t
+            found = true
+        }
+    }
+    dd = math.dot(d, d)
+    if bounded == false && dd >= math.TINY * math.TINY {
+        f = math.vec3(o.x - hc, o.y, o.z)
+        half_b = math.dot(f, d)
+        k = math.dot(f, f) - m * m
+        disc = half_b * half_b - dd * k
+        if disc >= 0.0 && half_b < 0.0 {
+            t = k / (math.sqrt_float(disc) - half_b)
+            if t >= 0.0 && t <= best {
+                best = t
+                found = true
+            }
+        }
+    }
+    if found == false { return output }
+    p = math.mul_add(o, best, d)
+    output.hit = true
+    output.fraction = best
+    output.point = math.mul_add(origin, best, translation)
+    output.normal = math.rotate_vector(pose.q, math.normalize(math.sub(p, closest_on_core(p, hc, rc))))
     return output
+}
+
+// The point of the core closest to p in its frame (apex at x = hc, base
+// of radius rc at x = -hc): in the half plane through the axis and p,
+// (x, s) with s p's distance from the axis, the nearest point of the
+// triangle of the axis, the base's radius and the side, turned back
+// round the axis to p.
+closest_on_core(p: Vec3, hc: float, rc: float) -> Vec3 {
+    s = math.sqrt_float(p.y * p.y + p.z * p.z)
+    x = p.x
+    // Inside the triangle: p itself.
+    if x >= 0.0 - hc && x <= hc && s * 2.0 * hc <= rc * (hc - x) { return p }
+    // The base's radius: x = -hc, s in [0, rc].
+    bx = 0.0 - hc
+    bs = math.clamp_float(s, 0.0, rc)
+    // The side from the rim (-hc, rc) to the apex (hc, 0).
+    ex = 2.0 * hc
+    es = 0.0 - rc
+    u = math.clamp_float(((x + hc) * ex + (s - rc) * es) / (ex * ex + es * es), 0.0, 1.0)
+    sx = 0.0 - hc + u * ex
+    ss = rc + u * es
+    qx = bx
+    qs = bs
+    if (x - sx) * (x - sx) + (s - ss) * (s - ss) < (x - bx) * (x - bx) + (s - bs) * (s - bs) {
+        qx = sx
+        qs = ss
+    }
+    if s <= 0.0 { return math.vec3(qx, 0.0, 0.0) }
+    k = qs / s
+    return math.vec3(qx, k * p.y, k * p.z)
 }
 
 // --- the shape cast, the overlap, the mover -----------------------------------------------------

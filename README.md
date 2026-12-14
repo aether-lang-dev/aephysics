@@ -48,7 +48,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
 - **Threads:** a step runs over any number of worker threads, or on a job
   system the host lends it. The result is the same at any worker count.
 - **Queries:** ray casts, shape casts, overlaps and the character mover,
-  callable from any thread between steps.
+  callable from any thread between steps. Rays meet every shape's exact
+  surface, the rounded ones' too (a rounded cylinder's in 94 ns against
+  PhysX's GJK ray cast's 545, `bench/rounded_rays.ae`).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
 - **Vehicles:** wheels on a chassis (a body or an articulation's link)
