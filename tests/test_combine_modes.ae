@@ -1,0 +1,377 @@
+// Material combine modes (#363, PhysX 5.13's PxCombineMode and
+// PxMaterialFlag::eDISABLE_FRICTION): a box of friction 0.25 slides on a
+// floor of friction 1.0, a ball of restitution 0.25 bounces on a floor of
+// 1.0, the two combined in each mode. The coefficients are dyadic, so each
+// mode's value is exact and the world's own mixing gives the same value
+// when both materials carry it.
+// - Each mode gives the contact its value: average 0.625, min 0.25,
+//   multiply 0.25, max 1.0; the world's mixing, sqrt(a b) = 0.5 for the
+//   friction and the max for the restitution, when neither sets one.
+// - A run in a mode is bit for bit the run with both materials at the
+//   mode's value; the slide slows at mu g and the bounce returns e of its
+//   speed, on a hull floor (the wide solver) and a mesh floor (the scalar
+//   one), and on a mesh of several materials (the per-triangle path).
+// - The larger mode wins; static friction combines in the friction's mode;
+//   a material that disables friction leaves its contacts none.
+// - Unknown modes and flags are refused; a compound and a snapshot keep
+//   them.
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+import aephysics.math
+import aephysics.hull
+import aephysics.mesh
+import aephysics.material
+import aephysics.compound
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("combine_modes: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+const G = 10.0
+const STEP = 0.016666666666666666
+const LOW = 0.25
+const HIGH = 1.0
+
+const HULL_FLOOR = 0
+const MESH_FLOOR = 1
+const MIXED_MESH_FLOOR = 2
+
+// A material with friction or restitution `value` combined in `mode`.
+surface(friction: float, restitution: float, mode: int) -> SurfaceMaterial {
+    m = material.default_surface_material()
+    m.friction = friction
+    m.restitution = restitution
+    m.friction_combine = mode
+    m.restitution_combine = mode
+    return m
+}
+
+struct Run {
+    world: WorldId
+    body: BodyId
+    slab: *HullData
+    grid: *MeshData
+    box: *HullData
+    block: ptr
+}
+
+// A box (or a ball of radius 0.25 when `ball`) of material `mine` on a
+// floor of material `floor`.
+start(mine: SurfaceMaterial, floor: SurfaceMaterial, kind: int, ball: bool) -> Run {
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    world_id = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &gdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material = floor
+    slab = hull.make_offset_box_hull(50.0, 0.5, 5.0, math.vec3(0.0, 0.0 - 0.5, 0.0))
+    grid = mesh.create_grid_mesh(100, 10, 1.0, 1, true)
+    block = calloc(2, sizeof(SurfaceMaterial))
+    rest = 0.25
+    if kind == HULL_FLOOR {
+        dynamics.create_hull_shape(ground, &sdef, slab)
+    } else {
+        if kind == MIXED_MESH_FLOOR {
+            // Two materials: every triangle takes the first.
+            materials = block as SurfaceMaterial[]
+            materials[0] = floor
+            materials[1] = material.default_surface_material()
+            sdef.materials = block
+            sdef.material_count = 2
+        }
+        dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+        rest = 0.255
+    }
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.3, rest, 0.2)
+    if ball { bdef.position = math.vec3(0.3, 2.0, 0.2) }
+    body = dynamics.create_body(world_id, &bdef)
+    // Flat (half height 0.25), so it does not tip at friction 1.
+    box = hull.make_box_hull(0.5, 0.25, 0.5)
+    bsdef = dynamics.default_shape_def()
+    bsdef.base_material = mine
+    if ball {
+        dynamics.create_sphere_shape(body, &bsdef, Sphere { center: math.vec3_zero(), radius: 0.25 })
+    } else {
+        dynamics.create_hull_shape(body, &bsdef, box)
+    }
+    return Run { world: world_id, body: body, slab: slab, grid: grid, box: box, block: block }
+}
+
+finish(r: Run) {
+    dynamics.destroy_world(r.world)
+    hull.destroy_hull(r.slab)
+    hull.destroy_hull(r.box)
+    mesh.destroy_mesh(r.grid)
+    free(r.block)
+}
+
+run_for(r: Run, steps: int) {
+    i = 0
+    while i < steps {
+        physics_world.step(r.world, STEP, 4)
+        i = i + 1
+    }
+}
+
+// The body's first touching contact's mixed friction, static friction and
+// restitution.
+struct Mixed {
+    friction: float
+    static_friction: float
+    restitution: float
+    found: bool
+}
+
+mixed(r: Run) -> Mixed {
+    w = dynamics.get_world(r.body.world0)
+    key = dynamics.body_at(w, r.body.index1 - 1).head_contact_key
+    while key != 0 - 1 {
+        c = dynamics.contact_at(w, key >> 1)
+        if (c.flags & dynamics.CONTACT_TOUCHING) != 0 {
+            return Mixed { friction: c.friction as float, static_friction: c.static_friction as float, restitution: c.restitution as float, found: true }
+        }
+        key = dynamics.contact_edge_next(w, key)
+    }
+    return Mixed { friction: 0.0 - 1.0, static_friction: 0.0 - 1.0, restitution: 0.0 - 1.0, found: false }
+}
+
+// A slide: settled, pushed at 5 m/s; the speeds at 0.1 s and 0.4 s, and
+// the end position bits.
+struct Slide {
+    v0: float
+    v1: float
+    x: float
+    contact: Mixed
+}
+
+slide(mine: SurfaceMaterial, floor: SurfaceMaterial, kind: int) -> Slide {
+    r = start(mine, floor, kind, false)
+    run_for(r, 30)
+    contact = mixed(r)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(5.0, 0.0, 0.0))
+    run_for(r, 6)
+    v0 = dynamics.body_get_linear_velocity(r.body).x
+    run_for(r, 18)
+    v1 = dynamics.body_get_linear_velocity(r.body).x
+    run_for(r, 30)
+    x = dynamics.body_get_position(r.body).x
+    finish(r)
+    return Slide { v0: v0, v1: v1, x: x, contact: contact }
+}
+
+// A ball dropped from 2 m: the fastest fall, the fastest rise after it,
+// the height bits a second later, and the contact as it touched.
+struct Bounce {
+    fall: float
+    rise: float
+    y: float
+    contact: Mixed
+}
+
+bounce(mine: SurfaceMaterial, floor: SurfaceMaterial) -> Bounce {
+    r = start(mine, floor, HULL_FLOOR, true)
+    fall = 0.0
+    rise = 0.0
+    contact = Mixed { friction: 0.0 - 1.0, static_friction: 0.0 - 1.0, restitution: 0.0 - 1.0, found: false }
+    i = 0
+    while i < 120 {
+        before = dynamics.body_get_linear_velocity(r.body).y
+        physics_world.step(r.world, STEP, 4)
+        vy = dynamics.body_get_linear_velocity(r.body).y
+        if contact.found == false { contact = mixed(r) }
+        if rise == 0.0 && vy >= 0.0 && before < 0.0 {
+            fall = before
+            rise = vy
+        }
+        i = i + 1
+    }
+    y = dynamics.body_get_position(r.body).y
+    finish(r)
+    return Bounce { fall: fall, rise: rise, y: y, contact: contact }
+}
+
+floor_name(kind: int) -> string {
+    if kind == HULL_FLOOR { return "hull floor" }
+    if kind == MESH_FLOOR { return "mesh floor" }
+    return "mesh of two materials"
+}
+
+mode_name(mode: int) -> string {
+    if mode == material.COMBINE_AVERAGE { return "average" }
+    if mode == material.COMBINE_MIN { return "min" }
+    if mode == material.COMBINE_MULTIPLY { return "multiply" }
+    if mode == material.COMBINE_MAX { return "max" }
+    return "world"
+}
+
+expected(mode: int) -> float {
+    if mode == material.COMBINE_AVERAGE { return 0.625 }
+    if mode == material.COMBINE_MIN { return LOW }
+    if mode == material.COMBINE_MULTIPLY { return LOW * HIGH }
+    if mode == material.COMBINE_MAX { return HIGH }
+    return 0.5
+}
+
+// Friction in `mode` on a floor of `kind`: the contact's value, the slow
+// down as mu g, and bit for bit the slide of two materials at that value.
+frictions(kind: int) {
+    floor = floor_name(kind)
+    mode = material.COMBINE_WORLD
+    while mode <= material.COMBINE_MAX {
+        name = mode_name(mode)
+        want = expected(mode)
+        s = slide(surface(LOW, 0.0, mode), surface(HIGH, 0.0, material.COMBINE_WORLD), kind)
+        same = slide(surface(want, 0.0, material.COMBINE_WORLD), surface(want, 0.0, material.COMBINE_WORLD), kind)
+        slowing = (s.v0 - s.v1) / (18.0 * STEP)
+        println("combine_modes: ${floor}, friction ${name}: contact ${s.contact.friction}, slows at ${slowing} m/s^2 (mu g ${want * G})")
+        ensure("${floor}, friction ${name}: touching", s.contact.found)
+        close("${floor}, friction ${name}: the contact's friction", s.contact.friction, want, 0.0)
+        close("${floor}, friction ${name}: slows at mu g", slowing, want * G, 0.02 * want * G)
+        ensure("${floor}, friction ${name}: bit for bit two materials of ${want} (${s.x} against ${same.x})", s.x == same.x && s.v1 == same.v1)
+        mode = mode + 1
+    }
+}
+
+restitutions() {
+    mode = material.COMBINE_WORLD
+    while mode <= material.COMBINE_MAX {
+        name = mode_name(mode)
+        want = expected(mode)
+        if mode == material.COMBINE_WORLD { want = HIGH }
+        b = bounce(surface(0.6, LOW, mode), surface(0.6, HIGH, material.COMBINE_WORLD))
+        same = bounce(surface(0.6, want, material.COMBINE_WORLD), surface(0.6, want, material.COMBINE_WORLD))
+        ratio = b.rise / (0.0 - b.fall)
+        println("combine_modes: restitution ${name}: contact ${b.contact.restitution}, rose at ${ratio} of its fall (e ${want})")
+        close("restitution ${name}: the contact's restitution", b.contact.restitution, want, 0.0)
+        close("restitution ${name}: returns e of its speed", ratio, want, 0.05)
+        ensure("restitution ${name}: bit for bit two materials of ${want} (${b.y} against ${same.y})", b.y == same.y)
+        mode = mode + 1
+    }
+}
+
+// The larger mode wins, whichever material sets it.
+precedence() {
+    a = slide(surface(LOW, 0.0, material.COMBINE_MAX), surface(HIGH, 0.0, material.COMBINE_MIN), HULL_FLOOR)
+    close("max on the box beats min on the floor", a.contact.friction, HIGH, 0.0)
+    b = slide(surface(LOW, 0.0, material.COMBINE_MIN), surface(HIGH, 0.0, material.COMBINE_MAX), HULL_FLOOR)
+    close("max on the floor beats min on the box", b.contact.friction, HIGH, 0.0)
+    c = slide(surface(LOW, 0.0, material.COMBINE_WORLD), surface(HIGH, 0.0, material.COMBINE_AVERAGE), HULL_FLOOR)
+    close("average on the floor beats the world's on the box", c.contact.friction, 0.625, 0.0)
+    d = bounce(surface(0.6, LOW, material.COMBINE_MIN), surface(0.6, HIGH, material.COMBINE_AVERAGE))
+    close("restitution: average under min", d.contact.restitution, LOW, 0.0)
+}
+
+// Static friction combines in the friction's mode (#360).
+statics() {
+    mine = surface(LOW, 0.0, material.COMBINE_MIN)
+    mine.static_friction = 0.5
+    floor = surface(HIGH, 0.0, material.COMBINE_WORLD)
+    floor.static_friction = 2.0
+    s = slide(mine, floor, HULL_FLOOR)
+    close("static friction, min: the contact's static friction", s.contact.static_friction, 0.5, 0.0)
+    close("static friction, min: the contact's friction", s.contact.friction, LOW, 0.0)
+    m = slide(mine, floor, MIXED_MESH_FLOOR)
+    close("static friction, min, on a mesh of two materials", m.contact.static_friction, 0.5, 0.0)
+}
+
+// Disabled friction: none, on either material, on every floor.
+disabled() {
+    kind = HULL_FLOOR
+    while kind <= MIXED_MESH_FLOOR {
+        floor = floor_name(kind)
+        off = surface(HIGH, 0.0, material.COMBINE_MAX)
+        off.static_friction = 2.0
+        off.flags = material.DISABLE_FRICTION
+        s = slide(surface(LOW, 0.0, material.COMBINE_WORLD), off, kind)
+        println("combine_modes: ${floor}, friction disabled: ${s.v0} then ${s.v1} m/s (${s.v1 - 5.0})")
+        close("${floor}, friction disabled on the floor: none", s.contact.friction, 0.0, 0.0)
+        close("${floor}, friction disabled on the floor: no static friction", s.contact.static_friction, 0.0, 0.0)
+        // 2e-6 m/s on a mesh: its triangles' normals in single precision.
+        close("${floor}, friction disabled on the floor: it slides on at 5 m/s", s.v1, 5.0, 1e-5)
+        b = slide(off, surface(HIGH, 0.0, material.COMBINE_WORLD), kind)
+        close("${floor}, friction disabled on the box: none", b.contact.friction, 0.0, 0.0)
+        kind = kind + 1
+    }
+}
+
+kept() {
+    ensure("the world's mixing by default", material.default_surface_material().friction_combine == material.COMBINE_WORLD &&
+           material.default_surface_material().restitution_combine == material.COMBINE_WORLD && material.default_surface_material().flags == 0)
+    bad = material.default_surface_material()
+    bad.friction_combine = material.COMBINE_MAX + 1
+    ensure("an unknown friction mode is not a material", material.is_valid_material(bad) == false)
+    bad = material.default_surface_material()
+    bad.restitution_combine = 0 - 1
+    ensure("an unknown restitution mode is not a material", material.is_valid_material(bad) == false)
+    bad = material.default_surface_material()
+    bad.flags = 2
+    ensure("an unknown flag is not a material", material.is_valid_material(bad) == false)
+    m = surface(LOW, LOW, material.COMBINE_MULTIPLY)
+    m.restitution_combine = material.COMBINE_MIN
+    m.flags = material.DISABLE_FRICTION
+    m.custom_color = 0x123456
+    block = calloc(1, sizeof(CompoundSphereDef))
+    defs = block as CompoundSphereDef[]
+    defs[0] = CompoundSphereDef { sphere: Sphere { center: math.vec3_zero(), radius: 0.1 }, material: m }
+    cdef = compound.def()
+    cdef.spheres = block
+    cdef.sphere_count = 1
+    made = compound.create_compound(&cdef)
+    ensure("compound: made", made != null)
+    if made != null {
+        ensure("compound: the modes, the flags and the colour kept", material.same_material(compound.get_compound_material(made, 0), m))
+        compound.destroy_compound(made)
+    }
+    free(block)
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material = m
+    shape_id = dynamics.create_sphere_shape(body, &sdef, Sphere { center: math.vec3_zero(), radius: 0.1 })
+    snap, byte_count = snapshot.save_world(world_id)
+    loaded = snapshot.load_world(&wdef, snap, byte_count)
+    snapshot.free_snapshot(snap, byte_count)
+    ensure("snapshot: loaded", dynamics.world_is_valid(loaded))
+    if dynamics.world_is_valid(loaded) {
+        again = ShapeId { index1: shape_id.index1, world0: loaded.index1 - 1, generation: shape_id.generation }
+        ensure("snapshot: the modes and the flags kept", material.same_material(dynamics.shape_get_surface_material(again), m))
+        dynamics.destroy_world(loaded)
+    }
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    frictions(HULL_FLOOR)
+    frictions(MESH_FLOOR)
+    frictions(MIXED_MESH_FLOOR)
+    restitutions()
+    precedence()
+    statics()
+    disabled()
+    kept()
+    println("combine_modes: ${checks - failures}/${checks} checks passed")
+    if failures > 0 { exit(1) }
+}
