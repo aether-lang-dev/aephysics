@@ -38,7 +38,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   off as the spring's frequency and damping say), and PhysX's torsional
   patch radius, so a ball spun in place on the floor slows and stops, and
   PhysX's static friction beside the sliding one, so a box holds on a ramp
-  it slides down once pushed, and PhysX's combine modes per material
+  it slides down once pushed, even placed there at once (where PhysX's
+  slides), and PhysX's combine modes per material
   (average, min, multiply, max) and disabled friction. A mesh or height field
   sets the gap bodies rest at over it, Box3D's 5 mm or down to flush, as
   PhysX's per-shape rest offset.

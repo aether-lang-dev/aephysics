@@ -2574,6 +2574,60 @@ the sliding rate: PhysX's contact does the same, at a lower angle. With
 static friction 0 on both materials, the default, the golden trace is bit
 for bit.
 
+### The load at once (#361)
+
+The cause was not the soft contact's spring-back. Traced a sub-step at a
+time, the normal impulse holds at 0.98 to 1.03 of m g cos h from the
+first sub-step. The friction acts at the contact's centre, 0.5 m below
+the box's centre of mass, so its effective mass takes in the box's
+tipping, k = 1/m + r^2/I = 2.5/m. One relax iteration from a cold start
+gives only 0.23, then 0.45, of N, against the 0.51 needed. The box
+picks up a slip of 0.016 m/s while the friction converges. At the third
+sub-step the friction asked takes in removing that slip, which passes
+0.6 N. The clamp then dropped to the sliding 0.4 N, and the box never
+stuck again.
+
+Now a contact is sliding only once the impulse that would stop its slip,
+|tangent mass x slip|, passes the static limit. Until then the friction
+is held at the static limit. The slip that counts scales with the
+sub-step (the normal impulse does), so the rule tends to Coulomb's as h
+goes to 0, with no tuning constant. With one coefficient both limits are
+the same, so it is Box3D's clamp, bit for bit. It holds in the wide
+solver, the scalar one and on an articulation's links.
+
+How far the box moved in 2 s at 60 Hz, before and after, on the hull
+floor (the mesh floor and a one-link articulation match within 0.05 mm):
+
+| case | before | after | closed form |
+|---|---|---|---|
+| placed at rest at 25 degrees | 0.0003 m | 0.0002 m | holds |
+| placed at rest at 26 degrees | 0.022 m | 0.0002 m | holds |
+| placed at rest at 27 degrees | 1.965 m | 0.0002 m | holds |
+| placed at rest at 28 degrees | 2.338 m | 0.0003 m | holds |
+| placed at rest at 30 degrees | 3.081 m | 0.0006 m | holds |
+| tilted at once to 28 degrees | 2.340 m | 0.0003 m | holds |
+| placed at 28 degrees, 1 sub-step | 2.383 m | 0.0044 m | holds |
+| placed at 30 degrees, 1 sub-step | 3.118 m | 0.0100 m | holds |
+| placed at 28 degrees, 8 sub-steps | | 0.0001 m | holds |
+| placed at 31.5 degrees | | 2.526 m | slides, 3.629 m |
+| placed at 33 degrees | | 3.901 m | slides, 4.183 m |
+| placed at 35 degrees | | 4.787 m | slides, 4.918 m |
+
+PhysX 5.13 slides 2.33 m tilted at once to 28 degrees, and 1.18 m at 25.
+
+Just past the static limit the box breaks loose late. Its slip has to
+pass the sub-step's threshold before it counts as sliding, and meanwhile
+the static friction holds it back. At 31.5 degrees it covers 2.53 m of
+the closed form's 3.63 at 4 sub-steps, and 0.78 m at 1 sub-step. At 8
+sub-steps it covers 3.06 m. The rates once sliding are unchanged (the
+tables above).
+
+A box dropped 1 cm onto a 24 degree ramp still slides on, 0.92 m (0.95
+before). It lands slipping faster than the static friction can catch,
+and past atan 0.4 = 21.8 degrees the sliding friction cannot stop it, as
+with a real box. Dropped 1 cm at 22 degrees, it lands slipping slowly
+enough to be caught and holds; before, it crept 0.12 m.
+
 ## Contact modification (2026-12-14, #367)
 
 `bench/contact_modify.ae` against `bench/contact_modify_physx.cpp` on
