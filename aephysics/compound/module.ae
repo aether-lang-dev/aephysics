@@ -52,7 +52,7 @@ extern memcmp(a: ptr, b: ptr, size: int) -> int
 extern memset(block: ptr, value: int, size: int) -> ptr
 
 const NULL_INDEX = 0 - 1
-const COMPOUND_VERSION = 0x5C0E7B9D  // cylinder children (#306); before, the baked tree's nodes in single precision (#151)
+const COMPOUND_VERSION = 0x5C0E7BA1  // rounded cylinder children (#341); cylinder children (#306); before, the baked tree's nodes in single precision (#151)
 // Kept for the API; a mesh child is no longer limited to it.
 const MAX_COMPOUND_MESH_MATERIALS = 4
 // The child index shares a 64-bit key with two shape ids in the reference's tables.
@@ -95,6 +95,7 @@ struct CompoundSphereDef {
 struct CompoundCylinderDef {
     cylinder: Capsule
     material: SurfaceMaterial
+    rounding: float          // its rims' rounding (#341), 0 for none
 }
 
 // Everything here is copied into the compound; nothing is kept.
@@ -133,7 +134,7 @@ compound_sphere_def(s: Sphere, material: SurfaceMaterial) -> CompoundSphereDef {
 }
 
 compound_cylinder_def(c: Capsule, material: SurfaceMaterial) -> CompoundCylinderDef {
-    return CompoundCylinderDef { cylinder: c, material: material }
+    return CompoundCylinderDef { cylinder: c, material: material, rounding: 0.0 }
 }
 
 // --- the block ----------------------------------------------------------------------------------
@@ -213,6 +214,7 @@ struct CompoundSphere {
 
 struct CompoundCylinder {
     cylinder: Capsule
+    rounding: float          // before the index: the bytes past the index are padding, zeroed
     material_index: int
 }
 
@@ -224,6 +226,7 @@ struct CompoundCylinder {
 struct ChildShape {
     kind: int
     capsule: Capsule
+    rounding: float          // a cylinder's (#341)
     hull: *HullData
     mesh: Mesh
     sphere: Sphere
@@ -274,7 +277,7 @@ get_compound_cylinder(c: *CompoundData, index: int) -> CompoundCylinder {
 compound_child_count(c: *CompoundData) -> int { return c.capsule_count + c.hull_count + c.mesh_count + c.sphere_count + c.cylinder_count }
 
 empty_child() -> ChildShape {
-    return ChildShape { kind: KIND_SPHERE, capsule: Capsule { center1: math.vec3_zero(), center2: math.vec3_zero(), radius: 0.0 },
+    return ChildShape { kind: KIND_SPHERE, capsule: Capsule { center1: math.vec3_zero(), center2: math.vec3_zero(), radius: 0.0 }, rounding: 0.0,
                         hull: null, mesh: Mesh { data: null, scale: math.vec3_one() }, sphere: Sphere { center: math.vec3_zero(), radius: 0.0 },
                         transform: math.transform_identity(), material_index0: 0, material_indices: null, material_count: 0 }
 }
@@ -323,6 +326,7 @@ get_compound_child(c: *CompoundData, child_index: int) -> ChildShape {
     cy = get_compound_cylinder(c, index - c.sphere_count)
     child.kind = KIND_CYLINDER
     child.capsule = cy.cylinder
+    child.rounding = cy.rounding
     child.material_index0 = cy.material_index
     return child
 }
@@ -436,6 +440,7 @@ valid_compound_def(def: *CompoundDef) -> bool {
         c = cylinder_defs[i].cylinder
         if math.is_valid_vec3(c.center1) == false || math.is_valid_vec3(c.center2) == false || math.is_valid_float(c.radius) == false { return false }
         if cylinder.is_valid_cylinder(c) == false || material.is_valid_material(cylinder_defs[i].material) == false { return false }
+        if cylinder.is_valid_rounding(c, cylinder_defs[i].rounding) == false { return false }
         i = i + 1
     }
     hull_defs = def.hulls as CompoundHullDef[]
@@ -597,8 +602,8 @@ create_compound(def: *CompoundDef) -> *CompoundData {
     // Cylinders.
     i = 0
     while i < cylinder_count {
-        cylinder_instances[i] = CompoundCylinder { cylinder: cylinder_defs[i].cylinder, material_index: table_index(&table, cylinder_defs[i].material) }
-        box = cylinder.compute_cylinder_aabb(cylinder_defs[i].cylinder, math.transform_identity())
+        cylinder_instances[i] = CompoundCylinder { cylinder: cylinder_defs[i].cylinder, material_index: table_index(&table, cylinder_defs[i].material), rounding: cylinder_defs[i].rounding }
+        box = cylinder.compute_cylinder_aabb(cylinder_defs[i].cylinder, cylinder_defs[i].rounding, math.transform_identity())
         dynamic_tree.tree_create_proxy(&tree, box, all_bits(), child_index as long)
         child_index = child_index + 1
         i = i + 1
@@ -721,7 +726,7 @@ create_compound(def: *CompoundDef) -> *CompoundData {
     zero_tails(block + hull_offset, hull_count, sizeof(HullInstance), sizeof(Transform) + 8)
     zero_tails(block + mesh_offset, mesh_count, sizeof(MeshInstance), sizeof(Transform) + sizeof(Vec3) + 12)
     zero_tails(block + sphere_offset, sphere_count, sizeof(CompoundSphere), sizeof(Sphere) + 4)
-    zero_tails(block + cylinder_offset, cylinder_count, sizeof(CompoundCylinder), sizeof(Capsule) + 4)
+    zero_tails(block + cylinder_offset, cylinder_count, sizeof(CompoundCylinder), sizeof(Capsule) + 8 + 4)
 
     basics.map_destroy(&table.map)
     basics.free_bytes(table.scratch, 64)
@@ -870,7 +875,7 @@ compound_sections_fit(c: *CompoundData) -> bool {
         cy = cylinders[i].cylinder
         if cylinders[i].material_index < 0 || cylinders[i].material_index >= c.material_count { return false }
         if math.is_valid_vec3(cy.center1) == false || math.is_valid_vec3(cy.center2) == false || math.is_valid_float(cy.radius) == false { return false }
-        if cylinder.is_valid_cylinder(cy) == false { return false }
+        if cylinder.is_valid_cylinder(cy) == false || cylinder.is_valid_rounding(cy, cylinders[i].rounding) == false { return false }
         i = i + 1
     }
     return true
@@ -897,7 +902,7 @@ overlap_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
     else if child.kind == KIND_HULL { hit = hull.overlap_hull(child.hull, child.transform, ctx.proxy) }
     else if child.kind == KIND_MESH { hit = mesh.overlap_mesh(child.mesh, child.transform, ctx.proxy) }
     else if child.kind == KIND_SPHERE { hit = sphere.overlap_sphere(child.sphere, child.transform, ctx.proxy) }
-    else if child.kind == KIND_CYLINDER { hit = cylinder.overlap_cylinder(child.capsule, child.transform, ctx.proxy) }
+    else if child.kind == KIND_CYLINDER { hit = cylinder.overlap_cylinder(child.capsule, child.rounding, child.transform, ctx.proxy) }
     if hit {
         ctx.overlap = true
         return false
@@ -968,7 +973,7 @@ ray_visitor(input: *RayCastInput, proxy_id: int, user_data: long, context: ptr) 
     else if child.kind == KIND_HULL { output = hull.ray_cast_hull(child.hull, origin, translation, input.max_fraction) }
     else if child.kind == KIND_MESH { output = mesh.ray_cast_mesh(child.mesh, origin, translation, input.max_fraction) }
     else if child.kind == KIND_SPHERE { output = sphere.ray_cast_sphere(child.sphere, origin, translation, input.max_fraction) }
-    else if child.kind == KIND_CYLINDER { output = cylinder.ray_cast_cylinder(child.capsule, origin, translation, input.max_fraction) }
+    else if child.kind == KIND_CYLINDER { output = cylinder.ray_cast_cylinder(child.capsule, child.rounding, origin, translation, input.max_fraction) }
     if output.hit {
         output.material_index = hit_material(child, output)
         output.point = math.transform_point(child.transform, output.point)
@@ -1001,7 +1006,7 @@ box_visitor(input: *BoxCastInput, proxy_id: int, user_data: long, context: ptr) 
     else if child.kind == KIND_HULL { output = hull.shape_cast_hull(child.hull, local_proxy, translation, input.max_fraction, ctx.can_encroach) }
     else if child.kind == KIND_MESH { output = mesh.shape_cast_mesh(child.mesh, local_proxy, translation, input.max_fraction, ctx.can_encroach) }
     else if child.kind == KIND_SPHERE { output = sphere.shape_cast_sphere(child.sphere, local_proxy, translation, input.max_fraction, ctx.can_encroach) }
-    else if child.kind == KIND_CYLINDER { output = cylinder.shape_cast_cylinder(child.capsule, local_proxy, translation, input.max_fraction, ctx.can_encroach) }
+    else if child.kind == KIND_CYLINDER { output = cylinder.shape_cast_cylinder(child.capsule, child.rounding, local_proxy, translation, input.max_fraction, ctx.can_encroach) }
     if output.hit {
         output.material_index = hit_material(child, output)
         output.point = math.transform_point(child.transform, output.point)
@@ -1068,7 +1073,7 @@ mover_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
     else if child.kind == KIND_HULL { plane_count = mesh.collide_mover_and_hull(scratch, child.hull, local_mover) }
     else if child.kind == KIND_MESH { plane_count = mesh.collide_mover_and_mesh(scratch, capacity, child.mesh, local_mover) }
     else if child.kind == KIND_SPHERE { plane_count = sphere.collide_mover_and_sphere(scratch, child.sphere, local_mover) }
-    else if child.kind == KIND_CYLINDER { plane_count = cylinder.collide_mover_and_cylinder(scratch, child.capsule, local_mover) }
+    else if child.kind == KIND_CYLINDER { plane_count = cylinder.collide_mover_and_cylinder(scratch, child.capsule, child.rounding, local_mover) }
     planes = ctx.planes
     i = 0
     while i < plane_count {
