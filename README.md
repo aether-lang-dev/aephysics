@@ -51,8 +51,10 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   time in Aether's SIMD lanes; an AVX2 build picked at run time when the
   CPU has it. A recycled contact of a wheel, cone or egg (and of a ball
   with round contacts on) rolls its points over the surface where Box3D
-  keeps stale ones, so a rocker swings at its curvature's period and a
-  rolling cone stays level (#346).
+  keeps stale ones, and the solver turns a ball's, capsule's or wheel's
+  lever with it through the sub-steps, so a rocker swings at its
+  curvature's period without gaining and a rolling cone stays level
+  (#346).
 - **Threads:** a step runs over any number of worker threads, or on a job
   system the host lends it. The result is the same at any worker count.
 - **Queries:** ray casts, shape casts, overlaps and the character mover,
