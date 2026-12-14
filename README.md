@@ -36,7 +36,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
   off as the spring's frequency and damping say), and PhysX's torsional
-  patch radius, so a ball spun in place on the floor slows and stops. A mesh or height field
+  patch radius, so a ball spun in place on the floor slows and stops, and
+  PhysX's static friction beside the sliding one, so a box holds on a ramp
+  it slides down once pushed. A mesh or height field
   sets the gap bodies rest at over it, Box3D's 5 mm or down to flush, as
   PhysX's per-shape rest offset.
 - **Joints:** distance, motor, filter, parallel, prismatic, revolute,

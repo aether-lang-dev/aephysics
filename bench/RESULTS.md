@@ -2540,3 +2540,36 @@ reason: half the time a ray. PhysX's GJK ray cast is 5.8, 6.7 and 4.9
 times slower on the rounded shapes, ends 0.1 mm short of the surface on
 average (its fractions 2e-4 under these), and counts 58 cone rays as hits
 that pass within its tolerance of it.
+
+## Static friction (2026-12-14, #360)
+
+A unit box (half extents 0.5 m, 1000 kg) on a floor, gravity (10 m/s^2)
+tilted to make it a ramp, both materials sliding friction 0.4 and static
+0.6 (atan 0.6 is 31.0 degrees, atan 0.4 is 21.8), 60 Hz and 4 sub-steps,
+against `bench/static_friction_physx.cpp` on PhysX 5.13 (TGS, 4 position
+and 1 velocity iterations, the same box and floor). How far the box moved
+in 2 s after the tilt, the tilt at once or over half a second:
+
+| case | aephysics hull floor | PhysX |
+|---|---|---|
+| 25 degrees at once, static 0.6 | 0.0003 m (holds) | 1.183 m |
+| 25 degrees at once, one coefficient 0.4 | 1.221 m | 1.203 m |
+| 28 degrees at once, static 0.6 | 2.340 m | 2.330 m |
+| 28 degrees at once, one coefficient 0.4 | 2.345 m | 2.329 m |
+| 28 degrees over 0.5 s, static 0.6 | 0.0000 m (holds) | 2.371 m |
+
+Sliding, the rates match each other and the closed form g (sin - mu cos):
+
+| case | aephysics hull (wide) | aephysics mesh (scalar) | PhysX | closed form |
+|---|---|---|---|---|
+| 28 degrees, one coefficient, m/s^2 | 1.16345 | 1.16335 | 1.16292 | 1.16293 |
+| 35 degrees, static 0.6, m/s^2 | 2.45966 | 2.45934 | 2.45917 | 2.45916 |
+| back to 15 degrees, slowing, m/s^2 | 1.27492 | | 1.27553 | 1.27551 |
+
+Both stop and stay once tilted back (aephysics creeps 1e-10 m in 2 s,
+PhysX 0). A load that comes on at once unloads the soft contact for a few
+sub-steps while it springs back from the flat floor's deeper rest, the
+friction asked passes the static limit there, and the box slides on at
+the sliding rate: PhysX's contact does the same, at a lower angle. With
+static friction 0 on both materials, the default, the golden trace is bit
+for bit.
