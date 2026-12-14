@@ -1054,6 +1054,7 @@ a `QueryFilter` (`shape.default_query_filter()` sees everything; its
 | shapes that overlap a convex proxy | `overlap_shape(world, origin, proxy, filter, visitor, context)` |
 | a convex proxy swept along a line | `cast_shape(world, origin, proxy, translation, filter, visitor, context)` |
 | a character capsule swept, and the planes it rests on | `cast_mover`, `collide_mover` |
+| how far and which way to move one shape out of another | `dynamics.shape_compute_penetration(a, b)`, `dynamics.compute_penetration(geometry_a, xf_a, geometry_b, xf_b)` |
 | the same against one body at a transform of your choosing | `body_cast_ray`, `body_cast_shape`, `body_overlap_shape`, `body_collide_mover` |
 
 A visitor is a plain function. An overlap visitor
@@ -1082,6 +1083,46 @@ The character mover is Box3D's: `cast_mover` sweeps a capsule and returns
 the fraction it can travel, `collide_mover` gathers the planes it touches,
 and `mover.solve_planes` and `mover.clip_vector` turn those into a
 movement that slides along walls and stands on slopes.
+
+### Penetration depth
+
+PhysX's `PxGeometryQuery::computePenetration` (#372): for two shapes,
+whether they overlap, and the unit `normal` and the `depth` that move A
+out of B (move A by `normal * depth`). Use it to push a character, a
+spawned prop or a teleported body out of what it landed in, without
+stepping the world. `shape_compute_penetration(a, b)` reads two shapes
+where their bodies are; `compute_penetration` takes geometry and poses.
+
+- **Two hulls:** the SAT's axis of least penetration, which for convex
+  polytopes is the exact shortest move.
+- **Other convex pairs:** the deepest point of the manifold the solver
+  uses, so the answer is what a step would push apart.
+- **Mesh or height field:** the deepest point of the welded clusters the
+  mesh contacts use. The shape is moved out by it and checked again until
+  nothing is left inside, at most 8 passes. A face's points are predicted
+  exactly under the move, so a shape on a floor takes one pass.
+- **Not answered:** two meshes, a mesh and a height field, and a
+  compound give no overlap. PhysX answers no mesh pair either.
+
+```aether
+r = dynamics.shape_compute_penetration(crate_shape, wall_shape)
+if r.overlap { dynamics.body_set_transform(crate, math.add(position, math.mul_sv(r.depth, r.normal)), rotation) }
+```
+
+Measured in tests/test_penetration.ae and bench/penetration.ae against
+PhysX 5.13 (bench/penetration_physx.cpp):
+- **Exact cases:** a cube 0.1 m into a slab, on its edge 0.05 m, two
+  cubes edge on edge, a ball in a cube's face, a capsule and a cylinder in
+  a slab, and a cube in a mesh floor. Each gives the closed form, the
+  same as PhysX.
+- **Height field:** a flat one gives the closed form less the half step
+  its 16-bit heights put the surface low.
+- **Crease:** a ball pressed 0.3 m down into a crease of two slopes at 90
+  degrees comes out straight up by 0.3, clear of both. PhysX answers
+  0.15, which leaves it inside both.
+- **Cost:** a cube and a slab take 291 ns a query (PhysX's box-specific
+  test 146), a ball and a cube 90 to 117 (46), a cube in a mesh floor
+  2345 (2002).
 
 ## Threads
 
@@ -2219,6 +2260,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Contact force reports** (`contact_force_threshold` on a body): PhysX's
   threshold force events, a pair of bodies pressed past a force, still
   pressed, or let go (#371).
+- **Penetration depth** (`shape_compute_penetration`,
+  `compute_penetration`): PhysX's computePenetration, how far and which
+  way to move one shape out of another (#372).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between

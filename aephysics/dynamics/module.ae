@@ -103,6 +103,7 @@ exports (
     HAS_SPEED_LIMITS, body_set_max_linear_velocity, body_get_max_linear_velocity, body_set_max_angular_velocity, body_get_max_angular_velocity,
     OP_BODY_SET_MAX_LINEAR_VELOCITY, OP_BODY_SET_MAX_ANGULAR_VELOCITY,
     HAS_FORCE_THRESHOLD, body_set_contact_force_threshold, body_get_contact_force_threshold, OP_BODY_SET_CONTACT_FORCE_THRESHOLD,
+    Penetration, compute_penetration, shape_compute_penetration, PENETRATION_ITERATIONS,
     ContactForceEvent, FORCE_BEGIN, FORCE_PERSIST, FORCE_END, report_force_events, world_contact_force_event_count, world_contact_force_event,
     world_set_dominance_group_pair, world_get_dominance_group_pair, is_pushed_by, contact_held_sides, pair_contact_speed, pair_max_contact_impulse,
     body_is_awake, body_set_awake, body_reset_sleep_time, body_is_enabled, body_is_sleep_enabled, body_enable_sleep,
@@ -6985,6 +6986,222 @@ contact_scratch_ready() {
     }
 }
 
+// --- penetration (#372) -------------------------------------------------------------------------------------
+
+// Two shapes' penetration, PhysX's PxGeometryQuery::computePenetration:
+// whether they overlap, and the unit `normal` and the `depth` (m, 0 or
+// more) that move A out of B, D = normal * depth.
+struct Penetration {
+    overlap: bool
+    normal: Vec3
+    depth: float
+}
+
+// Against a mesh or a height field the push is taken again from the moved
+// pose until it leaves none, as PhysX's mesh MTD iterates: at most this
+// many passes.
+const PENETRATION_ITERATIONS = 8
+// A pass that would move the shape less than this (m) ends the search.
+const PENETRATION_CLEAR = 0.000001
+
+// A worker's arena and mesh cache for surface_penetration, kept from one
+// query to the next as the other scratch is.
+struct PenetrationScratch {
+    arena: Arena
+    cache: MeshContactCache
+    ready: bool
+}
+
+var g_penetration_scratch: ptr = null     // PenetrationScratch[MAX_WORKERS]
+
+penetration_scratch() -> *PenetrationScratch {
+    if g_penetration_scratch == null {
+        block = basics.alloc(native.MAX_WORKERS * sizeof(PenetrationScratch))
+        memset(block, 0, native.MAX_WORKERS * sizeof(PenetrationScratch))
+        g_penetration_scratch = block
+    }
+    scratch = native.scratch(g_penetration_scratch, sizeof(PenetrationScratch)) as *PenetrationScratch
+    if scratch.ready == false {
+        scratch.arena = basics.arena_create(16384)
+        scratch.cache = mesh_contact.cache_create()
+        scratch.ready = true
+    }
+    return scratch
+}
+
+no_penetration() -> Penetration { return Penetration { overlap: false, normal: math.vec3_zero(), depth: 0.0 } }
+
+// How far and which way to move A out of B, from the narrow phase the
+// solver uses: the deepest point of their manifold, so the answer is what
+// a step would push apart (#372). A and B in any order of kinds, convex,
+// mesh or height field; a mesh or height field against another, or a
+// compound, is not answered (no overlap), as PhysX answers no mesh pair.
+// On the world's thread, as the other queries.
+compute_penetration(a: *Shape, xf_a: Transform, b: *Shape, xf_b: Transform) -> Penetration {
+    surface_a = a.kind == KIND_MESH || a.kind == KIND_HEIGHT_FIELD
+    surface_b = b.kind == KIND_MESH || b.kind == KIND_HEIGHT_FIELD
+    if a.kind == KIND_COMPOUND || b.kind == KIND_COMPOUND || (surface_a && surface_b) { return no_penetration() }
+    if surface_b { return surface_penetration(b, xf_b, a, xf_a) }
+    if surface_a {
+        r = surface_penetration(a, xf_a, b, xf_b)
+        r.normal = math.neg(r.normal)
+        return r
+    }
+    return convex_penetration(a, xf_a, b, xf_b)
+}
+
+// How far and which way to move shape A out of shape B where their bodies
+// are now (#372): compute_penetration on the two shapes.
+shape_compute_penetration(id_a: ShapeId, id_b: ShapeId) -> Penetration {
+    w = world_at(id_a.world0)
+    a = get_shape_full_id(w, id_a)
+    b = get_shape_full_id(w, id_b)
+    return compute_penetration(&a.geometry, get_body_transform(w, a.body_id), &b.geometry, get_body_transform(w, b.body_id))
+}
+
+// Two convex shapes: their manifold's deepest point, the pair taken in
+// the narrow phase's order.
+convex_penetration(a: *Shape, xf_a: Transform, b: *Shape, xf_b: Transform) -> Penetration {
+    contact_scratch_ready()
+    first = a
+    second = b
+    xf_first = xf_a
+    xf_second = xf_b
+    flip = contact_pair_primary(a.kind, b.kind) == false
+    if flip {
+        first = b
+        second = a
+        xf_first = xf_b
+        xf_second = xf_a
+    }
+    // Two hulls: the SAT's axis is the answer, no contact clipped for it.
+    if first.kind == KIND_HULL && second.kind == KIND_HULL {
+        axis = manifold.hull_penetration_axis(first.hull, second.hull, math.inv_mul_transforms(xf_first, xf_second))
+        if axis.separation >= 0.0 { return no_penetration() }
+        along = math.rotate_vector(xf_first.q, axis.normal)
+        if flip == false { along = math.neg(along) }
+        return Penetration { overlap: true, normal: along, depth: 0.0 - axis.separation }
+    }
+    m = manifold.local_manifold(local_points())
+    seed = convex_core.empty_seed()
+    simplex = distance.empty_cache()
+    sat = manifold.empty_sat_cache()
+    convex_pair_manifold(&m, first, second, math.inv_mul_transforms(xf_first, xf_second), math.vec3_zero(), &seed, &simplex, &sat)
+    deepest = 0.0
+    i = 0
+    while i < m.point_count {
+        deepest = math.min_float(deepest, manifold.point(&m, i).separation)
+        i = i + 1
+    }
+    if m.point_count == 0 || deepest >= 0.0 { return no_penetration() }
+    // The manifold's normal points from the first to the second: A leaves
+    // B against it, or along it when B came first.
+    normal = math.rotate_vector(xf_first.q, m.normal)
+    if flip == false { normal = math.neg(normal) }
+    return Penetration { overlap: true, normal: normal, depth: 0.0 - deepest }
+}
+
+// A convex shape in a mesh or a height field: the deepest point of the
+// welded clusters the mesh contacts use, the shape moved out by it, and
+// again from there, until no point is left inside. The push for the
+// convex shape.
+surface_penetration(surface: *Shape, xf_surface: Transform, convex: *Shape, xf_convex: Transform) -> Penetration {
+    contact_scratch_ready()
+    scratch = penetration_scratch()
+    arena = &scratch.arena
+    cache = &scratch.cache
+    // The worker's cache, emptied: its triangles were another surface's.
+    cache.query_bounds = math.aabb_empty()
+    cache.count = 0
+    moved = xf_convex
+    total = math.vec3_zero()
+    overlap = false
+    pass = 0
+    while pass < PENETRATION_ITERATIONS {
+        bounds = shape.compute_shape_aabb(convex, moved)
+        r = mesh_contact.compute_mesh_manifolds(cache, surface, xf_surface, convex, moved, bounds, false, false, arena)
+        deepest = 0.0
+        direction = math.vec3_zero()
+        clusters = r.clusters as Cluster[]
+        k = 0
+        while k < r.cluster_count {
+            points = clusters[k].points as LocalManifoldPoint[]
+            j = 0
+            while j < clusters[k].point_count {
+                if points[j].separation < deepest {
+                    deepest = points[j].separation
+                    direction = clusters[k].manifold_normal
+                }
+                j = j + 1
+            }
+            k = k + 1
+        }
+        if deepest >= 0.0 - PENETRATION_CLEAR {
+            basics.arena_sync(arena)
+            break
+        }
+        overlap = true
+        // The cluster's normal, in the convex shape's frame, points from
+        // the surface to the shape: the shape leaves along it.
+        push = math.mul_sv(0.0 - deepest, math.rotate_vector(moved.q, direction))
+        total = math.add(total, push)
+        moved = Transform { p: math.add(moved.p, push), q: moved.q }
+        pass = pass + 1
+        // Moved by d along n, a point against a face of normal m is d n.m
+        // further out (a translation keeps the shape's support point on
+        // that face): when every point comes out so, no pass is needed to
+        // see it clear.
+        clear = true
+        k = 0
+        while k < r.cluster_count && clear {
+            points = clusters[k].points as LocalManifoldPoint[]
+            along = (0.0 - deepest) * math.dot(direction, clusters[k].manifold_normal)
+            j = 0
+            while j < clusters[k].point_count {
+                if points[j].separation + along < 0.0 - PENETRATION_CLEAR { clear = false }
+                j = j + 1
+            }
+            k = k + 1
+        }
+        basics.arena_sync(arena)
+        if clear { break }
+    }
+    if overlap == false { return no_penetration() }
+    depth = math.length(total)
+    if depth <= 0.0 { return Penetration { overlap: true, normal: math.vec3_zero(), depth: 0.0 } }
+    return Penetration { overlap: true, normal: math.mul_sv(1.0 / depth, total), depth: depth }
+}
+
+// The narrow phase of two convex shapes, A's kind first (as
+// contact_pair_primary orders them), in A's frame and world-free: the
+// contacts' and the penetration query's (#372). `hint` is where a core
+// shape's GJK looks first, `seed` its last simplex (read and written),
+// `simplex` a hull's against a sphere or a capsule and `sat` a hull pair's
+// last axis: the pair's warm starts, empty for a query.
+convex_pair_manifold(m: *LocalManifold, geometry_a: *Shape, geometry_b: *Shape, transform_b_to_a: Transform, hint: Vec3,
+                     seed: *GjkSeed, simplex: *SimplexCache, sat: *SATCache) {
+    kind_a = geometry_a.kind
+    kind_b = geometry_b.kind
+    if core_kind(kind_a) {
+        core_b = convex_core_of(geometry_b, transform_b_to_a)
+        if kind_a == KIND_ELLIPSOID { ellipsoid.collide_ellipsoid_and_core_seeded(m, MAX_MANIFOLD_POINTS, geometry_a.ellipsoid, &core_b, hint, seed) }
+        else if kind_a == KIND_CONE { cone.collide_cone_and_core_seeded(m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_a.rounding, &core_b, hint, seed) }
+        else if kind_a == KIND_ROUNDED_BOX { rounded_box.collide_box_and_core_seeded(m, MAX_MANIFOLD_POINTS, geometry_a.box, geometry_a.rounding, &core_b, hint, seed) }
+        else { cylinder.collide_cylinder_and_core_seeded(m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_a.rounding, &core_b, hint, seed) }
+    } else if kind_a == KIND_SPHERE {
+        manifold.collide_spheres(m, MAX_MANIFOLD_POINTS, geometry_a.sphere, geometry_b.sphere, transform_b_to_a)
+    } else if kind_a == KIND_CAPSULE {
+        if kind_b == KIND_SPHERE { manifold.collide_capsule_and_sphere(m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_b.sphere, transform_b_to_a) }
+        else { manifold.collide_capsules(m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_b.capsule, transform_b_to_a) }
+    } else if kind_b == KIND_SPHERE {
+        manifold.collide_hull_and_sphere(m, MAX_MANIFOLD_POINTS, geometry_a.hull, geometry_b.sphere, transform_b_to_a, simplex)
+    } else if kind_b == KIND_CAPSULE {
+        manifold.collide_hull_and_capsule(m, MAX_MANIFOLD_POINTS, geometry_a.hull, geometry_b.capsule, transform_b_to_a, simplex)
+    } else {
+        manifold.collide_hulls(m, MAX_MANIFOLD_POINTS, geometry_a.hull, geometry_b.hull, transform_b_to_a, sat)
+    }
+}
+
 // The manifold of two convex shapes (A's kind first: sphere < capsule <
 // hull < cylinder < cone < ellipsoid), computed in A's frame, its points as world-space anchors
 // relative to each shape's origin, the old points' impulses kept by feature.
@@ -6994,43 +7211,33 @@ compute_convex_manifold(w: *World, c: *Contact, geometry_a: *Shape, xf_a: Transf
     kind_b = geometry_b.kind
     m = manifold.local_manifold(local_points())
     transform_b_to_a = math.inv_mul_transforms(xf_a, xf_b)
+    // The cylinder seed and the convex cache share the contact's bytes;
+    // the pair's kinds use one or the other.
+    seed = convex_core.empty_seed()
+    hint = math.vec3_zero()
+    stored = cylinder_seed_of(c)
     if core_kind(kind_a) {
-        core_b = convex_core_of(geometry_b, transform_b_to_a)
         // The last step's normal, in A's frame: where GJK looks first.
-        hint = math.vec3_zero()
         if c.manifold_count > 0 && manifold_at(c, 0).point_count > 0 { hint = math.inv_rotate_vector(xf_a.q, math.widen3(manifold_at(c, 0).normal)) }
         // And where its GJK ended, brought into A's frame and back (#307).
-        stored = cylinder_seed_of(c)
-        seed = convex_core.empty_seed()
         if stored.count >= 1 && stored.count <= 3 {
             seed.count = stored.count
             seed.d0 = math.inv_rotate_vector(xf_a.q, math.widen3(stored.d0))
             seed.d1 = math.inv_rotate_vector(xf_a.q, math.widen3(stored.d1))
             seed.d2 = math.inv_rotate_vector(xf_a.q, math.widen3(stored.d2))
         }
-        if kind_a == KIND_ELLIPSOID { ellipsoid.collide_ellipsoid_and_core_seeded(&m, MAX_MANIFOLD_POINTS, geometry_a.ellipsoid, &core_b, hint, &seed) }
-        else if kind_a == KIND_CONE { cone.collide_cone_and_core_seeded(&m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_a.rounding, &core_b, hint, &seed) }
-        else if kind_a == KIND_ROUNDED_BOX { rounded_box.collide_box_and_core_seeded(&m, MAX_MANIFOLD_POINTS, geometry_a.box, geometry_a.rounding, &core_b, hint, &seed) }
-        else { cylinder.collide_cylinder_and_core_seeded(&m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_a.rounding, &core_b, hint, &seed) }
+    }
+    convex = convex_cache_of(c)
+    convex_pair_manifold(&m, geometry_a, geometry_b, transform_b_to_a, hint, &seed, &convex.simplex_cache, &convex.sat_cache)
+    if core_kind(kind_a) {
         stored.count = seed.count
         stored.d0 = math.narrow3(math.rotate_vector(xf_a.q, seed.d0))
         stored.d1 = math.narrow3(math.rotate_vector(xf_a.q, seed.d1))
         stored.d2 = math.narrow3(math.rotate_vector(xf_a.q, seed.d2))
-    } else if kind_a == KIND_SPHERE {
-        manifold.collide_spheres(&m, MAX_MANIFOLD_POINTS, geometry_a.sphere, geometry_b.sphere, transform_b_to_a)
-    } else if kind_a == KIND_CAPSULE {
-        if kind_b == KIND_SPHERE { manifold.collide_capsule_and_sphere(&m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_b.sphere, transform_b_to_a) }
-        else { manifold.collide_capsules(&m, MAX_MANIFOLD_POINTS, geometry_a.capsule, geometry_b.capsule, transform_b_to_a) }
-    } else {
-        convex = convex_cache_of(c)
-        if kind_b == KIND_SPHERE { manifold.collide_hull_and_sphere(&m, MAX_MANIFOLD_POINTS, geometry_a.hull, geometry_b.sphere, transform_b_to_a, &convex.simplex_cache) }
-        else if kind_b == KIND_CAPSULE { manifold.collide_hull_and_capsule(&m, MAX_MANIFOLD_POINTS, geometry_a.hull, geometry_b.capsule, transform_b_to_a, &convex.simplex_cache) }
-        else {
-            manifold.collide_hulls(&m, MAX_MANIFOLD_POINTS, geometry_a.hull, geometry_b.hull, transform_b_to_a, &convex.sat_cache)
-            tc = task_context(w)
-            tc.sat_call_count = tc.sat_call_count + 1
-            tc.sat_cache_hit_count = tc.sat_cache_hit_count + convex.sat_cache.hit
-        }
+    } else if kind_a == KIND_HULL && kind_b == KIND_HULL {
+        tc = task_context(w)
+        tc.sat_call_count = tc.sat_call_count + 1
+        tc.sat_cache_hit_count = tc.sat_cache_hit_count + convex.sat_cache.hit
     }
     if m.point_count == 0 {
         free_manifolds(w, c)

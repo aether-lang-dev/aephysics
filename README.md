@@ -65,6 +65,11 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   still pressed (persist), or let go (end), on every solver path where
   PhysX has them on PGS only (#371). See
   [Contact force reports](docs/guide.md#contact-force-reports).
+- **Penetration depth** (`dynamics.shape_compute_penetration`): PhysX's
+  computePenetration, how far and which way to move one shape out of
+  another. Exact on hulls by their SAT. Out of a mesh crease it leaves
+  the shape clear, where PhysX leaves it half inside (#372). See
+  [Penetration depth](docs/guide.md#penetration-depth).
 - **Contact modification** (`physics_world.set_contact_modify_callback`,
   `enable_contact_modification` on a shape): PhysX's contact modify
   callback. Each step it may change a contact's friction, restitution,

@@ -2644,3 +2644,33 @@ no thresholds 0.919, every box at 1 N (1716 pairs a step) 1.133 to
 0.21 ms in both. Of aephysics's, the sort of the pairs into (A, B) order
 is 0.05 ms and the points 0.02; the rest is walking the flagged bodies'
 contacts. With no threshold the golden trace is bit for bit.
+
+## Penetration depth (2026-12-14, #372)
+
+`bench/penetration.ae` against `bench/penetration_physx.cpp`, PhysX 5.13's
+`PxGeometryQuery::computePenetration`. Each pose's answer, and the time of
+a query (the best of 5 runs of 100000):
+
+| pose | aephysics | PhysX | closed form |
+|---|---|---|---|
+| unit cube 0.1 m into a slab | 0.1 up, 291 ns | 0.1 up, 146 ns | 0.1 up |
+| cube on its edge 0.05 m into a slab | 0.05 up, 302 ns | 0.05 up, 164 ns | 0.05 up |
+| ball (r 0.5) 0.3 m into a cube's face | 0.3 out, 90 to 117 ns | 0.3 out, 46 ns | 0.3 out |
+| capsule lying 0.2 m into a slab | 0.2 up, 204 to 215 ns | 0.2 up, 69 ns | 0.2 up |
+| cube 0.1 m into a mesh floor (200 triangles) | 0.1 up, 2345 ns | 0.1 up, 2002 ns | 0.1 up |
+| ball 0.3 m down into a 90 degree crease | 0.3 up, 496 ns | 0.15 up, 174 ns | 0.3 up |
+
+PhysX's crease answer leaves the ball 0.106 m inside both slopes. aephysics
+moves it out of the deeper one, predicts each point under that move, and
+takes a second pass for the other.
+
+Two hulls take the SAT's axis of least penetration and skip the clipping
+a contact needs: 322 to 291 ns. On meshes, three changes:
+- **Scratch:** a worker's arena and mesh cache are kept from one query
+  to the next.
+- **Prediction:** a face's points are predicted exactly under the move,
+  so a cube on a floor needs no second pass.
+- **Result:** 6018 to 2345 ns, crease 956 to 496.
+
+PhysX's cube and slab are `PxBoxGeometry` with a box-specific test;
+aephysics's are general hulls.
