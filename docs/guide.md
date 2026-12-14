@@ -394,8 +394,26 @@ wall at 120 m/s an egg stops where it touches. A compound takes them as
 children (#347, above). `shape_get_ellipsoid` reads it back and
 `shape_set_ellipsoid` changes it (`tests/test_ellipsoid.ae`).
 
-A body rocking on a curved bottom gains energy in the soft step, an egg as
-much as a ball with a weight in it; Box3D does the same (#346).
+A contact with a curved side (a sphere, capsule, cylinder, cone, ellipsoid
+or rounded box, or a compound's such child) is recycled by rolling its
+points (#346). Recycling, the reference's persistent-manifold shortcut,
+keeps a manifold's points as material points and moves only their
+separations: exact for a hull's corners and faces, but the true point of a
+ball or a wheel runs over its surface as it turns. A kept point lifts off
+the ground as the body rolls, and its stale lever pumped a rocking body
+(Box3D does the same). Here a curved side's point goes back over its
+surface by its principal radii of curvature times the turn about each: a
+ball's radius every way, a capsule's, cylinder's or cone's across its axis
+only (a cone's growing from 0 at the apex to r / cos at the rim), an
+ellipsoid's from its shape operator, a rounded box's rounding on its edges
+and corners and nothing on its faces. A flat side meets it at the same
+point. The rolled points are the narrow phase's: a rocker tipped 3 degrees
+swings at its curvature's period (0.8165 s against 0.815) and keeps its
+amplitude within 20% over 10 s at 480 Hz (it reached 0.51 rad, from
+0.052), and a cone rolling round its apex keeps its base level within
+0.01 mm (1.1 mm before). At 60 Hz the soft step's friction still pumps the
+rocker, more slowly: 0.19 rad after 10 s (0.40 before)
+(`tests/test_rolling_contact.ae`).
 
 **Cones (#350).** `create_cone_shape(body, &def, c, rounding)` takes a
 capsule whose first centre is the base's centre, its second the apex and

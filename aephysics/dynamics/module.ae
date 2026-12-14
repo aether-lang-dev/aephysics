@@ -142,7 +142,7 @@ exports (
     store_joint_id, load_joint_id, set_worker_count,
     Manifold, ManifoldPoint, ContactSpec, ContactId, ContactBeginTouchEvent, ContactEndTouchEvent, JointSim, GraphColor, ConstraintGraph,
     GRAPH_COLOR_COUNT, OVERFLOW_INDEX, DYNAMIC_COLOR_COUNT, MAX_MANIFOLD_POINTS,
-    CONTACT_TOUCHING, CONTACT_HIT_EVENT, CONTACT_ENABLE_CONTACT_EVENTS, CONTACT_STATIC, CONTACT_RECYCLE, SIM_TOUCHING, SIM_MESH_CONTACT,
+    CONTACT_TOUCHING, CONTACT_HIT_EVENT, CONTACT_ENABLE_CONTACT_EVENTS, CONTACT_STATIC, CONTACT_RECYCLE, CONTACT_ROLLS, SIM_TOUCHING, SIM_MESH_CONTACT,
     SIM_ENABLE_HIT_EVENT, RELATIVE_TRANSFORM_VALID, ENABLE_SPECULATIVE_POINTS,
     contact_at, joint_at, manifold_at, manifold_point_at, graph_color, contact_spec_at, joint_sim_at, contact_link_at, joint_link_at,
     world_contact_count, get_contact, contact_is_valid, make_contact_id, make_shape_id,
@@ -222,6 +222,7 @@ const CONTACT_HIT_EVENT = 0x00000002
 const CONTACT_ENABLE_CONTACT_EVENTS = 0x00000004
 const CONTACT_STATIC = 0x00000008
 const CONTACT_RECYCLE = 0x00000010
+const CONTACT_ROLLS = 0x00000020   // a side is curved: recycled by rolling its points (#346)
 const SIM_TOUCHING = 0x00010000
 const SIM_DISJOINT = 0x00020000
 const SIM_STARTED_TOUCHING = 0x00040000
@@ -1243,6 +1244,10 @@ struct Contact {
     // The pair's static friction (#360), mixed as the friction is; the
     // friction itself when neither material sets one. In the tail padding.
     static_friction: f32
+    // A curved contact's (CONTACT_ROLLS, #346): the bodies' rotations its
+    // anchors were last taken or rolled at.
+    rolled_rotation_a: Quatf
+    rolled_rotation_b: Quatf
 }
 
 const CONTACT_CACHE_WORDS = 10
@@ -6769,6 +6774,7 @@ create_contact(w: *World, shape_a: *WorldShape, shape_b: *WorldShape, child_inde
     c.manifold_count = 0
     flags = 0
     if (body_a.flags & ENABLE_CONTACT_RECYCLING) != 0 && (body_b.flags & ENABLE_CONTACT_RECYCLING) != 0 { flags = flags | CONTACT_RECYCLE }
+    if contact_rolls(shape_a, shape_b, child_index) { flags = flags | CONTACT_ROLLS }
     if kind_a == KIND_MESH || kind_a == KIND_HEIGHT_FIELD { flags = flags | SIM_MESH_CONTACT }
     if kind_a == KIND_COMPOUND {
         child = compound.get_compound_child(shape_a.geometry.compound, child_index)
@@ -8605,6 +8611,265 @@ update_pairs(w: *World) -> int {
     return count
 }
 
+// A curved surface: its contact point slides over it as the shape turns.
+is_curved_kind(kind: int) -> bool {
+    return kind == KIND_SPHERE || kind == KIND_CAPSULE || kind == KIND_CYLINDER || kind == KIND_CONE || kind == KIND_ELLIPSOID || kind == KIND_ROUNDED_BOX
+}
+
+// A contact with a curved side (#346; a compound's side is its child's).
+contact_rolls(shape_a: *WorldShape, shape_b: *WorldShape, child_index: int) -> bool {
+    kind_a = shape_a.geometry.kind
+    if kind_a == KIND_COMPOUND { kind_a = compound.get_compound_child(shape_a.geometry.compound, child_index).kind }
+    return is_curved_kind(kind_a) || is_curved_kind(shape_b.geometry.kind)
+}
+
+// A contact point rolled over a curved surface (#346). A body turned by R
+// since its point was taken carries its material point away from where
+// the surface now meets the (kept) normal; the true point is back along
+// the surface, by each principal radius of curvature times the turn about
+// it: d = sum r_i (w . e_i) e_i, with w = nu - R nu for the side's
+// outward normal nu, plus the matching part of w along the normal. A
+// ball's is r w, exact (its point is its centre plus r nu); a flat
+// direction's radius is 0, so a face's or a line's points stay material,
+// as they are on a hull. roll_two takes two principal directions e1, e2
+// with their radii, the outward normal m and w.
+roll_two(e1: Vec3, r1: float, e2: Vec3, r2: float, m: Vec3, w: Vec3) -> Vec3 {
+    w1 = math.dot(w, e1)
+    w2 = math.dot(w, e2)
+    tangent = w1 * w1 + w2 * w2
+    d = math.add(math.mul_sv(r1 * w1, e1), math.mul_sv(r2 * w2, e2))
+    if tangent > 0.0 { d = math.mul_add(d, math.dot(w, m) * (r1 * w1 * w1 + r2 * w2 * w2) / tangent, m) }
+    return d
+}
+
+// A manifold side's roll, in the world: the same for every point but on
+// a cylinder or cone, whose radius across its axis grows with the core
+// point's distance from the axis, the part `per_distance` (the axis
+// through `origin` along `axis`, the core `lift` below the surface, all
+// in the world).
+struct RollPlan {
+    fixed: Vec3
+    per_distance: Vec3
+    origin: Vec3
+    axis: Vec3
+    lift: Vec3
+    revolution: bool
+}
+
+// A surface of revolution's (a cylinder's or a cone's, rounded by
+// `rounding`): across its axis the core point's distance from the axis
+// over the normal's part across it (the rim's circle by Meusnier's rule),
+// plus the rounding; along a meridian the rounding on a rounded rim or
+// apex, nothing on the straight side or the flat base. `side` is the
+// normal's part along the axis on the side (0 for a cylinder).
+plan_revolution(plan: *RollPlan, c: Capsule, rounding: float, side: float, xf: Transform, m: Vec3, w: Vec3) {
+    u = math.rotate_vector(xf.q, cylinder.axis_of(c))
+    along = math.dot(m, u)
+    across = math.sqrt_float(math.max_float(0.0, 1.0 - along * along))
+    if across < 0.1 { return }
+    // u x m has the length `across`: the circle's direction and the meridian's.
+    inv_across = 1.0 / across
+    e_c = math.mul_sv(inv_across, math.cross(u, m))
+    e_m = math.cross(m, e_c)
+    r_m = 0.0
+    if math.abs_float(along - side) > 0.02 { r_m = rounding }
+    // Affine in the distance: the radius across is distance / across + rounding.
+    w_c = math.dot(w, e_c)
+    w_m = math.dot(w, e_m)
+    tangent = w_c * w_c + w_m * w_m
+    normal = 0.0
+    if tangent > 0.0 { normal = math.dot(w, m) / tangent }
+    fixed = math.add(math.mul_sv(rounding * w_c, e_c), math.mul_sv(r_m * w_m, e_m))
+    fixed = math.mul_add(fixed, normal * (rounding * w_c * w_c + r_m * w_m * w_m), m)
+    per_distance = math.mul_add(math.mul_sv(w_c * inv_across, e_c), normal * w_c * w_c * inv_across, m)
+    plan.fixed = fixed
+    plan.per_distance = per_distance
+    plan.origin = math.transform_point(xf, c.center1)
+    plan.axis = u
+    plan.lift = math.mul_sv(rounding, m)
+    plan.revolution = true
+}
+
+// In the world, but an ellipsoid's and a rounded box's, which take their
+// own frames. `nu` is the side's outward normal, `turn` what turning
+// did to it (nu - R nu).
+plan_roll(plan: *RollPlan, kind: int, g: *Shape, xf: Transform, nu: Vec3, turn: Vec3) {
+    w = turn
+    if kind == KIND_SPHERE {
+        plan.fixed = math.mul_sv(g.sphere.radius, w)
+        return
+    }
+    if kind == KIND_CAPSULE {
+        u = math.rotate_vector(xf.q, cylinder.axis_of(g.capsule))
+        if math.abs_float(math.dot(nu, u)) < 0.02 {
+            // On the side: across the axis only.
+            e = math.normalize(math.cross(u, nu))
+            plan.fixed = roll_two(e, g.capsule.radius, math.cross(nu, e), 0.0, nu, w)
+        } else {
+            plan.fixed = math.mul_sv(g.capsule.radius, w)
+        }
+        return
+    }
+    if kind == KIND_CYLINDER {
+        plan_revolution(plan, g.capsule, g.rounding, 0.0, xf, nu, w)
+        return
+    }
+    if kind == KIND_CONE {
+        // The side's normal along the axis: r over the slant height.
+        r = g.capsule.radius
+        plan_revolution(plan, g.capsule, g.rounding, r / math.sqrt_float(math.distance_squared(g.capsule.center1, g.capsule.center2) + r * r), xf, nu, w)
+        return
+    }
+    m = math.inv_rotate_vector(xf.q, nu)
+    w = math.inv_rotate_vector(xf.q, turn)
+    if kind == KIND_ELLIPSOID {
+        // The radii of curvature are the inverse of the shape operator
+        // P A P |R m| (A = R^-2) on the tangent plane, at the point whose
+        // normal is m.
+        r = g.ellipsoid.radii
+        a = math.vec3(1.0 / (r.x * r.x), 1.0 / (r.y * r.y), 1.0 / (r.z * r.z))
+        scale = math.length(math.vec3(r.x * m.x, r.y * m.y, r.z * m.z))
+        t1 = math.perp(m)
+        t2 = math.cross(m, t1)
+        k11 = scale * (a.x * t1.x * t1.x + a.y * t1.y * t1.y + a.z * t1.z * t1.z)
+        k12 = scale * (a.x * t1.x * t2.x + a.y * t1.y * t2.y + a.z * t1.z * t2.z)
+        k22 = scale * (a.x * t2.x * t2.x + a.y * t2.y * t2.y + a.z * t2.z * t2.z)
+        det = k11 * k22 - k12 * k12
+        w1 = math.dot(w, t1)
+        w2 = math.dot(w, t2)
+        if det > 0.0 {
+            d1 = (k22 * w1 - k12 * w2) / det
+            d2 = (k11 * w2 - k12 * w1) / det
+            d = math.add(math.mul_sv(d1, t1), math.mul_sv(d2, t2))
+            tangent = w1 * w1 + w2 * w2
+            if tangent > 0.0 { d = math.mul_add(d, math.dot(w, m) * (d1 * w1 + d2 * w2) / tangent, m) }
+            plan.fixed = d
+        }
+    } else if kind == KIND_ROUNDED_BOX {
+        // Flat on a face; across an edge, and every way on a corner, the rounding.
+        mb = math.inv_rotate_vector(g.box.rotation, m)
+        wb = math.inv_rotate_vector(g.box.rotation, w)
+        edge = 0 - 1
+        count = 0
+        if math.abs_float(mb.x) > 0.02 { count = count + 1 } else { edge = 0 }
+        if math.abs_float(mb.y) > 0.02 { count = count + 1 } else { edge = 1 }
+        if math.abs_float(mb.z) > 0.02 { count = count + 1 } else { edge = 2 }
+        if count == 3 {
+            plan.fixed = math.rotate_vector(g.box.rotation, math.mul_sv(g.rounding, wb))
+        } else if count == 2 {
+            e_edge = math.vec3(1.0, 0.0, 0.0)
+            if edge == 1 { e_edge = math.vec3(0.0, 1.0, 0.0) }
+            if edge == 2 { e_edge = math.vec3(0.0, 0.0, 1.0) }
+            e = math.normalize(math.cross(e_edge, mb))
+            plan.fixed = math.rotate_vector(g.box.rotation, roll_two(e, g.rounding, math.cross(mb, e), 0.0, mb, wb))
+        }
+    }
+    plan.fixed = math.rotate_vector(xf.q, plan.fixed)
+}
+
+// The roll at a material point (in the world).
+roll_at(plan: *RollPlan, point: Vec3) -> Vec3 {
+    if plan.revolution == false { return plan.fixed }
+    core = math.sub(math.sub(point, plan.lift), plan.origin)
+    distance = math.length(math.mul_sub(core, math.dot(core, plan.axis), plan.axis))
+    return math.mul_add(plan.fixed, distance, plan.per_distance)
+}
+
+// A side's geometry: a compound's child's, in the worker's scratch.
+roll_geometry(w: *World, shape_id: int, child_index: int) -> *Shape {
+    s = world_shape_at(w, shape_id)
+    if s.geometry.kind != KIND_COMPOUND { return &s.geometry }
+    child = compound.get_compound_child(s.geometry.compound, child_index)
+    child_scratch_ready()
+    g = child_geometry() as *Shape
+    g.kind = child.kind
+    g.capsule = child.capsule
+    g.rounding = child.rounding
+    g.sphere = child.sphere
+    g.ellipsoid = child.ellipsoid
+    g.box = child.box
+    return g
+}
+
+// Its frame: a compound's capsule child's in the child's frame, the other
+// kinds in the compound's (as update_contact takes them).
+roll_frame(w: *World, shape_id: int, child_index: int, xf: Transform) -> Transform {
+    s = world_shape_at(w, shape_id)
+    if s.geometry.kind != KIND_COMPOUND { return xf }
+    child = compound.get_compound_child(s.geometry.compound, child_index)
+    if child.kind == KIND_CAPSULE { return math.mul_transforms(xf, child.transform) }
+    return xf
+}
+
+// A curved contact recycled (#346). The reference's recycling keeps the
+// points as material points and moves only their separations: exact for
+// a hull's corners and faces, but a ball's or a wheel's true point runs
+// over its surface as it turns, so a kept one lags behind a rolling body
+// and its stale lever pumped a rocking one (a rocker tipped 3 degrees
+// doubled its swing within a second). Here each curved side's point is
+// rolled back to where its surface meets the normal now (plan_roll), a
+// flat side's stays material, the separation is the two surfaces' gap
+// along the normal, and the anchors are taken again at the bodies'
+// rotations now at the point between them.
+roll_recycled_contact(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, dc: Vec3) {
+    xf_a = sim_a.transform
+    xf_b = sim_b.transform
+    turn_a = math.mul_quat(xf_a.q, math.conjugate(math.widen_quat(c.rolled_rotation_a)))
+    turn_b = math.mul_quat(xf_b.q, math.conjugate(math.widen_quat(c.rolled_rotation_b)))
+    matrix_a = math.make_matrix_from_quat(turn_a)
+    matrix_b = math.make_matrix_from_quat(turn_b)
+    side_a = roll_geometry(w, c.shape_id_a, c.child_index)
+    side_b = roll_geometry(w, c.shape_id_b, 0)
+    frame_a = roll_frame(w, c.shape_id_a, c.child_index, xf_a)
+    frame_b = roll_frame(w, c.shape_id_b, 0, xf_b)
+    curved_a = is_curved_kind(side_a.kind)
+    curved_b = is_curved_kind(side_b.kind)
+    zero = math.vec3_zero()
+    plan_a = RollPlan { fixed: zero, per_distance: zero, origin: zero, axis: zero, lift: zero, revolution: false }
+    plan_b = plan_a
+    i = 0
+    while i < c.manifold_count {
+        m = manifold_at(c, i)
+        normal = math.widen3(m.normal)
+        // Each side's outward normal turned with it, against the kept one.
+        w_a = math.sub(normal, math.rotate_vector(turn_a, normal))
+        w_b = math.sub(math.rotate_vector(turn_b, normal), normal)
+        plan_a.fixed = math.vec3_zero()
+        plan_a.revolution = false
+        plan_b.fixed = math.vec3_zero()
+        plan_b.revolution = false
+        if curved_a { plan_roll(&plan_a, side_a.kind, side_a, frame_a, normal, w_a) }
+        if curved_b { plan_roll(&plan_b, side_b.kind, side_b, frame_b, math.neg(normal), w_b) }
+        j = 0
+        while j < m.point_count {
+            p = manifold_point_at(m, j)
+            s = p.separation as float
+            surface_a = math.mul_mv(matrix_a, math.mul_sub(math.widen3(p.anchor_a), 0.5 * s, normal))
+            surface_b = math.mul_mv(matrix_b, math.mul_add(math.widen3(p.anchor_b), 0.5 * s, normal))
+            if curved_a { surface_a = math.add(surface_a, roll_at(&plan_a, math.add(sim_a.center, surface_a))) }
+            if curved_b { surface_b = math.add(surface_b, roll_at(&plan_b, math.add(sim_b.center, surface_b))) }
+            separation = math.dot(math.sub(math.add(dc, surface_b), surface_a), normal)
+            // The point between them: a curved side's own, a flat side's
+            // the curved one's, two curved ones' midway.
+            mid_a = math.mul_add(surface_a, 0.5 * separation, normal)
+            if curved_a && curved_b {
+                mid_a = math.mul_sv(0.5, math.add(surface_a, math.add(dc, surface_b)))
+            } else if curved_b {
+                mid_a = math.add(dc, math.mul_sub(surface_b, 0.5 * separation, normal))
+            }
+            p.anchor_a = math.narrow3(mid_a)
+            p.anchor_b = math.narrow3(math.sub(mid_a, dc))
+            p.separation = separation as f32
+            p.base_separation = p.separation
+            p.persisted = true
+            j = j + 1
+        }
+        i = i + 1
+    }
+    c.rolled_rotation_a = math.narrow_quat(xf_a.q)
+    c.rolled_rotation_b = math.narrow_quat(xf_b.q)
+}
+
 // The recycling: when the bodies barely moved relative to each other
 // since the manifolds were computed, the anchors are kept and only the
 // separations updated (the reference's persistent-manifold shortcut).
@@ -8630,11 +8895,18 @@ try_recycle_contact(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, st
     a = math.abs_vec3(math.qv(qr))
     arc = math.vec3(a.y * max_extent.z + a.z * max_extent.y, a.z * max_extent.x + a.x * max_extent.z, a.x * max_extent.y + a.y * max_extent.x)
     if 4.0 * math.length_squared(arc) >= slack * slack { return false }
+    dc = math.sub(sim_b.center, sim_a.center)
+    if (c.flags & CONTACT_ROLLS) != 0 {
+        roll_recycled_contact(w, c, sim_a, sim_b, dc)
+        tc = task_context(w)
+        tc.recycled_contact_count = tc.recycled_contact_count + 1
+        count_manifolds(tc, c.manifold_count)
+        return true
+    }
     dq_a = math.mul_quat(xf_a.q, math.conjugate(rotation_a))
     dq_b = math.mul_quat(xf_b.q, math.conjugate(rotation_b))
     matrix_a = math.make_matrix_from_quat(dq_a)
     matrix_b = math.make_matrix_from_quat(dq_b)
-    dc = math.sub(sim_b.center, sim_a.center)
     i = 0
     while i < c.manifold_count {
         m = manifold_at(c, i)
@@ -8716,6 +8988,10 @@ collide_contact(w: *World, contact_id: int) {
     }
     c.cached_rotation_a = math.narrow_quat(sim_a.transform.q)
     c.cached_rotation_b = math.narrow_quat(sim_b.transform.q)
+    if (c.flags & CONTACT_ROLLS) != 0 {
+        c.rolled_rotation_a = c.cached_rotation_a
+        c.rolled_rotation_b = c.cached_rotation_b
+    }
     relative = math.inv_mul_transforms(sim_a.transform, sim_b.transform)
     c.cached_relative_p = math.narrow3(relative.p)
     c.cached_relative_q = math.narrow_quat(relative.q)
