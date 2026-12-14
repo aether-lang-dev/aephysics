@@ -340,7 +340,7 @@ abc / |Rn|²), as a wheel's is from its axle. The continuous sweep takes a
 scaled by the radii and pushed out by the icosphere's inradius, at most 7%
 past it), so a fast one stops no later than it would: thrown at a 2 cm
 wall at 120 m/s an egg stops where it touches. Ellipsoids are not yet a
-compound's children. `shape_get_ellipsoid` reads it back and
+compound's children (#347). `shape_get_ellipsoid` reads it back and
 `shape_set_ellipsoid` changes it (`tests/test_ellipsoid.ae`).
 
 A body rocking on a curved bottom gains energy in the soft step, an egg as
