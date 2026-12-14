@@ -2748,3 +2748,74 @@ in two ways that the tests now catch:
   clear it.
 
 Asking again costs 128 ns on the cubes.
+
+## Rolling contacts (2026-12-14, #346)
+
+A rocker (#346): a light ball of radius 0.45 m whose centre sits 0.25
+above a heavy ball, which is the centre of mass. It rests on a slab,
+settled upright, tipped 3 degrees (0.0524 rad) with sleep off, and runs
+for 10 s at 4 sub-steps, with round contacts on (`enable_round_contacts`:
+a sphere's and a capsule's points roll only with it, so that Box3D's
+scenes keep Box3D's results; off, the rocker is main's bit for bit). The
+egg is an ellipsoid of radii 0.3, 0.2, 0.2 lying on its side, tipped the
+same way; the shapes aephysics adds always roll.
+
+The table gives the peak angle in the 1st, 5th and 10th second (rad). A
+conservative rocker keeps 0.0524.
+
+| case | main | recycling off | rolled recycling |
+|---|---|---|---|
+| rocker, 60 Hz | 0.121, 0.300, 0.403 | 0.0556, 0.105, 0.195 | 0.0556, 0.105, 0.195 |
+| rocker, 480 Hz | 0.134, 0.360, 0.508 | 0.0522, 0.0561, 0.0628 | 0.0522, 0.0561, 0.0628 |
+| rocker, frictionless, 60 Hz | 0.135, 0.138, 0.252 | 0.136, 0.136, 0.151 | 0.136, 0.136, 0.151 |
+| egg, 60 Hz | 0.108, 0.370, 0.610 | 0.0582, 0.0892, 0.160 | 0.0582, 0.0890, 0.159 |
+| egg, frictionless, 60 Hz | 0.145, 0.454, 0.658 | 0.0694, 0.205, 0.496 | 0.0694, 0.204, 0.495 |
+| egg, 480 Hz | 0.094, 0.339, 0.574 | | 0.0526, 0.0558, 0.0602 |
+
+Swing period of the rocker at 480 Hz, against the linear theory's 0.815 s:
+0.906 s on main, 0.8165 s rolled.
+
+Most of the pump was the recycling. Box3D's persistent-manifold shortcut
+keeps a manifold's points as material points and moves only their
+separations. On a rolling ball, a kept point turns up off the ground, and
+the lever it gives the solver lags behind the true contact.
+
+Rolled recycling moves each curved side's point back over its surface by
+its principal radii of curvature. On every shape it gives what the narrow
+phase gives, to three or four digits:
+- The rocker matches it with a radius the same in every direction.
+- The egg needs its directional radii. With the single radius the solver
+  uses (#342, the geometric mean, 0.3 where the rolling plane's is 0.45)
+  it reached 0.51 rad.
+- A cone needs each point's own radius. With one radius for the whole line
+  its base bumped 1.8 mm.
+
+What remains at 60 Hz (0.19 rad after 10 s) is the soft step's friction
+against the push-out, the part #346 still tracks.
+
+`bench/cone.ae` (256 cones rolling round their apexes, 1024 in a pile),
+best of 2 runs:
+
+| scene | main | rolled |
+|---|---|---|
+| rolling, ms per step | 0.294 | 0.276 |
+| rolling, energy left after 10 s | 89.5% | 90.5% |
+| rolling, base centre up and down | 0.71 mm (1.04 at worst) | 0.117 mm (0.118 at worst) |
+| standing, ms per step | 0.167 | 0.132 |
+| pile of 1024, ms per step | 1.49 | 1.76 |
+| pile, collide ms per step | 0.79 | 1.06 |
+| pile, lowest base centre | -0.29 mm | -0.26 mm |
+
+The pile recycles as many contacts as before: 4.21 M against 4.23 M over
+600 steps. Rolling them costs about 38 ns each against Box3D's update, and
+nearly every contact in the pile is a cone on a cone, curved on both
+sides.
+
+Refusing to recycle a curved contact once it turned was tried first and
+dropped. It made the same rockers, but the pile's micro-jitter then
+refused most contacts: 5.92 ms a step with a 0.05 mm bound, 1.82 with a
+5 mm one, and at 5 mm the rockers pumped again (0.29 rad).
+
+Box3D's suite (`bench/suite.ae`) is bit for bit: its spheres and capsules
+roll only with round contacts on, and its spinner's height sum is main's
+(18761.2), at the same time.
