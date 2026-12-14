@@ -54,6 +54,7 @@ exports (
     motor_joint_get_max_spring_force, motor_joint_set_max_spring_torque, motor_joint_get_max_spring_torque,
     parallel_joint_set_spring_hertz, parallel_joint_get_spring_hertz, parallel_joint_set_spring_damping_ratio,
     parallel_joint_get_spring_damping_ratio, parallel_joint_set_max_torque, parallel_joint_get_max_torque,
+    gear_joint_set_ratio, gear_joint_get_ratio, gear_joint_get_travel,
     prismatic_joint_enable_spring, prismatic_joint_is_spring_enabled, prismatic_joint_set_spring_hertz, prismatic_joint_get_spring_hertz,
     prismatic_joint_set_spring_damping_ratio, prismatic_joint_get_spring_damping_ratio, prismatic_joint_set_target_translation,
     prismatic_joint_get_target_translation, prismatic_joint_enable_limit, prismatic_joint_is_limit_enabled, prismatic_joint_get_lower_limit,
@@ -3365,6 +3366,7 @@ prepare_joint(base: *JointSim, ctx: *StepContext) {
     else if kind == dynamics.JOINT_WELD { prepare_weld_joint(base, ctx) }
     else if kind == dynamics.JOINT_WHEEL { prepare_wheel_joint(base, ctx) }
     else if kind == dynamics.JOINT_CUSTOM { prepare_custom_joint(base, ctx) }
+    else if kind == dynamics.JOINT_GEAR { prepare_gear_joint(base, ctx) }
 }
 
 // A joint's limits sized to the load it carries (#213). The soft step makes
@@ -3414,6 +3416,7 @@ warm_start_joint(base: *JointSim, ctx: *StepContext) {
     else if kind == dynamics.JOINT_WELD { warm_start_weld_joint(base, ctx) }
     else if kind == dynamics.JOINT_WHEEL { warm_start_wheel_joint(base, ctx) }
     else if kind == dynamics.JOINT_CUSTOM { warm_start_custom_joint(base, ctx) }
+    else if kind == dynamics.JOINT_GEAR { warm_start_gear_joint(base, ctx) }
 }
 
 solve_joint(base: *JointSim, ctx: *StepContext, use_bias: bool) {
@@ -3427,6 +3430,7 @@ solve_joint(base: *JointSim, ctx: *StepContext, use_bias: bool) {
     else if kind == dynamics.JOINT_WELD { solve_weld_joint(base, ctx, use_bias) }
     else if kind == dynamics.JOINT_WHEEL { solve_wheel_joint(base, ctx, use_bias) }
     else if kind == dynamics.JOINT_CUSTOM { solve_custom_joint(base, ctx, use_bias) }
+    else if kind == dynamics.JOINT_GEAR { solve_gear_joint(base, ctx, use_bias) }
 }
 
 // A colour's joints (the overflow's included), in order.
@@ -4283,6 +4287,144 @@ solve_articulated_prismatic(base: *JointSim, ctx: *StepContext, aj: *Articulated
     finish_pair(ctx, aj, state_a, v_a, w_a, state_b, v_b, w_b)
 }
 
+// --- gear joint (#335) ------------------------------------------------------------------------------------------
+
+// B's travel `ratio` times A's: C = ratio travel_a - travel_b. Each step
+// reads both joints' coordinates from the poses, adds their change to the
+// travels (a revolute's wound to (-pi, pi], so a turn is counted whole,
+// PhysX's virtual angle), and holds C through the sub-steps by each gear
+// body's own motion along its axis since the step began. The row moves the
+// two gear bodies alone (PhysX's): what a joint's other body does reaches
+// the row through the travels. A joint gone, the row is off.
+prepare_gear_joint(base: *JointSim, ctx: *StepContext) {
+    bodies = prepare_base(base, ctx)
+    g = dynamics.gear_joint_of(base)
+    g.index_a = bodies.index_a
+    g.index_b = bodies.index_b
+    side_a = dynamics.gear_side(ctx.world, g.joint_a, g.generation_a, base.body_id_a)
+    side_b = dynamics.gear_side(ctx.world, g.joint_b, g.generation_b, base.body_id_b)
+    g.active = side_a.ok && side_b.ok
+    if g.active == false {
+        g.impulse = 0.0
+        g.mass = 0.0
+        return
+    }
+    step_a = side_a.coordinate - g.last_a
+    if side_a.linear == false { step_a = math.unwind_angle(step_a) }
+    step_b = side_b.coordinate - g.last_b
+    if side_b.linear == false { step_b = math.unwind_angle(step_b) }
+    g.travel_a = g.travel_a + step_a
+    g.travel_b = g.travel_b + step_b
+    g.last_a = side_a.coordinate
+    g.last_b = side_b.coordinate
+    g.axis_a = side_a.axis
+    g.axis_b = side_b.axis
+    g.sign_a = side_a.sign
+    g.sign_b = side_b.sign
+    g.c0 = g.ratio * g.travel_a - g.travel_b
+    k = g.ratio * g.ratio * gear_side_response(base.inv_mass_a, base.inv_inertia_a, side_a.linear, side_a.axis) +
+        gear_side_response(base.inv_mass_b, base.inv_inertia_b, side_b.linear, side_b.axis)
+    g.mass = 0.0
+    if k > 0.0 { g.mass = 1.0 / k }
+    if ctx.enable_warm_starting == false { g.impulse = 0.0 }
+}
+
+// A gear body's response along its axis: its inverse mass on a slide, its
+// inverse inertia about the axle.
+gear_side_response(inv_mass: float, inv_inertia: Matrix3f, linear: bool, axis: Vec3) -> float {
+    if linear { return inv_mass }
+    return math.dot(axis, math.mul_mv(math.widen_mat3(inv_inertia), axis))
+}
+
+// A gear body's rate along its axis.
+gear_rate(v: Vec3, w: Vec3, linear: bool, axis: Vec3) -> float {
+    if linear { return math.dot(v, axis) }
+    return math.dot(w, axis)
+}
+
+// A gear body's travel along its axis since the step began: its
+// displacement on a slide, its turn (exact, a step may turn it far) about
+// the axle.
+gear_moved(state: *BodyState, linear: bool, axis: Vec3) -> float {
+    if linear { return math.dot(math.widen3(state.dp), axis) }
+    q = math.widen_quat(state.dq)
+    if q.w < 0.0 { q = math.negate_quat(q) }
+    l = math.sqrt_float(q.x * q.x + q.y * q.y + q.z * q.z)
+    if l <= 0.0 { return 0.0 }
+    return math.dot(math.vec3(q.x, q.y, q.z), axis) * 2.0 * math.atan2_approx(l, q.w) / l
+}
+
+// The impulse `lambda` of the row on the two gear bodies' states.
+apply_gear(base: *JointSim, g: *GearJoint, state_a: *BodyState, state_b: *BodyState, lambda: float) {
+    pa = math.mul_sv(lambda * g.ratio * g.sign_a, g.axis_a)
+    pb = math.mul_sv(0.0 - lambda * g.sign_b, g.axis_b)
+    if (state_a.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        if g.linear_a { state_a.v = math.narrow3(math.mul_add(math.widen3(state_a.v), base.inv_mass_a, pa)) }
+        else { state_a.w = math.narrow3(math.add(math.widen3(state_a.w), math.mul_mv(math.widen_mat3(base.inv_inertia_a), pa))) }
+    }
+    if (state_b.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        if g.linear_b { state_b.v = math.narrow3(math.mul_add(math.widen3(state_b.v), base.inv_mass_b, pb)) }
+        else { state_b.w = math.narrow3(math.add(math.widen3(state_b.w), math.mul_mv(math.widen_mat3(base.inv_inertia_b), pb))) }
+    }
+}
+
+warm_start_gear_joint(base: *JointSim, ctx: *StepContext) {
+    g = dynamics.gear_joint_of(base)
+    if g.active == false { return }
+    apply_gear(base, g, state_of(ctx, g.index_a), state_of(ctx, g.index_b), g.impulse)
+}
+
+solve_gear_joint(base: *JointSim, ctx: *StepContext, use_bias: bool) {
+    g = dynamics.gear_joint_of(base)
+    if g.active == false || g.mass == 0.0 { return }
+    state_a = state_of(ctx, g.index_a)
+    state_b = state_of(ctx, g.index_b)
+    cdot = g.ratio * g.sign_a * gear_rate(math.widen3(state_a.v), math.widen3(state_a.w), g.linear_a, g.axis_a) -
+           g.sign_b * gear_rate(math.widen3(state_b.v), math.widen3(state_b.w), g.linear_b, g.axis_b)
+    bias = 0.0
+    mass_scale = 1.0
+    impulse_scale = 0.0
+    if use_bias {
+        c = g.c0 + g.ratio * g.sign_a * gear_moved(state_a, g.linear_a, g.axis_a) - g.sign_b * gear_moved(state_b, g.linear_b, g.axis_b)
+        bias = base.constraint_softness.bias_rate * c
+        mass_scale = base.constraint_softness.mass_scale
+        impulse_scale = base.constraint_softness.impulse_scale
+    }
+    lambda = 0.0 - g.mass * mass_scale * (cdot + bias) - impulse_scale * g.impulse
+    g.impulse = g.impulse + lambda
+    apply_gear(base, g, state_a, state_b, lambda)
+}
+
+// The force (on a slide) or torque (about an axle) the gear puts on body
+// B, from its last impulse.
+get_gear_joint_push(w: *World, base: *JointSim, force: bool) -> Vec3 {
+    g = dynamics.gear_joint_of(base)
+    if g.linear_b != force { return math.vec3_zero() }
+    return math.mul_sv(0.0 - w.inv_h * g.impulse * g.sign_b, g.axis_b)
+}
+
+// A gear's ratio (finite, not zero); its travels are counted afresh from
+// the joints' poses now, so a shift engages without a jump.
+gear_joint_set_ratio(id: JointId, ratio: float) {
+    if dynamics.recording_on(id.world0) { recorder = dynamics.rec_begin(id.world0, dynamics.OP_GEAR_JOINT_SET_RATIO); dynamics.rec_id(recorder, id.index1, id.generation); dynamics.rec_float(recorder, ratio); dynamics.rec_end(recorder) }
+    if math.is_valid_float(ratio) == false || ratio == 0.0 { return }
+    base = sim_of(id, dynamics.JOINT_GEAR)
+    if base != null { dynamics.gear_set_ratio(dynamics.gear_joint_of(base), ratio) }
+}
+gear_joint_get_ratio(id: JointId) -> float {
+    base = sim_of(id, dynamics.JOINT_GEAR)
+    if base == null { return 0.0 }
+    return dynamics.gear_joint_of(base).ratio
+}
+// Joint A's (`which` 0) or B's travel as the last step began.
+gear_joint_get_travel(id: JointId, which: int) -> float {
+    base = sim_of(id, dynamics.JOINT_GEAR)
+    if base == null { return 0.0 }
+    g = dynamics.gear_joint_of(base)
+    if which == 0 { return g.travel_a }
+    return g.travel_b
+}
+
 // The force and torque a joint applies, from its last impulses (b3Joint_GetConstraintForce/Torque).
 get_joint_constraint_force(w: *World, j: *Joint) -> Vec3 {
     base = dynamics.get_joint_sim(w, j)
@@ -4294,6 +4436,7 @@ get_joint_constraint_force(w: *World, j: *Joint) -> Vec3 {
     if kind == dynamics.JOINT_SPHERICAL { return get_spherical_joint_force(w, base) }
     if kind == dynamics.JOINT_WELD { return get_weld_joint_force(w, base) }
     if kind == dynamics.JOINT_WHEEL { return get_wheel_joint_force(w, base) }
+    if kind == dynamics.JOINT_GEAR { return get_gear_joint_push(w, base, true) }
     return math.vec3_zero()
 }
 
@@ -4307,6 +4450,7 @@ get_joint_constraint_torque(w: *World, j: *Joint) -> Vec3 {
     if kind == dynamics.JOINT_SPHERICAL { return get_spherical_joint_torque(w, base) }
     if kind == dynamics.JOINT_WELD { return get_weld_joint_torque(w, base) }
     if kind == dynamics.JOINT_WHEEL { return get_wheel_joint_torque(w, base) }
+    if kind == dynamics.JOINT_GEAR { return get_gear_joint_push(w, base, false) }
     return math.vec3_zero()
 }
 

@@ -30,7 +30,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   sets the gap bodies rest at over it, Box3D's 5 mm or down to flush, as
   PhysX's per-shape rest offset.
 - **Joints:** distance, motor, filter, parallel, prismatic, revolute,
-  spherical, weld and wheel, with springs, motors and limits. A spherical
+  spherical, weld and wheel, with springs, motors and limits; gears and
+  racks and pinions coupling two joints (PhysX's gear joints). A spherical
   joint's cone can sit off its axis and be elliptical.
 - **Solver:** Soft Step with sub-steps; convex contacts solved eight at a
   time in Aether's SIMD lanes; an AVX2 build picked at run time when the

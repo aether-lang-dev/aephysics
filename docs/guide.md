@@ -445,6 +445,7 @@ The kinds, each with `default_<kind>_joint_def` and `create_<kind>_joint`:
 | spherical | a ball joint: a cone limit about frame A's z axis, a twist limit, a spring toward a target rotation, a motor |
 | weld | holds B fixed to A, rigid or springy |
 | wheel | a suspension along an axis, a spinning motor, steering with its own spring and limits |
+| gear | couples two other joints: B's travel `ratio` times A's (below) |
 
 The kinds' accessors are in `joint_solver`, named for the kind:
 `revolute_joint_get_angle`, `prismatic_joint_set_limits`,
@@ -497,6 +498,55 @@ values the joint is the one spring about the rotation it always was, bit
 for bit. Swung by 0.3 rad from rest, a cube on axes of 2, 2 and 0.5 Hz
 comes back through zero in 0.127 s about x and y and 0.503 s about z (a
 quarter period: 0.125 and 0.5), turning nothing else.
+
+### Gears and racks
+
+A gear joint (#335) couples the motion of two other joints. Here, a joint's
+travel is a revolute's angle, unwound so a whole turn counts, or a
+prismatic's translation. Each is counted from where it was when the gear
+was made. B's travel is held at `ratio` times A's:
+
+- Two revolutes make a gear pair (PhysX's `PxGearJoint`). Two wheels in
+  mesh turn opposite ways, so their ratio is negative: minus A's teeth over
+  B's.
+- A revolute and a prismatic make a rack and pinion
+  (`PxRackAndPinionJoint`). The ratio is the pinion's pitch radius.
+- Two prismatics make a lever, which PhysX does not have.
+
+`base.body_id_a` and `base.body_id_b` are the gear bodies, each one of its
+own joint's two bodies. A gear body may be either of its joint's bodies.
+
+```aether
+gear_def = dynamics.default_gear_joint_def()
+gear_def.base.body_id_a = pinion
+gear_def.base.body_id_b = crown
+gear_def.joint_a = pinion_hinge
+gear_def.joint_b = crown_hinge
+gear_def.ratio = 0.0 - 12.0 / 36.0
+gear = dynamics.create_gear_joint(world, &gear_def)
+joint_solver.gear_joint_set_ratio(gear, 0.0 - 1.0 / 3.0)   // a shift
+```
+
+How it holds:
+
+- **The row:** like PhysX's, it moves the two gear bodies alone. What a
+  joint's other body does reaches the gear through the travels.
+- **No drift:** each step reads both joints' coordinates and holds the
+  travels to the ratio. Two cubes geared -2 stay within 0.007 rad of it over
+  1000 turns of the driven one. Without the travels, held by their rates
+  alone, they drift 49 rad.
+- **Shifts:** `gear_joint_set_ratio` counts the travels afresh, so a shift
+  engages where the joints are, as a gearbox does.
+- **Lifetime:** a gear whose joint is destroyed pushes nothing, and the
+  bodies move as they would without it. A gear cannot join an
+  articulation's links. Inside a tree, mimic joints do the same job.
+- **Fast gears:** a body that turns faster than a quarter turn a step
+  (15 rad/s at 60 Hz) needs `allow_fast_rotation`, as a wheel does.
+  Without it Box3D's cap holds its turn back while the gear reads its rate.
+
+A train of 32 wheels geared to the next, driven by 1 N m, turns as one
+inertia, as the articulation's mimic train does, at less than half its
+cost (see `bench/RESULTS.md`).
 
 ## Events
 
