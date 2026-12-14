@@ -206,6 +206,7 @@ The seven kinds:
 | sphere | a centre and a radius | `manifold.sphere(center, radius)` |
 | capsule | two centres and a radius | `manifold.capsule(center1, center2, radius)` |
 | cylinder | its caps' two centres and a radius, flat-capped | `manifold.capsule(center1, center2, radius)` to `create_cylinder_shape` |
+| rounded cylinder | a cylinder with its rims rounded by a margin | the same capsule and the rounding to `create_rounded_cylinder_shape` |
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
@@ -267,6 +268,26 @@ corners, the same patch at less than half the cost. Its rolling resistance takes
 no length or no radius is refused; unlike a capsule, a short one is not
 made a sphere. `shape_get_capsule` reads its centres and radius back, and
 `shape_set_cylinder` changes them.
+
+**Rounded cylinders (#341).** PhysX 5.13 gives its cylinder core a margin;
+`create_rounded_cylinder_shape(body, &def, cylinder, rounding)` is that
+shape: the cylinder's outline kept, its two rims rounded by `rounding`
+(a torus around a smaller cylinder). It is a sharper core, height and
+radius each less by the rounding, with the rounding added in every query
+and contact, so it costs what a cylinder costs. A rounded rim rides over a
+lip a sharp one stops on: a puck of radius 0.3 m and length 0.2 m sliding
+on its cap at 3 m/s into a 1.5 cm step stops at x = 0.29 m when sharp and
+reaches x = 3.17 m on top of the step when rounded by 5 cm. Its mass is the
+rounded solid's (Steiner's volume: 54.60 kg at density 1000 against the
+sharp cylinder's 56.55), its moments the solid's sliced along its axis.
+Rays meet the rim on its torus, 7 mm past the sharp corner along the
+diagonal. The continuous sweep takes its sharp outline, which
+holds it, so a fast one stops no later than it would and a rolling one
+costs what a sharp one does. A rounding must be at least zero and less than half the
+cylinder's length and less than its radius; zero is the sharp cylinder.
+A compound takes one through `CompoundCylinderDef.rounding`.
+`shape_set_rounded_cylinder` changes it and `shape_get_cylinder_rounding`
+reads it back (`tests/test_rounded_cylinder.ae`).
 
 A round surface's contact points are predicted through the sub-steps from
 the shape's core (its axle), which turns with the body, not from the
@@ -1796,6 +1817,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   offset. See [Shapes](#shapes).
 - **Cylinders** (`create_cylinder_shape`), on PhysX's convex core: a wheel
   that rolls on a line under its axle instead of a polygon's corners. See
+  [Shapes](#shapes).
+- **Rounded cylinders** (`create_rounded_cylinder_shape`), PhysX's cylinder
+  core with a margin: rims that ride over a lip a sharp rim stops on. See
   [Shapes](#shapes).
 - **Round contacts** (`enable_round_contacts`, `WorldDef.enable_round_contacts`):
   a sphere's or capsule's contact predicted through the sub-steps from its

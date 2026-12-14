@@ -2204,6 +2204,41 @@ saving is within its noise, as a face search's share of a step predicts:
 | cylinder, spinning against the road | 0.483 | 0.458 |
 | cylinder, lying on its side | 0.200 | 0.196 |
 
+### Rounded cylinders (2026-12-13, #341)
+
+The same wheels with their rims rounded by 2 cm (`create_rounded_cylinder_shape`,
+PhysX's cylinder core with a margin), in `bench/cylinder.ae` beside the
+sharp ones. Median of 5 alternated runs, ms per step:
+
+| | main | #341 | off the ground, mean / worst | up at most |
+|---|---|---|---|---|
+| cylinder, rolling | 0.479 | 0.469 | 0.051 / 0.051 mm | 0 m/s |
+| rounded cylinder, rolling | | 0.465 | 0.046 / 0.046 mm | 0 m/s |
+| cylinder, spinning against the road | 0.465 | 0.467 | 0.051 / 0.051 mm | 0 m/s |
+| rounded cylinder, spinning against the road | | 0.452 | 0.046 / 0.046 mm | 0 m/s |
+| cylinder, lying on its side | 0.197 | 0.200 | 0.077 / 0.077 mm | 0 m/s |
+| rounded cylinder, lying on its side | | 0.202 | 0.071 / 0.071 mm | 0 m/s |
+
+The sharp cylinder is the same to every digit printed and within the
+noise in time. The rounded wheel first cost 1.27 times the sharp one
+rolling (0.89 to 0.94 against 0.70 to 0.72 ms in one run of the build).
+Its contacts did the same work: every one proven without EPA, GJK one
+iteration a call, two points. A sampling profile put the difference in
+Box3D's GJK on proxies (`shape_distance`, 414 samples against 162):
+the continuous sweep. A wheel is fast at 10 m/s, so it is swept every
+step against the ground. The sharp wheel's prism starts in the ground (a
+resting body is 0.05 mm into it) and the sweep ends at once; the rounded
+wheel's prism is its core's, a rounding off the ground with the rounding
+as its radius, outside the sweep's target (the radius less the linear
+slop), so the sweep ran its whole root search every step and found
+nothing, the cost a rolling sphere pays in Box3D. The cost grew with the
+rounding up to about 2 cm. A cylinder now sweeps as its sharp outline's
+prism even when rounded: it holds the rounded solid, so the sweep stops
+no later than the shape would, and the contacts that follow are the
+rounded ones. A rounded puck thrown at 120 m/s at a 2 cm wall stops at
+it (`tests/test_rounded_cylinder.ae`; with continuous off it ends at
+x = 30 m).
+
 ## Build flags (inlining)
 
 Since Aether 0.937.0 (aether#3779) `ae build` gives an optimising build
