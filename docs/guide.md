@@ -970,6 +970,7 @@ They stay readable until the next step.
 | a shape left a sensor | `sensor_end_event_count`, `sensor_end_event` | both the sensor and the shape have `enable_sensor_events` |
 | a body moved | `body_event_count`, `body_event` | every awake body that moved |
 | a joint pulled harder than its threshold | `joint_event_count`, `joint_event` | joints with a force or torque threshold |
+| a pair of bodies pressed harder than a threshold, still pressed, or let go | `contact_force_event_count`, `contact_force_event` | either body has a `contact_force_threshold` |
 
 ```aether
 k = 0
@@ -983,6 +984,61 @@ while k < physics_world.contact_hit_event_count(world) {
 A body move event carries the body's id, its new transform, its user data
 and whether it fell asleep: the one list a renderer needs to update what
 moved.
+
+### Contact force reports
+
+PhysX's contact report threshold (`setContactReportThreshold` with
+`eNOTIFY_THRESHOLD_FORCE_FOUND`, `_PERSISTS` and `_LOST`, #371):
+`BodyDef.contact_force_threshold` (N), none by default, with
+`body_set_contact_force_threshold` and its getter, recorded and kept in
+snapshots. After each step, each pair of touching bodies of which one has
+a threshold is weighed: the normal impulses of all its contacts over the
+step, summed across their shapes, over the step's time. That mean force
+is compared with the smaller of the two bodies' thresholds, and the pair
+reports:
+- `FORCE_BEGIN` the step it passes the threshold;
+- `FORCE_PERSIST` each step it stays past it;
+- `FORCE_END` the step it falls back, stops touching or falls asleep,
+  with a force of 0.
+
+A `ContactForceEvent` carries:
+- the two bodies, in id order, and a shape of each;
+- the force (N);
+- the point that carried most of it, and the contact's normal there,
+  from body A to body B.
+
+The events of a step come in (A, B) order, each pair once. A static or
+kinematic body may set a threshold too: a floor that reports whatever
+presses on it hard enough. A world with no threshold set does no work
+for them.
+
+```aether
+def.contact_force_threshold = 20000.0           // a crate that cracks past 20 kN
+k = 0
+while k < physics_world.contact_force_event_count(world) {
+    e = physics_world.contact_force_event(world, k)
+    if e.kind == dynamics.FORCE_BEGIN { crack(e.body_id_b, e.point, e.force) }
+    k = k + 1
+}
+```
+
+PhysX reports these only on its PGS solver, and only on the CPU: its TGS
+writeback has none (DyTGSContactPrep.cpp). aephysics reports them on
+its own solver, wide or scalar, with every feature.
+
+Measured in tests/test_contact_force.ae and bench/contact_force.ae
+against PhysX 5.13 on PGS (bench/contact_force_physx.cpp):
+- **Rest:** a 1000 kg box resting with a 9 kN threshold begins on its
+  first step, then persists at 10000 N (PhysX 9999.94).
+- **Press:** pressed down 5 kN a second harder with a 15 kN threshold, it
+  begins at step 60, the closed form's, at 15000 N (PhysX step 61). It
+  ends the step it is lifted off.
+- **Pairs:** a body of two boxes reports one pair at both boxes' weight.
+  A box on a box on a floor with thresholds of 5, 15 and 25 kN reports
+  both pairs at the smaller threshold.
+- **Cost:** a pile of 1024 boxes, every one at 1 N, reports 1716 pairs a
+  step for 0.21 ms (PhysX 1944 pairs for 0.20 ms, on a pile that steps
+  in 2.8 ms against aephysics's 0.92).
 
 ## Queries
 
@@ -2160,6 +2216,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   callback, a step's friction, restitution, target speed, impulse cap, mass
   scales, normals, points and separations per contact, and points ignored
   (#367).
+- **Contact force reports** (`contact_force_threshold` on a body): PhysX's
+  threshold force events, a pair of bodies pressed past a force, still
+  pressed, or let go (#371).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between

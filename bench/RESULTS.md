@@ -2624,3 +2624,23 @@ The cost, on the pile of 1024 rounded boxes (600 steps, best of three,
 ms per step): no caps 0.925, every box capped at 100 m/s and 100 rad/s
 (never reached, the same pile, the same lowest centre) 0.939; PhysX
 3.301 and 3.309. With no caps the golden trace is bit for bit.
+
+## Contact force reports (2026-12-14, #371)
+
+`bench/contact_force.ae` against `bench/contact_force_physx.cpp` on PhysX
+5.13 (PGS, one `simulate()` a frame, 4/1 iterations; aephysics 4
+sub-steps), 60 Hz. PGS, as PhysX gives threshold reports only there:
+on TGS its writeback has none and the same scenes report nothing.
+
+| scene | aephysics | PhysX | closed form |
+|---|---|---|---|
+| 1000 kg box at rest, threshold 9 kN: events in 1 s | 1 begin, 59 persists | 1 begin, 59 persists | |
+| the same: its force | 10000 N | 9999.94 N | 10000 |
+| pressed 5 kN/s harder, threshold 15 kN: the begin | step 60, 15000 N | step 61, 15083 N | step 60 |
+
+The cost, on the pile of 1024 rounded boxes (600 steps, ms per step):
+no thresholds 0.919, every box at 1 N (1716 pairs a step) 1.133 to
+1.148; PhysX on PGS 2.826 and 3.024 (1944 pairs). The report is about
+0.21 ms in both. Of aephysics's, the sort of the pairs into (A, B) order
+is 0.05 ms and the points 0.02; the rest is walking the flagged bodies'
+contacts. With no threshold the golden trace is bit for bit.

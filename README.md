@@ -60,6 +60,11 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
 - **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a
   body): PhysX's per-body caps, held each sub-step with the world's
   (#369). See [Speed caps](docs/guide.md#speed-caps).
+- **Contact force reports** (`contact_force_threshold` on a body): PhysX's
+  threshold force events, a pair of bodies pressed past a force (begin),
+  still pressed (persist), or let go (end), on every solver path where
+  PhysX has them on PGS only (#371). See
+  [Contact force reports](docs/guide.md#contact-force-reports).
 - **Contact modification** (`physics_world.set_contact_modify_callback`,
   `enable_contact_modification` on a shape): PhysX's contact modify
   callback. Each step it may change a contact's friction, restitution,
