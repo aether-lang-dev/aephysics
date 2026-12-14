@@ -1,0 +1,441 @@
+// Contact modification (#367, PhysX 5.13's PxContactModifyCallback): each
+// step, before the solver, a world's callback gets every touching contact
+// of a shape with enable_contact_modification and may change that step's
+// friction, restitution, target tangent speed, impulse cap, the sides'
+// mass scales, each manifold's normal and each point's position and
+// separation, or ignore a point. A box or ball rests or slides on a hull
+// floor (the wide solver) and a mesh floor (the scalar one).
+// - A callback that changes nothing is bit for bit no callback; the
+//   callback sees only the flagged shapes' touching contacts, and the flag
+//   can be switched off.
+// - A friction, restitution, tangent speed or cap it sets is bit for bit
+//   the material's or the body's own control at that value; scaling the
+//   pusher's side to zero is bit for bit dominance.
+// - Ignoring every point lets a ball through the floor (a one-way
+//   platform); a separation 10 cm larger sinks the box 10 cm; a tilted
+//   normal pushes it sideways; a point moved off the ball's centre line
+//   spins it.
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+import aephysics.math
+import aephysics.hull
+import aephysics.mesh
+import aephysics.material
+import aephysics.dynamics
+import aephysics.physics_world
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("contact_modify: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+const STEP = 0.016666666666666666
+
+const HULL_FLOOR = 0
+const MESH_FLOOR = 1
+
+// What the callback does.
+const DO_NOTHING = 0
+const SET_FRICTION = 1
+const SET_RESTITUTION = 2
+const SET_TANGENT_SPEED = 3
+const SET_CAP = 4
+const IGNORE_ALL = 5
+const FARTHER = 6
+const TILT = 7
+const OFF_CENTRE = 8
+const HOLD_PUSHER = 9
+const IGNORE_FIRST = 10
+
+struct Plan {
+    action: int
+    value: float
+    calls: int
+    pusher: ShapeId
+}
+
+same_shape(a: ShapeId, b: ShapeId) -> bool { return a.index1 == b.index1 && a.world0 == b.world0 && a.generation == b.generation }
+
+modify(m: *ContactModify, context: ptr) {
+    plan = context as *Plan
+    plan.calls = plan.calls + 1
+    action = plan.action
+    if action == SET_FRICTION { m.friction = plan.value }
+    if action == SET_RESTITUTION { m.restitution = plan.value }
+    if action == SET_TANGENT_SPEED { m.tangent_velocity = math.vec3(plan.value, 0.0, 0.0) }
+    if action == SET_CAP { m.max_impulse = plan.value }
+    if action == HOLD_PUSHER {
+        if same_shape(m.shape_a, plan.pusher) {
+            m.inv_mass_scale_a = 0.0
+            m.inv_inertia_scale_a = 0.0
+        }
+        if same_shape(m.shape_b, plan.pusher) {
+            m.inv_mass_scale_b = 0.0
+            m.inv_inertia_scale_b = 0.0
+        }
+    }
+    k = 0
+    while k < dynamics.contact_modify_manifold_count(m) {
+        if action == TILT {
+            n = dynamics.contact_modify_normal(m, k)
+            dynamics.contact_modify_set_normal(m, k, math.add(n, math.vec3(plan.value, 0.0, 0.0)))
+        }
+        j = 0
+        while j < dynamics.contact_modify_point_count(m, k) {
+            p = dynamics.contact_modify_point(m, k, j)
+            if action == IGNORE_ALL || (action == IGNORE_FIRST && j == 0) { p.ignored = true }
+            if action == FARTHER { p.separation = p.separation + plan.value }
+            if action == OFF_CENTRE { p.point = math.add(p.point, math.vec3(plan.value, 0.0, 0.0)) }
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+struct Run {
+    world: WorldId
+    body: BodyId
+    shape: ShapeId
+    slab: *HullData
+    grid: *MeshData
+    box: *HullData
+    plan: *Plan
+}
+
+// A box (a ball of radius 0.25 when `ball`) of friction `friction` and
+// restitution `restitution` on a floor of kind `kind`; `flagged` sets the
+// box's enable_contact_modification and `action` the world's callback
+// (none for -1).
+start(kind: int, ball: bool, friction: float, restitution: float, flagged: bool, action: int, value: float) -> Run {
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    world_id = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &gdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = friction
+    sdef.base_material.restitution = restitution
+    slab = hull.make_offset_box_hull(50.0, 0.5, 5.0, math.vec3(0.0, 0.0 - 0.5, 0.0))
+    grid = mesh.create_grid_mesh(100, 10, 1.0, 1, true)
+    rest = 0.25
+    if kind == HULL_FLOOR {
+        dynamics.create_hull_shape(ground, &sdef, slab)
+    } else {
+        dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+        rest = 0.255
+    }
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.3, rest, 0.2)
+    if ball { bdef.position = math.vec3(0.3, 2.0, 0.2) }
+    body = dynamics.create_body(world_id, &bdef)
+    box = hull.make_box_hull(0.5, 0.25, 0.5)
+    bsdef = dynamics.default_shape_def()
+    bsdef.base_material.friction = friction
+    bsdef.base_material.restitution = restitution
+    bsdef.enable_contact_modification = flagged
+    shape = ShapeId { index1: 0, world0: 0, generation: 0 }
+    if ball {
+        shape = dynamics.create_sphere_shape(body, &bsdef, Sphere { center: math.vec3_zero(), radius: 0.25 })
+    } else {
+        shape = dynamics.create_hull_shape(body, &bsdef, box)
+    }
+    plan = calloc(1, sizeof(Plan)) as *Plan
+    plan.action = action
+    plan.value = value
+    plan.pusher = shape
+    if action >= 0 { physics_world.set_contact_modify_callback(world_id, modify, plan as ptr) }
+    return Run { world: world_id, body: body, shape: shape, slab: slab, grid: grid, box: box, plan: plan }
+}
+
+finish(r: Run) {
+    dynamics.destroy_world(r.world)
+    hull.destroy_hull(r.slab)
+    hull.destroy_hull(r.box)
+    mesh.destroy_mesh(r.grid)
+    free(r.plan as ptr)
+}
+
+run_for(r: Run, steps: int) {
+    i = 0
+    while i < steps {
+        physics_world.step(r.world, STEP, 4)
+        i = i + 1
+    }
+}
+
+rest_y_of(kind: int) -> float {
+    if kind == HULL_FLOOR { return 0.25 }
+    return 0.255
+}
+
+floor_name(kind: int) -> string {
+    if kind == HULL_FLOOR { return "hull floor" }
+    return "mesh floor"
+}
+
+// A slide: settled, pushed at 5 m/s, run 54 steps; the end state.
+struct Slide {
+    x: float
+    y: float
+    vx: float
+    wz: float
+    calls: int
+}
+
+slide_run(r: Run) -> Slide {
+    run_for(r, 30)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(5.0, 0.0, 0.0))
+    run_for(r, 54)
+    p = dynamics.body_get_position(r.body)
+    s = Slide { x: p.x, y: p.y, vx: dynamics.body_get_linear_velocity(r.body).x, wz: dynamics.body_get_angular_velocity(r.body).z, calls: r.plan.calls }
+    finish(r)
+    return s
+}
+
+slide(kind: int, friction: float, flagged: bool, action: int, value: float) -> Slide {
+    return slide_run(start(kind, false, friction, 0.0, flagged, action, value))
+}
+
+same(a: Slide, b: Slide) -> bool { return a.x == b.x && a.y == b.y && a.vx == b.vx && a.wz == b.wz }
+
+// A callback that changes nothing, and what it sees.
+untouched(kind: int) {
+    floor = floor_name(kind)
+    plain = slide(kind, 0.5, false, 0 - 1, 0.0)
+    seen = slide(kind, 0.5, true, DO_NOTHING, 0.0)
+    unflagged = slide(kind, 0.5, false, DO_NOTHING, 0.0)
+    ensure("${floor}: a callback that changes nothing is bit for bit none (${seen.x} against ${plain.x})", same(seen, plain))
+    // Settled from the first touch: one contact a step.
+    ensure("${floor}: the callback sees the touching contact each step (${seen.calls})", seen.calls >= 80 && seen.calls <= 84)
+    ensure("${floor}: and no contact of an unflagged shape (${unflagged.calls})", unflagged.calls == 0)
+    // Switched off halfway, no more calls.
+    r = start(kind, false, 0.5, 0.0, true, DO_NOTHING, 0.0)
+    run_for(r, 10)
+    ensure("${floor}: the getter", dynamics.shape_is_contact_modification_enabled(r.shape))
+    before = r.plan.calls
+    dynamics.shape_enable_contact_modification(r.shape, false)
+    run_for(r, 10)
+    ensure("${floor}: switched off, no calls (${before} then ${r.plan.calls})", r.plan.calls == before && before > 0 && dynamics.shape_is_contact_modification_enabled(r.shape) == false)
+    dynamics.shape_enable_contact_modification(r.shape, true)
+    run_for(r, 10)
+    ensure("${floor}: switched on, calls again", r.plan.calls > before)
+    physics_world.clear_contact_modify_callback(r.world)
+    before = r.plan.calls
+    run_for(r, 10)
+    ensure("${floor}: the callback cleared, no calls", r.plan.calls == before)
+    finish(r)
+}
+
+// The pair's values: bit for bit the materials' or the body's own.
+pair_values(kind: int) {
+    floor = floor_name(kind)
+    set = slide(kind, 1.0, true, SET_FRICTION, 0.25)
+    own = slide(kind, 0.25, false, 0 - 1, 0.0)
+    plain = slide(kind, 1.0, false, 0 - 1, 0.0)
+    ensure("${floor}: a friction set is bit for bit the materials' (${set.x} against ${own.x})", same(set, own))
+    ensure("${floor}: and not the contact's own (${plain.x})", plain.x != set.x)
+    // The cap, against the body's max_contact_impulse (#339): 1 N s a step,
+    // under the box's weight, so it sinks.
+    capped = start(kind, false, 0.5, 0.0, true, SET_CAP, 1.0)
+    run_for(capped, 30)
+    capped_y = dynamics.body_get_position(capped.body).y
+    finish(capped)
+    body_cap = start(kind, false, 0.5, 0.0, false, 0 - 1, 0.0)
+    dynamics.body_set_max_contact_impulse(body_cap.body, 1.0)
+    run_for(body_cap, 30)
+    body_y = dynamics.body_get_position(body_cap.body).y
+    finish(body_cap)
+    println("contact_modify: ${floor}: capped at 1 N s, the box at y ${capped_y} (the body's own cap ${body_y})")
+    ensure("${floor}: a cap set is bit for bit the body's own (${capped_y} against ${body_y})", capped_y == body_y)
+    ensure("${floor}: and the capped box sinks (${capped_y})", capped_y < 0.0)
+}
+
+// A ball dropped from 2 m: the fastest rise after the first fall.
+rise(kind: int, restitution: float, action: int, value: float) -> float {
+    r = start(kind, true, 0.5, restitution, action >= 0, action, value)
+    up = 0.0
+    i = 0
+    while i < 90 {
+        before = dynamics.body_get_linear_velocity(r.body).y
+        physics_world.step(r.world, STEP, 4)
+        vy = dynamics.body_get_linear_velocity(r.body).y
+        if up == 0.0 && vy >= 0.0 && before < 0.0 { up = vy }
+        i = i + 1
+    }
+    finish(r)
+    return up
+}
+
+bounces(kind: int) {
+    floor = floor_name(kind)
+    set = rise(kind, 0.0, SET_RESTITUTION, 0.5)
+    own = rise(kind, 0.5, 0 - 1, 0.0)
+    println("contact_modify: ${floor}: restitution 0.5 set, the ball rises at ${set} m/s (the materials' ${own})")
+    ensure("${floor}: a restitution set is bit for bit the materials' (${set} against ${own})", set == own && set > 2.0)
+}
+
+// The tangent speed, against the shape's own (a conveyor).
+conveyor(kind: int) {
+    floor = floor_name(kind)
+    r = start(kind, false, 0.5, 0.0, true, SET_TANGENT_SPEED, 2.0)
+    run_for(r, 90)
+    vx = dynamics.body_get_linear_velocity(r.body).x
+    finish(r)
+    println("contact_modify: ${floor}: a target tangent speed of 2 m/s, the box moves at ${vx} m/s")
+    close("${floor}: a target tangent speed carries the box", math.abs_float(vx), 2.0, 0.05)
+}
+
+// Scaling the pusher's side to nothing: bit for bit a dominance group
+// over the box it pushes.
+struct Push {
+    pusher_x: float
+    pusher_vx: float
+    pushed_x: float
+}
+
+push(kind: int, dominance: bool, action: int) -> Push {
+    r = start(kind, false, 0.25, 0.0, false, action, 0.0)
+    // The pushed box, light, flagged so the callback sees the pair.
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(1.6, 0.25, 0.2)
+    if dominance { bdef.dominance_group = 1 }
+    pushed = dynamics.create_body(r.world, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 0.25
+    sdef.base_material.friction = 0.25
+    sdef.enable_contact_modification = action >= 0
+    dynamics.create_hull_shape(pushed, &sdef, r.box)
+    run_for(r, 20)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(4.0, 0.0, 0.0))
+    run_for(r, 40)
+    p = Push { pusher_x: dynamics.body_get_position(r.body).x, pusher_vx: dynamics.body_get_linear_velocity(r.body).x, pushed_x: dynamics.body_get_position(pushed).x }
+    finish(r)
+    return p
+}
+
+scales(kind: int) {
+    floor = floor_name(kind)
+    held = push(kind, false, HOLD_PUSHER)
+    dominant = push(kind, true, 0 - 1)
+    plain = push(kind, false, 0 - 1)
+    println("contact_modify: ${floor}: the pusher's side held, it ends at x ${held.pusher_x} (dominance ${dominant.pusher_x}, neither ${plain.pusher_x})")
+    ensure("${floor}: a side scaled to nothing is bit for bit dominance (${held.pusher_x} against ${dominant.pusher_x})",
+           held.pusher_x == dominant.pusher_x && held.pusher_vx == dominant.pusher_vx && held.pushed_x == dominant.pushed_x)
+    ensure("${floor}: and not the push of two even boxes", held.pusher_x != plain.pusher_x)
+    // The box's own side scaled to nothing on a static floor: the contact
+    // has no mass left to push it with, and it sinks through.
+    sinking = start(kind, false, 0.5, 0.0, true, HOLD_PUSHER, 0.0)
+    run_for(sinking, 60)
+    sunk_y = dynamics.body_get_position(sinking.body).y
+    finish(sinking)
+    println("contact_modify: ${floor}: the box's side scaled to nothing on the floor, it is at y ${sunk_y} after 1 s")
+    ensure("${floor}: a side scaled to nothing against a static floor sinks through (${sunk_y})", sunk_y < 0.0 - 1.0)
+}
+
+// The contact's geometry: points ignored, the separation, the normal, a point.
+geometry(kind: int) {
+    floor = floor_name(kind)
+    // Every point ignored: the ball falls through, as through a one-way platform.
+    r = start(kind, true, 0.5, 0.0, true, IGNORE_ALL, 0.0)
+    run_for(r, 60)
+    y = dynamics.body_get_position(r.body).y
+    finish(r)
+    println("contact_modify: ${floor}: every point ignored, the ball is at y ${y} after 1 s")
+    ensure("${floor}: every point ignored, the ball falls through the floor (${y})", y < 0.0 - 1.0)
+    // One point of the resting box's four ignored: the contact's own
+    // points get the step's impulses back, none for that one, and the
+    // other three carry the box.
+    first = start(kind, false, 0.5, 0.0, true, IGNORE_FIRST, 0.0)
+    run_for(first, 60)
+    w = dynamics.get_world(first.body.world0)
+    c = dynamics.contact_at(w, dynamics.body_at(w, first.body.index1 - 1).head_contact_key >> 1)
+    m = dynamics.manifold_at(c, 0)
+    // The box's side of the contact: its anchors are from the box's centre.
+    box_is_b = c.edge_b.body_id == first.body.index1 - 1
+    carried = 0.0
+    moment = math.vec3_zero()
+    j = 0
+    while j < m.point_count {
+        mp = dynamics.manifold_point_at(m, j)
+        impulse = mp.normal_impulse as float
+        arm = math.widen3(mp.anchor_a)
+        if box_is_b { arm = math.widen3(mp.anchor_b) }
+        moment = math.mul_add(moment, impulse, arm)
+        carried = carried + impulse
+        j = j + 1
+    }
+    // Where the points' impulses press, from the box's centre.
+    press = math.mul_sv(1.0 / carried, moment)
+    first_impulse = dynamics.manifold_point_at(m, 0).normal_impulse as float
+    first_y = dynamics.body_get_position(first.body).y
+    // Read before the world goes with its contacts.
+    point_count = m.point_count
+    finish(first)
+    // The box's weight over a sub-step: 500 kg, 10 m/s^2, 1/240 s.
+    println("contact_modify: ${floor}: the first of ${point_count} points ignored, it keeps ${first_impulse} N s, the points ${carried} N s in all, pressing at x ${press.x} z ${press.z} from the box's centre; the box at y ${first_y}")
+    ensure("${floor}: an ignored point gets no impulse back", point_count == 4 && first_impulse == 0.0)
+    ensure("${floor}: the rest theirs, pressing under the box's centre", math.abs_float(press.x) < 0.01 && math.abs_float(press.z) < 0.01)
+    close("${floor}: the other three carry the box", carried, 500.0 * 10.0 / 240.0, 0.05 * 500.0 * 10.0 / 240.0)
+    close("${floor}: and it rests", first_y, rest_y_of(kind), 0.01)
+    // The separation 10 cm larger: the box sinks 10 cm.
+    resting = start(kind, false, 0.5, 0.0, false, 0 - 1, 0.0)
+    run_for(resting, 60)
+    rest_y = dynamics.body_get_position(resting.body).y
+    finish(resting)
+    sunk = start(kind, false, 0.5, 0.0, true, FARTHER, 0.1)
+    run_for(sunk, 60)
+    sunk_y = dynamics.body_get_position(sunk.body).y
+    finish(sunk)
+    println("contact_modify: ${floor}: separations 10 cm larger, the box rests at y ${sunk_y} (${rest_y} without)")
+    close("${floor}: a separation 10 cm larger sinks the box 10 cm", rest_y - sunk_y, 0.1, 0.01)
+    // The normal tilted, no friction: pushed sideways.
+    still = slide_run(start(kind, false, 0.0, 0.0, false, 0 - 1, 0.0))
+    tilted = start(kind, false, 0.0, 0.0, true, TILT, 0.25)
+    run_for(tilted, 60)
+    vx = dynamics.body_get_linear_velocity(tilted.body).x
+    finish(tilted)
+    println("contact_modify: ${floor}: the normal tilted by 0.25 in x, the box moves at ${vx} m/s after 1 s")
+    ensure("${floor}: a tilted normal pushes the box sideways (${vx})", math.abs_float(vx) > 1.0)
+    ensure("${floor}: which it does not do untilted", still.y > 0.2)
+    // A ball's point moved 5 cm along x: its support off the centre line spins it.
+    ball = start(kind, true, 0.5, 0.0, true, OFF_CENTRE, 0.05)
+    run_for(ball, 150)
+    spin = math.length(dynamics.body_get_angular_velocity(ball.body))
+    finish(ball)
+    round = start(kind, true, 0.5, 0.0, false, 0 - 1, 0.0)
+    run_for(round, 150)
+    still_spin = math.length(dynamics.body_get_angular_velocity(round.body))
+    finish(round)
+    println("contact_modify: ${floor}: the ball's point 5 cm off its centre line, it spins at ${spin} rad/s (${still_spin} without)")
+    ensure("${floor}: a point moved off the centre line spins the ball (${spin})", spin > 0.5 && still_spin < 1.0e-3)
+}
+
+main() {
+    kind = HULL_FLOOR
+    while kind <= MESH_FLOOR {
+        untouched(kind)
+        pair_values(kind)
+        bounces(kind)
+        conveyor(kind)
+        scales(kind)
+        geometry(kind)
+        kind = kind + 1
+    }
+    println("contact_modify: ${checks - failures}/${checks} checks passed")
+    if failures > 0 { exit(1) }
+}

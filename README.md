@@ -57,6 +57,12 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   PhysX's GJK ray cast's 545, `bench/rounded_rays.ae`).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
+- **Contact modification** (`physics_world.set_contact_modify_callback`,
+  `enable_contact_modification` on a shape): PhysX's contact modify
+  callback. Each step it may change a contact's friction, restitution,
+  target speed, impulse cap and mass scales, move or ignore its points
+  and turn its normals: one-way platforms, conveyors, contacts that give
+  way (#367). See [Contact modification](docs/guide.md#contact-modification).
 - **Vehicles:** wheels on a chassis (a body or an articulation's link)
   with suspension and anti-roll bars,
   Magic Formula tyres (Pacejka, PAC2002 files) with their aligning moment,

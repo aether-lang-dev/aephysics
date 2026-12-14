@@ -80,7 +80,7 @@ exports (
     IS_FAST, IS_BULLET, IS_SPEED_CAPPED, HAD_TIME_OF_IMPACT, ALLOW_FAST_ROTATION, ENLARGE_BOUNDS,
     DYNAMIC_FLAG, ENABLE_SLEEP, ENABLE_CONTACT_RECYCLING, DIRTY_MASS, ALL_LOCKS, FIXED_ROTATION, BODY_TRANSIENT_FLAGS,
     SHAPE_ENABLE_SENSOR_EVENTS, SHAPE_ENABLE_CONTACT_EVENTS, SHAPE_ENABLE_CUSTOM_FILTERING, SHAPE_ENABLE_HIT_EVENTS,
-    SHAPE_ENABLE_PRE_SOLVE_EVENTS, SHAPE_ENABLE_SPECULATIVE,
+    SHAPE_ENABLE_PRE_SOLVE_EVENTS, SHAPE_ENABLE_SPECULATIVE, SHAPE_ENABLE_CONTACT_MODIFY, SIM_ENABLE_CONTACT_MODIFY, SIM_MODIFIED,
     default_world_def, default_body_def, default_shape_def, null_body_id, null_shape_id,
     create_world, destroy_world, world_is_valid, get_world, world_body_count, world_shape_count, world_awake_body_count,
     world_set_gravity, world_get_gravity,
@@ -122,7 +122,7 @@ exports (
     create_ellipsoid_shape, shape_set_ellipsoid, shape_get_ellipsoid,
     create_cone_shape, shape_set_cone, shape_get_cone_rounding,
     create_rounded_box_shape, shape_set_rounded_box, shape_get_rounded_box, shape_get_box_rounding,
-    shape_get_mesh_surface_material, shape_get_hit_material, shape_set_mesh_material, shape_enable_pre_solve_events, shape_are_pre_solve_events_enabled,
+    shape_get_mesh_surface_material, shape_get_hit_material, shape_set_mesh_material, shape_enable_pre_solve_events, shape_are_pre_solve_events_enabled, shape_enable_contact_modification, shape_is_contact_modification_enabled,
     shape_compute_mass_data, body_enable_hit_events, reset_shape_proxy,
     ClosestPoint, shape_get_closest_point, body_get_closest_point,
     body_allow_fast_rotation, body_is_fast_rotation_allowed, body_enable_contact_recycling, body_is_contact_recycling_enabled,
@@ -177,6 +177,8 @@ exports (
     BodyMoveEvent, ContactHitEvent, JointEvent, StepListener, SensorHit, TIME_TO_SLEEP,
     world_body_move_event_count, world_body_move_event, world_contact_hit_event_count, world_contact_hit_event,
     world_joint_event_count, world_joint_event, world_set_pre_solve, world_clear_pre_solve,
+    ContactModify, PointModify, world_set_contact_modify, world_clear_contact_modify, modify_contacts, finish_contact_modify, contact_modify_of, modified_manifold_at,
+    contact_modify_manifold_count, contact_modify_normal, contact_modify_set_normal, contact_modify_point_count, contact_modify_point, OP_SHAPE_ENABLE_CONTACT_MODIFICATION,
     shape_user_material_id, make_relative_sweep, body_move_event_at,
     TaskContext, task_context, task_context_at, task_sensor_hit_at, enter_world, leave_world,
     reset_world,
@@ -222,6 +224,8 @@ const SIM_STOPPED_TOUCHING = 0x00080000
 const SIM_ENABLE_HIT_EVENT = 0x00100000
 const SIM_ENABLE_PRE_SOLVE_EVENTS = 0x00200000
 const SIM_MESH_CONTACT = 0x00400000
+const SIM_ENABLE_CONTACT_MODIFY = 0x02000000   // either shape asks for contact modification (#367)
+const SIM_MODIFIED = 0x04000000                // the modify callback saw it this step; cleared as the step ends
 const RELATIVE_TRANSFORM_VALID = 0x00800000
 const ENABLE_SPECULATIVE_POINTS = 0x01000000
 // Joint kinds (b3JointType).
@@ -294,6 +298,7 @@ const SHAPE_ENABLE_CUSTOM_FILTERING = 0x04
 const SHAPE_ENABLE_HIT_EVENTS = 0x08
 const SHAPE_ENABLE_PRE_SOLVE_EVENTS = 0x10
 const SHAPE_ENABLE_SPECULATIVE = 0x40
+const SHAPE_ENABLE_CONTACT_MODIFY = 0x80        // its contacts go through the world's contact modify callback (#367)
 
 // --- definitions and ids -------------------------------------------------------------------------
 
@@ -469,6 +474,7 @@ struct ShapeDef {
     enable_contact_events: bool
     enable_hit_events: bool
     enable_pre_solve_events: bool
+    enable_contact_modification: bool // its contacts go through the world's contact modify callback (#367)
     invoke_contact_creation: bool  // a static shape finds its pairs at once
     update_body_mass: bool
     enable_speculative_contact: bool
@@ -1012,7 +1018,7 @@ default_shape_def() -> ShapeDef {
     return ShapeDef { name: null, user_data: null, materials: null, material_count: 0, base_material: material.default_surface_material(),
                       density: 1000.0, explosion_scale: 1.0, filter: shape.default_filter(), enable_custom_filtering: false,
                       is_sensor: false, enable_sensor_events: false, enable_contact_events: false, enable_hit_events: false,
-                      enable_pre_solve_events: false, invoke_contact_creation: true, update_body_mass: true, enable_speculative_contact: true,
+                      enable_pre_solve_events: false, enable_contact_modification: false, invoke_contact_creation: true, update_body_mass: true, enable_speculative_contact: true,
                       rest_offset: mesh_contact.MESH_REST_OFFSET }
 }
 
@@ -2111,6 +2117,17 @@ struct World {
     pre_solve: fn(ShapeId, ShapeId, Vec3, Vec3, ptr) -> bool
     pre_solve_context: ptr
     has_pre_solve: bool
+    // Contact modification (#367): the callback, and the step's records:
+    // a ContactModify per contact it saw, their manifolds' copies and
+    // points, and each modified contact's record by contact id.
+    contact_modify: fn(*ContactModify, ptr)
+    contact_modify_context: ptr
+    has_contact_modify: bool
+    modify_records: Buffer         // ContactModify
+    modify_manifolds: Buffer       // Manifold, the copies the prepares read
+    modify_points: Buffer          // PointModify, MAX_MANIFOLD_POINTS per manifold
+    modify_normals: Buffer         // Vec3, one per manifold
+    modify_table: Buffer           // int by contact id: the contact's record
     body_move_events: Buffer       // BodyMoveEvent, one per awake body after a step
     contact_hit_events: Buffer     // ContactHitEvent
     joint_events: Buffer           // JointEvent
@@ -2500,6 +2517,11 @@ init_world_contents(w: *World, def: *WorldDef) {
     w.sensor_event_bits = basics.bitset_create(64)
     w.body_move_events = basics.buffer_create(sizeof(BodyMoveEvent), math.max_int(16, def.dynamic_body_count))
     w.contact_hit_events = basics.buffer_create(sizeof(ContactHitEvent), 4)
+    w.modify_records = basics.buffer_create(sizeof(ContactModify), 0)
+    w.modify_manifolds = basics.buffer_create(sizeof(Manifold), 0)
+    w.modify_points = basics.buffer_create(sizeof(PointModify), 0)
+    w.modify_normals = basics.buffer_create(sizeof(Vec3), 0)
+    w.modify_table = basics.buffer_create(4, 0)
     w.joint_events = basics.buffer_create(sizeof(JointEvent), 4)
     w.articulations = basics.buffer_create(sizeof(WorldArticulation), 0)
     w.body_links = basics.buffer_create(sizeof(BodyLink), 0)
@@ -2619,6 +2641,11 @@ free_world_contents(w: *World) {
     basics.bitset_destroy(&w.sensor_event_bits)
     basics.buffer_destroy(&w.body_move_events)
     basics.buffer_destroy(&w.contact_hit_events)
+    basics.buffer_destroy(&w.modify_records)
+    basics.buffer_destroy(&w.modify_manifolds)
+    basics.buffer_destroy(&w.modify_points)
+    basics.buffer_destroy(&w.modify_normals)
+    basics.buffer_destroy(&w.modify_table)
     basics.buffer_destroy(&w.joint_events)
     i = 0
     while i < w.articulations.count {
@@ -3253,6 +3280,7 @@ create_shape(body_id: BodyId, def: *ShapeDef, geometry: Shape) -> ShapeId {
     if def.enable_custom_filtering { flags = flags | SHAPE_ENABLE_CUSTOM_FILTERING }
     if def.enable_hit_events { flags = flags | SHAPE_ENABLE_HIT_EVENTS }
     if def.enable_pre_solve_events { flags = flags | SHAPE_ENABLE_PRE_SOLVE_EVENTS }
+    if def.enable_contact_modification { flags = flags | SHAPE_ENABLE_CONTACT_MODIFY }
     if def.enable_speculative_contact { flags = flags | SHAPE_ENABLE_SPECULATIVE }
     s.flags = flags
     s.proxy_key = NULL_INDEX
@@ -3579,7 +3607,7 @@ struct RecordedGeometry {
 // is one older players cannot read; a new minor version only adds records,
 // which older players skip.
 const RECORDING_MAGIC = 0x43525041    // "APRC", little-endian
-const RECORDING_MAJOR_VERSION = 8       // 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232); 4: a shape definition its rest offset (#254); 5: a body definition its contact controls (#337); 6: a material its torsional patch radii (#357); 7: a material its static friction (#360); 8: a material its combine modes and flags (#363)
+const RECORDING_MAJOR_VERSION = 9       // 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232); 4: a shape definition its rest offset (#254); 5: a body definition its contact controls (#337); 6: a material its torsional patch radii (#357); 7: a material its static friction (#360); 8: a material its combine modes and flags (#363); 9: a shape definition its contact modification flag (#367)
 const RECORDING_MINOR_VERSION = 3       // 1: articulations (#270); 2: a joint's serial flag (#248); 3: vehicles (#247)
 const RECORDING_HEADER_BYTES = 32
 
@@ -3800,6 +3828,7 @@ const OP_CREATE_CONE_SHAPE = 214
 const OP_SHAPE_SET_CONE = 215
 const OP_CREATE_ROUNDED_BOX_SHAPE = 216
 const OP_SHAPE_SET_ROUNDED_BOX = 217
+const OP_SHAPE_ENABLE_CONTACT_MODIFICATION = 218
 
 // The world's recording set aside while a call makes or frees what its
 // own record stands for (a vehicle's anchor and joint, #247), so a replay
@@ -4219,6 +4248,7 @@ rec_shape_def(r: *Recording, v: *ShapeDef) {
     rec_bool(r, v.enable_contact_events)
     rec_bool(r, v.enable_hit_events)
     rec_bool(r, v.enable_pre_solve_events)
+    rec_bool(r, v.enable_contact_modification)
     rec_bool(r, v.invoke_contact_creation)
     rec_bool(r, v.update_body_mass)
     rec_bool(r, v.enable_speculative_contact)
@@ -4952,6 +4982,26 @@ shape_enable_pre_solve_events(id: ShapeId, flag: bool) {
     if flag { s.flags = s.flags | SHAPE_ENABLE_PRE_SOLVE_EVENTS } else { s.flags = s.flags & (0 - 1 - SHAPE_ENABLE_PRE_SOLVE_EVENTS) }
 }
 shape_are_pre_solve_events_enabled(id: ShapeId) -> bool { return (get_shape_full_id(world_at(id.world0), id).flags & SHAPE_ENABLE_PRE_SOLVE_EVENTS) != 0 }
+
+// Contact modification on a shape after its creation (#367); a contact
+// takes the flag when it is made.
+shape_enable_contact_modification(id: ShapeId, flag: bool) {
+    if recording_on(id.world0) { recorder = rec_begin(id.world0, OP_SHAPE_ENABLE_CONTACT_MODIFICATION); rec_id(recorder, id.index1, id.generation); rec_bool(recorder, flag); rec_end(recorder) }
+    w = world_at(id.world0)
+    s = get_shape_full_id(w, id)
+    if flag { s.flags = s.flags | SHAPE_ENABLE_CONTACT_MODIFY } else { s.flags = s.flags & (0 - 1 - SHAPE_ENABLE_CONTACT_MODIFY) }
+    // The shape's contacts now, not only those it makes from here on.
+    key = body_at(w, s.body_id).head_contact_key
+    while key != NULL_INDEX {
+        c = contact_at(w, key >> 1)
+        key = contact_edge_next(w, key)
+        if c.shape_id_a == s.id || c.shape_id_b == s.id {
+            either = (world_shape_at(w, c.shape_id_a).flags & SHAPE_ENABLE_CONTACT_MODIFY) != 0 || (world_shape_at(w, c.shape_id_b).flags & SHAPE_ENABLE_CONTACT_MODIFY) != 0
+            if either { c.flags = c.flags | SIM_ENABLE_CONTACT_MODIFY } else { c.flags = c.flags & (0 - 1 - SIM_ENABLE_CONTACT_MODIFY) }
+        }
+    }
+}
+shape_is_contact_modification_enabled(id: ShapeId) -> bool { return (get_shape_full_id(world_at(id.world0), id).flags & SHAPE_ENABLE_CONTACT_MODIFY) != 0 }
 
 // --- wind (b3Shape_ApplyWind) ----------------------------------------------------------------------
 
@@ -6379,6 +6429,7 @@ create_contact(w: *World, shape_a: *WorldShape, shape_b: *WorldShape, child_inde
     if (shape_a.flags & SHAPE_ENABLE_CONTACT_EVENTS) != 0 || (shape_b.flags & SHAPE_ENABLE_CONTACT_EVENTS) != 0 { flags = flags | CONTACT_ENABLE_CONTACT_EVENTS }
     if (shape_a.flags & SHAPE_ENABLE_SPECULATIVE) != 0 && (shape_b.flags & SHAPE_ENABLE_SPECULATIVE) != 0 { flags = flags | ENABLE_SPECULATIVE_POINTS }
     if (shape_a.flags & SHAPE_ENABLE_PRE_SOLVE_EVENTS) != 0 || (shape_b.flags & SHAPE_ENABLE_PRE_SOLVE_EVENTS) != 0 { flags = flags | SIM_ENABLE_PRE_SOLVE_EVENTS }
+    if (shape_a.flags & SHAPE_ENABLE_CONTACT_MODIFY) != 0 || (shape_b.flags & SHAPE_ENABLE_CONTACT_MODIFY) != 0 { flags = flags | SIM_ENABLE_CONTACT_MODIFY }
     c.flags = flags
     if (flags & SIM_MESH_CONTACT) != 0 {
         mesh_caches = (&c.caches) as MeshContactCache[]
@@ -10839,6 +10890,310 @@ world_set_pre_solve(w: *World, callback_fn: fn(ShapeId, ShapeId, Vec3, Vec3, ptr
 }
 
 world_clear_pre_solve(w: *World) { w.has_pre_solve = false }
+
+// --- contact modification (#367, PhysX's PxContactModifyCallback) --------
+//
+// A shape with enable_contact_modification sends its touching contacts
+// through the world's contact modify callback each step, after the
+// collide and before the solver: in contact-id order on one thread, so a
+// run is deterministic. The callback sees a ContactModify and may change
+// the pair's friction, static friction, restitution, surface speed, the
+// most impulse a point applies, each side's inverse mass and inertia
+// scale, each manifold's normal, and each point's place and separation,
+// or ignore a point. The changes hold for this step only: the contact
+// keeps what the collide made (the next collide may skip a contact whose
+// pose holds, so nothing modified is written back), and the prepares read
+// the step's copies.
+
+// A point of a contact as the callback sees it.
+struct PointModify {
+    point: Vec3          // in the world
+    separation: float    // along the manifold's normal; below 0 when overlapping
+    ignored: bool        // true: it applies nothing this step
+}
+
+// A contact as the callback sees it. The pair's values come mixed from
+// the materials; the scales are 1, max_impulse is MAX_FLOAT (none).
+struct ContactModify {
+    shape_a: ShapeId
+    shape_b: ShapeId
+    friction: float
+    static_friction: float
+    restitution: float
+    tangent_velocity: Vec3       // the surface speed of B over A, in the world (a conveyor's)
+    max_impulse: float           // the most impulse each point applies in a step
+    inv_mass_scale_a: float      // A's inverse mass in this contact times this: 0 for an immovable A
+    inv_inertia_scale_a: float
+    inv_mass_scale_b: float
+    inv_inertia_scale_b: float
+    manifold_count: int
+    contact_id: int
+    first_manifold: int          // into the world's modify_manifolds
+    first_point: int             // into the world's modify_points, MAX_MANIFOLD_POINTS a manifold
+    normals: ptr                 // Vec3[manifold_count], from A to B (the world's modify_normals)
+    points: ptr                  // PointModify[manifold_count * MAX_MANIFOLD_POINTS]
+    manifolds: ptr               // Manifold[manifold_count], the copies
+    center_a: Vec3               // the bodies' centres of mass, the points' origin
+    center_b: Vec3
+}
+
+// A point that applies nothing: so far apart that the solve's bias holds
+// its impulse at zero, whatever the bodies do in a step.
+
+world_set_contact_modify(w: *World, callback_fn: fn(*ContactModify, ptr), context: @keep ptr) {
+    w.contact_modify = callback_fn
+    w.contact_modify_context = context
+    w.has_contact_modify = true
+}
+
+world_clear_contact_modify(w: *World) { w.has_contact_modify = false }
+
+contact_modify_manifold_count(m: *ContactModify) -> int { return m.manifold_count }
+contact_modify_normal(m: *ContactModify, manifold: int) -> Vec3 { return (m.normals as Vec3[])[manifold] }
+contact_modify_set_normal(m: *ContactModify, manifold: int, normal: Vec3) { (m.normals as Vec3[])[manifold] = normal }
+contact_modify_point_count(m: *ContactModify, manifold: int) -> int { return ((m.manifolds + manifold * sizeof(Manifold)) as *Manifold).point_count }
+contact_modify_point(m: *ContactModify, manifold: int, index: int) -> *PointModify {
+    return (m.points + (manifold * MAX_MANIFOLD_POINTS + index) * sizeof(PointModify)) as *PointModify
+}
+
+// The step's record of a contact, or null when the callback did not see it.
+contact_modify_of(w: *World, c: *Contact) -> *ContactModify {
+    if (c.flags & SIM_MODIFIED) == 0 { return null }
+    table = w.modify_table.data as int[]
+    return (w.modify_records.data + table[c.contact_id] * sizeof(ContactModify)) as *ContactModify
+}
+
+// The manifold a prepare reads: the step's modified copy, or the contact's.
+modified_manifold_at(w: *World, c: *Contact, index: int) -> *Manifold {
+    m = contact_modify_of(w, c)
+    if m == null { return manifold_at(c, index) }
+    return (m.manifolds + index * sizeof(Manifold)) as *Manifold
+}
+
+modifiable(c: *Contact) -> bool {
+    return c.contact_id != NULL_INDEX && (c.flags & SIM_ENABLE_CONTACT_MODIFY) != 0 && (c.flags & SIM_TOUCHING) != 0 && c.manifold_count > 0
+}
+
+// The callback over the awake touching contacts that ask for it, before
+// the solver's prepare.
+modify_contacts(w: *World) {
+    if w.has_contact_modify == false { return }
+    // Sized first, so the records' pointers hold through the callbacks.
+    record_count = 0
+    manifold_count = 0
+    i = 0
+    while i < w.contacts.count {
+        c = contact_at(w, i)
+        if modifiable(c) && c.set_index == AWAKE_SET {
+            record_count = record_count + 1
+            manifold_count = manifold_count + c.manifold_count
+        }
+        i = i + 1
+    }
+    if record_count == 0 { return }
+    basics.buffer_clear(&w.modify_records)
+    basics.buffer_clear(&w.modify_manifolds)
+    basics.buffer_clear(&w.modify_points)
+    basics.buffer_reserve(&w.modify_records, record_count)
+    basics.buffer_reserve(&w.modify_manifolds, manifold_count)
+    basics.buffer_clear(&w.modify_normals)
+    basics.buffer_reserve(&w.modify_points, manifold_count * MAX_MANIFOLD_POINTS)
+    basics.buffer_reserve(&w.modify_normals, manifold_count)
+    basics.buffer_reserve(&w.modify_table, w.contacts.count)
+    w.modify_table.count = w.contacts.count
+    table = w.modify_table.data as int[]
+    callback_fn = w.contact_modify
+    i = 0
+    while i < w.contacts.count {
+        c = contact_at(w, i)
+        if modifiable(c) && c.set_index == AWAKE_SET {
+            record_index = basics.buffer_push(&w.modify_records)
+            m = (w.modify_records.data + record_index * sizeof(ContactModify)) as *ContactModify
+            first_manifold = w.modify_manifolds.count
+            first_point = w.modify_points.count
+            k = 0
+            while k < c.manifold_count {
+                basics.buffer_push(&w.modify_manifolds)
+                copy = (w.modify_manifolds.data + (first_manifold + k) * sizeof(Manifold)) as *Manifold
+                memcpy(copy as ptr, manifold_at(c, k) as ptr, sizeof(Manifold))
+                j = 0
+                while j < MAX_MANIFOLD_POINTS {
+                    basics.buffer_push(&w.modify_points)
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            normals_at = w.modify_normals.count
+            k = 0
+            while k < c.manifold_count {
+                basics.buffer_push(&w.modify_normals)
+                k = k + 1
+            }
+            body_a = body_at(w, c.edge_a.body_id)
+            body_b = body_at(w, c.edge_b.body_id)
+            center_a = get_body_sim(w, body_a).center
+            center_b = get_body_sim(w, body_b).center
+            m.shape_a = make_shape_id(w, world_shape_at(w, c.shape_id_a))
+            m.shape_b = make_shape_id(w, world_shape_at(w, c.shape_id_b))
+            m.friction = c.friction as float
+            m.static_friction = c.static_friction as float
+            m.restitution = c.restitution as float
+            m.tangent_velocity = math.widen3(c.tangent_velocity)
+            m.max_impulse = math.MAX_FLOAT
+            m.inv_mass_scale_a = 1.0
+            m.inv_inertia_scale_a = 1.0
+            m.inv_mass_scale_b = 1.0
+            m.inv_inertia_scale_b = 1.0
+            m.manifold_count = c.manifold_count
+            m.contact_id = c.contact_id
+            m.first_manifold = first_manifold
+            m.first_point = first_point
+            m.manifolds = w.modify_manifolds.data + first_manifold * sizeof(Manifold)
+            m.points = w.modify_points.data + first_point * sizeof(PointModify)
+            m.normals = w.modify_normals.data + normals_at * sizeof(Vec3)
+            m.center_a = center_a
+            m.center_b = center_b
+            k = 0
+            while k < c.manifold_count {
+                copy = (m.manifolds + k * sizeof(Manifold)) as *Manifold
+                normal_slot = (m.normals + k * sizeof(Vec3)) as *Vec3
+                normal_slot.x = copy.normal.x as float
+                normal_slot.y = copy.normal.y as float
+                normal_slot.z = copy.normal.z as float
+                j = 0
+                while j < copy.point_count {
+                    mp = manifold_point_at(copy, j)
+                    pm = contact_modify_point(m, k, j)
+                    pm.point = math.add(center_a, math.widen3(mp.anchor_a))
+                    pm.separation = mp.separation as float
+                    pm.ignored = false
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            table[c.contact_id] = record_index
+            c.flags = c.flags | SIM_MODIFIED
+            callback_fn(m, w.contact_modify_context)
+            // A contact the callback left as it was is solved as its own,
+            // with none of the prepares' modified path.
+            if apply_contact_modify(m) == false && pair_unchanged(m, c) { c.flags = c.flags & (0 - 1 - SIM_MODIFIED) }
+        }
+        i = i + 1
+    }
+}
+
+// What the callback changed, into the manifolds' copies; what it left is
+// left bit for bit.
+// Whether the callback left the pair's values as they were.
+pair_unchanged(m: *ContactModify, c: *Contact) -> bool {
+    return m.friction == (c.friction as float) && m.static_friction == (c.static_friction as float) && m.restitution == (c.restitution as float) &&
+           m.tangent_velocity.x == (c.tangent_velocity.x as float) && m.tangent_velocity.y == (c.tangent_velocity.y as float) && m.tangent_velocity.z == (c.tangent_velocity.z as float) &&
+           m.max_impulse == math.MAX_FLOAT && m.inv_mass_scale_a == 1.0 && m.inv_inertia_scale_a == 1.0 && m.inv_mass_scale_b == 1.0 && m.inv_inertia_scale_b == 1.0
+}
+
+// The record's normals and points into the step's copies of the
+// manifolds; true when the callback changed any.
+apply_contact_modify(m: *ContactModify) -> bool {
+    changed = false
+    k = 0
+    while k < m.manifold_count {
+        copy = (m.manifolds + k * sizeof(Manifold)) as *Manifold
+        normal_slot = (m.normals + k * sizeof(Vec3)) as *Vec3
+        n = math.vec3(normal_slot.x, normal_slot.y, normal_slot.z)
+        if n.x != (copy.normal.x as float) || n.y != (copy.normal.y as float) || n.z != (copy.normal.z as float) {
+            copy.normal = math.narrow3(math.normalize(n))
+            changed = true
+        }
+        j = 0
+        while j < copy.point_count {
+            mp = manifold_point_at(copy, j)
+            pm = contact_modify_point(m, k, j)
+            was = math.add(m.center_a, math.widen3(mp.anchor_a))
+            if pm.point.x != was.x || pm.point.y != was.y || pm.point.z != was.z {
+                mp.anchor_a = math.narrow3(math.sub(pm.point, m.center_a))
+                mp.anchor_b = math.narrow3(math.sub(pm.point, m.center_b))
+                changed = true
+            }
+            if pm.separation != (mp.separation as float) {
+                mp.separation = pm.separation as f32
+                changed = true
+            }
+            j = j + 1
+        }
+        // An ignored point leaves the step's copy (PhysX's ignore): the
+        // rest close up, and finish_contact_modify gives their impulses
+        // back to the contact's own points. A manifold left with none
+        // carries no friction into the step either.
+        kept = 0
+        j = 0
+        while j < copy.point_count {
+            if contact_modify_point(m, k, j).ignored == false {
+                if kept != j { memcpy(manifold_point_at(copy, kept) as ptr, manifold_point_at(copy, j) as ptr, sizeof(ManifoldPoint)) }
+                kept = kept + 1
+            }
+            j = j + 1
+        }
+        if kept < copy.point_count {
+            changed = true
+            copy.point_count = kept
+            if kept == 0 {
+                copy.twist_impulse = 0.0 as f32
+                copy.friction_impulse = Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }
+                copy.rolling_impulse = Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }
+            }
+        }
+        k = k + 1
+    }
+    return changed
+}
+
+// The step's impulses, which the solver stored into the copies, back to
+// the contact's own manifolds for the next step's warm start and the
+// events: an ignored point's are zero.
+return_contact_impulses(w: *World, m: *ContactModify) {
+    c = contact_at(w, m.contact_id)
+    k = 0
+    while k < m.manifold_count && k < c.manifold_count {
+        copy = (m.manifolds + k * sizeof(Manifold)) as *Manifold
+        own = manifold_at(c, k)
+        own.twist_impulse = copy.twist_impulse
+        own.friction_impulse = copy.friction_impulse
+        own.rolling_impulse = copy.rolling_impulse
+        kept = 0
+        j = 0
+        while j < own.point_count {
+            mp = manifold_point_at(own, j)
+            if contact_modify_point(m, k, j).ignored {
+                mp.normal_impulse = 0.0 as f32
+                mp.total_normal_impulse = 0.0 as f32
+                mp.normal_velocity = 0.0 as f32
+            } else {
+                from = manifold_point_at(copy, kept)
+                mp.normal_impulse = from.normal_impulse
+                mp.total_normal_impulse = from.total_normal_impulse
+                mp.normal_velocity = from.normal_velocity
+                kept = kept + 1
+            }
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+// The step's records let go: their contacts unmarked, as the step ends.
+finish_contact_modify(w: *World) {
+    i = 0
+    while i < w.modify_records.count {
+        m = (w.modify_records.data + i * sizeof(ContactModify)) as *ContactModify
+        if m.contact_id < w.contacts.count {
+            c = contact_at(w, m.contact_id)
+            if (c.flags & SIM_MODIFIED) != 0 { return_contact_impulses(w, m) }
+            c.flags = c.flags & (0 - 1 - SIM_MODIFIED)
+        }
+        i = i + 1
+    }
+    basics.buffer_clear(&w.modify_records)
+}
 
 // The user material id of a hit point on a shape: a mesh's or height
 // field's per-triangle material, a compound child's through its map, a
