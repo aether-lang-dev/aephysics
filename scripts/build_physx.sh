@@ -17,7 +17,9 @@
 # bench/contact_modify_physx.cpp into target/contact_modify_physx.exe, and
 # the speed caps bench/max_velocity_physx.cpp into
 # target/max_velocity_physx.exe, and the contact force reports
-# bench/contact_force_physx.cpp into target/contact_force_physx.exe.
+# bench/contact_force_physx.cpp into target/contact_force_physx.exe, and
+# the penetration queries bench/penetration_physx.cpp into
+# target/penetration_physx.exe.
 # Windows only: PhysX does not support MinGW.
 #
 #   scripts/build_physx.sh
@@ -68,6 +70,7 @@ cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/contact_modify_physx.cpp /Fetarget/contact_modify_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/max_velocity_physx.cpp /Fetarget/max_velocity_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/contact_force_physx.cpp /Fetarget/contact_force_physx.exe /Fotarget/ /link $libs
+cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/penetration_physx.cpp /Fetarget/penetration_physx.exe /Fotarget/ /link $libs
 BAT
 cmd //c "target\build_bake_physx.bat" >/dev/null
 echo "physx built: $PHYSX_REF, target/bake_physx.exe, target/articulation_physx.exe"
