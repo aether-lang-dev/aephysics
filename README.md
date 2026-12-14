@@ -20,7 +20,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
 ## Features
 
 - **Bodies:** static, kinematic and dynamic, with damping, gravity scale,
-  motion locks, sleeping, bullets and continuous collision for fast bodies.
+  motion locks, sleeping, bullets and continuous collision for fast bodies,
+  and PhysX's per-body contact controls: dominance groups (one-way
+  contacts), a cap on the push-out speed and a cap on the contact impulse.
 - **Shapes:** spheres, capsules, cylinders (PhysX's convex core: a wheel
   rolls on a line, not on a polygon's corners), convex hulls (quickhull),
   triangle meshes, height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,

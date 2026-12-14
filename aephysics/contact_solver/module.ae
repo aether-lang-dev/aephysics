@@ -150,6 +150,12 @@ struct ContactConstraint {
     restitution: float
     rolling_resistance: float
     manifold_count: int
+    // PhysX's per-body controls (#337, #338, #339): the sides held by
+    // dominance (bit 1 A, bit 2 B), the pair's push-out speed, and the most
+    // impulse a point applies in one sub-step.
+    held: int
+    contact_speed: float
+    max_impulse: float
 }
 
 contact_constraint_at(base: @into ptr, index: int) -> *ContactConstraint { return (base + index * sizeof(ContactConstraint)) as *ContactConstraint }
@@ -238,6 +244,26 @@ compliant_manifold_softness(ctx: *StepContext, hertz: float, damping_ratio: floa
     return dynamics.make_soft(math.min_float(hertz * scale, 0.125 * ctx.inv_h), ratio * scale, ctx.h)
 }
 
+// A contact's PhysX controls (#337, #338, #339) from its moving bodies'
+// sims (null for a static body, which sets none): the world's push-out
+// speed, no cap and no side held unless a body sets one. The cap is the
+// step's, split over the sub-steps a point's impulse is taken in.
+contact_limits(ctx: *StepContext, sim_a: *BodySim, sim_b: *BodySim, cc: *ContactConstraint) {
+    w = ctx.world
+    cc.held = 0
+    cc.contact_speed = w.contact_speed
+    cc.max_impulse = math.MAX_FLOAT
+    flags_a = 0
+    if sim_a != null { flags_a = sim_a.flags }
+    flags_b = 0
+    if sim_b != null { flags_b = sim_b.flags }
+    if ((flags_a | flags_b) & dynamics.HAS_CONTACT_LIMITS) == 0 { return }
+    cc.held = dynamics.contact_held_sides(w, flags_a, flags_b)
+    cc.contact_speed = dynamics.pair_contact_speed(w, sim_a, sim_b)
+    cap = dynamics.pair_max_contact_impulse(sim_a, sim_b)
+    if cap < math.MAX_FLOAT { cc.max_impulse = cap / (ctx.sub_step_count as float) }
+}
+
 // One contact's constraint from its manifolds (b3PrepareContacts_Mesh's body).
 // The separation is split: s = base + dot(cB + rB - cA - rA, normal) with the
 // normal held fixed, so the sub-steps only need the bodies' deltas.
@@ -276,6 +302,23 @@ prepare_contact(ctx: *StepContext, c: *Contact, cc: *ContactConstraint, manifold
     cc.manifold_count = manifold_count
     cc.index_a = index_a
     cc.index_b = index_b
+    // The softness reads the bodies' own masses; the rest, the masses
+    // dominance leaves them (#337).
+    raw_m_a = m_a
+    raw_m_b = m_b
+    limit_a = null as *BodySim
+    if index_a != NULL_INDEX { limit_a = sim_at(ctx.sims, index_a) }
+    limit_b = null as *BodySim
+    if index_b != NULL_INDEX { limit_b = sim_at(ctx.sims, index_b) }
+    contact_limits(ctx, limit_a, limit_b, cc)
+    if (cc.held & 1) != 0 {
+        m_a = 0.0
+        i_a = math.mat3_zero()
+    }
+    if (cc.held & 2) != 0 {
+        m_b = 0.0
+        i_b = math.mat3_zero()
+    }
     cc.inv_inertia_a = i_a
     cc.inv_mass_a = m_a
     cc.inv_inertia_b = i_b
@@ -286,7 +329,7 @@ prepare_contact(ctx: *StepContext, c: *Contact, cc: *ContactConstraint, manifold
     cc.softness = ctx.contact_softness
     if (c.flags & dynamics.CONTACT_STATIC) != 0 { cc.softness = ctx.static_softness }
     // A kinematic body, of no inverse mass as a static one, when the world asks.
-    if ctx.world.enable_kinematic_static_softness && (m_a == 0.0 || m_b == 0.0) { cc.softness = ctx.static_softness }
+    if ctx.world.enable_kinematic_static_softness && (raw_m_a == 0.0 || raw_m_b == 0.0) { cc.softness = ctx.static_softness }
     // A compliant material's own spring (#253), against anything.
     cc.compliant = c.contact_hertz > 0.0
     if cc.compliant { cc.softness = compliant_softness(ctx, c.contact_hertz as float, c.contact_damping_ratio as float) }
@@ -324,7 +367,7 @@ prepare_contact(ctx: *StepContext, c: *Contact, cc: *ContactConstraint, manifold
             cp.r_b = math.widen3(mp.anchor_b)
             s = mp.separation
             cp.base_separation = s - math.dot(math.sub(cp.r_b, cp.r_a), normal)
-            cp.normal_impulse = warm_start_scale * mp.normal_impulse
+            cp.normal_impulse = math.min_float(warm_start_scale * mp.normal_impulse, cc.max_impulse)
             cp.total_normal_impulse = 0.0
             cp.restitution_impulse = 0.0
             r_a = cp.r_a
@@ -525,10 +568,11 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
     states = ctx.states
     dummy = dummy_state()
     inv_h = ctx.inv_h
-    contact_speed = ctx.world.contact_speed
     index = 0
     while index < count {
         cc = contact_constraint_at(constraints, index)
+        contact_speed = cc.contact_speed
+        max_impulse = cc.max_impulse
         m_a = cc.inv_mass_a
         i_a = cc.inv_inertia_a
         m_b = cc.inv_mass_b
@@ -603,7 +647,7 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
                 vr_b = math.add(v_b, math.cross(w_b, r_b))
                 vn = math.dot(math.sub(vr_b, vr_a), normal)
                 delta_impulse = 0.0 - cp.normal_mass * (mass_scale * vn + velocity_bias) - impulse_scale * cp.normal_impulse
-                new_impulse = math.max_float(cp.normal_impulse + delta_impulse, 0.0)
+                new_impulse = math.min_float(math.max_float(cp.normal_impulse + delta_impulse, 0.0), max_impulse)
                 delta_impulse = new_impulse - cp.normal_impulse
                 cp.normal_impulse = new_impulse
                 // The pushing pass is not counted: the total is what the
@@ -737,7 +781,7 @@ apply_restitution(ctx: *StepContext, constraints: ptr, count: int) {
                     vr_b = math.add(v_b, math.cross(w_b, r_b))
                     vn = math.dot(math.sub(vr_b, vr_a), normal)
                     impulse = 0.0 - cp.normal_mass * (vn + velocity_bias)
-                    new_impulse = math.max_float(cp.normal_impulse + impulse, 0.0)
+                    new_impulse = math.min_float(math.max_float(cp.normal_impulse + impulse, 0.0), cc.max_impulse)
                     impulse = new_impulse - cp.normal_impulse
                     approach = math.min_float(math.max_float(0.0 - cp.normal_mass * vn, 0.0), math.max_float(impulse, 0.0))
                     if armed {
@@ -1055,8 +1099,9 @@ prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) ->
         link_a = dynamics.body_link(w, c.edge_a.body_id)
         link_b = dynamics.body_link(w, c.edge_b.body_id)
         ac = dynamics.articulated_contact_at(w, basics.buffer_push(&w.articulated_contacts))
-        ac.a = contact_side(w, link_a, cc.inv_mass_a, cc.inv_inertia_a)
-        ac.b = contact_side(w, link_b, cc.inv_mass_b, cc.inv_inertia_b)
+        // A side dominance holds (#337) is a still body's, a link's too.
+        if (cc.held & 1) != 0 { ac.a = plain_side(0.0, math.mat3_zero()) } else { ac.a = contact_side(w, link_a, cc.inv_mass_a, cc.inv_inertia_a) }
+        if (cc.held & 2) != 0 { ac.b = plain_side(0.0, math.mat3_zero()) } else { ac.b = contact_side(w, link_b, cc.inv_mass_b, cc.inv_inertia_b) }
         couple_sides(w, &ac.a, &ac.b)
         prepare_articulated_masses(ctx, cc, ac, true)
         index = index + 1
@@ -1264,7 +1309,7 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
     sa = &ac.a
     sb = &ac.b
     inv_h = ctx.inv_h
-    contact_speed = ctx.world.contact_speed
+    contact_speed = cc.contact_speed
     dummy = dummy_state()
     state_a = dummy
     if cc.index_a != NULL_INDEX { state_a = state_at(ctx.states, cc.index_a) }
@@ -1319,7 +1364,7 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
             }
             vn = math.dot(math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))), normal)
             delta = 0.0 - cp.normal_mass * (mass_scale * vn + velocity_bias) - impulse_scale * cp.normal_impulse
-            new_impulse = math.max_float(cp.normal_impulse + delta, 0.0)
+            new_impulse = math.min_float(math.max_float(cp.normal_impulse + delta, 0.0), cc.max_impulse)
             delta = new_impulse - cp.normal_impulse
             cp.normal_impulse = new_impulse
             if use_bias == false { cp.total_normal_impulse = cp.total_normal_impulse + new_impulse }
@@ -1415,7 +1460,7 @@ restitution_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *Articula
             normal_mass = cp.normal_mass
             if ac.cfm > 0.0 && normal_mass > 0.0 { normal_mass = 1.0 / (1.0 / normal_mass - ac.cfm) }
             impulse = 0.0 - normal_mass * (vn + velocity_bias)
-            new_impulse = math.max_float(cp.normal_impulse + impulse, 0.0)
+            new_impulse = math.min_float(math.max_float(cp.normal_impulse + impulse, 0.0), cc.max_impulse)
             impulse = new_impulse - cp.normal_impulse
             approach = math.min_float(math.max_float(0.0 - normal_mass * vn, 0.0), math.max_float(impulse, 0.0))
             if armed {
