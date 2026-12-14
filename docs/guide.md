@@ -614,8 +614,13 @@ bit for bit (`tests/test_torsional_friction.ae`).
 A material can tell sticking from sliding (#360): `static_friction` beside
 `friction`, PhysX's two coefficients. `friction` is then the sliding one.
 While the friction a contact asks stays within static friction times its
-normal impulse, the contact sticks; past it, the friction is held to
-min(friction x normal impulse, what it asks), as PhysX's solver does. A
+normal impulse, the contact sticks. Past it, the contact is sliding only
+once its slip is more than the static friction could stop within the
+sub-step (#361). Until then the friction is held at static friction times
+the normal impulse; once sliding, at min(friction x normal impulse, what
+it asks), as PhysX's solver does. The slip that counts as sliding scales
+with the sub-step, so the rule tends to Coulomb's, where any slip is
+sliding. A static coefficient below the friction holds to the friction. A
 contact mixes the static coefficients with the world's friction callback,
 as it mixes the friction, a material without one counting its friction.
 With 0 on both, the default, the contact has one coefficient and runs as
@@ -624,10 +629,11 @@ Box3D's, bit for bit. A box with sliding 0.4 and static 0.6 holds on a
 g (sin - 0.4 cos) with one coefficient; at 35 degrees it slides at that
 rate with both; tilted back to 15 degrees it slows at g (0.4 cos - sin),
 stops and stays (`tests/test_static_friction.ae`). A load that comes on at
-once, as gravity tilted in one step, unloads the soft contact for a few
-sub-steps as it springs back from its deeper rest, and near the static
-limit the box can slip and slide on: at 28 degrees it does, as PhysX's
-does; at 25 degrees it holds, where PhysX's slides.
+once holds too: a box placed at rest on the 28 degree ramp, or settled
+flat and tilted in one step, moves 0.3 mm in 2 s (5 mm at 1 sub-step).
+PhysX 5.13 slides there, 2.33 m. Friction from a cold start takes a few
+sub-steps to converge, and the slip it leaves on the way is not
+sliding.
 
 A material can say how its coefficients combine with the other
 material's (#363), as PhysX's `PxCombineMode`: `friction_combine` and
@@ -2257,7 +2263,8 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   holds it, so a ball spun in place slows and stops (#357).
 - **Static friction** (`static_friction` on a `SurfaceMaterial`): PhysX's
   static and dynamic coefficients, a contact sticks under the static one
-  and slides at `friction` (#360).
+  and slides at `friction` (#360), and holds when the load comes on at
+  once (#361).
 - **Combine modes** (`friction_combine`, `restitution_combine` and `flags`
   on a `SurfaceMaterial`): PhysX's average, min, multiply and max per
   material, the larger mode winning, and its disabled friction (#363).

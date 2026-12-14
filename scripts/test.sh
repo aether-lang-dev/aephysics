@@ -46,8 +46,13 @@ done
 # The benchmarks are built, not run (scripts/bench.sh runs them against
 # the reference): nothing else builds them, so an API change could leave
 # one behind unseen (bench/broad_phase.ae was, past AABBf).
-build_all bench_ bench/*.ae
-for bench in bench/*.ae; do
+# AE_TEST_SKIP_BENCH=1 skips them: one leg that builds them is enough to
+# catch that, and the Windows leg, where each build takes a minute, sets
+# it (#377).
+benches=""
+[ "${AE_TEST_SKIP_BENCH:-0}" = 1 ] || benches="$(ls bench/*.ae)"
+[ -z "$benches" ] || build_all bench_ $benches
+for bench in $benches; do
     name="$(basename "$bench" .ae)"
     if [ ! -f "target/bench_$name.built" ]; then
         echo "FAIL  bench $name (build)"
