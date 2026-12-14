@@ -35,7 +35,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   triangle meshes, height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
-  off as the spring's frequency and damping say). A mesh or height field
+  off as the spring's frequency and damping say), and PhysX's torsional
+  patch radius, so a ball spun in place on the floor slows and stops. A mesh or height field
   sets the gap bodies rest at over it, Box3D's 5 mm or down to flush, as
   PhysX's per-shape rest offset.
 - **Joints:** distance, motor, filter, parallel, prismatic, revolute,

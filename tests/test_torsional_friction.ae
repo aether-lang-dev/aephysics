@@ -1,0 +1,243 @@
+// Torsional friction (#357, PhysX 5.13's torsional patch radius): a ball
+// of radius 0.1 m (1000 kg/m^3, friction 0.6) spun at 20 rad/s about the
+// vertical on a floor.
+// - With no patch radius it keeps spinning: its one contact point has no
+//   arm about the friction centre (Box3D's twist limit), on a hull floor
+//   (the wide solver) and on a mesh floor (the scalar one).
+// - With a minimum patch radius of 1 cm on the floor's material or the
+//   ball's (the larger of the two counts), the twist is held to
+//   mu m g r: the spin falls at mu g r / (2/5 R^2) = 15 rad/s^2, to the
+//   closed form within 2% at 0.5 s, on both floors; on a mesh floor the
+//   radius comes from the touched triangle's own material.
+// - A patch radius of 0.1 m with no minimum takes the radius from how far
+//   the ball presses into the floor, sqrt(depth x 0.1): the spin falls at
+//   the rate that depth gives.
+// - It stops and stays stopped, not turning back.
+// - A compound floor's hull child gives the radius from its own material
+//   (a compound goes on a static body), and a
+//   compound keeps its materials' contact spring (zeroing a material's
+//   padding once cleared it) and torsional radii.
+// - The radii survive a snapshot; negative ones are refused.
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+import aephysics.math
+import aephysics.hull
+import aephysics.mesh
+import aephysics.material
+import aephysics.compound
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("torsional_friction: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+const R = 0.1
+const SPIN = 20.0
+const MU = 0.6
+const G = 10.0
+const STEP = 0.016666666666666666
+
+// Where the patch radius goes.
+const ON_FLOOR = 0
+const ON_BALL = 1
+const IN_COMPOUND = 2
+
+struct Spin {
+    // The spin about the vertical after 0.5 s and after 3 s, and the
+    // ball's depth into the floor at 0.5 s.
+    half: float
+    late: float
+    depth: float
+    lowest: float
+}
+
+floor_material(radius: float, min_radius: float) -> SurfaceMaterial {
+    m = material.default_surface_material()
+    m.friction = MU
+    m.torsional_patch_radius = radius
+    m.min_torsional_patch_radius = min_radius
+    return m
+}
+
+spin_ball(radius: float, min_radius: float, where: int, use_mesh: bool) -> Spin {
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    world_id = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &gdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material = floor_material(0.0, 0.0)
+    if where == ON_FLOOR { sdef.base_material = floor_material(radius, min_radius) }
+    slab = hull.make_offset_box_hull(5.0, 0.5, 5.0, math.vec3(0.0, 0.0 - 0.5, 0.0))
+    grid = mesh.create_grid_mesh(10, 10, 1.0, 1, true)
+    rest = R
+    made = null as *CompoundData
+    block = null as ptr
+    if where == IN_COMPOUND {
+        // A compound goes on a static body only: the floor, its one hull
+        // child carrying the radius in its own material.
+        block = calloc(1, sizeof(CompoundHullDef))
+        defs = block as CompoundHullDef[]
+        defs[0] = CompoundHullDef { hull: slab, transform: math.transform_identity(), material: floor_material(radius, min_radius) }
+        cdef = compound.def()
+        cdef.hulls = block
+        cdef.hull_count = 1
+        made = compound.create_compound(&cdef)
+        dynamics.create_compound_shape(ground, &sdef, made)
+    } else if use_mesh {
+        dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+        // The mesh's rest offset holds bodies 5 mm up.
+        rest = R + 0.005
+    } else {
+        dynamics.create_hull_shape(ground, &sdef, slab)
+    }
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.3, rest, 0.2)
+    body = dynamics.create_body(world_id, &bdef)
+    bsdef = dynamics.default_shape_def()
+    bsdef.density = 1000.0
+    bsdef.base_material = floor_material(0.0, 0.0)
+    if where == ON_BALL { bsdef.base_material = floor_material(radius, min_radius) }
+    dynamics.create_sphere_shape(body, &bsdef, Sphere { center: math.vec3_zero(), radius: R })
+    // Settled first, then spun.
+    i = 0
+    while i < 30 {
+        physics_world.step(world_id, STEP, 4)
+        i = i + 1
+    }
+    dynamics.body_set_angular_velocity(body, math.vec3(0.0, SPIN, 0.0))
+    out = Spin { half: 0.0, late: 0.0, depth: 0.0, lowest: SPIN }
+    i = 0
+    while i < 180 {
+        physics_world.step(world_id, STEP, 4)
+        w = dynamics.body_get_angular_velocity(body).y
+        out.lowest = math.min_float(out.lowest, w)
+        if i == 29 {
+            out.half = w
+            out.depth = rest - dynamics.body_get_position(body).y
+        }
+        i = i + 1
+    }
+    out.late = dynamics.body_get_angular_velocity(body).y
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(slab)
+    mesh.destroy_mesh(grid)
+    if made != null { compound.destroy_compound(made) }
+    if block != null { free(block) }
+    return out
+}
+
+// The spin after 0.5 s when the twist is held to mu m g r.
+held(r: float) -> float { return SPIN - 0.5 * MU * G * r / (0.4 * R * R) }
+
+free_spin() {
+    hull_floor = spin_ball(0.0, 0.0, ON_FLOOR, false)
+    mesh_floor = spin_ball(0.0, 0.0, ON_FLOOR, true)
+    println("torsional_friction: no radius: ${hull_floor.late} rad/s on a hull after 3.5 s, ${mesh_floor.late} on a mesh")
+    close("no radius: a hull floor leaves the spin", hull_floor.late, SPIN, 0.01 * SPIN)
+    close("no radius: a mesh floor leaves the spin", mesh_floor.late, SPIN, 0.01 * SPIN)
+}
+
+min_radius() {
+    want = held(0.01)
+    hull_floor = spin_ball(0.0, 0.01, ON_FLOOR, false)
+    mesh_floor = spin_ball(0.0, 0.01, ON_FLOOR, true)
+    on_ball = spin_ball(0.0, 0.01, ON_BALL, false)
+    child = spin_ball(0.0, 0.01, IN_COMPOUND, false)
+    println("torsional_friction: 1 cm: after 0.5 s ${hull_floor.half} (hull), ${mesh_floor.half} (mesh), ${on_ball.half} (on the ball), ${child.half} (compound floor), closed form ${want}")
+    close("1 cm on the floor: held to mu m g r (hull, the wide solver)", hull_floor.half, want, 0.02 * SPIN)
+    close("1 cm on the floor: held to mu m g r (mesh, the scalar solver)", mesh_floor.half, want, 0.02 * SPIN)
+    close("1 cm on the ball's material: the same", on_ball.half, want, 0.02 * SPIN)
+    close("1 cm on a compound floor's child material: the same", child.half, want, 0.02 * SPIN)
+    close("1 cm: stopped by 3.5 s", hull_floor.late, 0.0, 0.05)
+    ensure("1 cm: never turned back (${hull_floor.lowest} rad/s)", hull_floor.lowest > 0.0 - 0.05)
+}
+
+depth_radius() {
+    pressed = spin_ball(0.1, 0.0, ON_FLOOR, false)
+    r = math.sqrt_float(math.max_float(pressed.depth, 0.0) * 0.1)
+    want = held(r)
+    println("torsional_friction: patch 0.1 m: depth ${pressed.depth} m, radius ${r} m, after 0.5 s ${pressed.half} rad/s, that radius gives ${want}")
+    ensure("patch 0.1 m: the ball presses in (${pressed.depth} m)", pressed.depth > 0.0)
+    ensure("patch 0.1 m: the spin falls", pressed.half < SPIN - 0.5)
+    close("patch 0.1 m: as its depth's radius holds it", pressed.half, want, 0.05 * (SPIN - want))
+}
+
+compound_materials() {
+    block = calloc(1, sizeof(CompoundSphereDef))
+    defs = block as CompoundSphereDef[]
+    m = floor_material(0.25, 0.02)
+    m.contact_hertz = 7.0
+    m.contact_damping_ratio = 0.5
+    defs[0] = CompoundSphereDef { sphere: Sphere { center: math.vec3_zero(), radius: R }, material: m }
+    cdef = compound.def()
+    cdef.spheres = block
+    cdef.sphere_count = 1
+    made = compound.create_compound(&cdef)
+    ensure("compound: made", made != null)
+    if made != null {
+        kept = compound.get_compound_material(made, 0)
+        close("compound: the contact spring's frequency kept", kept.contact_hertz, 7.0, 0.0)
+        close("compound: the contact spring's ratio kept", kept.contact_damping_ratio, 0.5, 0.0)
+        close("compound: the patch radius kept", kept.torsional_patch_radius, 0.25, 0.0)
+        close("compound: the minimum kept", kept.min_torsional_patch_radius, 0.02, 0.0)
+        compound.destroy_compound(made)
+    }
+    defs[0].material.min_torsional_patch_radius = 0.0 - 1.0
+    ensure("compound: a negative minimum refused", compound.create_compound(&cdef) == null)
+    free(block)
+}
+
+api() {
+    ensure("none by default", material.default_surface_material().torsional_patch_radius == 0.0 && material.default_surface_material().min_torsional_patch_radius == 0.0)
+    bad = material.default_surface_material()
+    bad.torsional_patch_radius = 0.0 - 0.1
+    ensure("a negative radius is not a material", material.is_valid_material(bad) == false)
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material = floor_material(0.3, 0.01)
+    made = dynamics.create_sphere_shape(body, &sdef, Sphere { center: math.vec3_zero(), radius: R })
+    block, byte_count = snapshot.save_world(world_id)
+    loaded = snapshot.load_world(&wdef, block, byte_count)
+    snapshot.free_snapshot(block, byte_count)
+    ensure("snapshot: loaded", dynamics.world_is_valid(loaded))
+    if dynamics.world_is_valid(loaded) {
+        again = ShapeId { index1: made.index1, world0: loaded.index1 - 1, generation: made.generation }
+        kept = dynamics.shape_get_surface_material(again)
+        close("snapshot: the patch radius kept", kept.torsional_patch_radius, 0.3, 0.0)
+        close("snapshot: the minimum kept", kept.min_torsional_patch_radius, 0.01, 0.0)
+        dynamics.destroy_world(loaded)
+    }
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    free_spin()
+    min_radius()
+    depth_radius()
+    compound_materials()
+    api()
+    println("torsional_friction: ${checks - failures}/${checks} checks passed")
+    if failures > 0 { exit(1) }
+}
