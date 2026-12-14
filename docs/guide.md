@@ -593,6 +593,21 @@ PhysX's compliant contact (a material's stiffness and damping), in Box3D's
 frequency and ratio. A mesh's per-triangle materials mix the same way, the
 softest wins.
 
+A material can give a contact of one point torsional friction (#357):
+`torsional_patch_radius` and `min_torsional_patch_radius`, PhysX's shape
+settings of the same names. Box3D holds a contact's twist about its normal
+to the friction times each point's normal impulse times its arm about the
+friction centre. A lone point has no arm, so a ball, a capsule on its end
+or a cone on its apex spins in place for ever. With these set, a lone
+point's arm is the radius its contact patch spreads over:
+max(min radius, sqrt(depth x radius)), with depth how far it presses in at
+the step's start (a Hertz contact's patch). A contact takes the larger of
+its two materials' each, and on a mesh the largest of the touched
+triangles'. A ball of radius 0.1 m spun at 20 rad/s with a minimum of
+1 cm slows at mu g r / (2/5 R^2) = 15 rad/s^2, as the closed form says,
+and stops without turning back. 0 and 0, the default, is Box3D's twist,
+bit for bit (`tests/test_torsional_friction.ae`).
+
 A shape's `Filter` decides what it collides with: `category_bits` (what it
 is), `mask_bits` (what it collides with) and `group_index`. Two shapes
 collide when each one's category is in the other's mask. A shared positive
@@ -1983,6 +1998,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   `SurfaceMaterial`): a surface with its own contact spring that a body
   sinks into and bounces off as its frequency and ratio say, as PhysX's
   compliant contacts. See [Materials and filtering](#materials-and-filtering).
+- **Torsional friction** (`torsional_patch_radius`,
+  `min_torsional_patch_radius` on a `SurfaceMaterial`): PhysX's torsional
+  patch, the twist of a one-point contact held as a patch of that radius
+  holds it, so a ball spun in place slows and stops (#357).
 - **Per-body contact controls** (`dominance_group`,
   `max_depenetration_velocity`, `max_contact_impulse` on a body, and
   `world_set_dominance_group_pair`): PhysX's one-way contacts between

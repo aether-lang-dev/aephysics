@@ -98,6 +98,7 @@ unoptimized build.
 | `test_edge_cases` | every number a world takes refused when it is NaN, infinite or out of range, the world left as it was; degenerate geometry; heavy chains, perfect bounces, free spins |
 | `test_soak` | seeded piles of every convex kind thrown into a pen for fifteen seconds: no energy made, nothing through a wall, everything asleep in the end |
 | `test_human` | the ragdoll's shape, its fall to rest in one piece, its joint ranges measured through the joints, the pose held on anchors |
+| `test_torsional_friction` | PhysX's torsional patch radius (#357): a ball spun at 20 rad/s keeps its spin with no radius and, with a 1 cm minimum on the floor, on itself or on a compound floor's child, slows at the closed form mu g r / (2/5 R^2) on a hull floor (the wide solver) and a mesh floor (the scalar one); a depth-based radius at the rate its depth gives; it stops without turning back; a compound keeps its materials' contact spring and radii; a snapshot keeps them; negative radii refused |
 | `test_snapshot` | a world of every kind of thing saved at four moments and stepped 150 steps beside its original, the same hash every step; every corruption refused |
 | `test_recording` | Box3D's test_recording.c: every one of 160 calls recorded and replayed, seeking, query replay, names, file round trips, every corruption caught |
 | `test_debug_draw` | every shape drawn once in its colour, every option counted against the world, the host's drawables made and released |
