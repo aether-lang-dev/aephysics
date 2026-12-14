@@ -310,6 +310,9 @@ struct ContinuousContext {
     distance_iterations: int       // the most the accepted hits took
     push_back_iterations: int
     root_iterations: int
+    hit_shape: int                 // the earliest solid hit's shape, NULL_INDEX for none
+    hit_point: Vec3                // its point on the fast shape, relative to base
+    hit_normal: Vec3               // its normal, from the hit shape to the fast one
 }
 
 var g_sensor_hits: ptr = null
@@ -370,6 +373,9 @@ continuous_query_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
         if did_hit {
             native.atomic_or((&ctx.fast_sim.flags) as ptr, dynamics.HAD_TIME_OF_IMPACT)
             ctx.fraction = output.fraction
+            ctx.hit_shape = s.id
+            ctx.hit_point = output.point_b
+            ctx.hit_normal = output.normal
             ctx.distance_iterations = math.max_int(ctx.distance_iterations, output.distance_iterations)
             ctx.push_back_iterations = math.max_int(ctx.push_back_iterations, output.push_back_iterations)
             ctx.root_iterations = math.max_int(ctx.root_iterations, output.root_iterations)
@@ -421,7 +427,8 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
     fast_body = dynamics.body_at(w, fast_sim.body_id)
     ctx = ContinuousContext { w: w, fast_sim: fast_sim, fast_shape: null, sweep: sweep, base: base, fraction: 1.0,
                               sensor_hits: sensor_hits(), sensor_fractions: sensor_fractions(), sensor_count: 0,
-                              distance_iterations: 0, push_back_iterations: 0, root_iterations: 0 }
+                              distance_iterations: 0, push_back_iterations: 0, root_iterations: 0,
+                              hit_shape: NULL_INDEX, hit_point: math.vec3_zero(), hit_normal: math.vec3_zero() }
     is_bullet = (fast_sim.flags & dynamics.IS_BULLET) != 0
     mask = dynamic_tree.default_mask_bits()
     shape_id = fast_body.head_shape_id
@@ -462,6 +469,7 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
         if (state.flags & dynamics.LOCK_LINEAR_Y) != 0 { dv.y = 0.0 }
         if (state.flags & dynamics.LOCK_LINEAR_Z) != 0 { dv.z = 0.0 }
         state.v = math.narrow3(math.add(math.widen3(state.v), dv))
+        if w.enable_impact_response && ctx.hit_shape != NULL_INDEX { impact_response(w, &ctx, fast_sim, state, q, center) }
         dynamics.body_move_event_at(w, sim_index).transform = t
         shape_id = fast_body.head_shape_id
         while shape_id != NULL_INDEX {
@@ -498,6 +506,100 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
     tc.distance_iterations = math.max_int(tc.distance_iterations, ctx.distance_iterations)
     tc.push_back_iterations = math.max_int(tc.push_back_iterations, ctx.push_back_iterations)
     tc.root_iterations = math.max_int(tc.root_iterations, ctx.root_iterations)
+}
+
+// The hit's response (#343, WorldDef.enable_impact_response; PhysX's
+// sweep CCD, PxsCCD): the body is at its time of impact, and here the
+// impact is resolved there, as a contact between it and what it hit: the
+// approach speed along the normal taken away (given back times the
+// pair's restitution above the restitution threshold) and the sliding
+// speed by Coulomb friction under that impulse, at the hit point. The
+// reference keeps the body's velocity. Its next step meets the hit as a
+// speculative contact with the impact speed still in it: one sub-step
+// stops it rigidly, and the next warm-starts that whole impulse into a
+// soft contact, whose one pass over four corners cannot take it all
+// back (a box thrown at a wall at 120 m/s comes off it at 8.7 m/s, with
+// no restitution); with one sub-step that one pass leaves a third of the
+// speed and the body goes through a thin wall. Against a static or
+// kinematic shape (as heavy as the world); a bullet's hit on a dynamic
+// body keeps the reference's, as that body is another worker's to move.
+// The impulse is capped by the body's max_contact_impulse.
+impact_response(w: *World, ctx: *ContinuousContext, sim: *BodySim, state: *BodyState, q: Quat, center: Vec3) {
+    s = dynamics.world_shape_at(w, ctx.hit_shape)
+    other = dynamics.body_at(w, s.body_id)
+    if other.kind == dynamics.BODY_DYNAMIC { return }
+    n = ctx.hit_normal
+    point = math.add(ctx.base, ctx.hit_point)
+    r = math.sub(point, center)
+    v = math.widen3(state.v)
+    av = math.widen3(state.w)
+    rel = math.add(v, math.cross(av, r))
+    // A kinematic body's own velocity at the point.
+    other_state = dynamics.get_body_state(w, other)
+    if other_state != null {
+        other_center = dynamics.get_body_sim(w, other).center
+        rel = math.sub(rel, math.add(math.widen3(other_state.v), math.cross(math.widen3(other_state.w), math.sub(point, other_center))))
+    }
+    vn = math.dot(rel, n)
+    if vn >= 0.0 { return }
+    flags = state.flags
+    inv_mass = sim.inv_mass as float
+    inv_i = math.rotate_inertia(q, math.widen_mat3(sim.inv_inertia_local))
+    material_a = s.material
+    material_b = ctx.fast_shape.material
+    restitution_fn = w.restitution_callback
+    friction_fn = w.friction_callback
+    restitution = restitution_fn(material_a.restitution, material_a.user_material_id, material_b.restitution, material_b.user_material_id)
+    friction = friction_fn(material_a.friction, material_a.user_material_id, material_b.friction, material_b.user_material_id)
+    if 0.0 - vn < w.restitution_threshold { restitution = 0.0 }
+    k_n = inv_mass + math.dot(n, math.cross(math.mul_mv(inv_i, math.cross(r, n)), r))
+    if k_n <= 0.0 { return }
+    jn = math.min_float(0.0 - (1.0 + restitution) * vn / k_n, sim.max_contact_impulse as float)
+    impulse = math.mul_sv(jn, n)
+    tangent = math.mul_sub(rel, vn, n)
+    slide = math.length(tangent)
+    if slide > math.EPSILON && friction > 0.0 {
+        t = math.mul_sv(1.0 / slide, tangent)
+        k_t = inv_mass + math.dot(t, math.cross(math.mul_mv(inv_i, math.cross(r, t)), r))
+        if k_t > 0.0 { impulse = math.mul_sub(impulse, math.min_float(slide / k_t, friction * jn), t) }
+    }
+    dv = math.mul_sv(inv_mass, impulse)
+    dw = math.mul_mv(inv_i, math.cross(r, impulse))
+    if (flags & dynamics.LOCK_LINEAR_X) != 0 { dv.x = 0.0 }
+    if (flags & dynamics.LOCK_LINEAR_Y) != 0 { dv.y = 0.0 }
+    if (flags & dynamics.LOCK_LINEAR_Z) != 0 { dv.z = 0.0 }
+    if (flags & dynamics.LOCK_ANGULAR_X) != 0 { dw.x = 0.0 }
+    if (flags & dynamics.LOCK_ANGULAR_Y) != 0 { dw.y = 0.0 }
+    if (flags & dynamics.LOCK_ANGULAR_Z) != 0 { dw.z = 0.0 }
+    state.v = math.narrow3(math.add(v, dv))
+    state.w = math.narrow3(math.add(av, dw))
+    // The impact's hit event, as its contact would have raised it the next
+    // step had it kept its speed; it has no contact yet.
+    if 0.0 - vn > w.hit_event_threshold && ((s.flags | ctx.fast_shape.flags) & dynamics.SHAPE_ENABLE_HIT_EVENTS) != 0 {
+        tc = dynamics.task_context(w)
+        index = basics.buffer_push(&tc.impact_hits)
+        events = tc.impact_hits.data as ContactHitEvent[]
+        events[index] = ContactHitEvent { shape_id_a: dynamics.make_shape_id(w, s), shape_id_b: dynamics.make_shape_id(w, ctx.fast_shape),
+                                          contact_id: ContactId { index1: 0, world0: 0, generation: 0 }, point: point, normal: n, approach_speed: 0.0 - vn,
+                                          user_material_id_a: dynamics.shape_user_material_id(s, 0, 0), user_material_id_b: dynamics.shape_user_material_id(ctx.fast_shape, 0, 0) }
+    }
+}
+
+// The impact hits after `first` in the hit events in the fast shapes'
+// order, whatever worker swept them (few: an insertion sort).
+sort_impact_hits(w: *World, first: int) {
+    events = w.contact_hit_events.data as ContactHitEvent[]
+    i = first + 1
+    while i < w.contact_hit_events.count {
+        e = events[i]
+        j = i - 1
+        while j >= first && events[j].shape_id_b.index1 > e.shape_id_b.index1 {
+            events[j + 1] = events[j]
+            j = j - 1
+        }
+        events[j + 1] = e
+        i = i + 1
+    }
 }
 
 // --- finalize -------------------------------------------------------------------------------------------------
@@ -1531,6 +1633,7 @@ solve_step(w: *World, ctx: *StepContext) {
     while i < worker_count {
         tc = dynamics.task_context_at(w, i)
         basics.buffer_clear(&tc.sensor_hits)
+        basics.buffer_clear(&tc.impact_hits)
         basics.bitset_set_count_and_clear(&tc.awake_island_bits, island_count)
         tc.split_island_id = NULL_INDEX
         tc.split_sleep_time = 0.0
@@ -1612,9 +1715,17 @@ solve_step(w: *World, ctx: *StepContext) {
     basics.bitset_set_count_and_clear(&w.awake_island_bits, island_count)
     w.split_island_candidate = NULL_INDEX
     w.split_sleep_time = 0.0
+    first_impact = w.contact_hit_events.count
     i = 0
     while i < worker_count {
         tc = dynamics.task_context_at(w, i)
+        h = 0
+        while h < tc.impact_hits.count {
+            index = basics.buffer_push(&w.contact_hit_events)
+            events = w.contact_hit_events.data as ContactHitEvent[]
+            events[index] = (tc.impact_hits.data as ContactHitEvent[])[h]
+            h = h + 1
+        }
         h = 0
         while h < tc.sensor_hits.count {
             hit = dynamics.task_sensor_hit_at(tc, h)
@@ -1630,6 +1741,8 @@ solve_step(w: *World, ctx: *StepContext) {
         }
         i = i + 1
     }
+
+    sort_impact_hits(w, first_impact)
 
     // Sleep: the split candidate for the next step, then every island no body kept awake (in reverse, as sleeping moves islands).
     if w.enable_sleep {

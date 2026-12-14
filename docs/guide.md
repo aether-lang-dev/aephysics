@@ -116,7 +116,7 @@ The world definition's fields, with their defaults:
 | `hit_event_threshold` | 1 | approach speed that makes a hit event |
 | `maximum_linear_speed` | 400 | m/s |
 | `friction_callback`, `restitution_callback` | geometric mean, maximum | how two materials mix |
-| `enable_kinematic_static_softness`, `enable_kinematic_speculation`, `enable_travel_speculation`, `canonical_begin_order`, `loaded_contacts`, `loaded_limits` | false | see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d) |
+| `enable_kinematic_static_softness`, `enable_kinematic_speculation`, `enable_travel_speculation`, `enable_round_contacts`, `enable_impact_response`, `canonical_begin_order`, `loaded_contacts`, `loaded_limits` | false | see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d) |
 
 Most settings can change between steps through `physics_world`:
 `enable_sleeping`, `enable_continuous`, `enable_warm_starting`,
@@ -178,6 +178,26 @@ with `wake` false on a sleeping body does nothing.
 A body that moves more than half its size in a step is swept against static
 geometry so it cannot tunnel through a wall. A bullet (`is_bullet`) is
 swept against dynamic and kinematic bodies too, at more cost.
+
+The sweep stops the body at its time of impact and, as in Box3D, keeps its
+velocity: the next step's contact meets the impact at full speed. That
+contact comes off the wall a little with no restitution (a box thrown at a
+2 cm wall at 30 m/s leaves it at 0.89 m/s, at 120 m/s at 8.7 m/s), and
+with one sub-step it may not hold at all (the box at 120 m/s goes through
+the wall). `WorldDef.enable_impact_response`, or
+`physics_world.enable_impact_response(world_id, flag)`, resolves the
+impact where the sweep stops, as PhysX's sweep CCD does (#343): the
+approach speed along the hit's normal is taken away and given back times
+the pair's restitution above the restitution threshold, and the slide is
+taken by Coulomb friction under that impulse, at the point of contact. The
+thrown box then stays at the wall at rest at 10 to 240 m/s with 4
+sub-steps or 1, a box with restitution 0.5 leaves at half its speed, and a
+ball thrown down and along onto a floor leaves rolling at 5/7 of its slide
+speed. A kinematic wall's own velocity counts; a bullet's hit on a dynamic
+body keeps Box3D's handling, as that body is another worker's to move. The
+body's `max_contact_impulse` caps the impulse. The impact raises its hit
+event in the step it happens, at its approach speed, with a null contact
+id, as it has no contact yet (`tests/test_impact_response.ae`).
 
 ## Shapes
 
@@ -1831,6 +1851,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   sinks 6 cm (a 0.2 m capsule 3.5 cm), with this 0.08 mm at most.
   `physics_world.enable_round_contacts(world_id, flag)` turns it on or off
   on a live world.
+- **Impact response** (`enable_impact_response`, `WorldDef.enable_impact_response`):
+  a body the continuous sweep stops takes the impact there, as PhysX's
+  sweep CCD does, instead of keeping its speed into the next step's
+  contact. No rebound with no restitution, and no tunnelling through a thin
+  wall with one sub-step. See [Bodies](#bodies).
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the
   game drives hard does not sink into what it pushes.
