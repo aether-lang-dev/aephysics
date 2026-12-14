@@ -49,6 +49,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.physics_world` | stepping, the world's settings and callbacks, events, queries, explosions, counters, drawing |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
+| `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
 | `aephysics.mesh`, `aephysics.height_field`, `aephysics.compound` | triangle meshes, height fields and baked compounds |
 | `aephysics.shape` | collision and query filters (`shape.default_filter`, `shape.default_query_filter`) |
 | `aephysics.material` | `SurfaceMaterial` and `material.default_surface_material` |
@@ -217,13 +218,15 @@ dynamics.create_cylinder_shape(body, &shape_def, manifold.capsule(math.vec3(0.0 
 dynamics.create_ellipsoid_shape(body, &shape_def, ellipsoid.ellipsoid(math.vec3_zero(), math.vec3(0.2, 0.3, 0.2)))
 // A traffic cone: its base's centre, its apex and its base's radius, and a rounding (0 for sharp).
 dynamics.create_cone_shape(body, &shape_def, manifold.capsule(math.vec3_zero(), math.vec3(0.0, 0.7, 0.0), 0.18), 0.01)
+// A crate: a centre, a rotation and its half extents, its edges and corners rounded by 2 cm.
+dynamics.create_rounded_box_shape(body, &shape_def, rounded_box.rounded_box(math.vec3_zero(), math.quat_identity(), math.vec3(0.4, 0.3, 0.3)), 0.02)
 
 box = hull.make_box_hull(0.5, 0.25, 1.0)       // half extents
 dynamics.create_hull_shape(body, &shape_def, box)
 hull.destroy_hull(box)                          // the world kept its own copy
 ```
 
-The nine kinds:
+The ten kinds:
 
 | kind | geometry | made with |
 |---|---|---|
@@ -233,15 +236,16 @@ The nine kinds:
 | rounded cylinder | a cylinder with its rims rounded by a margin | the same capsule and the rounding to `create_rounded_cylinder_shape` |
 | ellipsoid | a centre and three radii along the body's axes | `ellipsoid.ellipsoid(center, radii)` to `create_ellipsoid_shape` |
 | cone | its base's centre, its apex and its base's radius, sharp or with its edges rounded | `manifold.capsule(base, apex, radius)` and a rounding to `create_cone_shape` |
+| rounded box | a centre, a rotation and half extents, its edges and corners rounded (0 for sharp) | `rounded_box.rounded_box(center, rotation, half_extents)` and a rounding to `create_rounded_box_shape` |
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
 | compound | spheres, capsules, hulls, meshes, cylinders and ellipsoids baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
-spheres, capsules, hulls, cylinders, ellipsoids and cones, never with each other, so they
-belong on static and kinematic bodies. A compound's children are spheres,
-capsules, hulls, meshes, cylinders and ellipsoids (cone children are #353).
+spheres, capsules, hulls, cylinders, ellipsoids, cones and rounded boxes, never with each
+other, so they belong on static and kinematic bodies. A compound's children are spheres,
+capsules, hulls, meshes, cylinders and ellipsoids (cone and rounded box children are #353).
 
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
@@ -402,6 +406,37 @@ a fast one stops no later than it would: thrown base first at a 2 cm wall
 at 120 m/s it stops where it touches. `shape_get_capsule` and
 `shape_get_cone_rounding` read it back and `shape_set_cone` changes it
 (`tests/test_cone.ae`).
+
+**Rounded boxes (#351).** `create_rounded_box_shape(body, &def, b,
+rounding)` takes a `RoundedBox` (its centre, its rotation and its outer
+half extents in the body's frame) and a rounding, 0 for a sharp box. It
+is PhysX 5.13's box convex core with the rounding for its margin: the
+core is the box less the rounding, so the faces are the given box's and
+flat, the edges quarter cylinders and the corners ball octants of the
+rounding's radius. A face on the ground touches at the core face's four
+corners, so it rests and stacks as a box; an edge or a corner touches at
+one point with the surface's normal there, so a box slid at a 3 mm step
+rides up onto it where a sharp box stops dead against it, and a box
+resting on a ball touches it at one point. A rounding must be at least
+zero and leave a core along every axis (less than the least half
+extent). A rounding of 0 is a sharp box on the same core and contacts.
+
+Its mass is the solid's in closed form: the volume 8abc + 8r(ab + bc +
+ca) + 2πr²(a + b + c) + 4/3 πr³ of the core's half extents a, b, c and
+the rounding r, the moments from its slabs', edges' and corners' second
+moments, within 3 parts in 10⁶ of slicing it into rows (the slicing's own
+error). Its bounds are exact under any rotation, its area is the core's
+faces, edges and corners (the rate the volume grows with the rounding),
+its shadow the core's zonogon grown by the rounding (Steiner's sum), and
+a ray meets the exact surface: the faces' slabs, the edges' cylinders and
+the corners' balls in closed form, the first hit of any of them, so a
+grazing ray is as exact as any other (within 3e-15 m of marching the
+solid). Shape casts, overlaps and the mover's planes run GJK on the core.
+The continuous sweep takes the sharp outer box, which holds the rounded
+one, so a fast box stops no later than it would: thrown at a 2 cm wall at
+120 m/s it stops where it touches. `shape_get_rounded_box` and
+`shape_get_box_rounding` read it back and `shape_set_rounded_box` changes
+it (`tests/test_rounded_box.ae`).
 
 A round surface's contact points are predicted through the sub-steps from
 the shape's core (its axle), which turns with the body, not from the

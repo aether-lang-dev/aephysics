@@ -2451,3 +2451,47 @@ libm's 2.5); a call makes about 28.
 The first run also found that the world's step listeners were capped at
 16, so cars past the sixteenth never cast their wheels; the listeners are
 now the world's own, as many as are added.
+
+## Rounded box (2026-12-14, #351)
+
+`bench/rounded_box.ae`: boxes of half extents 0.3, 0.2 and 0.15 m (500
+kg/m^3) on a box ground, 600 steps of 1/60 s in 4 sub-steps, sleep off.
+Step: 256 boxes in a 16 by 16 grid 2 m apart, each slid at 3 m/s along x
+with friction 0.05 at its own static slab 3 mm high 1 m ahead; how many
+rode up onto it. Stacks: 64 columns of four; how far the top box wandered
+from over its column's bottom and how far its height is from seven half
+heights. Pile: four layers of 256 dropped 0.6 m apart, each box turned;
+the lowest centre. The rounded box (rounding 4 cm), the sharp box on the
+same core (rounding 0) and the 8-point hull box, against
+`bench/rounded_box_physx.cpp` on PhysX 5.13 (TGS, single thread; 4
+position and 1 velocity iterations a frame, or 4 frames of a quarter step
+at 1/1, aephysics's budget; on a plane, as `bench/ellipsoid_physx.cpp`):
+its box convex core with a 4 cm margin and its `PxBoxGeometry`. MSVC
+builds PhysX, GCC aephysics.
+
+| scene | rounded box | sharp box | hull box | PhysX core + margin, default | PhysX core + margin, 4 x 1/1 | PxBoxGeometry, default | PxBoxGeometry, 4 x 1/1 |
+|---|---|---|---|---|---|---|---|
+| step, ms per step | 0.288 | 0.184 | 0.158 | 0.358 | 1.23 | 0.139 | 0.418 |
+| step, rode up onto 3 mm | 256 of 256 | 0 | 0 | 256 of 256 | 256 of 256 | 0 | 0 |
+| stacks, ms per step | 0.156 | 0.155 | 0.105 | 0.241 | 0.930 | 0.144 | 0.508 |
+| stacks, top wandered | 0.10 mm | 0.19 mm | 0.15 mm | 1.93 mm | 0.57 mm | 2.36 mm | 2.27 mm |
+| stacks, top's height off | 2.92 mm | 3.80 mm | 3.80 mm | 1.93 mm | 1.95 mm | 2.18 mm | 2.29 mm |
+| pile of 1024, ms per step | 1.05 | 0.91 | 0.66 | 3.40 | 11.9 | 1.35 | 3.66 |
+| pile, lowest centre | 149.6 mm | 149.5 mm | 149.3 mm | 149.9 mm | 149.9 mm | 149.6 mm | 149.6 mm |
+
+Every rounded box rides up the step: its front edge meets the slab's edge
+on its round, the normal 22 degrees from straight up (the edge's centre
+37 mm over the slab's corner and 15 mm back), where a sharp box's face
+meets the slab's side square on and stops dead, as PhysX's two do. At
+rest the rounded box costs what the sharp one does (the stacks), two
+thirds of PhysX's box core at its default budget; in the pile, where
+every box turns and tumbles, 1.6 times the hull box's and a third of
+PhysX's core. The tops sink as far as Box3D's contact slop lets four
+contacts sink (0.7 to 1 mm each) and wander a tenth as far as PhysX's.
+
+The rounded box's rays are exact: the faces' slabs, the edges' cylinders
+and the corners' balls in closed form, the first hit of any of them, within
+3e-15 m of marching the solid (`tests/test_rounded_box.ae`). The sphere
+tracing the rounded cylinder and cone still use (#355) stops 64 steps short on a ray
+that grazes the solid: a grid of 90,000 parallel rays saw the rounded
+box's shadow 0.33% small that way, and 0.03% off exactly.
