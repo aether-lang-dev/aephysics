@@ -68,7 +68,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
 - **Penetration depth** (`dynamics.shape_compute_penetration`): PhysX's
   computePenetration, how far and which way to move one shape out of
   another. Exact on hulls by their SAT. Out of a mesh crease it leaves
-  the shape clear, where PhysX leaves it half inside (#372). See
+  the shape clear, where PhysX leaves it half inside (#372). Compounds
+  part by part, which PhysX has no query for (#375). See
   [Penetration depth](docs/guide.md#penetration-depth).
 - **Contact modification** (`physics_world.set_contact_modify_callback`,
   `enable_contact_modification` on a shape): PhysX's contact modify

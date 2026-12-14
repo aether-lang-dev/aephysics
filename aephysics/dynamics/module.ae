@@ -7034,13 +7034,19 @@ no_penetration() -> Penetration { return Penetration { overlap: false, normal: m
 // How far and which way to move A out of B, from the narrow phase the
 // solver uses: the deepest point of their manifold, so the answer is what
 // a step would push apart (#372). A and B in any order of kinds, convex,
-// mesh or height field; a mesh or height field against another, or a
-// compound, is not answered (no overlap), as PhysX answers no mesh pair.
+// mesh, height field or compound (#375); a mesh or height field against
+// another is not answered (no overlap), as PhysX answers no mesh pair.
 // On the world's thread, as the other queries.
 compute_penetration(a: *Shape, xf_a: Transform, b: *Shape, xf_b: Transform) -> Penetration {
+    if a.kind == KIND_COMPOUND || b.kind == KIND_COMPOUND { return parts_penetration(a, xf_a, b, xf_b) }
+    return single_penetration(a, xf_a, b, xf_b)
+}
+
+// Two shapes neither of which is a compound.
+single_penetration(a: *Shape, xf_a: Transform, b: *Shape, xf_b: Transform) -> Penetration {
     surface_a = a.kind == KIND_MESH || a.kind == KIND_HEIGHT_FIELD
     surface_b = b.kind == KIND_MESH || b.kind == KIND_HEIGHT_FIELD
-    if a.kind == KIND_COMPOUND || b.kind == KIND_COMPOUND || (surface_a && surface_b) { return no_penetration() }
+    if surface_a && surface_b { return no_penetration() }
     if surface_b { return surface_penetration(b, xf_b, a, xf_a) }
     if surface_a {
         r = surface_penetration(a, xf_a, b, xf_b)
@@ -7057,6 +7063,125 @@ shape_compute_penetration(id_a: ShapeId, id_b: ShapeId) -> Penetration {
     a = get_shape_full_id(w, id_a)
     b = get_shape_full_id(w, id_b)
     return compute_penetration(&a.geometry, get_body_transform(w, a.body_id), &b.geometry, get_body_transform(w, b.body_id))
+}
+
+// A part of a shape for the compound query: the shape itself, or one of a
+// compound's children as a shape of its kind, with its pose.
+struct PenetrationPart {
+    geometry: Shape
+    xf: Transform
+}
+
+// A compound's child as the narrow phase sees it, the compound at `xf`: a
+// hull's and a mesh's with their own transforms, the rest in the
+// compound's frame (as update_contact builds them).
+compound_part(c: *CompoundData, index: int, xf: Transform) -> PenetrationPart {
+    child = compound.get_compound_child(c, index)
+    if child.kind == KIND_HULL { return PenetrationPart { geometry: shape.hull_shape(child.hull, 0.0), xf: math.mul_transforms(xf, child.transform) } }
+    if child.kind == KIND_MESH { return PenetrationPart { geometry: shape.mesh_shape(child.mesh, 1), xf: math.mul_transforms(xf, child.transform) } }
+    if child.kind == KIND_CAPSULE { return PenetrationPart { geometry: shape.capsule_shape(child.capsule, 0.0), xf: xf } }
+    if child.kind == KIND_CYLINDER { return PenetrationPart { geometry: shape.rounded_cylinder_shape(child.capsule, child.rounding, 0.0), xf: xf } }
+    if child.kind == KIND_ELLIPSOID { return PenetrationPart { geometry: shape.ellipsoid_shape(child.ellipsoid, 0.0), xf: xf } }
+    if child.kind == KIND_CONE { return PenetrationPart { geometry: shape.rounded_cone_shape(child.capsule, child.rounding, 0.0), xf: xf } }
+    if child.kind == KIND_ROUNDED_BOX { return PenetrationPart { geometry: shape.rounded_box_shape(child.box, child.rounding, 0.0), xf: xf } }
+    return PenetrationPart { geometry: shape.sphere_shape(child.sphere, 0.0), xf: xf }
+}
+
+part_count_of(s: *Shape) -> int {
+    if s.kind == KIND_COMPOUND { return compound.compound_child_count(s.compound) }
+    return 1
+}
+
+part_of(s: *Shape, index: int, xf: Transform) -> PenetrationPart {
+    if s.kind == KIND_COMPOUND { return compound_part(s.compound, index, xf) }
+    return PenetrationPart { geometry: s[0], xf: xf }
+}
+
+// A pair of parts' last answer, and how far A has moved since.
+struct PenetrationPair {
+    answer: Penetration
+    since: Vec3
+    known: bool
+}
+
+is_surface_kind(kind: int) -> bool {
+    return kind == KIND_MESH || kind == KIND_HEIGHT_FIELD
+}
+
+// A compound on either side (#375): every part of A against every part of
+// B, A moved out by the deepest answer and checked again until no part is
+// inside. A pair is asked again only when the move could have left it
+// inside:
+// - **Bounds:** parts whose bounds are apart at A's pose are clear.
+// - **Convex bound:** a move of d along n changes a convex pair's overlap
+//   along its own normal m by exactly d n.m, and its depth is at most
+//   that overlap, so an answer moved past is clear without asking.
+// A pair on a mesh or height field has no such bound (its answer sums
+// several moves), so it is asked again whenever its bounds meet.
+parts_penetration(a: *Shape, xf_a: Transform, b: *Shape, xf_b: Transform) -> Penetration {
+    count_a = part_count_of(a)
+    count_b = part_count_of(b)
+    pair_count = count_a * count_b
+    if pair_count <= 0 { return no_penetration() }
+    // One block: B's parts, their bounds, then the pairs.
+    parts_bytes = count_b * sizeof(PenetrationPart)
+    boxes_bytes = count_b * sizeof(AABB)
+    block_bytes = parts_bytes + boxes_bytes + pair_count * sizeof(PenetrationPair)
+    block = basics.alloc(block_bytes)
+    parts_b = block as PenetrationPart[]
+    boxes_b = (block + parts_bytes) as AABB[]
+    pairs = (block + parts_bytes + boxes_bytes) as PenetrationPair[]
+    j = 0
+    while j < count_b {
+        parts_b[j] = part_of(b, j, xf_b)
+        boxes_b[j] = shape.compute_shape_aabb(&parts_b[j].geometry, parts_b[j].xf)
+        j = j + 1
+    }
+    k = 0
+    while k < pair_count {
+        pairs[k].known = false
+        k = k + 1
+    }
+    moved = xf_a
+    total = math.vec3_zero()
+    overlap = false
+    pass = 0
+    while pass < PENETRATION_ITERATIONS {
+        deepest = no_penetration()
+        i = 0
+        while i < count_a {
+            part_a = part_of(a, i, moved)
+            box_a = shape.compute_shape_aabb(&part_a.geometry, part_a.xf)
+            j = 0
+            while j < count_b {
+                k = i * count_b + j
+                ask = math.aabb_overlaps(box_a, boxes_b[j])
+                convex = is_surface_kind(part_a.geometry.kind) == false && is_surface_kind(parts_b[j].geometry.kind) == false
+                if ask && convex && pairs[k].known && pairs[k].answer.overlap {
+                    left = pairs[k].answer.depth - math.dot(math.sub(total, pairs[k].since), pairs[k].answer.normal)
+                    if left <= PENETRATION_CLEAR { ask = false }
+                }
+                if ask {
+                    r = single_penetration(&part_a.geometry, part_a.xf, &parts_b[j].geometry, parts_b[j].xf)
+                    pairs[k] = PenetrationPair { answer: r, since: total, known: true }
+                    if r.overlap && r.depth > deepest.depth { deepest = r }
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        if deepest.overlap == false || deepest.depth <= PENETRATION_CLEAR { break }
+        overlap = true
+        push = math.mul_sv(deepest.depth, deepest.normal)
+        total = math.add(total, push)
+        moved = Transform { p: math.add(moved.p, push), q: moved.q }
+        pass = pass + 1
+    }
+    basics.free_bytes(block, block_bytes)
+    if overlap == false { return no_penetration() }
+    depth = math.length(total)
+    if depth <= 0.0 { return Penetration { overlap: true, normal: math.vec3_zero(), depth: 0.0 } }
+    return Penetration { overlap: true, normal: math.mul_sv(1.0 / depth, total), depth: depth }
 }
 
 // Two convex shapes: their manifold's deepest point, the pair taken in
