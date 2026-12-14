@@ -1,0 +1,778 @@
+// aephysics.cone -- the cone (#350): a solid round cone given as a
+// Capsule, its first centre the base's centre, its second the apex, its
+// radius the base's. Its mass, its exact bounds, the ray against it, the
+// shape cast and the overlap, the character mover's plane, a proxy for
+// the time of impact, and the contact manifolds against the convex
+// shapes and a mesh's or height field's triangle.
+//
+// The contacts are PhysX 5.13's convex core (aephysics.convex_core, the
+// eCONE core of GuConvexSupport.h, NVIDIA, BSD-3-Clause): the cone is a
+// support function, its base a face, its side a line from the apex to the
+// rim, so lying on its side it touches along that line with the normal
+// across it, and rolls about its apex in a circle, as a cone does and a
+// hull cone (a polygon base) cannot.
+//
+// A rounded cone is PhysX's cone core with a margin: the cone with every
+// edge rounded by `rounding`, the largest such shape inside the cone. Its
+// core is the same cone smaller (convex_core.cone_inset): the base up by
+// the rounding, the apex down by the rounding over the sine of the half
+// angle, so grown by the rounding it touches the cone's base and side.
+// Every function takes the rounding; 0 is the sharp cone.
+//
+// Differences: the axis is the segment from the base to the apex,
+// anywhere in the shape's frame (PhysX's core is centred at half height on
+// its x axis); the rounded cone keeps the given cone's base and side
+// (PhysX grows its core by the margin); the time of impact sweeps a
+// 16-sided pyramid around the cone, a conservative bound (it stops no
+// later than the cone would), and the contacts that follow are the exact
+// shape's.
+import std.string
+import aephysics.math
+import aephysics.native
+import aephysics.basics
+import aephysics.distance
+import aephysics.manifold
+import aephysics.mesh
+import aephysics.hull
+import aephysics.sphere
+import aephysics.convex_core
+import aephysics.triangle_manifold
+
+exports (
+    PYRAMID_SIDES, PYRAMID_POINTS, FEATURE_OWNER,
+    height_of, axis_of, core_pose, core_of, round_along, is_valid_cone, is_valid_rounding, precise_atan2,
+    compute_cone_mass, compute_cone_aabb, compute_swept_cone_aabb, compute_cone_extent,
+    get_cone_area, get_cone_projected_area,
+    ray_cast_cone, shape_cast_cone, overlap_cone, collide_mover_and_cone,
+    proxy, proxy_into, proxy_core,
+    collide_cone_and_core, collide_cone_and_core_seeded, collide_triangle_and_cone, patch_to_manifold, reserve_scratch
+)
+
+// The time of impact's pyramid: 16 corners on a circle of r / cos(pi / 16)
+// around the base, so its sides touch the base's rim and it holds the
+// cone (a corner reaches 1.9% of the radius past it), and the apex.
+const PYRAMID_SIDES = 16
+const PYRAMID_POINTS = 17
+// The manifold's feature ids carry this owner, apart from the reference
+// shapes' (0 and 1), the cylinder's (7) and the ellipsoid's (8).
+const FEATURE_OWNER = 9
+
+height_of(c: Capsule) -> float { return math.distance(c.center1, c.center2) }
+
+// The unit axis from the base to the apex.
+axis_of(c: Capsule) -> Vec3 { return math.normalize(math.sub(c.center2, c.center1)) }
+
+// A cone needs a height and a radius (a hundredth of the linear slop
+// each): a flat one is a disc and a thin one a needle, of no volume.
+is_valid_cone(c: Capsule) -> bool {
+    if math.is_valid_vec3(c.center1) == false || math.is_valid_vec3(c.center2) == false || math.is_valid_float(c.radius) == false { return false }
+    least = 0.01 * math.LINEAR_SLOP
+    return c.radius > least && math.distance(c.center1, c.center2) > least
+}
+
+// The core under a rounding: the cone moved in by it on every side; its
+// half length and radius, and in pose.p.x its centre along the axis from
+// the cone's middle.
+inset_of(c: Capsule, rounding: float) -> ConvexShape {
+    return convex_core.cone_inset(0.5 * height_of(c), c.radius, rounding)
+}
+
+// A rounding the cone can take: not negative, and leaving a core of some
+// height and radius (a hundredth of the linear slop each).
+is_valid_rounding(c: Capsule, rounding: float) -> bool {
+    if math.is_valid_float(rounding) == false || rounding < 0.0 { return false }
+    if rounding == 0.0 { return true }
+    inset = inset_of(c, rounding)
+    least = 0.01 * math.LINEAR_SLOP
+    return 2.0 * inset.half_length > least && inset.radius > least
+}
+
+// The core's frame in the shape's: centred at the core's half height,
+// its x axis from the base to the apex.
+core_pose(c: Capsule, rounding: float) -> Transform {
+    a = axis_of(c)
+    along = 0.5 * height_of(c)
+    if rounding > 0.0 { along = along + inset_of(c, rounding).pose.p.x }
+    return Transform { p: math.mul_add(c.center1, along, a), q: math.compute_quat_between_unit_vectors(math.vec3_axis_x(), a) }
+}
+
+// The cone as a convex core under a transform (the shape's): the core
+// moved in by the rounding, the rounding its margin.
+core_of(c: Capsule, rounding: float, t: Transform) -> ConvexShape {
+    if rounding > 0.0 {
+        inset = inset_of(c, rounding)
+        return convex_core.cone_core(inset.half_length, inset.radius, rounding, math.mul_transforms(t, core_pose(c, rounding)))
+    }
+    return convex_core.cone_core(0.5 * height_of(c), c.radius, 0.0, math.mul_transforms(t, core_pose(c, 0.0)))
+}
+
+// How far the solver's round points move back along a unit normal in the
+// shape's frame (#305), `centre` the points' centre in that frame: on the
+// base and at the apex the rounding alone, as a hull's face and corner;
+// on the rim the rim's radius across the normal and the rounding, as a
+// cylinder's rim. Along the side, where PhysX's contact face is a line
+// from the apex to the rim, the side's radius of curvature across it:
+// from a point the normal meets the axis at its distance from the axis
+// over the cosine of the half angle (0 at the apex, r / cos at the rim, a
+// rounded cone's the same). One length serves the manifold, the one at
+// its points' centre, where the friction acts: the apex's points then
+// move back too far and the rim's too little by as much, which cancels
+// to first order. Left at the surface (0), the solver predicts the rim
+// lifting as the cone turns, where it rolls on, and a rolling cone gained
+// 32% of its energy in 10 s; at its centre it loses 12 to 15%, as
+// PhysX's does (bench/cone.ae).
+round_along(c: Capsule, rounding: float, normal: Vec3, centre: Vec3) -> float {
+    along = math.dot(normal, axis_of(c))
+    if along < 0.0 - 0.99 { return rounding }
+    h = height_of(c)
+    slant = math.sqrt_float(h * h + c.radius * c.radius)
+    sine = c.radius / slant
+    cosine = h / slant
+    if along > sine { return rounding }
+    across = math.sqrt_float(math.max_float(0.0, 1.0 - along * along))
+    if math.abs_float(along * cosine - across * sine) < 0.14 {
+        axis = axis_of(c)
+        from_base = math.sub(centre, c.center1)
+        off_axis = math.length(math.mul_sub(from_base, math.dot(from_base, axis), axis))
+        return math.max_float(rounding, off_axis / cosine)
+    }
+    radius = c.radius
+    if rounding > 0.0 { radius = inset_of(c, rounding).radius }
+    return radius * across + rounding
+}
+
+// A proxy's points and radius as a convex core.
+proxy_core(proxy: @keep ShapeProxy, t: Transform) -> ConvexShape {
+    return convex_core.points_core(proxy.points, proxy.count, proxy.radius, t)
+}
+
+// An arctangent to the last bit or so, the same on every platform (no
+// libm): the angle halved twice by its tangent's half-angle formula, then
+// the series to the 25th power, whose next term is under 1e-19.
+precise_atan2(y: float, x: float) -> float {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    ax = math.abs_float(x)
+    ay = math.abs_float(y)
+    swapped = ay > ax
+    t = ay / ax
+    if swapped { t = ax / ay }
+    t = t / (1.0 + math.sqrt_float(1.0 + t * t))
+    t = t / (1.0 + math.sqrt_float(1.0 + t * t))
+    t2 = t * t
+    term = t
+    sum = 0.0
+    k = 0
+    while k < 13 {
+        sum = sum + term / ((2 * k + 1) as float)
+        term = 0.0 - term * t2
+        k = k + 1
+    }
+    r = 4.0 * sum
+    if swapped { r = 1.5707963267948966 - r }
+    if x < 0.0 { r = 3.141592653589793 - r }
+    if y < 0.0 { r = 0.0 - r }
+    return r
+}
+
+// --- mass and bounds --------------------------------------------------------------------------------
+
+// The solid of revolution's sums from its base (x along the axis from the
+// base's plane, rho the radius there): the volume, its first moment, its
+// moment about the axis per unit density and the sum of rho^2 / 4 + x^2
+// over it (the moment across, about the base's centre).
+struct Profile {
+    volume: float
+    first: float
+    axial: float
+    across: float
+}
+
+add_disc(p: *Profile, weight: float, rho: float, x: float, dx: float) {
+    dv = weight * math.PI * rho * rho * dx
+    p.volume = p.volume + dv
+    p.first = p.first + dv * x
+    p.axial = p.axial + dv * rho * rho / 2.0
+    p.across = p.across + dv * (rho * rho / 4.0 + x * x)
+}
+
+// A torus's arc of the rounded profile, x = x0 + m sin(phi),
+// rho = rho0 + m cos(phi), dx = m cos(phi) dphi, for phi between the
+// angles whose half-angle tangents are t1 and t2 (t = tan(phi / 2): cos
+// and sin are rational in t, dphi = 2 dt / (1 + t^2), no angle needed);
+// its discs summed by Simpson's rule, 256 intervals of a smooth integrand.
+add_arc(p: *Profile, x0: float, rho0: float, m: float, t1: float, t2: float) {
+    n = 256
+    step = (t2 - t1) / (n as float)
+    i = 0
+    while i <= n {
+        t = t1 + step * (i as float)
+        q = 1.0 + t * t
+        cosine = (1.0 - t * t) / q
+        sine = 2.0 * t / q
+        weight = 2.0
+        if i == 0 || i == n { weight = 1.0 }
+        else if (i % 2) == 1 { weight = 4.0 }
+        add_disc(p, weight * step / 3.0, rho0 + m * cosine, x0 + m * sine, m * cosine * 2.0 / q)
+        i = i + 1
+    }
+}
+
+// The cone's profile sums under a rounding m: the base's rim (a torus's
+// arc from straight down to the side's normal), the side (the core's side
+// moved out by m along its normal, a frustum: Simpson's rule is exact on
+// its quartic), and the apex (a ball's cap from the side's normal to the
+// axis). With m = 0 only the side is left, the sharp cone.
+profile_of(c: Capsule, m: float) -> Profile {
+    p = Profile { volume: 0.0, first: 0.0, axial: 0.0, across: 0.0 }
+    height = height_of(c)
+    hc = height
+    rc = c.radius
+    if m > 0.0 {
+        inset = inset_of(c, m)
+        hc = 2.0 * inset.half_length
+        rc = inset.radius
+    }
+    slant = math.sqrt_float(height * height + c.radius * c.radius)
+    sine = c.radius / slant
+    cosine = height / slant
+    tau = sine / (1.0 + cosine)
+    if m > 0.0 { add_arc(&p, m, rc, m, 0.0 - 1.0, tau) }
+    n = 64
+    step = 1.0 / (n as float)
+    i = 0
+    while i <= n {
+        s = step * (i as float)
+        weight = 2.0
+        if i == 0 || i == n { weight = 1.0 }
+        else if (i % 2) == 1 { weight = 4.0 }
+        add_disc(&p, weight * step / 3.0, rc * (1.0 - s) + m * cosine, m + s * hc + m * sine, hc)
+        i = i + 1
+    }
+    if m > 0.0 { add_arc(&p, m + hc, 0.0, m, tau, 1.0) }
+    return p
+}
+
+// A solid cone about its centre of mass, a quarter of the height up from
+// the base: m = rho pi r^2 h / 3, I = 3 m r^2 / 10 about the axis and
+// m (3 r^2 / 20 + 3 h^2 / 80) across it. Rounded, its profile's sums.
+// Turned from the y axis onto the cone's, as the cylinder's.
+compute_cone_mass(c: Capsule, rounding: float, density: float) -> MassData {
+    r = c.radius
+    height = height_of(c)
+    mass = density * math.PI * r * r * height / 3.0
+    along = 0.25 * height
+    axial = 0.3 * mass * r * r
+    across = mass * (0.15 * r * r + 0.0375 * height * height)
+    if rounding > 0.0 {
+        p = profile_of(c, rounding)
+        mass = density * p.volume
+        along = p.first / p.volume
+        axial = density * p.axial
+        across = density * (p.across - p.volume * along * along)
+    }
+    rotation = math.mat3_identity()
+    if height * height > 1000.0 * math.TINY {
+        q = math.compute_quat_between_unit_vectors(math.vec3_axis_y(), axis_of(c))
+        rotation = math.make_matrix_from_quat(q)
+    }
+    inertia = math.make_diagonal_matrix(across, axial, across)
+    return MassData { mass: mass, center: math.mul_add(c.center1, along, axis_of(c)),
+                      inertia: math.mul_mm(rotation, math.mul_mm(inertia, math.transpose(rotation))) }
+}
+
+// The exact bounds: the base's circle reaches r sqrt(1 - a_i^2) past its
+// centre along each world axis i (a the unit axis), and the apex is a
+// point. A rounded one's are its core's grown by the rounding.
+compute_cone_aabb(c: Capsule, rounding: float, t: Transform) -> AABB {
+    base = math.transform_point(t, c.center1)
+    apex = math.transform_point(t, c.center2)
+    a = math.normalize(math.sub(apex, base))
+    r = c.radius
+    if rounding > 0.0 {
+        inset = inset_of(c, rounding)
+        middle = math.mul_add(base, 0.5 * height_of(c) + inset.pose.p.x, a)
+        base = math.mul_sub(middle, inset.half_length, a)
+        apex = math.mul_add(middle, inset.half_length, a)
+        r = inset.radius
+    }
+    e = math.vec3(r * math.sqrt_float(math.max_float(0.0, 1.0 - a.x * a.x)),
+                  r * math.sqrt_float(math.max_float(0.0, 1.0 - a.y * a.y)),
+                  r * math.sqrt_float(math.max_float(0.0, 1.0 - a.z * a.z)))
+    lower = math.min_vec3(math.sub(base, e), apex)
+    upper = math.max_vec3(math.add(base, e), apex)
+    if rounding > 0.0 {
+        grow = math.vec3(rounding, rounding, rounding)
+        lower = math.sub(lower, grow)
+        upper = math.add(upper, grow)
+    }
+    return AABB { lower: lower, upper: upper }
+}
+
+compute_swept_cone_aabb(c: Capsule, rounding: float, xf1: Transform, xf2: Transform) -> AABB {
+    return math.aabb_union(compute_cone_aabb(c, rounding, xf1), compute_cone_aabb(c, rounding, xf2))
+}
+
+// The reach from a local centre: the radius of the ball inside the cone
+// (r h / (r + slant), the thinnest way through it as far as a sweep
+// needs), and the bounds' farthest corner.
+compute_cone_extent(c: Capsule, rounding: float, local_center: Vec3) -> ShapeExtent {
+    box = compute_cone_aabb(c, rounding, math.transform_identity())
+    p = math.vec3(math.max_float(math.abs_float(box.lower.x - local_center.x), math.abs_float(box.upper.x - local_center.x)),
+                  math.max_float(math.abs_float(box.lower.y - local_center.y), math.abs_float(box.upper.y - local_center.y)),
+                  math.max_float(math.abs_float(box.lower.z - local_center.z), math.abs_float(box.upper.z - local_center.z)))
+    height = height_of(c)
+    slant = math.sqrt_float(height * height + c.radius * c.radius)
+    return ShapeExtent { min_extent: c.radius * height / (c.radius + slant), max_extent: p }
+}
+
+// The surface: the base pi r^2 and the side pi r slant. Rounded, as a
+// surface of revolution of the profile (Pappus): the base's flat disc of
+// the core's radius, the rim's and apex's arcs 2 pi rho m dphi, and the
+// side 2 pi rho along the core's slant.
+get_cone_area(c: Capsule, rounding: float) -> float {
+    r = c.radius
+    height = height_of(c)
+    slant = math.sqrt_float(height * height + r * r)
+    if rounding <= 0.0 { return math.PI * r * (r + slant) }
+    m = rounding
+    inset = inset_of(c, m)
+    hc = 2.0 * inset.half_length
+    rc = inset.radius
+    sine = r / slant
+    cosine = height / slant
+    tau = sine / (1.0 + cosine)
+    area = math.PI * rc * rc + 2.0 * math.PI * math.sqrt_float(hc * hc + rc * rc) * (0.5 * rc + m * cosine)
+    area = area + arc_area(rc, m, 0.0 - 1.0, tau) + arc_area(0.0, m, tau, 1.0)
+    return area
+}
+
+// A torus's arc's area, 2 pi (rho0 + m cos(phi)) m dphi, in t = tan(phi / 2)
+// between t1 and t2 by Simpson's rule.
+arc_area(rho0: float, m: float, t1: float, t2: float) -> float {
+    n = 256
+    step = (t2 - t1) / (n as float)
+    sum = 0.0
+    i = 0
+    while i <= n {
+        t = t1 + step * (i as float)
+        q = 1.0 + t * t
+        weight = 2.0
+        if i == 0 || i == n { weight = 1.0 }
+        else if (i % 2) == 1 { weight = 4.0 }
+        sum = sum + weight * 2.0 * math.PI * (rho0 + m * (1.0 - t * t) / q) * m * 2.0 / q
+        i = i + 1
+    }
+    return sum * step / 3.0
+}
+
+// The shadow on a plane of normal n: the base's ellipse (semi-axes r and
+// r |n.a|) and the apex's shadow, a distance h sqrt(1 - (n.a)^2) from
+// the ellipse's centre along its minor axis, and the hull of the two:
+// stretched into a circle, a circle and a point, its area pi r^2 when the
+// point is inside, else the two tangents' kite and the circle's far arc,
+// r sqrt(d^2 - r^2) + r^2 (pi - acos(r / d)); shrunk back by |n.a|.
+// Rounded, the core's shadow grown by a disc of the rounding (Steiner):
+// its area, its perimeter (the shadow's outline as 256 support points)
+// times m, and pi m^2.
+get_cone_projected_area(c: Capsule, rounding: float, plane_normal: Vec3) -> float {
+    r = c.radius
+    height = height_of(c)
+    if rounding > 0.0 {
+        inset = inset_of(c, rounding)
+        r = inset.radius
+        height = 2.0 * inset.half_length
+    }
+    n = math.normalize(plane_normal)
+    cosine = math.abs_float(math.dot(n, axis_of(c)))
+    sine = math.sqrt_float(math.max_float(0.0, 1.0 - cosine * cosine))
+    reach = height * sine
+    area = math.PI * r * r * cosine
+    if reach > r * cosine {
+        area = r * math.sqrt_float(reach * reach - r * r * cosine * cosine) +
+               cosine * r * r * (math.PI - precise_atan2(math.sqrt_float(reach * reach - r * r * cosine * cosine), r * cosine))
+    }
+    if rounding <= 0.0 { return area }
+    return area + shadow_perimeter(c, rounding, n) * rounding + math.PI * rounding * rounding
+}
+
+// The core's shadow's perimeter on the plane of unit normal n: its
+// support points in 256 directions around n, joined: the core's own, its
+// margin (the rounding) left out, which Steiner's sum adds once.
+shadow_perimeter(c: Capsule, rounding: float, n: Vec3) -> float {
+    core = core_of(c, rounding, math.transform_identity())
+    core.margin = 0.0
+    e1 = math.perp(n)
+    e2 = math.cross(n, e1)
+    // The direction turns by exactly 2 pi / 256 (cos and sin of pi / 128).
+    u = 1.0
+    v = 0.0
+    first = convex_core.convex_support(&core, e1)
+    previous = first
+    perimeter = 0.0
+    i = 1
+    while i <= 256 {
+        turned = 0.9996988186962042 * u - 0.024541228522912288 * v
+        v = 0.024541228522912288 * u + 0.9996988186962042 * v
+        u = turned
+        p = first
+        if i < 256 { p = convex_core.convex_support(&core, math.add(math.mul_sv(u, e1), math.mul_sv(v, e2))) }
+        step = math.sub(p, previous)
+        perimeter = perimeter + math.length(math.sub(step, math.mul_sv(math.dot(step, n), n)))
+        previous = p
+        i = i + 1
+    }
+    return perimeter
+}
+
+// --- the ray ----------------------------------------------------------------------------------------
+
+// The ray against the cone in its core's frame (x along the axis, the
+// apex at x = h / 2, the base at -h / 2): the first point where it enters,
+// through the base's disc or the side (the quadric y^2 + z^2 = k^2 u^2,
+// u = h / 2 - x the depth below the apex, k = r / h, between the apex and
+// the base, entering against the side's outward gradient). A ray starting
+// inside hits at its origin with no normal, as every shape's.
+ray_cast_cone(c: Capsule, rounding: float, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
+    if rounding > 0.0 { return ray_cast_rounded(c, rounding, origin, translation, max_fraction) }
+    output = distance.empty_cast_output()
+    pose = core_pose(c, 0.0)
+    height = height_of(c)
+    half = 0.5 * height
+    r = c.radius
+    k = r / height
+    o = math.inv_transform_point(pose, origin)
+    d = math.inv_rotate_vector(pose.q, translation)
+    u0 = half - o.x
+    if u0 >= 0.0 && u0 <= height && o.y * o.y + o.z * o.z <= k * k * u0 * u0 {
+        output.hit = true
+        output.point = origin
+        return output
+    }
+    best = max_fraction
+    best_normal = math.vec3_zero()
+    found = false
+    // The base: x = -h / 2, entered going up the axis.
+    if d.x > 0.0 {
+        t = (0.0 - half - o.x) / d.x
+        if t >= 0.0 && t <= best {
+            y = o.y + t * d.y
+            z = o.z + t * d.z
+            if y * y + z * z <= r * r {
+                best = t
+                best_normal = math.vec3(0.0 - 1.0, 0.0, 0.0)
+                found = true
+            }
+        }
+    }
+    // The side: f(t) = A t^2 + 2 B t + C = 0.
+    qa = d.y * d.y + d.z * d.z - k * k * d.x * d.x
+    qb = o.y * d.y + o.z * d.z + k * k * u0 * d.x
+    qc = o.y * o.y + o.z * o.z - k * k * u0 * u0
+    roots = 0
+    t1 = 0.0
+    t2 = 0.0
+    if math.abs_float(qa) < math.TINY {
+        if math.abs_float(qb) > math.TINY {
+            t1 = (0.0 - qc) / (2.0 * qb)
+            roots = 1
+        }
+    } else {
+        disc = qb * qb - qa * qc
+        if disc >= 0.0 {
+            root = math.sqrt_float(disc)
+            t1 = (0.0 - qb - root) / qa
+            t2 = (0.0 - qb + root) / qa
+            roots = 2
+        }
+    }
+    j = 0
+    while j < roots {
+        t = t1
+        if j == 1 { t = t2 }
+        if t >= 0.0 && t <= best {
+            p = math.add(o, math.mul_sv(t, d))
+            u = half - p.x
+            if u >= 0.0 && u <= height {
+                gradient = math.vec3(k * k * u, p.y, p.z)
+                if math.dot(gradient, d) < 0.0 {
+                    best = t
+                    best_normal = math.normalize(gradient)
+                    found = true
+                }
+            }
+        }
+        j = j + 1
+    }
+    if found == false { return output }
+    output.hit = true
+    output.fraction = best
+    output.point = math.add(origin, math.mul_sv(best, translation))
+    output.normal = math.rotate_vector(pose.q, best_normal)
+    return output
+}
+
+// A rounded cone's ray by sphere tracing on the core, as the rounded
+// cylinder's: the distance from a point to the rounded solid is never more
+// than the distance along the ray to it, so each step moves the point
+// that far and never through it. It stops within a micrometre.
+ray_cast_rounded(c: Capsule, rounding: float, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
+    output = distance.empty_cast_output()
+    core = core_of(c, rounding, math.transform_identity())
+    length = math.length(translation)
+    if length < math.TINY { return output }
+    direction = math.mul_sv(1.0 / length, translation)
+    fraction = 0.0
+    iteration = 0
+    while iteration < 64 {
+        p = math.mul_add(origin, fraction, translation)
+        at = convex_core.point_core(0.0, Transform { p: p, q: math.quat_identity() })
+        r = convex_core.gjk_distance(&core, &at, math.MAX_FLOAT)
+        gap = r.distance - rounding
+        if iteration == 0 && gap <= 0.0 {
+            output.hit = true
+            output.point = origin
+            return output
+        }
+        if gap < 1.0e-6 {
+            normal = math.normalize(math.sub(p, r.point_a))
+            output.hit = true
+            output.fraction = fraction
+            output.point = math.mul_add(r.point_a, rounding, normal)
+            output.normal = normal
+            output.iterations = iteration + 1
+            return output
+        }
+        if math.dot(direction, math.sub(p, r.point_a)) >= 0.0 && iteration > 0 { return output }
+        fraction = fraction + gap / length
+        if fraction > max_fraction { return output }
+        iteration = iteration + 1
+    }
+    return output
+}
+
+// --- the shape cast, the overlap, the mover -----------------------------------------------------
+
+// A proxy swept against the cone by conservative advancement on the
+// convex core's GJK, as the cylinder's.
+shape_cast_cone(c: Capsule, rounding: float, proxy: @keep ShapeProxy, translation: Vec3, max_fraction: float, can_encroach: bool) -> CastOutput {
+    linear_slop = math.LINEAR_SLOP
+    target = math.max_float(linear_slop, proxy.radius - linear_slop)
+    tolerance = 0.25 * linear_slop
+    a = core_of(c, rounding, math.transform_identity())
+    b = proxy_core(proxy, math.transform_identity())
+    b.margin = 0.0
+    output = distance.empty_cast_output()
+    alpha = 0.0
+    iteration = 0
+    while iteration < 20 {
+        output.iterations = output.iterations + 1
+        b.pose = Transform { p: math.mul_sv(alpha, translation), q: math.quat_identity() }
+        d = convex_core.gjk_distance(&a, &b, 1.0e30)
+        if rounding > 0.0 {
+            d.distance = d.distance - rounding
+            d.point_a = math.mul_add(d.point_a, rounding, d.axis)
+        }
+        if d.distance < target + tolerance {
+            if iteration == 0 {
+                if can_encroach && d.distance > 2.0 * linear_slop {
+                    target = d.distance - linear_slop
+                } else {
+                    output.hit = true
+                    output.point = math.lerp(d.point_a, math.mul_add(d.point_b, 0.0 - proxy.radius, d.axis), 0.5)
+                    return output
+                }
+            } else {
+                output.fraction = alpha
+                output.point = d.point_a
+                output.normal = d.axis
+                output.hit = true
+                return output
+            }
+        }
+        denominator = math.dot(translation, d.axis)
+        if denominator >= 0.0 { return output }
+        alpha = alpha + (target - d.distance) / denominator
+        if alpha >= max_fraction { return output }
+        iteration = iteration + 1
+    }
+    return output
+}
+
+// The proxy (in world space) against the cone under its transform.
+overlap_cone(c: Capsule, rounding: float, shape_transform: Transform, proxy: @keep ShapeProxy) -> bool {
+    a = core_of(c, rounding, shape_transform)
+    b = proxy_core(proxy, math.transform_identity())
+    d = convex_core.signed_distance(&a, &b)
+    return d.distance - rounding - proxy.radius < sphere.OVERLAP_SLOP
+}
+
+// The mover's plane against the cone: the normal between the closest
+// points of the cone and the mover's axis (EPA's when the axis is inside),
+// offset by how far the mover's radius reaches past it.
+collide_mover_and_cone(planes: PlaneResult[], c: Capsule, rounding: float, mover: Capsule) -> int {
+    reserve_scratch()
+    a = core_of(c, rounding, math.transform_identity())
+    ends = native.scratch(g_mover, 2 * sizeof(Vec3))
+    points = ends as Vec3[]
+    points[0] = mover.center1
+    points[1] = mover.center2
+    b = convex_core.points_core(ends, 2, 0.0, math.transform_identity())
+    d = convex_core.signed_distance(&a, &b)
+    if rounding > 0.0 {
+        d.distance = d.distance - rounding
+        d.point_a = math.mul_add(d.point_a, rounding, d.axis)
+    }
+    if d.distance > mover.radius { return 0 }
+    planes[0] = PlaneResult { plane: Plane { normal: d.axis, offset: mover.radius - d.distance }, point: d.point_a,
+                              triangle_index: 0, child_index: 0, material_index: 0 }
+    return 1
+}
+
+// --- the proxy -------------------------------------------------------------------------------------
+
+var g_proxy: ptr = null     // Vec3[PYRAMID_POINTS] per worker: make_shape_proxy's
+var g_proxy_b: ptr = null   // Vec3[PYRAMID_POINTS] per worker: the time of impact's B, apart from A's
+var g_mover: ptr = null     // Vec3[2] per worker: the mover's axis
+
+// Every scratch block of the module allocated now, on the calling thread.
+reserve_scratch() {
+    if g_proxy == null {
+        g_proxy = basics.alloc(native.MAX_WORKERS * (PYRAMID_POINTS * sizeof(Vec3)))
+        g_proxy_b = basics.alloc(native.MAX_WORKERS * (PYRAMID_POINTS * sizeof(Vec3)))
+        g_mover = basics.alloc(native.MAX_WORKERS * (2 * sizeof(Vec3)))
+    }
+}
+
+// The pyramid around the cone written into `block` (Vec3[PYRAMID_POINTS]);
+// a rounded one's around its core, the rounding the proxy's radius.
+proxy_into(c: Capsule, rounding: float, block: @keep ptr) -> ShapeProxy {
+    pose = core_pose(c, rounding)
+    h = 0.5 * height_of(c)
+    r = c.radius
+    if rounding > 0.0 {
+        inset = inset_of(c, rounding)
+        h = inset.half_length
+        r = inset.radius
+    }
+    // cos(pi / 16): the corners' circle holds the sides' tangent to the rim.
+    reach = r / 0.98078528040323
+    points = block as Vec3[]
+    // The corners turn by exactly 2 pi / 16 (cos and sin of pi / 8).
+    y = reach
+    z = 0.0
+    i = 0
+    while i < PYRAMID_SIDES {
+        points[i] = math.transform_point(pose, math.vec3(0.0 - h, y, z))
+        turned = 0.92387953251128674 * y - 0.38268343236508978 * z
+        z = 0.38268343236508978 * y + 0.92387953251128674 * z
+        y = turned
+        i = i + 1
+    }
+    points[PYRAMID_SIDES] = math.transform_point(pose, math.vec3(h, 0.0, 0.0))
+    return distance.shape_proxy(block, PYRAMID_POINTS, rounding)
+}
+
+// The pyramid as a proxy in the module's buffer until the next call; `b`
+// picks the time of impact's second buffer.
+proxy(c: Capsule, rounding: float, b: bool) -> ShapeProxy {
+    reserve_scratch()
+    if b { return proxy_into(c, rounding, native.scratch(g_proxy_b, PYRAMID_POINTS * sizeof(Vec3))) }
+    return proxy_into(c, rounding, native.scratch(g_proxy, PYRAMID_POINTS * sizeof(Vec3)))
+}
+
+// --- contacts --------------------------------------------------------------------------------------
+
+// A place on the cone as a feature id, so a point keeps its warm start
+// while it stays there: which third of the height it is in, and on the
+// base (the normal along the axis) which quarter of the base's circle. A
+// cone on its side touches along a line: the apex and the rim.
+place_id(point: Vec3, pose: Transform, h: float, on_base: bool) -> int {
+    local = math.inv_transform_point(pose, point)
+    third = 1
+    if local.x < 0.0 - h / 3.0 { third = 0 }
+    if local.x > h / 3.0 { third = 2 }
+    quarter = 0
+    if on_base {
+        if local.y >= 0.0 && local.z >= 0.0 { quarter = 1 }
+        else if local.y < 0.0 && local.z >= 0.0 { quarter = 2 }
+        else if local.y < 0.0 { quarter = 3 }
+        else { quarter = 4 }
+    }
+    return third * 8 + quarter
+}
+
+// The contact patch as a manifold: the points and their separations, the
+// normal, the feature ids from the places on the cone (its core under
+// `pose`, its half length `h`), made distinct.
+patch_to_manifold(m: *LocalManifold, capacity: int, patch: *ContactPatch, cone_pose_in_frame: Transform, h: float, flip: bool) {
+    m.point_count = 0
+    count = math.min_int(patch.points.n, capacity)
+    if count == 0 { return }
+    normal = patch.normal
+    if flip { normal = math.neg(normal) }
+    m.normal = normal
+    axis = math.rotate_vector(cone_pose_in_frame.q, math.vec3_axis_x())
+    on_base = math.abs_float(math.dot(normal, axis)) > 0.7
+    i = 0
+    while i < count {
+        p = convex_core.patch_point(patch, i)
+        id = place_id(p, cone_pose_in_frame, h, on_base)
+        j = 0
+        while j < i {
+            if manifold.point(m, j).pair.index1 == id {
+                id = id + 32
+                j = 0 - 1
+            }
+            j = j + 1
+        }
+        pair = FeaturePair { owner1: FEATURE_OWNER, index1: id, owner2: FEATURE_OWNER, index2: 0 }
+        manifold.set_manifold_point(m, i, LocalManifoldPoint { point: p, separation: convex_core.patch_depth(patch, i), pair: pair, triangle_index: manifold.NULL_INDEX })
+        m.point_count = i + 1
+        i = i + 1
+    }
+}
+
+// The cone (A, in its shape's frame) against another convex shape's core
+// given in the same frame: the patch within the speculative distance, as
+// a manifold in A's frame with the normal from A to B. GJK searches first
+// along `hint` (the pair's last normal in this frame, or zero).
+collide_cone_and_core(m: *LocalManifold, capacity: int, c: Capsule, rounding: float, b: *ConvexShape, hint: Vec3) {
+    seed = convex_core.empty_seed()
+    collide_cone_and_core_seeded(m, capacity, c, rounding, b, hint, &seed)
+}
+
+// The same, GJK starting where the pair's last one ended (`seed`).
+collide_cone_and_core_seeded(m: *LocalManifold, capacity: int, c: Capsule, rounding: float, b: *ConvexShape, hint: Vec3, seed: *GjkSeed) {
+    m.point_count = 0
+    a = core_of(c, rounding, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts_seeded(&a, b, manifold.speculative_distance(), math.vec3_zero(), hint, seed, &patch)
+    patch_to_manifold(m, capacity, &patch, a.pose, a.half_length, false)
+}
+
+// A mesh's or height field's triangle (A, its three corners in `triangle`,
+// Vec3[3] in the cone's shape frame) against the cone (B), as the
+// cylinder's: the triangle's back side culled, a face contact along the
+// triangle's normal, an edge or corner otherwise.
+collide_triangle_and_cone(m: *LocalManifold, capacity: int, triangle: @keep ptr, c: Capsule, rounding: float) {
+    m.point_count = 0
+    corners = triangle as Vec3[]
+    n = math.normalize(math.cross(math.sub(corners[1], corners[0]), math.sub(corners[2], corners[0])))
+    b = core_of(c, rounding, math.transform_identity())
+    // Behind the triangle: its other side's business.
+    if math.dot(n, math.sub(b.pose.p, corners[0])) < 0.0 { return }
+    a = convex_core.points_core(triangle, 3, 0.0, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts(&a, &b, manifold.speculative_distance(), n, &patch)
+    patch_to_manifold(m, capacity, &patch, b.pose, b.half_length, false)
+    if m.point_count == 0 { return }
+    deepest = manifold.point(m, 0).separation
+    i = 1
+    while i < m.point_count {
+        deepest = math.min_float(deepest, manifold.point(m, i).separation)
+        i = i + 1
+    }
+    m.squared_distance = math.max_float(deepest, 0.0) * math.max_float(deepest, 0.0)
+    if math.dot(m.normal, n) > 0.999 { m.feature = triangle_manifold.FEATURE_TRIANGLE_FACE }
+    else { m.feature = triangle_manifold.FEATURE_EDGE1 }
+}

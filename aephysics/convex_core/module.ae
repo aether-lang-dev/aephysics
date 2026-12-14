@@ -1,5 +1,6 @@
 // aephysics.convex_core -- convex shapes given by a support function: a
-// core (a point, a segment, a cylinder, or a point cloud) and a margin
+// core (a point, a segment, a cylinder, an ellipsoid, a cone, or a point
+// cloud) and a margin
 // around it, their distance and depth by GJK and EPA on the support, and
 // a contact patch of up to four points from the two shapes' contacting
 // faces (#305).
@@ -15,15 +16,16 @@
 //
 // Names are PhysX's in snake case: generateContacts is generate_contacts.
 // Differences: the cores this engine needs (point, segment, cylinder,
-// points), a cylinder given by its half length rather than its height;
+// ellipsoid, cone, points; PhysX's box is a point cloud of eight), a
+// cylinder and a cone given by their half length rather than their height;
 // PhysX's fixed arrays are structs of named fields or float arrays on the
 // stack.
 import aephysics.math
 
 exports (
-    CORE_POINT, CORE_SEGMENT, CORE_CYLINDER, CORE_POINTS, CORE_ELLIPSOID, MAX_CONTACTS,
+    CORE_POINT, CORE_SEGMENT, CORE_CYLINDER, CORE_POINTS, CORE_ELLIPSOID, CORE_CONE, MAX_CONTACTS,
     ConvexShape, ContactPatch, GjkResult, GjkSeed, empty_seed,
-    convex_shape, point_core, segment_core, cylinder_core, points_core, ellipsoid_core, ellipsoid_ball_radius,
+    convex_shape, point_core, segment_core, cylinder_core, cone_core, cone_sine, cone_inset, points_core, ellipsoid_core, ellipsoid_ball_radius,
     convex_support, support_local, convex_bounds_lower, convex_bounds_upper,
     gjk_distance, gjk_distance_from, gjk_distance_seeded, signed_distance, rounded_inside, certified_distance,
     generate_contacts, generate_contacts_from, generate_contacts_seeded, generate_plane_contacts, patch_point, patch_depth
@@ -36,6 +38,7 @@ const CORE_POINTS = 3
 // An ellipsoid of three radii along the frame's axes (#342, PhysX's
 // PxConvexCore::Ellipsoid).
 const CORE_ELLIPSOID = 4
+const CORE_CONE = 5
 
 const MAX_CONTACTS = 4
 const MAX_FACE_POINTS = 4
@@ -52,8 +55,8 @@ const LINE_COS = 0.14
 // along x with one.
 struct ConvexShape {
     kind: int
-    half_length: float     // a segment's or a cylinder's, along x
-    radius: float          // a cylinder's
+    half_length: float     // a segment's, a cylinder's or a cone's, along x
+    radius: float          // a cylinder's, or a cone's base's
     radii: Vec3            // an ellipsoid's, along x, y and z
     points: ptr            // Vec3[count] for CORE_POINTS, in the shape's frame
     count: int
@@ -68,6 +71,35 @@ convex_shape(kind: int, half_length: float, radius: float, points: @keep ptr, co
 point_core(margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_POINT, 0.0, 0.0, null, 0, margin, pose) }
 segment_core(half_length: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_SEGMENT, half_length, 0.0, null, 0, margin, pose) }
 cylinder_core(half_length: float, radius: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_CYLINDER, half_length, radius, null, 0, margin, pose) }
+// A cone (PhysX's eCONE, #350): along x, its base of `radius` at
+// x = -half_length and its apex at x = half_length.
+cone_core(half_length: float, radius: float, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_CONE, half_length, radius, null, 0, margin, pose) }
+
+// The sine of a cone's half angle at the apex, r / sqrt(h^2 + r^2) for a
+// height h and a base radius r: its side's normal's part along the axis.
+cone_sine(height: float, radius: float) -> float {
+    slant = math.sqrt_float(height * height + radius * radius)
+    if slant <= 0.0 { return 0.0 }
+    return radius / slant
+}
+
+// A cone core moved in by `m` on every side (#350): its base up by m, its
+// apex down by m over the half angle's sine, its radius in proportion,
+// the same cone smaller, every point of it at least m inside the first;
+// grown by m again it touches the first's base and side. Its x along the
+// first's axis in the result's p.x (the pose's offset), its half length
+// and radius in half_length and radius.
+cone_inset(half_length: float, radius: float, m: float) -> ConvexShape {
+    height = 2.0 * half_length
+    sine = cone_sine(height, radius)
+    inner = height - m
+    if sine > 0.0 { inner = height - m - m / sine }
+    inner = math.max_float(inner, 0.0)
+    r = 0.0
+    if height > 0.0 { r = radius * inner / height }
+    offset = 0.0 - half_length + m + 0.5 * inner
+    return convex_shape(CORE_CONE, 0.5 * inner, r, null, 0, m, Transform { p: math.vec3(offset, 0.0, 0.0), q: math.quat_identity() })
+}
 points_core(points: @keep ptr, count: int, margin: float, pose: Transform) -> ConvexShape { return convex_shape(CORE_POINTS, 0.0, 0.0, points, count, margin, pose) }
 ellipsoid_core(radii: Vec3, margin: float, pose: Transform) -> ConvexShape {
     s = convex_shape(CORE_ELLIPSOID, 0.0, 0.0, null, 0, margin, pose)
@@ -104,6 +136,19 @@ support_local(s: *ConvexShape, dir: Vec3) -> Vec3 {
         if across < 0.0000000001 * (across + dir.x * dir.x) { return math.vec3(sign1(dir.x) * s.half_length, s.radius, 0.0) }
         k = s.radius / math.sqrt_float(across)
         return math.vec3(sign1(dir.x) * s.half_length, k * dir.y, k * dir.z)
+    }
+    if s.kind == CORE_CONE {
+        // PhysX's localSupport for eCONE: the apex when the direction is
+        // within the half angle's complement of the axis (its part along
+        // x past the side normal's, sin a), else the base's rim as a
+        // cylinder's cap; `dir` needing no normalising.
+        h = s.half_length
+        sine = cone_sine(2.0 * h, s.radius)
+        across = dir.y * dir.y + dir.z * dir.z
+        if dir.x > 0.0 && dir.x * dir.x > sine * sine * (across + dir.x * dir.x) { return math.vec3(h, 0.0, 0.0) }
+        if across < 0.0000000001 * (across + dir.x * dir.x) { return math.vec3(0.0 - h, s.radius, 0.0) }
+        k = s.radius / math.sqrt_float(across)
+        return math.vec3(0.0 - h, k * dir.y, k * dir.z)
     }
     if s.kind == CORE_ELLIPSOID {
         // The point whose normal is `dir`: R (R d) / |R d| (PhysX's localSupport).
@@ -329,6 +374,36 @@ contact_face_local(s: *ConvexShape, dir: Vec3, ref: Vec3, f: *Face) {
             f.normal = dr
             poly_push(&f.points, math.add(math.vec3(h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
             poly_push(&f.points, math.add(math.vec3(0.0 - h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
+        }
+        return
+    }
+    if s.kind == CORE_CONE {
+        // PhysX's contactFace for eCONE: the base within ~8 degrees of its
+        // normal, four points of its rim turned to `ref`; the side's line
+        // from the apex to the rim within ~8 degrees of perpendicular to it.
+        h = s.half_length
+        r = s.radius
+        if h + r <= 0.0 { return }
+        if (d.x < 0.0 - FACE_COS || (d.x > FACE_COS && h <= 0.00001)) && r > 0.0 {
+            sx = sign1(d.x)
+            f.normal = math.vec3(sx, 0.0, 0.0)
+            poly_push(&f.points, math.vec3(sx * h, r, 0.0), 0.0)
+            poly_push(&f.points, math.vec3(sx * h, 0.0, r), 0.0)
+            poly_push(&f.points, math.vec3(sx * h, 0.0 - r, 0.0), 0.0)
+            poly_push(&f.points, math.vec3(sx * h, 0.0, 0.0 - r), 0.0)
+            rotate_points(f, math.vec3(sx * h, 0.0, 0.0), ref, f.normal)
+        } else if h > 0.0 {
+            sine = cone_sine(2.0 * h, r)
+            cosine = math.sqrt_float(math.max_float(0.0, 1.0 - sine * sine))
+            // The direction's angle off the side's normal, as a sine.
+            off = d.x * cosine - math.sqrt_float(math.max_float(0.0, 1.0 - d.x * d.x)) * sine
+            across = d.y * d.y + d.z * d.z
+            if math.abs_float(off) < LINE_COS && across > 0.0 {
+                dr = math.mul_sv(1.0 / math.sqrt_float(across), math.vec3(0.0, d.y, d.z))
+                f.normal = math.normalize(math.vec3(r / (2.0 * h), dr.y, dr.z))
+                poly_push(&f.points, math.vec3(h, 0.0, 0.0), 0.0)
+                poly_push(&f.points, math.add(math.vec3(0.0 - h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
+            }
         }
         return
     }
@@ -1461,6 +1536,16 @@ generate_contacts_from(a: *ConvexShape, b: *ConvexShape, contact_distance: float
 // m is the linear slop, or a quarter of the radius or half length when
 // smaller. Any other core is itself.
 rounded_inside(s: *ConvexShape) -> ConvexShape {
+    if s.kind == CORE_CONE {
+        // A cone likewise (#350): the cone moved in by m on every side,
+        // with m its margin, so it lies inside the cone, the same on its
+        // base and side and short of it only at the rim and the apex.
+        sine = cone_sine(2.0 * s.half_length, s.radius)
+        cm = math.min_float(math.LINEAR_SLOP, 0.25 * math.min_float(s.radius, 2.0 * s.half_length * sine / (1.0 + sine)))
+        inset = cone_inset(s.half_length, s.radius, cm)
+        inset.pose = math.mul_transforms(s.pose, inset.pose)
+        return inset
+    }
     if s.kind != CORE_CYLINDER { return convex_shape(s.kind, s.half_length, s.radius, s.points, s.count, 0.0, s.pose) }
     m = math.min_float(math.LINEAR_SLOP, 0.25 * math.min_float(s.radius, s.half_length))
     return convex_shape(CORE_CYLINDER, s.half_length - m, s.radius - m, null, 0, m, s.pose)
@@ -1488,7 +1573,7 @@ separation_along(a: *ConvexShape, b: *ConvexShape, n: Vec3) -> float {
 certified_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: Vec3, seed: *GjkSeed) -> GjkResult {
     out = GjkResult { point_a: math.vec3_zero(), point_b: math.vec3_zero(), axis: math.vec3_axis_x(), distance: BIG, tolerance: 0.0 }
     if a.kind == CORE_ELLIPSOID || b.kind == CORE_ELLIPSOID { return ellipsoid_certified(a, b, max_distance, hint) }
-    if a.kind != CORE_CYLINDER && b.kind != CORE_CYLINDER { return out }
+    if a.kind != CORE_CYLINDER && b.kind != CORE_CYLINDER && a.kind != CORE_CONE && b.kind != CORE_CONE { return out }
     ra = rounded_inside(a)
     rb = rounded_inside(b)
     r = gjk_distance_seeded(&ra, &rb, max_distance + ra.margin + rb.margin, hint, seed)

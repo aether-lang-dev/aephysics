@@ -215,13 +215,15 @@ dynamics.create_capsule_shape(body, &shape_def, manifold.capsule(math.vec3(0.0, 
 dynamics.create_cylinder_shape(body, &shape_def, manifold.capsule(math.vec3(0.0 - 0.12, 0.0, 0.0), math.vec3(0.12, 0.0, 0.0), 0.33))
 // An egg: a centre and its radii along the body's x, y and z.
 dynamics.create_ellipsoid_shape(body, &shape_def, ellipsoid.ellipsoid(math.vec3_zero(), math.vec3(0.2, 0.3, 0.2)))
+// A traffic cone: its base's centre, its apex and its base's radius, and a rounding (0 for sharp).
+dynamics.create_cone_shape(body, &shape_def, manifold.capsule(math.vec3_zero(), math.vec3(0.0, 0.7, 0.0), 0.18), 0.01)
 
 box = hull.make_box_hull(0.5, 0.25, 1.0)       // half extents
 dynamics.create_hull_shape(body, &shape_def, box)
 hull.destroy_hull(box)                          // the world kept its own copy
 ```
 
-The eight kinds:
+The nine kinds:
 
 | kind | geometry | made with |
 |---|---|---|
@@ -230,15 +232,16 @@ The eight kinds:
 | cylinder | its caps' two centres and a radius, flat-capped | `manifold.capsule(center1, center2, radius)` to `create_cylinder_shape` |
 | rounded cylinder | a cylinder with its rims rounded by a margin | the same capsule and the rounding to `create_rounded_cylinder_shape` |
 | ellipsoid | a centre and three radii along the body's axes | `ellipsoid.ellipsoid(center, radii)` to `create_ellipsoid_shape` |
+| cone | its base's centre, its apex and its base's radius, sharp or with its edges rounded | `manifold.capsule(base, apex, radius)` and a rounding to `create_cone_shape` |
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
 | compound | spheres, capsules, hulls, meshes, cylinders and ellipsoids baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
-spheres, capsules, hulls, cylinders and ellipsoids, never with each other, so they
+spheres, capsules, hulls, cylinders, ellipsoids and cones, never with each other, so they
 belong on static and kinematic bodies. A compound's children are spheres,
-capsules, hulls, meshes, cylinders and ellipsoids.
+capsules, hulls, meshes, cylinders and ellipsoids (cone children are #353).
 
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
@@ -360,6 +363,45 @@ children (#347, above). `shape_get_ellipsoid` reads it back and
 
 A body rocking on a curved bottom gains energy in the soft step, an egg as
 much as a ball with a weight in it; Box3D does the same (#346).
+
+**Cones (#350).** `create_cone_shape(body, &def, c, rounding)` takes a
+capsule whose first centre is the base's centre, its second the apex and
+its radius the base's, and a rounding (0 for a sharp cone). It is PhysX
+5.13's cone convex core: a support function whose contact face is its
+base (a disc, four points on its rim) or a line from the apex to the rim
+along its side, so lying on its side it touches along that line with the
+normal across it and rolls round its apex in a circle, where a hull cone's
+16-sided base bumps from edge to edge and stops. A rounded cone is the
+largest cone with every edge rounded by `rounding` inside the given one:
+its base and side are the given cone's, its rim and apex rounded. Its
+core is the same cone smaller, the base up by the rounding and the apex
+down by the rounding over the sine of the half angle. A rounding must be
+at least zero and less than the largest ball inside the cone,
+rh / (r + slant).
+
+Its mass is the solid's: m = ρπr²h/3, its centre a quarter of the way up,
+I = 3/10 mr² about its axis and m(3/20 r² + 3/80 h²) across; a rounded
+cone's by the profile's discs, within a part in 10⁶ of slicing it. Its
+bounds are exact under any rotation (the base's disc and the apex), its
+area and its shadow are the closed forms (a rounded cone's the core's
+grown by the rounding, Steiner's sum), rays meet the exact surface
+(sphere tracing on the core for a rounded one), and shape casts, overlaps
+and the mover's planes run GJK on the core.
+
+Its contact is predicted through the sub-steps from the points moved back
+along the normal by the surface's radius of curvature where they touch:
+on the base and at the apex none, on the rim the rim's (as a cylinder's),
+and along the side the side's at the points' centre, the distance along
+the normal to the axis, from none at the apex to r / cos at the rim. With
+the side's points left on the surface a rolling cone gained a third of its
+energy in 10 s; with them moved back it loses 11% in 10 s, as PhysX's cone
+loses 12 to 17% (bench/cone.ae, [results](../bench/RESULTS.md#cone-2026-12-14-350)).
+The continuous sweep takes a 16-sided pyramid around the sharp outline
+(the corners on a circle of r / cos(π/16), so its sides touch the rim), so
+a fast one stops no later than it would: thrown base first at a 2 cm wall
+at 120 m/s it stops where it touches. `shape_get_capsule` and
+`shape_get_cone_rounding` read it back and `shape_set_cone` changes it
+(`tests/test_cone.ae`).
 
 A round surface's contact points are predicted through the sub-steps from
 the shape's core (its axle), which turns with the body, not from the
@@ -1897,6 +1939,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   egg that touches at one point with its surface's normal there, rocks and
   rolls as an egg, and rests without EPA by the ball that rolls inside it.
   See [Shapes](#shapes).
+- **Cones** (`create_cone_shape`), PhysX's cone core, sharp or rounded: a
+  cone that lies along its side and rolls round its apex, where a hull
+  cone bumps over its base's edges and stops. See [Shapes](#shapes).
 - **Round contacts** (`enable_round_contacts`, `WorldDef.enable_round_contacts`):
   a sphere's or capsule's contact predicted through the sub-steps from its
   core, as a cylinder's always is. Box3D predicts it from the contact point,

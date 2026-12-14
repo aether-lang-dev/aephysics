@@ -7,7 +7,8 @@
 # target/articulation_physx.exe, and the cylinder bench
 # bench/cylinder_physx.cpp into target/cylinder_physx.exe, the impact
 # scene bench/impact_physx.cpp into target/impact_physx.exe, and the
-# ellipsoid bench bench/ellipsoid_physx.cpp into target/ellipsoid_physx.exe.
+# ellipsoid bench bench/ellipsoid_physx.cpp into target/ellipsoid_physx.exe,
+# and the cone bench bench/cone_physx.cpp into target/cone_physx.exe.
 # Windows only: PhysX does not support MinGW.
 #
 #   scripts/build_physx.sh
@@ -51,6 +52,7 @@ cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/cylinder_physx.cpp /Fetarget/cylinder_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/impact_physx.cpp /Fetarget/impact_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/ellipsoid_physx.cpp /Fetarget/ellipsoid_physx.exe /Fotarget/ /link $libs
+cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/cone_physx.cpp /Fetarget/cone_physx.exe /Fotarget/ /link $libs
 BAT
 cmd //c "target\build_bake_physx.bat" >/dev/null
 echo "physx built: $PHYSX_REF, target/bake_physx.exe, target/articulation_physx.exe"

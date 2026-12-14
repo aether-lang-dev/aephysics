@@ -2310,6 +2310,54 @@ SAT is cached) and 5.7 times quicker than PhysX at its defaults, 24 times
 on the same budget; the hull pile settles 4 cm into the facets' flats,
 lower than an egg can lie.
 
+## Cone (2026-12-14, #350)
+
+`bench/cone.ae`: 256 cones of height 0.4 m and base radius 0.2 m (500
+kg/m^3) in a 16 by 16 grid 1 m apart on a box ground, 600 steps of 1/60 s
+in 4 sub-steps, sleep off. Rolling: lying on their sides and spun at
+6 rad/s about the line they touch along, so each rolls round its apex;
+the energy left at the end (kinetic and height's, against the start), how
+far a cone went round its apex, how far its apex wandered, and how much its
+base's centre went up and down over the last 300 steps. Standing: on their
+bases; the base's distance from the ground. Pile: four layers dropped 0.5 m
+apart, each cone turned, 1024 in all; the lowest base centre. Against a
+16-sided hull cone of the same size (its rim's points on the circle), and
+`bench/cone_physx.cpp` on PhysX 5.13's convex core cone (TGS, single
+thread; 4 position and 1 velocity iterations a frame, or 4 frames of a
+quarter step at 1/1, aephysics's budget; on a plane, as
+`bench/ellipsoid_physx.cpp`). MSVC builds PhysX, GCC aephysics.
+
+| scene | cone | 16-sided hull | PhysX, default | PhysX, 4 x 1/1 |
+|---|---|---|---|---|
+| rolling, ms per step | 0.292 | 0.108 | 0.168 | 0.463 |
+| rolling, energy left after 10 s | 89.5% | 69.9% (stopped) | 83.1% | 87.8% |
+| rolling, went round its apex | 26.5 rad | 1.66 rad | 24.2 rad | 26.2 rad |
+| rolling, apex wandered | 6.8 mm | 7.6 mm | 1.6 mm | 2.4 mm |
+| rolling, base centre up and down | 0.71 mm (1.04 at worst) | 0.00 mm (at rest) | 0.05 mm | 0.02 mm |
+| standing, ms per step | 0.169 | 0.180 | 0.178 | 0.575 |
+| standing, base off the ground | 0.076 mm | 0.080 mm | 0.016 mm | 0.018 mm |
+| pile of 1024, ms per step | 1.46 | 1.18 | 9.02 | 34.9 |
+| pile, lowest base centre | -0.29 mm | -0.30 mm | -0.1 mm | -0.1 mm |
+
+The hull cone does not roll: it goes a quarter of the way round, bumps
+over its base's edges and stops, so its rolling run is a resting run
+(cheaper). The cone rolls the whole run, 4.2 turns, and keeps more of its
+energy than PhysX's at either budget. Its solver round points matter:
+along the side, where the patch is a line from the apex to the rim, the
+points move back along the normal by the side's radius of curvature at
+their centre (0.112 m here). Left on the surface (no round), the solver
+predicts the rim lifting as the cone turns while the cone rolls on, and
+the same rolling cones gained energy: 133% after 10 s, going round 36.6
+rad. Moved back each by its own radius (0 at the apex, 0.224 m at the
+rim) they gained too, 132 to 137% in a probe on the scalar solver: the
+soft step's push-out against velocity friction (#346) takes energy in
+from a line contact whose ends are predicted apart. One length at the
+centre, where the friction acts, cancels the ends to first order. Standing,
+both shapes cost the same (four base points); in the pile the cone is 24%
+dearer than the hull (GJK on its support where the hull's SAT is cached)
+and 6.2 times quicker than PhysX at its defaults, 24 times on the same
+budget.
+
 ## Build flags (inlining)
 
 Since Aether 0.937.0 (aether#3779) `ae build` gives an optimising build
