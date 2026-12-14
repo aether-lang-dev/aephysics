@@ -1,0 +1,416 @@
+// aephysics.ellipsoid -- the ellipsoid (#342): a solid ellipsoid given as
+// its centre and its three radii along the shape's frame's axes. Its
+// mass, its exact bounds, the ray against it, the shape cast and the
+// overlap, the character mover's plane, a proxy for the time of impact,
+// and the contact manifolds against the convex shapes and a mesh's or
+// height field's triangle.
+//
+// The contacts are PhysX 5.13's convex core (aephysics.convex_core,
+// GuConvexSupport.h's EllipsoidCore, NVIDIA, BSD-3-Clause): the ellipsoid
+// is a support function with no face, so it touches at one point with
+// the normal of its surface there, and an egg rolls and rocks as an egg,
+// not on a hull's facets. A resting one is proven without EPA by the ball
+// that rolls inside it (convex_core.ellipsoid_certified).
+//
+// Differences: PhysX's ellipsoid may carry a margin; here the shape is
+// the ellipsoid itself. A turned ellipsoid is a compound's child under
+// its transform (or the body's rotation). The time of impact sweeps a
+// 42-cornered polytope around it (an icosphere's corners scaled by the
+// radii and pushed out so its faces hold it, at most 7% past it): a
+// conservative bound, and the contacts that follow are the exact shape's.
+
+import aephysics.math
+import aephysics.native
+import aephysics.basics
+import aephysics.distance
+import aephysics.manifold
+import aephysics.hull
+import aephysics.sphere
+import aephysics.convex_core
+import aephysics.triangle_manifold
+
+exports (
+    Ellipsoid, ellipsoid, POLY_POINTS, POLY_SCALE, FEATURE_OWNER,
+    is_valid_ellipsoid, core_of,
+    compute_ellipsoid_mass, compute_ellipsoid_aabb, compute_swept_ellipsoid_aabb, compute_ellipsoid_extent,
+    get_ellipsoid_area, get_ellipsoid_projected_area,
+    ray_cast_ellipsoid, shape_cast_ellipsoid, overlap_ellipsoid, collide_mover_and_ellipsoid,
+    proxy, proxy_into,
+    collide_ellipsoid_and_core, collide_ellipsoid_and_core_seeded, collide_triangle_and_ellipsoid, reserve_scratch
+)
+
+struct Ellipsoid {
+    center: Vec3                   // in the shape's frame
+    radii: Vec3                    // along the frame's x, y and z
+}
+
+ellipsoid(center: Vec3, radii: Vec3) -> Ellipsoid { return Ellipsoid { center: center, radii: radii } }
+
+// The time of impact's polytope: an icosphere's 12 corners and 30 edge
+// middles, scaled by the radii and pushed out by 1 / 0.93417 (the
+// icosphere's inradius), so its faces hold the ellipsoid (an affine map
+// keeps a polytope around the unit ball around its image).
+const POLY_POINTS = 42
+const POLY_SCALE = 1.0705
+// The manifold's feature id owner: a point on the ellipsoid.
+const FEATURE_OWNER = 8
+
+// Three radii, each a length (a flat or thin one has no volume to roll).
+is_valid_ellipsoid(e: Ellipsoid) -> bool {
+    if math.is_valid_vec3(e.center) == false || math.is_valid_vec3(e.radii) == false { return false }
+    least = 0.01 * math.LINEAR_SLOP
+    return e.radii.x > least && e.radii.y > least && e.radii.z > least
+}
+
+// The convex core under the shape's transform `t`.
+core_of(e: Ellipsoid, t: Transform) -> ConvexShape {
+    return convex_core.ellipsoid_core(e.radii, 0.0, Transform { p: math.transform_point(t, e.center), q: t.q })
+}
+
+// --- mass and bounds --------------------------------------------------------------------------------
+
+// A solid ellipsoid about its centre: m = rho 4/3 pi a b c,
+// I = m (b^2 + c^2) / 5 about x, m (a^2 + c^2) / 5 about y, m (a^2 + b^2) / 5 about z.
+compute_ellipsoid_mass(e: Ellipsoid, density: float) -> MassData {
+    r = e.radii
+    mass = density * 4.0 / 3.0 * math.PI * r.x * r.y * r.z
+    k = 0.2 * mass
+    inertia = math.make_diagonal_matrix(k * (r.y * r.y + r.z * r.z), k * (r.x * r.x + r.z * r.z), k * (r.x * r.x + r.y * r.y))
+    return MassData { mass: mass, center: e.center, inertia: inertia }
+}
+
+// Exact: along a world axis the ellipsoid reaches the length of that row
+// of the rotation times the radii.
+compute_ellipsoid_aabb(e: Ellipsoid, t: Transform) -> AABB {
+    c = math.transform_point(t, e.center)
+    r = e.radii
+    rx = math.rotate_vector(t.q, math.vec3(r.x, 0.0, 0.0))
+    ry = math.rotate_vector(t.q, math.vec3(0.0, r.y, 0.0))
+    rz = math.rotate_vector(t.q, math.vec3(0.0, 0.0, r.z))
+    ext = math.vec3(math.sqrt_float(rx.x * rx.x + ry.x * ry.x + rz.x * rz.x),
+                    math.sqrt_float(rx.y * rx.y + ry.y * ry.y + rz.y * rz.y),
+                    math.sqrt_float(rx.z * rx.z + ry.z * ry.z + rz.z * rz.z))
+    return AABB { lower: math.sub(c, ext), upper: math.add(c, ext) }
+}
+
+compute_swept_ellipsoid_aabb(e: Ellipsoid, xf1: Transform, xf2: Transform) -> AABB {
+    return math.aabb_union(compute_ellipsoid_aabb(e, xf1), compute_ellipsoid_aabb(e, xf2))
+}
+
+// The reach from a local centre: the least radius (the thinnest way
+// through it), and the bounds' farthest corner.
+compute_ellipsoid_extent(e: Ellipsoid, local_center: Vec3) -> ShapeExtent {
+    box = compute_ellipsoid_aabb(e, math.transform_identity())
+    p = math.vec3(math.max_float(math.abs_float(box.lower.x - local_center.x), math.abs_float(box.upper.x - local_center.x)),
+                  math.max_float(math.abs_float(box.lower.y - local_center.y), math.abs_float(box.upper.y - local_center.y)),
+                  math.max_float(math.abs_float(box.lower.z - local_center.z), math.abs_float(box.upper.z - local_center.z)))
+    return ShapeExtent { min_extent: math.min_float(e.radii.x, math.min_float(e.radii.y, e.radii.z)), max_extent: p }
+}
+
+// The surface, its area element sin(t) sqrt(b^2 c^2 sin^2 t cos^2 f +
+// a^2 c^2 sin^2 t sin^2 f + a^2 b^2 cos^2 t) over one octant (t and f in
+// [0, pi / 2]) by Simpson's rule on 64 intervals each way, times 8: the
+// integrand is smooth, so it is within a part in 10^8 of the exact
+// (elliptic integral) area. The cosines and sines turn by the exact
+// constants of pi / 128, with no libm, the same bits on every platform.
+get_ellipsoid_area(e: Ellipsoid) -> float {
+    r = e.radii
+    bc = r.y * r.y * r.z * r.z
+    ac = r.x * r.x * r.z * r.z
+    ab = r.x * r.x * r.y * r.y
+    step_cos = 0.99969881869620425
+    step_sin = 0.024541228522912288
+    sum = 0.0
+    ct = 1.0
+    st = 0.0
+    i = 0
+    while i <= 64 {
+        wi = 2.0
+        if i == 0 || i == 64 { wi = 1.0 }
+        else if (i & 1) == 1 { wi = 4.0 }
+        cf = 1.0
+        sf = 0.0
+        j = 0
+        while j <= 64 {
+            wj = 2.0
+            if j == 0 || j == 64 { wj = 1.0 }
+            else if (j & 1) == 1 { wj = 4.0 }
+            sum = sum + wi * wj * st * math.sqrt_float(bc * st * st * cf * cf + ac * st * st * sf * sf + ab * ct * ct)
+            turned = cf * step_cos - sf * step_sin
+            sf = sf * step_cos + cf * step_sin
+            cf = turned
+            j = j + 1
+        }
+        turned = ct * step_cos - st * step_sin
+        st = st * step_cos + ct * step_sin
+        ct = turned
+        i = i + 1
+    }
+    h = 0.5 * math.PI / 64.0
+    return 8.0 * h * h / 9.0 * sum
+}
+
+// Its shadow on the plane of the unit normal n, exact:
+// pi sqrt(b^2 c^2 n_x^2 + a^2 c^2 n_y^2 + a^2 b^2 n_z^2).
+get_ellipsoid_projected_area(e: Ellipsoid, plane_normal: Vec3) -> float {
+    r = e.radii
+    n = plane_normal
+    return math.PI * math.sqrt_float(r.y * r.y * r.z * r.z * n.x * n.x + r.x * r.x * r.z * r.z * n.y * n.y + r.x * r.x * r.y * r.y * n.z * n.z)
+}
+
+// --- queries ----------------------------------------------------------------------------------------
+
+// The ray (in the shape's frame) against the ellipsoid: space scaled by
+// the radii makes it the unit ball, where the ray is a line against a
+// sphere; the normal is the surface's gradient. An origin inside is a hit
+// at the origin, as a sphere's.
+ray_cast_ellipsoid(e: Ellipsoid, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
+    output = distance.empty_cast_output()
+    r = e.radii
+    shifted = math.sub(origin, e.center)
+    o = math.vec3(shifted.x / r.x, shifted.y / r.y, shifted.z / r.z)
+    d = math.vec3(translation.x / r.x, translation.y / r.y, translation.z / r.z)
+    inside = math.dot(o, o) < 1.0
+    dd = math.dot(d, d)
+    if dd == 0.0 {
+        if inside {
+            output.point = origin
+            output.hit = true
+        }
+        return output
+    }
+    // The line's closest point to the centre, then back along it to the surface.
+    t0 = 0.0 - math.dot(o, d) / dd
+    q = math.mul_add(o, t0, d)
+    qq = math.dot(q, q)
+    if qq > 1.0 { return output }
+    fraction = t0 - math.sqrt_float((1.0 - qq) / dd)
+    if fraction < 0.0 || fraction > max_fraction {
+        if inside {
+            output.point = origin
+            output.hit = true
+        }
+        return output
+    }
+    p = math.mul_add(origin, fraction, translation)
+    local = math.sub(p, e.center)
+    output.fraction = fraction
+    output.normal = math.normalize(math.vec3(local.x / (r.x * r.x), local.y / (r.y * r.y), local.z / (r.z * r.z)))
+    output.point = p
+    output.hit = true
+    return output
+}
+
+// A proxy's points and radius as a convex core.
+proxy_core(proxy: @keep ShapeProxy, t: Transform) -> ConvexShape {
+    return convex_core.points_core(proxy.points, proxy.count, proxy.radius, t)
+}
+
+// The proxy (in the shape's frame) swept along `translation` against the
+// ellipsoid: conservative advancement on GJK's distance, as the cylinder's.
+shape_cast_ellipsoid(e: Ellipsoid, proxy: @keep ShapeProxy, translation: Vec3, max_fraction: float, can_encroach: bool) -> CastOutput {
+    linear_slop = math.LINEAR_SLOP
+    target = math.max_float(linear_slop, proxy.radius - linear_slop)
+    tolerance = 0.25 * linear_slop
+    a = core_of(e, math.transform_identity())
+    b = proxy_core(proxy, math.transform_identity())
+    b.margin = 0.0
+    output = distance.empty_cast_output()
+    alpha = 0.0
+    iteration = 0
+    while iteration < 20 {
+        output.iterations = output.iterations + 1
+        b.pose = Transform { p: math.mul_sv(alpha, translation), q: math.quat_identity() }
+        d = convex_core.gjk_distance(&a, &b, 1.0e30)
+        if d.distance < target + tolerance {
+            if iteration == 0 {
+                if can_encroach && d.distance > 2.0 * linear_slop {
+                    target = d.distance - linear_slop
+                } else {
+                    output.hit = true
+                    output.point = math.lerp(d.point_a, math.mul_add(d.point_b, 0.0 - proxy.radius, d.axis), 0.5)
+                    return output
+                }
+            } else {
+                output.fraction = alpha
+                output.point = d.point_a
+                output.normal = d.axis
+                output.hit = true
+                return output
+            }
+        }
+        denominator = math.dot(translation, d.axis)
+        if denominator >= 0.0 { return output }
+        alpha = alpha + (target - d.distance) / denominator
+        if alpha >= max_fraction { return output }
+        iteration = iteration + 1
+    }
+    return output
+}
+
+// The proxy (in world space) against the ellipsoid under its transform.
+overlap_ellipsoid(e: Ellipsoid, shape_transform: Transform, proxy: @keep ShapeProxy) -> bool {
+    a = core_of(e, shape_transform)
+    b = proxy_core(proxy, math.transform_identity())
+    d = convex_core.signed_distance(&a, &b)
+    return d.distance - proxy.radius < sphere.OVERLAP_SLOP
+}
+
+// The mover's plane against the ellipsoid: the normal between the closest
+// points of the ellipsoid and the mover's axis (EPA's when the axis is
+// inside), offset by how far the mover's radius reaches past it.
+collide_mover_and_ellipsoid(planes: PlaneResult[], e: Ellipsoid, mover: Capsule) -> int {
+    reserve_scratch()
+    a = core_of(e, math.transform_identity())
+    ends = native.scratch(g_mover, 2 * sizeof(Vec3))
+    points = ends as Vec3[]
+    points[0] = mover.center1
+    points[1] = mover.center2
+    b = convex_core.points_core(ends, 2, 0.0, math.transform_identity())
+    d = convex_core.signed_distance(&a, &b)
+    if d.distance > mover.radius { return 0 }
+    planes[0] = PlaneResult { plane: Plane { normal: d.axis, offset: mover.radius - d.distance }, point: d.point_a,
+                              triangle_index: 0, child_index: 0, material_index: 0 }
+    return 1
+}
+
+// --- the proxy -------------------------------------------------------------------------------------
+
+var g_unit: ptr = null      // Vec3[POLY_POINTS]: the icosphere's unit corners, made once
+var g_proxy: ptr = null     // Vec3[POLY_POINTS] per worker: make_shape_proxy's
+var g_proxy_b: ptr = null   // Vec3[POLY_POINTS] per worker: the time of impact's B, apart from A's
+var g_mover: ptr = null     // Vec3[2] per worker: the mover's ends
+
+// Every scratch block of the module allocated now, on the calling thread,
+// and the icosphere made: its 12 corners (0, +-1, +-phi) cycled over the
+// axes, and the middles of its 30 edges (the pairs of corners 2 apart),
+// all on the unit sphere. Square roots are correctly rounded, so the
+// corners are the same bits on every platform.
+reserve_scratch() {
+    if g_proxy != null { return }
+    g_proxy = basics.alloc(native.MAX_WORKERS * (POLY_POINTS * sizeof(Vec3)))
+    g_proxy_b = basics.alloc(native.MAX_WORKERS * (POLY_POINTS * sizeof(Vec3)))
+    g_mover = basics.alloc(native.MAX_WORKERS * (2 * sizeof(Vec3)))
+    unit = basics.alloc(POLY_POINTS * sizeof(Vec3))
+    points = unit as Vec3[]
+    phi = 0.5 * (1.0 + math.sqrt_float(5.0))
+    count = 0
+    i = 0
+    while i < 4 {
+        a = 1.0
+        if (i & 1) != 0 { a = 0.0 - 1.0 }
+        b = phi
+        if (i & 2) != 0 { b = 0.0 - phi }
+        points[count] = math.normalize(math.vec3(0.0, a, b))
+        points[count + 1] = math.normalize(math.vec3(a, b, 0.0))
+        points[count + 2] = math.normalize(math.vec3(b, 0.0, a))
+        count = count + 3
+        i = i + 1
+    }
+    shortest = 4.0
+    i = 0
+    while i < 12 {
+        j = i + 1
+        while j < 12 {
+            shortest = math.min_float(shortest, math.distance(points[i], points[j]))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 12 {
+        j = i + 1
+        while j < 12 {
+            if math.distance(points[i], points[j]) < shortest * 1.001 {
+                points[count] = math.normalize(math.add(points[i], points[j]))
+                count = count + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    g_unit = unit
+}
+
+// The polytope around the ellipsoid written into `block` (Vec3[POLY_POINTS]).
+proxy_into(e: Ellipsoid, block: @keep ptr) -> ShapeProxy {
+    reserve_scratch()
+    unit = g_unit as Vec3[]
+    points = block as Vec3[]
+    k = POLY_SCALE
+    i = 0
+    while i < POLY_POINTS {
+        u = unit[i]
+        points[i] = math.add(e.center, math.vec3(k * e.radii.x * u.x, k * e.radii.y * u.y, k * e.radii.z * u.z))
+        i = i + 1
+    }
+    return distance.shape_proxy(block, POLY_POINTS, 0.0)
+}
+
+// The polytope as a proxy in the module's buffer until the next call; `b`
+// picks the time of impact's second buffer.
+proxy(e: Ellipsoid, b: bool) -> ShapeProxy {
+    reserve_scratch()
+    if b { return proxy_into(e, native.scratch(g_proxy_b, POLY_POINTS * sizeof(Vec3))) }
+    return proxy_into(e, native.scratch(g_proxy, POLY_POINTS * sizeof(Vec3)))
+}
+
+// --- contacts --------------------------------------------------------------------------------------
+
+// The contact patch (one point: the ellipsoid has no face) as a manifold;
+// its feature id is the ellipsoid's one point, so it keeps its warm start.
+patch_to_manifold(m: *LocalManifold, capacity: int, patch: *ContactPatch, flip: bool) {
+    m.point_count = 0
+    count = math.min_int(patch.points.n, capacity)
+    if count == 0 { return }
+    normal = patch.normal
+    if flip { normal = math.neg(normal) }
+    m.normal = normal
+    i = 0
+    while i < count {
+        pair = FeaturePair { owner1: FEATURE_OWNER, index1: i, owner2: FEATURE_OWNER, index2: 0 }
+        manifold.set_manifold_point(m, i, LocalManifoldPoint { point: convex_core.patch_point(patch, i), separation: convex_core.patch_depth(patch, i), pair: pair, triangle_index: manifold.NULL_INDEX })
+        m.point_count = i + 1
+        i = i + 1
+    }
+}
+
+// The ellipsoid (A, in its shape's frame) against another convex shape's
+// core given in the same frame: the contact within the speculative
+// distance, as a manifold in A's frame with the normal from A to B, the
+// search starting along `hint` (the pair's last normal in this frame, or
+// zero).
+collide_ellipsoid_and_core(m: *LocalManifold, capacity: int, e: Ellipsoid, b: *ConvexShape, hint: Vec3) {
+    seed = convex_core.empty_seed()
+    collide_ellipsoid_and_core_seeded(m, capacity, e, b, hint, &seed)
+}
+
+collide_ellipsoid_and_core_seeded(m: *LocalManifold, capacity: int, e: Ellipsoid, b: *ConvexShape, hint: Vec3, seed: *GjkSeed) {
+    m.point_count = 0
+    a = core_of(e, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts_seeded(&a, b, manifold.speculative_distance(), math.vec3_zero(), hint, seed, &patch)
+    patch_to_manifold(m, capacity, &patch, false)
+}
+
+// A mesh's or height field's triangle (A, its three corners in `triangle`,
+// Vec3[3] in the ellipsoid's shape frame) against the ellipsoid (B), as
+// the cylinder's: the back side culled, the normal from the triangle to
+// the ellipsoid, a face contact along the triangle's normal and an edge's
+// otherwise.
+collide_triangle_and_ellipsoid(m: *LocalManifold, capacity: int, triangle: @keep ptr, e: Ellipsoid) {
+    m.point_count = 0
+    corners = triangle as Vec3[]
+    n = math.normalize(math.cross(math.sub(corners[1], corners[0]), math.sub(corners[2], corners[0])))
+    if math.dot(n, math.sub(e.center, corners[0])) < 0.0 { return }
+    a = convex_core.points_core(triangle, 3, 0.0, math.transform_identity())
+    b = core_of(e, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts_from(&a, &b, manifold.speculative_distance(), n, n, &patch)
+    patch_to_manifold(m, capacity, &patch, false)
+    if m.point_count == 0 { return }
+    deepest = manifold.point(m, 0).separation
+    m.squared_distance = math.max_float(deepest, 0.0) * math.max_float(deepest, 0.0)
+    if math.dot(m.normal, n) > 0.999 { m.feature = triangle_manifold.FEATURE_TRIANGLE_FACE }
+    else { m.feature = triangle_manifold.FEATURE_EDGE1 }
+}
