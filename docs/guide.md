@@ -233,12 +233,12 @@ The eight kinds:
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
-| compound | spheres, capsules, hulls, meshes and cylinders baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
+| compound | spheres, capsules, hulls, meshes, cylinders and ellipsoids baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide only with
 spheres, capsules, hulls, cylinders and ellipsoids, never with each other, so they
 belong on static and kinematic bodies. A compound's children are spheres,
-capsules, hulls, meshes and cylinders.
+capsules, hulls, meshes, cylinders and ellipsoids.
 
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
@@ -255,6 +255,19 @@ rises at 0.14 m/s at most; a 5 cm ball at 300 m/s stops on a 2 cm disc
 (`tests/test_compound_cylinder.ae`). A compound's bytes carry its
 cylinders, and a block whose cylinder has no length or radius, is off the
 numbers or has its material past the table is refused.
+
+**A compound's ellipsoids (#347).** `CompoundEllipsoidDef { ellipsoid,
+material }` in the definition's `ellipsoids` and `ellipsoid_count`, the
+ellipsoid's centre in the compound's frame and its radii along the
+compound's axes. They come last in the child order, after the cylinders.
+An ellipsoid child is the lone ellipsoid in every query and contact: rays,
+a cast ball, overlaps and the mover's planes give what the lone one gives,
+to the bit, with the child's index and material; a box and a puck dropped
+on a compound's mound run the course they run on a lone one, to the bit;
+a 5 cm ball at 300 m/s stops on a flat one 4 cm thick
+(`tests/test_compound_ellipsoid.ae`). A compound's bytes carry them, and a
+block whose ellipsoid is flat or off the numbers, or whose material is past
+the table, is refused.
 
 **Cylinders (#305).** A cylinder rolls as a wheel rolls. Its contacts are
 PhysX 5.13's convex core (`aephysics.convex_core`, from PhysX's
@@ -308,7 +321,9 @@ diagonal. The continuous sweep takes its sharp outline, which
 holds it, so a fast one stops no later than it would and a rolling one
 costs what a sharp one does. A rounding must be at least zero and less than half the
 cylinder's length and less than its radius; zero is the sharp cylinder.
-A compound takes one through `CompoundCylinderDef.rounding`.
+A compound takes one through `CompoundCylinderDef.rounding`, and its
+contacts keep it: a ball dropped on a compound's rounded rim rolls off it
+on the lone cylinder's course, to the bit.
 `shape_set_rounded_cylinder` changes it and `shape_get_cylinder_rounding`
 reads it back (`tests/test_rounded_cylinder.ae`).
 
@@ -339,8 +354,8 @@ abc / |Rn|²), as a wheel's is from its axle. The continuous sweep takes a
 42-cornered polytope around it (an icosphere's corners and edge middles
 scaled by the radii and pushed out by the icosphere's inradius, at most 7%
 past it), so a fast one stops no later than it would: thrown at a 2 cm
-wall at 120 m/s an egg stops where it touches. Ellipsoids are not yet a
-compound's children (#347). `shape_get_ellipsoid` reads it back and
+wall at 120 m/s an egg stops where it touches. A compound takes them as
+children (#347, above). `shape_get_ellipsoid` reads it back and
 `shape_set_ellipsoid` changes it (`tests/test_ellipsoid.ae`).
 
 A body rocking on a curved bottom gains energy in the soft step, an egg as
