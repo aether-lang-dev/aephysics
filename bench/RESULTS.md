@@ -2848,11 +2848,63 @@ The frictionless rocker's loss shrinks with the step (0.0446 at 240 Hz,
 scalar path gives the wide one's to 6 digits, and round contacts off leave
 the rocker bit for bit.
 
-A cone's side, an ellipsoid's ball of curvature and a face keep their
-levers. Their core is one length for a line or a patch, not a point of the
-body, and turning it was worse: a rolling cone kept 105.7% of its energy
-after 10 s (90.5% held) and the egg bounced at 0.034 m/s. The egg's
-remaining gain is #346's.
+A cone's side and a face keep their levers. A cone's core is one length
+for a line, not a point of the body, and turning it was worse: a rolling
+cone kept 105.7% of its energy after 10 s (90.5% held). An ellipsoid
+turned with its geometric mean bounced (0.034 m/s); turned about its
+curvature's centre along the way it rolls, it is the next section.
+
+### The egg (#346, part 3)
+
+An ellipsoid's round part was one radius, its curvature's geometric mean,
+and its lever stayed where the step began. While it rolls, its round is
+now the normal curvature's radius along the way its point moves (Euler's:
+1 / (|Rn| tᵀR⁻²t), the tangent t from the bodies' spin across the normal),
+and its lever turns with the body about that centre, which at an egg's
+end holds still to first order. While the bodies barely turn
+(0.001 rad/s), a side keeps the round it was last steered to, so a
+rocker's turning points do not flip it. The narrow phase steers it on a
+fresh collide and on a recycled one.
+
+The egg (radii 0.3, 0.2, 0.2 on its side, tipped 3 degrees), peak angle in
+the 1st, 5th and 10th second (rad), from 0.0524:
+
+| case | main | steered |
+|---|---|---|
+| egg, 60 Hz | 0.0582, 0.0890, 0.159 | 0.0521, 0.0520, 0.0519 |
+| egg, frictionless, 60 Hz | 0.0694, 0.204, 0.495 | 0.0522, 0.0520, 0.0517 |
+| egg, 480 Hz | 0.0526, 0.0558, 0.0602 | 0.0523, 0.0522, 0.0522 |
+
+The radius alone (0.45 in the rolling plane, the lever held) changed
+nothing (0.159); the lever turned about it is what holds the egg.
+
+An egg (500 kg/m^3) resting on flat ground, then given a spin, its total energy
+(kinetic and potential) after 10 s as a fraction of the start, 60 Hz:
+
+| spin (rad/s) | main | steered |
+|---|---|---|
+| (2, 3, 1.5) | 1.025 | 0.985 |
+| (2, 3, 1.5), frictionless | 1.150 | 1.020 |
+| (0, 0, 4), about the vertical | 1.059 | 0.941 |
+| (6, 0, 0), along its long axis | 0.910 | 0.910 |
+| (2, 3, 1.5), 240 Hz | 0.987 | 0.983 |
+
+`bench/ellipsoid.ae`, best of 2 to 3:
+
+| scene | main | steered |
+|---|---|---|
+| 256 eggs rolling along their long axis, off the ground | 0.443 mm | 0.0704 mm (as at rest, 0.0703) |
+| rolling, ms per step | 0.462 | 0.470 |
+| resting, ms per step | 0.558 | 0.562 |
+| pile of 1024, ms per step | 1.93 to 2.03 | 2.06 to 2.19 |
+| pile, lowest centre | 0.1975 m | 0.1989 m |
+
+The pile's time is its motion, not the steering: a build that looks up
+the spins and steers nothing runs as main (2.21 to 2.31 ms against 2.41 on
+a loaded run, the steered one 2.75). Steered, the eggs that roll off the
+pile keep their energy, as a rolling egg should (its sum of v² and
+(0.2 w)² after 20 s, 177 against main's 127), and 2% fewer contacts are
+recycled. The wide solver builds a slot's turning masks once a pass.
 
 Cost, best of 2 to 4 runs on a loaded machine:
 
