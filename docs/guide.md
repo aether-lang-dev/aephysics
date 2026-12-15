@@ -622,6 +622,24 @@ A torus of 1,024 triangles takes 0.23 s at 200,000 voxels (the reference
 The numbers against the reference are in
 [bench/RESULTS.md](../bench/RESULTS.md#convex-decomposition-2026-12-15-391).
 
+A point cloud's hull can also be measured without packing it into a shape:
+`hull.point_hull` gives its vertices and volume past what a hull shape
+holds (a fracture's pieces, a decomposition of your own). A loop that
+builds many keeps one workspace, whose memory grows to its largest hull
+and is then reused, so the builds past it allocate nothing; a
+decomposition keeps one for its thousands of hulls:
+
+```aether
+w = hull.create_hull_workspace()
+i = 0
+while i < piece_count {
+    r = hull.point_hull_in(&w, pieces[i].points, pieces[i].count, 64, out)   // out holds 64
+    // r.vertex_count vertices in out, r.volume
+    i = i + 1
+}
+hull.destroy_hull_workspace(&w)
+```
+
 ### A body with its mass set by hand
 
 With `update_body_mass` on (the default), creating or destroying a shape
