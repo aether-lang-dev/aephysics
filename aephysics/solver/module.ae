@@ -328,7 +328,12 @@ struct ContinuousContext {
     hit_shape: int                 // the earliest solid hit's shape, NULL_INDEX for none
     hit_point: Vec3                // its point on the fast shape, relative to base
     hit_normal: Vec3               // its normal, from the hit shape to the fast one
+    body_box: AABB                 // the whole body's sweep, relative to base, for the culling
+    culled: int[16]                // static meshes and height fields the whole body's sweep meets no triangle of (#385)
+    culled_count: int
 }
+
+const MAX_CULLED_MESHES = 16
 
 var g_sensor_hits: ptr = null
 sensor_hits() -> ptr { return native.scratch(g_sensor_hits, MAX_CONTINUOUS_SENSOR_HITS * sizeof(SensorHit)) }
@@ -355,6 +360,11 @@ continuous_query_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
     w = ctx.w
     s = dynamics.world_shape_at(w, shape_id)
     if s.body_id == fast_shape.body_id { return true }
+    i = 0
+    while i < ctx.culled_count {
+        if ctx.culled[i] == shape_id { return true }
+        i = i + 1
+    }
     is_sensor = s.sensor_index != NULL_INDEX
     if is_sensor && ((s.flags & dynamics.SHAPE_ENABLE_SENSOR_EVENTS) == 0 || (fast_shape.flags & dynamics.SHAPE_ENABLE_SENSOR_EVENTS) == 0) { return true }
     if shape.should_shapes_collide(fast_shape.filter, s.filter) == false { return true }
@@ -397,6 +407,72 @@ continuous_query_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
         }
     }
     return true
+}
+
+// Static meshes and height fields under a fast body with several shapes
+// (#385). A body counts as fast by its smallest shape, so a car with a
+// few small parts sweeps every shape, and each sweep's query finds every
+// mesh whose bounds reach it: a circuit's meshes span the circuit, so
+// every shape paid a time of impact against every mesh, its triangle tree
+// walked to find nothing (ten 37-shape cars at 70 m/s over nine such
+// meshes: 0.40 ms a step of a 0.74 ms step, the rest of the world 0.34).
+// Here the whole body's sweep is tried against each mesh once, and a mesh
+// with no triangle in it is skipped for every shape: its time of impact
+// visits only the triangles in its shape's swept box, inside the body's
+// one, so it could not have hit and nothing changes, bit for bit.
+//
+// The body's box holds each shape's swept box at every fraction the
+// sweep may try: compute_swept_shape_aabb spans the start pose and the
+// pose at the fraction, and a point r from the centre of mass, turning
+// by at most theta from q1 to q2, is within 2 r theta of the box over
+// both end poses (its turn from the start, and the chord to the end
+// pose, each at most r theta). theta is bounded by pi sqrt(1 - d^2), d
+// the quaternions' dot (theta / 2 <= pi / 2 sin(theta / 2)), and a
+// linear slop more covers the rounding of the boxes moved into a mesh's
+// frame.
+cull_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
+    ctx = context as *ContinuousContext
+    if ctx.culled_count >= MAX_CULLED_MESHES { return false }
+    w = ctx.w
+    s = dynamics.world_shape_at(w, user_data as int)
+    kind = s.geometry.kind
+    if kind != shape.SHAPE_MESH && kind != shape.SHAPE_HEIGHT_FIELD { return true }
+    // A sensor's sweep keeps a hit at the start with no triangle in reach: left to it.
+    if s.sensor_index != NULL_INDEX { return true }
+    sim = dynamics.get_body_sim(w, dynamics.body_at(w, s.body_id))
+    sweep_a = dynamics.make_relative_sweep(sim, ctx.base)
+    xf_a = Transform { p: math.sub(sweep_a.c1, math.rotate_vector(sweep_a.q1, sweep_a.local_center)), q: sweep_a.q1 }
+    local = math.aabb_transform(math.invert_transform(xf_a), ctx.body_box)
+    if shape.has_triangle_in(&s.geometry, local) == false {
+        ctx.culled[ctx.culled_count] = s.id
+        ctx.culled_count = ctx.culled_count + 1
+    }
+    return true
+}
+
+cull_meshes(w: *World, ctx: *ContinuousContext, fast_body: *Body, static_tree: *DynamicTree, mask: long) {
+    sweep = ctx.sweep
+    d = math.abs_float(math.dot_quat(sweep.q1, sweep.q2))
+    turn = math.PI * math.sqrt_float(math.max_float(0.0, 1.0 - d * d))
+    count = 0
+    box = AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }
+    shape_id = fast_body.head_shape_id
+    while shape_id != NULL_INDEX {
+        s = dynamics.world_shape_at(w, shape_id)
+        shape_id = s.next_shape_id
+        kind = s.geometry.kind
+        if kind == shape.SHAPE_MESH || kind == shape.SHAPE_HEIGHT_FIELD || s.sensor_index != NULL_INDEX { continue }
+        swept = shape.compute_swept_shape_aabb(&s.geometry, sweep, 1.0)
+        r = math.length(shape.compute_shape_extent(&s.geometry, sweep.local_center).max_extent)
+        pad = 2.0 * r * turn + math.LINEAR_SLOP
+        swept = AABB { lower: math.sub(swept.lower, math.vec3(pad, pad, pad)), upper: math.add(swept.upper, math.vec3(pad, pad, pad)) }
+        if count == 0 { box = swept } else { box = math.aabb_union(box, swept) }
+        count = count + 1
+    }
+    // One shape's own sweep finds the same triangles: nothing to share.
+    if count < 2 { return }
+    ctx.body_box = box
+    dynamic_tree.tree_query(static_tree, math.offset_aabb(box, ctx.base), mask, false, cull_visitor, ctx as ptr)
 }
 
 // A shape's bounds after the sweep, and the fat bounds and proxy grown when
@@ -443,9 +519,11 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
     ctx = ContinuousContext { w: w, fast_sim: fast_sim, fast_shape: null, sweep: sweep, base: base, fraction: 1.0,
                               sensor_hits: sensor_hits(), sensor_fractions: sensor_fractions(), sensor_count: 0,
                               distance_iterations: 0, push_back_iterations: 0, root_iterations: 0,
-                              hit_shape: NULL_INDEX, hit_point: math.vec3_zero(), hit_normal: math.vec3_zero() }
+                              hit_shape: NULL_INDEX, hit_point: math.vec3_zero(), hit_normal: math.vec3_zero(),
+                              body_box: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, culled_count: 0 }
     is_bullet = (fast_sim.flags & dynamics.IS_BULLET) != 0
     mask = dynamic_tree.default_mask_bits()
+    cull_meshes(w, &ctx, fast_body, static_tree, mask)
     shape_id = fast_body.head_shape_id
     while shape_id != NULL_INDEX {
         fast_shape = dynamics.world_shape_at(w, shape_id)
