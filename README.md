@@ -58,8 +58,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   level (#346).
 - **Convex decomposition** (`aephysics.decompose`): a concave render mesh
   as a few convex hulls for a moving body, V-HACD 2 as PhysX's Blast
-  ships it, bit for bit the same on every platform, 1.5 to 24 times faster
-  than the reference with hulls as close (#391). See
+  ships it, bit for bit the same on every platform, 4.6 to 30 times faster
+  than the reference with hulls as close (#391, #393). See
   [Convex decomposition](docs/guide.md#convex-decomposition).
 - **Threads:** a step runs over any number of worker threads, or on a job
   system the host lends it. The result is the same at any worker count.

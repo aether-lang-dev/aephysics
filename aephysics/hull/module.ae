@@ -205,10 +205,31 @@ struct QHFace {
     max_conflict: int    // the farthest conflict above min_outside, or NULL_INDEX
     final_index: int
     flipped: bool
+    stamp: int           // the order the face joined the face list in
+    version: int         // the version of its newest entry in the conflict queue
+    dirty: bool          // on the dirty list: its farthest conflict changed
+}
+
+// One entry of the conflict queue: a face's farthest conflict as it was
+// when the entry was made, valid while the face keeps that version.
+struct QHConflictEntry {
+    distance: float
+    stamp: int
+    face: int
+    version: int
 }
 
 // One frame of the iterative horizon walk: four ints.
 const FRAME_INTS = 4
+
+// The pick walks the face list until the list holds QUEUE_FROM faces, then
+// keeps the conflict queue: below that a walk costs less than the queue's
+// upkeep. QUEUE_START is the queue's first capacity, FACE_RECORD the
+// length of the records of faces changed or deleted while one vertex is
+// added.
+const QUEUE_FROM = 128
+const QUEUE_START = 512
+const FACE_RECORD = 64
 
 // All working memory for one build. Vertices, edges and faces are pools;
 // the vertex list, the orphaned list and every face's conflict list are
@@ -249,6 +270,28 @@ struct HullBuilder {
     merged_count: int
     horizon_stack: ptr   // int[]: FRAME_INTS per frame
     horizon_stack_capacity: int
+
+    // The next vertex is the farthest conflict of any face: a max-heap of
+    // QHConflictEntry by distance, then by stamp (the face list's order),
+    // so it picks what a walk of the face list would. Faces whose farthest
+    // conflict changed wait on the dirty list until the next pick.
+    queue: ptr           // QHConflictEntry[]
+    queue_capacity: int
+    queue_count: int
+    dirty_faces: ptr     // int[]
+    dirty_capacity: int
+    dirty_count: int
+    dirty_overflow: bool // a change went unrecorded: rebuild at the next pick
+    next_stamp: int
+    next_version: int
+    use_queue: bool      // past QUEUE_FROM faces: the queue picks, changes are recorded
+    list_face_count: int
+    // The faces marked for deletion while one vertex is added, retired
+    // without walking the list.
+    deleted_faces: ptr   // int[]
+    deleted_capacity: int
+    deleted_count: int
+    deleted_overflow: bool
 
     final_vertex_count: int
     final_half_edge_count: int
@@ -296,6 +339,15 @@ flist_init(faces: QHFace[], head: int) {
 
 flist_contains(faces: QHFace[], node: int) -> bool {
     return faces[node].prev != NULL_INDEX && faces[node].next != NULL_INDEX
+}
+
+// Faces join the list only at its back, so their stamps follow its order.
+flist_push_back_stamped(b: *HullBuilder, node: int) {
+    faces = b.faces as QHFace[]
+    faces[node].stamp = b.next_stamp
+    b.next_stamp = b.next_stamp + 1
+    b.list_face_count = b.list_face_count + 1
+    flist_push_back(faces, b.face_list_head, node)
 }
 
 flist_push_back(faces: QHFace[], head: int, node: int) {
@@ -353,12 +405,14 @@ new_face(b: *HullBuilder, v1: int, v2: int, v3: int) -> int {
     } else {
         f = b.face_count
         b.face_count = f + 1
+        faces[f].dirty = false
     }
     faces[f].prev = NULL_INDEX
     faces[f].next = NULL_INDEX
     faces[f].max_conflict = NULL_INDEX
     faces[f].max_conflict_distance = 0.0
     faces[f].final_index = NULL_INDEX
+    touch_face(b, f)
 
     edge1 = new_edge(b)
     edge2 = new_edge(b)
@@ -395,10 +449,117 @@ new_face(b: *HullBuilder, v1: int, v2: int, v3: int) -> int {
 retire_face(b: *HullBuilder, f: int) {
     faces = b.faces as QHFace[]
     // A cone face can be merged before it was ever added to the list.
-    if flist_contains(faces, f) { flist_remove(faces, f) }
+    if flist_contains(faces, f) {
+        flist_remove(faces, f)
+        b.list_face_count = b.list_face_count - 1
+    }
     faces[f].edge = NULL_INDEX
     faces[f].next = b.face_free_head
     b.face_free_head = f
+}
+
+// --- the conflict queue ---------------------------------------------------------
+
+// The face's farthest conflict changed: it is queued again at the next pick.
+// Past the record's end the change goes unrecorded and the next pick
+// rebuilds the queue from the list, which takes every face as it is.
+touch_face(b: *HullBuilder, f: int) {
+    if b.use_queue == false { return }
+    faces = b.faces as QHFace[]
+    if faces[f].dirty == false {
+        if b.dirty_count == b.dirty_capacity {
+            b.dirty_overflow = true
+            return
+        }
+        faces[f].dirty = true
+        dirty = b.dirty_faces as int[]
+        dirty[b.dirty_count] = f
+        b.dirty_count = b.dirty_count + 1
+    }
+}
+
+// a before c: farther, or as far and earlier in the face list.
+queue_before(a: QHConflictEntry, c: QHConflictEntry) -> bool {
+    if a.distance > c.distance { return true }
+    return a.distance == c.distance && a.stamp < c.stamp
+}
+
+queue_push(b: *HullBuilder, entry: QHConflictEntry) {
+    queue = b.queue as QHConflictEntry[]
+    i = b.queue_count
+    b.queue_count = i + 1
+    while i > 0 {
+        parent = (i - 1) / 2
+        if queue_before(entry, queue[parent]) == false { break }
+        queue[i] = queue[parent]
+        i = parent
+    }
+    queue[i] = entry
+}
+
+queue_pop(b: *HullBuilder) {
+    queue = b.queue as QHConflictEntry[]
+    n = b.queue_count - 1
+    b.queue_count = n
+    if n == 0 { return }
+    last = queue[n]
+    i = 0
+    while true {
+        child = 2 * i + 1
+        if child >= n { break }
+        if child + 1 < n && queue_before(queue[child + 1], queue[child]) { child = child + 1 }
+        if queue_before(queue[child], last) == false { break }
+        queue[i] = queue[child]
+        i = child
+    }
+    queue[i] = last
+}
+
+// A new entry for a face in the list with a conflict, under a new version
+// that leaves its older entries stale.
+queue_face(b: *HullBuilder, f: int) {
+    faces = b.faces as QHFace[]
+    b.next_version = b.next_version + 1
+    faces[f].version = b.next_version
+    if flist_contains(faces, f) && faces[f].max_conflict != NULL_INDEX {
+        queue_push(b, QHConflictEntry { distance: faces[f].max_conflict_distance, stamp: faces[f].stamp,
+                                        face: f, version: b.next_version })
+    }
+}
+
+// The dirty faces into the queue. When a change went unrecorded or they
+// would not fit, the queue is rebuilt from the face list instead, which
+// drops every stale entry; it grows first when the list would fill more
+// than half of it.
+flush_dirty_faces(b: *HullBuilder) {
+    faces = b.faces as QHFace[]
+    dirty = b.dirty_faces as int[]
+    i = 0
+    while i < b.dirty_count {
+        faces[dirty[i]].dirty = false
+        i = i + 1
+    }
+    if b.dirty_overflow || b.queue_count + b.dirty_count > b.queue_capacity {
+        if 2 * b.list_face_count > b.queue_capacity {
+            basics.free_bytes(b.queue, b.queue_capacity * sizeof(QHConflictEntry))
+            b.queue_capacity = math.max_int(2 * b.queue_capacity, 2 * b.list_face_count)
+            b.queue = basics.alloc(b.queue_capacity * sizeof(QHConflictEntry))
+        }
+        b.queue_count = 0
+        f = faces[b.face_list_head].next
+        while f != b.face_list_head {
+            queue_face(b, f)
+            f = faces[f].next
+        }
+        b.dirty_overflow = false
+    } else {
+        i = 0
+        while i < b.dirty_count {
+            queue_face(b, dirty[i])
+            i = i + 1
+        }
+    }
+    b.dirty_count = 0
 }
 
 build_bounds(count: int, points: Vec3[]) -> AABB {
@@ -658,13 +819,13 @@ build_initial_hull(b: *HullBuilder, count: int, points: Vec3[]) -> bool {
     vlist_push_back(vertices, b.vertex_list_head, vertex4)
 
     face1 = new_face(b, vertex1, vertex2, vertex3)
-    flist_push_back(faces, b.face_list_head, face1)
+    flist_push_back_stamped(b, face1)
     face2 = new_face(b, vertex4, vertex2, vertex1)
-    flist_push_back(faces, b.face_list_head, face2)
+    flist_push_back_stamped(b, face2)
     face3 = new_face(b, vertex4, vertex3, vertex2)
-    flist_push_back(faces, b.face_list_head, face3)
+    flist_push_back_stamped(b, face3)
     face4 = new_face(b, vertex4, vertex1, vertex3)
-    flist_push_back(faces, b.face_list_head, face4)
+    flist_push_back_stamped(b, face4)
 
     link_faces(b, face1, 0, face2, 1)
     link_faces(b, face1, 1, face3, 1)
@@ -696,6 +857,7 @@ build_initial_hull(b: *HullBuilder, count: int, points: Vec3[]) -> bool {
                 if max_distance > faces[max_face].max_conflict_distance {
                     faces[max_face].max_conflict_distance = max_distance
                     faces[max_face].max_conflict = v
+                    touch_face(b, max_face)
                 }
             }
         }
@@ -723,21 +885,51 @@ recache_conflicts(b: *HullBuilder, f: int) {
     }
     faces[f].max_conflict = max_vertex
     faces[f].max_conflict_distance = max_distance
+    touch_face(b, f)
 }
 
+// The farthest conflict of any face in the list, the first in the list's
+// order among equals, or NULL_INDEX when none is above min_outside: what
+// a walk of every face finds: by that walk below QUEUE_FROM faces, past it
+// from the queue's top after its stale entries (faces retired, reused or
+// changed since) are dropped.
 next_conflict_vertex(b: *HullBuilder) -> int {
     faces = b.faces as QHFace[]
-    max_vertex = NULL_INDEX
-    max_distance = b.min_outside
-    f = faces[b.face_list_head].next
-    while f != b.face_list_head {
-        if faces[f].max_conflict != NULL_INDEX && faces[f].max_conflict_distance > max_distance {
-            max_distance = faces[f].max_conflict_distance
-            max_vertex = faces[f].max_conflict
+    if b.use_queue == false {
+        if b.list_face_count < QUEUE_FROM {
+            max_vertex = NULL_INDEX
+            max_distance = b.min_outside
+            f = faces[b.face_list_head].next
+            while f != b.face_list_head {
+                if faces[f].max_conflict != NULL_INDEX && faces[f].max_conflict_distance > max_distance {
+                    max_distance = faces[f].max_conflict_distance
+                    max_vertex = faces[f].max_conflict
+                }
+                f = faces[f].next
+            }
+            return max_vertex
         }
-        f = faces[f].next
+        // From here on every change is recorded, and the first flush builds
+        // the queue from the list.
+        b.use_queue = true
+        b.queue_capacity = math.max_int(QUEUE_START, 4 * b.list_face_count)
+        b.queue = basics.alloc(b.queue_capacity * sizeof(QHConflictEntry))
+        b.dirty_capacity = FACE_RECORD
+        b.dirty_faces = basics.alloc(b.dirty_capacity * 4)
+        b.dirty_overflow = true
     }
-    return max_vertex
+    flush_dirty_faces(b)
+    queue = b.queue as QHConflictEntry[]
+    while b.queue_count > 0 {
+        top = queue[0]
+        f = top.face
+        if faces[f].version == top.version && flist_contains(faces, f) {
+            if top.distance > b.min_outside { return faces[f].max_conflict }
+            return NULL_INDEX
+        }
+        queue_pop(b)
+    }
+    return NULL_INDEX
 }
 
 // Every conflict vertex of the face onto the orphaned list.
@@ -762,6 +954,7 @@ enter_horizon_face(b: *HullBuilder, f: int, entry_edge: int, frame: int) {
     edges = b.edges as QHHalfEdge[]
     stack = b.horizon_stack as int[]
     faces[f].mark = MARK_DELETE
+    record_deleted_face(b, f)
     drain_conflict_list(b, f)
     base = frame * FRAME_INTS
     stack[base] = f
@@ -867,6 +1060,7 @@ connect_edges(b: *HullBuilder, prev: int, next: int) {
             dead2 = edges[next_twin].prev
             twin = edges[dead2].twin
             faces[opposing].mark = MARK_DELETE
+            record_deleted_face(b, opposing)
             merged[b.merged_count] = opposing
             b.merged_count = b.merged_count + 1
 
@@ -923,6 +1117,7 @@ absorb_faces(b: *HullBuilder, f: int) {
                 if distance > faces[f].max_conflict_distance {
                     faces[f].max_conflict_distance = distance
                     faces[f].max_conflict = vertex
+                    touch_face(b, f)
                 }
             } else {
                 vlist_push_back(vertices, b.orphaned_head, vertex)
@@ -964,6 +1159,7 @@ connect_faces(b: *HullBuilder, e: int) {
     merged[0] = twin_face
     b.merged_count = 1
     faces[twin_face].mark = MARK_DELETE
+    record_deleted_face(b, twin_face)
     faces[twin_face].edge = NULL_INDEX
 
     absorbed = twin_next
@@ -1095,38 +1291,72 @@ resolve_vertices(b: *HullBuilder) {
             if max_distance > faces[max_face].max_conflict_distance {
                 faces[max_face].max_conflict_distance = max_distance
                 faces[max_face].max_conflict = vertex
+                touch_face(b, max_face)
             }
         }
     }
 }
 
-// The deleted faces leave the list with their edges; the surviving cone
-// faces join it.
-resolve_faces(b: *HullBuilder) {
+// Every face marked for deletion while one vertex is added. Past the
+// capacity, resolve_faces walks the list instead.
+record_deleted_face(b: *HullBuilder, f: int) {
+    if b.deleted_count == b.deleted_capacity {
+        b.deleted_overflow = true
+        return
+    }
+    deleted = b.deleted_faces as int[]
+    deleted[b.deleted_count] = f
+    b.deleted_count = b.deleted_count + 1
+}
+
+// A deleted face leaves the list with its edges. Each half-edge is owned
+// by one face, so the rings of the dead region retire every interior edge
+// once.
+retire_deleted_face(b: *HullBuilder, face: int) {
     edges = b.edges as QHHalfEdge[]
     faces = b.faces as QHFace[]
+    start = faces[face].edge
+    e = start
+    while true {
+        next = edges[e].next
+        retire_edge(b, e)
+        e = next
+        if e == start { break }
+    }
+    retire_face(b, face)
+}
+
+// The deleted faces leave the list with their edges; the surviving cone
+// faces join it. The deleted faces come from the record, not a walk of
+// the list. They retire in the record's order, which only changes which
+// free slots are handed out next: no slot index reaches the hull (it is
+// packed by walking the face list and each face's ring), so the hulls are
+// the same bit for bit.
+resolve_faces(b: *HullBuilder) {
+    faces = b.faces as QHFace[]
     cone = b.cone as int[]
-    f = faces[b.face_list_head].next
-    while f != b.face_list_head {
-        face = f
-        f = faces[f].next
-        if faces[face].mark == MARK_DELETE && flist_contains(faces, face) {
-            // Each half-edge is owned by one face, so the rings of the dead
-            // region retire every interior edge once.
-            start = faces[face].edge
-            e = start
-            while true {
-                next = edges[e].next
-                retire_edge(b, e)
-                e = next
-                if e == start { break }
-            }
-            retire_face(b, face)
+    if b.deleted_overflow {
+        f = faces[b.face_list_head].next
+        while f != b.face_list_head {
+            face = f
+            f = faces[f].next
+            if faces[face].mark == MARK_DELETE { retire_deleted_face(b, face) }
+        }
+    } else {
+        // A face merged away was retired already: it left the list.
+        deleted = b.deleted_faces as int[]
+        i = 0
+        while i < b.deleted_count {
+            face = deleted[i]
+            if faces[face].mark == MARK_DELETE && flist_contains(faces, face) { retire_deleted_face(b, face) }
+            i = i + 1
         }
     }
+    b.deleted_count = 0
+    b.deleted_overflow = false
     i = 0
     while i < b.cone_count {
-        if faces[cone[i]].mark != MARK_DELETE { flist_push_back(faces, b.face_list_head, cone[i]) }
+        if faces[cone[i]].mark != MARK_DELETE { flist_push_back_stamped(b, cone[i]) }
         i = i + 1
     }
 }
@@ -1229,8 +1459,19 @@ builder_create(count: int, clamped_max: int) -> HullBuilder {
         cone: null, cone_capacity: math.max_int(6, 3 * m - 6), cone_count: 0,
         merged_faces: null, merged_capacity: math.max_int(4, 2 * m - 4), merged_count: 0,
         horizon_stack: null, horizon_stack_capacity: math.max_int(4, 2 * m - 4),
+        queue: null, queue_capacity: 0, queue_count: 0,
+        dirty_faces: null, dirty_capacity: 0, dirty_count: 0, dirty_overflow: false,
+        next_stamp: 0, next_version: 0, use_queue: false, list_face_count: 0,
+        deleted_faces: null, deleted_capacity: 0, deleted_count: 0, deleted_overflow: false,
         final_vertex_count: 0, final_half_edge_count: 0, final_face_count: 0
     }
+    // The face pool is sized for the vertex limit, which a decomposition's
+    // point clouds put in the thousands while their hulls stay small: the
+    // queue and the dirty record come with the switch to the queue, the
+    // queue grows at a rebuild, and the records fall back to a walk of the
+    // list past their end.
+    b.deleted_capacity = FACE_RECORD
+    b.deleted_faces = basics.alloc(b.deleted_capacity * 4)
     vertex_slots = b.vertex_capacity + 2 + b.face_capacity
     b.vertices = basics.alloc(vertex_slots * sizeof(QHVertex))
     b.vertex_list_head = b.vertex_capacity
@@ -1259,6 +1500,9 @@ builder_destroy(b: *HullBuilder) {
     basics.free_bytes(b.cone, b.cone_capacity * 4)
     basics.free_bytes(b.merged_faces, b.merged_capacity * 4)
     basics.free_bytes(b.horizon_stack, b.horizon_stack_capacity * FRAME_INTS * 4)
+    basics.free_bytes(b.queue, b.queue_capacity * sizeof(QHConflictEntry))
+    basics.free_bytes(b.dirty_faces, b.dirty_capacity * 4)
+    basics.free_bytes(b.deleted_faces, b.deleted_capacity * 4)
 }
 
 // --- the hull -------------------------------------------------------------------
