@@ -3023,3 +3023,84 @@ thread, 1200 steps, ms per step; finalize is the profile's `transforms`:
 What stays with wheels on the road is the road meshes' sweeps of every
 shape, each finding its few triangles. Skipping the mesh sweeps altogether
 (an experiment, not a fix) gives the floor: 0.049 ms.
+
+## Convex decomposition (2026-12-15, #391)
+
+`aephysics.decompose` is V-HACD 2 as Blast ships it in PhysX, against the
+reference itself: `target/decompose_vhacd.exe`, built by
+`scripts/build_physx.sh` from Blast's sources with MSVC /O2 as Blast
+compiles them (no OpenMP, no OpenCL), V-HACD's own settings but 8 hulls.
+`bench/decompose.ae` gives both the same OBJ and measures both sets of
+hulls with the same code: the hull count, their vertices, their volume
+(a quickhull of each one's points) over the mesh's (closed meshes only),
+and how far they reach out of the mesh: every vertex and every midpoint of
+two vertices of a hull, 0 inside a closed mesh, else its distance to the
+surface, the worst and the mean. One thread, wall time, fastest of 3.
+
+The meshes: a unit box; an L, a 2 x 1 foot and a 1 x 1 leg, 1 deep; a
+torus, radii 1 and 0.3, 1,024 triangles; a ring, a square-section torus,
+radii 0.8 and 0.2, 384 triangles; and an open shell, a 4 x 1.2 x 1.8 box
+with no floor, one skin of 10 triangles (a car's panels).
+
+| mesh, voxels | hulls (ref / ours) | volume over the mesh's | outside, worst (m) | outside, mean (mm) | time (ms) |
+|---|---|---|---|---|---|
+| box, 100k | 1 / 1 | 1 / 1 | 0 / 0 | 0 / 0 | 110 / 4.7 |
+| L, 100k | 2 / 1 | 0.991 / 1.167 | 0.004 / 0.5 | 0.1 / 36 | 748 / 2.1 |
+| torus, 100k | 7 / 6 | 1.060 / 1.075 | 0.210 / 0.195 | 2.9 / 2.5 | 680 / 297 |
+| ring, 100k | 8 / 8 | 1.367 / 1.186 | 0.088 / 0.065 | 8.1 / 1.5 | 813 / 207 |
+| shell, 100k | 8 / 8 | open | 0.045 / 0.025 | 12.0 / 8.4 | 1015 / 64 |
+| box, 200k | 1 / 1 | 1 / 1 | 0 / 0 | 0 / 0 | 89 / 3.7 |
+| L, 200k | 2 / 2 | 0.991 / 1.008 | 0.004 / 0.025 | 0.1 / 1.1 | 750 / 33 |
+| torus, 200k | 8 / 8 | 0.959 / 1.021 | 0.070 / 0.068 | 1.2 / 1.0 | 1286 / 710 |
+| ring, 200k | 8 / 8 | 1.163 / 1.179 | 0.070 / 0.070 | 3.4 / 1.5 | 1321 / 304 |
+| shell, 200k | 8 / 8 | open | 0.034 / 0.145 | 8.9 / 9.5 | 1429 / 100 |
+| box, 1M | 1 / 1 | 1.000 / 1 | 0 / 0 | 0 / 0 | 176 / 13 |
+| L, 1M | 2 / 2 | 0.997 / 1.005 | 0.015 / 0.015 | 0.3 / 0.6 | 881 / 121 |
+| torus, 1M | 8 / 8 | 1.005 / 1.028 | 0.081 / 0.063 | 1.0 / 1.0 | 4610 / 3004 |
+| ring, 1M | 8 / 8 | 1.080 / 1.158 | 0.076 / 0.071 | 1.9 / 1.9 | 5778 / 1184 |
+| shell, 1M | 8 / 8 | open | 0.015 / 0.014 | 5.3 / 5.0 | 5306 / 270 |
+
+Three of Paddock's car parts (private meshes, not in the repo), 200k
+voxels, one run each:
+
+| part | hulls | volume over the mesh's | outside, worst (m) | outside, mean (mm) | time (ms) |
+|---|---|---|---|---|---|
+| sidepod cover, 17,958 triangles, open | 8 / 8 | open | 0.287 / 0.234 | 36 / 30 | 2716 / 357 |
+| monocoque tub, 12,044 triangles, open | 8 / 8 | open | 0.260 / 0.235 | 33 / 33 | 2544 / 602 |
+| front wing, 1,748 triangles, closed | 3 / 3 | 1.011 / 0.943 | 0.0079 / 0.0006 | 0.42 / 0.001 | 704 / 139 |
+
+What made the difference, each measured on the way:
+
+- **The L at 100k is the reference's accident.** Its grid takes the voxel
+  from the last axis when two extents tie, so an L as wide as deep got 7.5
+  times the voxels asked for (778,240) and split. Ours takes the longest
+  extent and gets 103,455, and a part is split only while its concavity
+  beats its surface voxels' volume (21% of the L's hull at that size), so
+  it stays whole. So does the reference's, on an L 1.9 tall (no tie): one
+  hull, 0.477 m out. Hence the default of 200,000 voxels, not V-HACD's
+  100,000.
+- **Vertices to the nearest point of the mesh.** The reference moves a
+  hull's vertex along the ray from the hull's centre to the hit nearest
+  it, which puts a corner voxel's vertex on a face beside the mesh's
+  corner. The L's hulls at 200k held 0.957 of it that way, 1.008 now; the
+  ring at 100k went from 1.336 to 1.186 (the reference's 1.367).
+- **Only the possible vertices to quickhull.** A voxel between two others
+  on a line of the grid has its corners inside their hull, and so does a
+  corner between two on a line of the corner lattice: the torus at 1M
+  handed 4.5 million points to its 1,297 hulls before the voxel filter,
+  2.5 million after the corner filter, with the same hulls. The time
+  stayed (3.1 s of hulls): what is left is the builder walking every face
+  for each vertex it adds, which a 500-vertex voxel hull pays and a shape's
+  128-vertex hull does not.
+- **The cut search walks the surface voxels and counts the clipped
+  volumes once a part** (an axis's layers summed from the top), where the
+  reference walks every voxel for every plane: with the voxel filter
+  above, the L at 1M fell from 315 to 138 ms.
+
+The shell at 200k is the one row behind: the first cut of a box shell
+costs the same concavity on any axis (the two halves' hulls always fill
+the box), so the balance and symmetry terms choose, and they nearly tie
+between the reference's middle z cut and our y cut at 0.31 m. Ours leaves
+the top panel joined to the walls' upper strips, which no cut within the
+depth left can part. At 100k and 1M ours comes out ahead.
+The hulls are the same bytes at -O0 and -O3 (the test pins the torus's).

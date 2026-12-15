@@ -51,6 +51,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
 | `aephysics.mesh`, `aephysics.height_field`, `aephysics.compound` | triangle meshes, height fields and baked compounds |
+| `aephysics.decompose` | a concave mesh as a few convex hulls (V-HACD), at load time |
 | `aephysics.shape` | collision and query filters (`shape.default_filter`, `shape.default_query_filter`) |
 | `aephysics.material` | `SurfaceMaterial` and `material.default_surface_material` |
 | `aephysics.joint_solver` | each joint kind's accessors: limits, springs, motors, angles, forces |
@@ -572,6 +573,54 @@ material and rest offset can change (`shape_set_density`, `shape_set_filter`, `s
 `shape_set_surface_material`), and so can its geometry
 (`shape_set_sphere`, `shape_set_capsule`, `shape_set_cylinder`,
 `shape_set_hull`, `shape_set_mesh`). `destroy_shape(shape, update_body_mass)` removes one.
+
+### Convex decomposition
+
+A moving body cannot take a triangle mesh: its contacts need volumes. A
+render mesh that is not convex (a chair, a ring, a car's bodywork) is
+given to it as a few convex hulls instead, made once at load time by
+`aephysics.decompose`, the V-HACD 2 that PhysX ships in Blast's authoring
+tools:
+
+```aether
+d = decompose.def()                 // at most 8 hulls from 200,000 voxels; V-HACD's other settings
+d.max_hulls = 8
+parts = decompose.mesh(vertices, vertex_count, indices, triangle_count, &d)
+i = 0
+while i < parts.hull_count {
+    dynamics.create_hull_shape(body, &shape_def, decompose.decomposition_hull(&parts, i))
+    i = i + 1
+}
+decompose.destroy_decomposition(&parts)   // the world kept its own copies
+```
+
+The mesh is voxelised, its voxels split by axis-aligned planes where the
+parts are most concave, the parts' hulls merged down to `max_hulls`, and
+each hull's vertices moved onto the mesh. The triangles are wound
+counter-clockwise; a mesh need not be closed (an open shell's voxels are
+its skin). For static geometry, `decomposition_compound(&parts, material)`
+bakes the hulls into one compound. The same mesh gives the same hulls, bit
+for bit, on every platform, so recordings and snapshots that store them
+replay.
+
+What to set:
+- `max_hulls`: more hulls hug the mesh closer and cost more contacts.
+- `resolution`: the voxels. A part is split only while it is more concave
+  than its surface voxels' volume, so at too few voxels a mild concavity
+  stays whole. The default is 200,000, which splits an L that V-HACD's
+  own 100,000 leaves whole; Blast asks for 1,000,000 (about 5 times the
+  time, closer hulls).
+- `concavity`: a part this concave or less (over the whole mesh's hull
+  volume) is not split.
+- `max_vertices`: a hull's vertex cap (64, and at most what a hull shape
+  holds).
+- `project_vertices`: off leaves the hulls on the voxels' corners, half a
+  voxel out of the mesh.
+
+A torus of 1,024 triangles takes 0.71 s at 200,000 voxels (the reference
+1.29 s); a race car's sidepod cover of 18,000 triangles 0.36 s (2.7 s).
+The numbers against the reference are in
+[bench/RESULTS.md](../bench/RESULTS.md#convex-decomposition-2026-12-15-391).
 
 ### A body with its mass set by hand
 
@@ -2437,6 +2486,17 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   the ones with no triangle in it for all its shapes. The result is the
   same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
   meshes: the sweep's 0.43 ms a step fell to 0.08.
+- **Convex decomposition** (`aephysics.decompose`, #391): Box3D has none;
+  PhysX has V-HACD in Blast. Ported here with three changes, each
+  measured: the grid's voxel is set by the mesh's longest extent (V-HACD
+  takes the last axis's on a tie, which gave an L as wide as deep seven
+  times the voxels asked for), a hull's vertices move to the mesh's nearest point
+  rather than along a ray from its centre (an L's hulls hold 1.008 of its
+  volume, 0.957 by the ray), and the grid grows by an exact cube root
+  rather than libm's pow, so the hulls are the same bytes everywhere. With
+  only the hulls' possible vertices handed to quickhull, it runs 1.5 to 24
+  times faster than the reference. See
+  [Convex decomposition](#convex-decomposition).
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the
   game drives hard does not sink into what it pushes.

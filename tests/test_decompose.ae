@@ -1,0 +1,479 @@
+// Convex decomposition (#391): aephysics.decompose, V-HACD 2 as Blast ships
+// it, on meshes whose right answer is known.
+// - A box stays one hull, the box itself (its vertices moved onto the mesh).
+// - An L (a 2 x 1 foot and a 1 x 1 leg on it, 1 deep) becomes two hulls
+//   that hold it: every point of the L inside one, none bridging its notch,
+//   and their volume within 5% of the L's.
+// - A torus at 8 hulls gives 8, each a valid hull within the torus's
+//   bounds, none over its hole.
+// - The torus again gives the same hulls, byte for byte, and the bytes
+//   pinned here (so every platform and -O level makes the same).
+// - The torus at 4 hulls: its parts merged along the ring, none over the
+//   hole.
+// - A ring of the torus's hulls, one hull shape each on a moving body,
+//   falls around a rod standing through its hole to the ground.
+// - The L's hulls as a static compound: a ray down the notch misses.
+// - A flat square is one plate a voxel thick around it, as in the
+//   reference; no hulls, and nothing read out of range, for a mesh all at
+//   one point, an index out of range or a vertex that is not finite.
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.shape
+import aephysics.compound
+import aephysics.material
+import aephysics.decompose
+import aephysics.dynamics
+import aephysics.physics_world
+
+extern exit(code: int)
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("decompose: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+// --- meshes -------------------------------------------------------------------------------------
+
+struct Mesh {
+    vertices: ptr
+    vertex_count: int
+    indices: ptr
+    triangle_count: int
+    vertex_capacity: int
+    triangle_capacity: int
+}
+
+mesh_create(vertex_capacity: int, triangle_capacity: int) -> Mesh {
+    return Mesh { vertices: basics.alloc(vertex_capacity * sizeof(Vec3)), vertex_count: 0,
+                  indices: basics.alloc(3 * triangle_capacity * 4), triangle_count: 0,
+                  vertex_capacity: vertex_capacity, triangle_capacity: triangle_capacity }
+}
+
+mesh_destroy(m: *Mesh) {
+    basics.free_bytes(m.vertices, m.vertex_capacity * sizeof(Vec3))
+    basics.free_bytes(m.indices, 3 * m.triangle_capacity * 4)
+}
+
+add_vertex(m: *Mesh, p: Vec3) {
+    (m.vertices as Vec3[])[m.vertex_count] = p
+    m.vertex_count = m.vertex_count + 1
+}
+
+add_triangle(m: *Mesh, a: int, b: int, c: int) {
+    indices = m.indices as int[]
+    indices[3 * m.triangle_count] = a
+    indices[3 * m.triangle_count + 1] = b
+    indices[3 * m.triangle_count + 2] = c
+    m.triangle_count = m.triangle_count + 1
+}
+
+volume_of(m: *Mesh) -> float {
+    v = m.vertices as Vec3[]
+    idx = m.indices as int[]
+    total = 0.0
+    t = 0
+    while t < m.triangle_count {
+        total = total + math.dot(v[idx[3 * t]], math.cross(v[idx[3 * t + 1]], v[idx[3 * t + 2]]))
+        t = t + 1
+    }
+    return total / 6.0
+}
+
+// Wound outward.
+orient(m: *Mesh) {
+    if volume_of(m) >= 0.0 { return }
+    idx = m.indices as int[]
+    t = 0
+    while t < m.triangle_count {
+        a = idx[3 * t + 1]
+        idx[3 * t + 1] = idx[3 * t + 2]
+        idx[3 * t + 2] = a
+        t = t + 1
+    }
+}
+
+// A prism of the polygon (xs[i], ys[i]) from z = 0 to 1, its caps fanned
+// from the first corner.
+prism(xs: float[], ys: float[], n: int) -> Mesh {
+    m = mesh_create(2 * n, 4 * n)
+    i = 0
+    while i < n {
+        add_vertex(&m, math.vec3(xs[i], ys[i], 0.0))
+        add_vertex(&m, math.vec3(xs[i], ys[i], 1.0))
+        i = i + 1
+    }
+    i = 1
+    while i < n - 1 {
+        add_triangle(&m, 0, 2 * (i + 1), 2 * i)
+        add_triangle(&m, 1, 2 * i + 1, 2 * (i + 1) + 1)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        a = 2 * i
+        b = 2 * ((i + 1) % n)
+        add_triangle(&m, a, b, b + 1)
+        add_triangle(&m, a, b + 1, a + 1)
+        i = i + 1
+    }
+    orient(&m)
+    return m
+}
+
+make_box() -> Mesh {
+    xs_block = basics.alloc(4 * sizeof(float))
+    ys_block = basics.alloc(4 * sizeof(float))
+    xs = xs_block as float[]
+    ys = ys_block as float[]
+    xs[0] = 0.0
+    ys[0] = 0.0
+    xs[1] = 1.0
+    ys[1] = 0.0
+    xs[2] = 1.0
+    ys[2] = 1.0
+    xs[3] = 0.0
+    ys[3] = 1.0
+    m = prism(xs, ys, 4)
+    basics.free_bytes(xs_block, 4 * sizeof(float))
+    basics.free_bytes(ys_block, 4 * sizeof(float))
+    return m
+}
+
+// The L: x from 0 to 2 for y from 0 to 1, x from 0 to 1 for y from 1 to 2.
+make_l() -> Mesh {
+    xs_block = basics.alloc(6 * sizeof(float))
+    ys_block = basics.alloc(6 * sizeof(float))
+    xs = xs_block as float[]
+    ys = ys_block as float[]
+    xs[0] = 0.0
+    ys[0] = 0.0
+    xs[1] = 2.0
+    ys[1] = 0.0
+    xs[2] = 2.0
+    ys[2] = 1.0
+    xs[3] = 1.0
+    ys[3] = 1.0
+    xs[4] = 1.0
+    ys[4] = 2.0
+    xs[5] = 0.0
+    ys[5] = 2.0
+    m = prism(xs, ys, 6)
+    basics.free_bytes(xs_block, 6 * sizeof(float))
+    basics.free_bytes(ys_block, 6 * sizeof(float))
+    return m
+}
+
+// The torus's 8 hulls' hashes folded (torus_eight), as every platform
+// makes them.
+const TORUS_HULLS_HASH = 4543724715648550996
+
+const MAJOR = 1.0
+const MINOR = 0.3
+
+// A torus about y, centred at the origin: 32 segments around, 16 across.
+make_torus() -> Mesh {
+    around = 32
+    across = 16
+    m = mesh_create(around * across, 2 * around * across)
+    i = 0
+    while i < around {
+        u = math.TWO_PI * (i as float) / (around as float)
+        j = 0
+        while j < across {
+            v = math.TWO_PI * (j as float) / (across as float)
+            ring = MAJOR + MINOR * math.cos_approx(v)
+            add_vertex(&m, math.vec3(ring * math.cos_approx(u), MINOR * math.sin_approx(v), ring * math.sin_approx(u)))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < around {
+        j = 0
+        while j < across {
+            a = i * across + j
+            b = ((i + 1) % around) * across + j
+            c = ((i + 1) % around) * across + (j + 1) % across
+            d = i * across + (j + 1) % across
+            add_triangle(&m, a, b, c)
+            add_triangle(&m, a, c, d)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    orient(&m)
+    return m
+}
+
+run(m: *Mesh, d: *DecomposeDef) -> Decomposition {
+    return decompose.mesh(m.vertices as Vec3[], m.vertex_count, m.indices as int[], m.triangle_count, d)
+}
+
+// --- measures -----------------------------------------------------------------------------------
+
+inside_hull(h: *HullData, p: Vec3, tolerance: float) -> bool {
+    planes = hull.planes(h)
+    f = 0
+    while f < h.face_count {
+        if math.plane_separation(planes[f], p) > tolerance { return false }
+        f = f + 1
+    }
+    return true
+}
+
+inside_any(d: *Decomposition, p: Vec3, tolerance: float) -> bool {
+    n = 0
+    while n < d.hull_count {
+        if inside_hull(decompose.decomposition_hull(d, n), p, tolerance) { return true }
+        n = n + 1
+    }
+    return false
+}
+
+total_volume(d: *Decomposition) -> float {
+    total = 0.0
+    n = 0
+    while n < d.hull_count {
+        total = total + decompose.decomposition_hull(d, n).volume
+        n = n + 1
+    }
+    return total
+}
+
+// Every hull's vertices within the box, grown by `slack`.
+within(d: *Decomposition, lower: Vec3, upper: Vec3, slack: float) -> bool {
+    n = 0
+    while n < d.hull_count {
+        h = decompose.decomposition_hull(d, n)
+        points = hull.points(h)
+        i = 0
+        while i < h.vertex_count {
+            p = points[i]
+            if p.x < lower.x - slack || p.y < lower.y - slack || p.z < lower.z - slack { return false }
+            if p.x > upper.x + slack || p.y > upper.y + slack || p.z > upper.z + slack { return false }
+            i = i + 1
+        }
+        n = n + 1
+    }
+    return true
+}
+
+// --- the checks ---------------------------------------------------------------------------------
+
+box_stays_one() {
+    m = make_box()
+    def = decompose.def()
+    d = run(&m, &def)
+    ensure("a box is one hull (${d.hull_count})", d.hull_count == 1)
+    if d.hull_count == 1 {
+        h = decompose.decomposition_hull(&d, 0)
+        ensure("the box's hull is the box (volume ${h.volume}, ${h.vertex_count} vertices)",
+               math.abs_float(h.volume - 1.0) < 0.000001 && h.vertex_count == 8)
+        ensure("the box's hull is valid", hull.is_valid_hull(h))
+    }
+    decompose.destroy_decomposition(&d)
+    mesh_destroy(&m)
+}
+
+l_two_hulls() {
+    m = make_l()
+    def = decompose.def()
+    d = run(&m, &def)
+    ensure("an L is two hulls (${d.hull_count})", d.hull_count == 2)
+    volume = total_volume(&d)
+    ensure("the L's hulls hold its volume within 5% (${volume} of 3)", volume > 0.95 * 3.0 && volume < 1.05 * 3.0)
+    // Every point of a grid through the L, 5 cm in from its faces, in a hull.
+    covered = true
+    x = 0.05
+    while x < 2.0 {
+        y = 0.05
+        while y < 2.0 {
+            if x < 1.0 || y < 1.0 {
+                z = 0.05
+                while z < 1.0 {
+                    if !inside_any(&d, math.vec3(x, y, z), 0.000001) { covered = false }
+                    z = z + 0.15
+                }
+            }
+            y = y + 0.15
+        }
+        x = x + 0.15
+    }
+    ensure("every point of the L is in a hull", covered)
+    // The notch, 10 cm out of both its faces, in none.
+    ensure("no hull bridges the L's notch", !inside_any(&d, math.vec3(1.1, 1.1, 0.5), 0.0))
+    ensure("the L's hulls stay within it", within(&d, math.vec3_zero(), math.vec3(2.0, 2.0, 1.0), 0.03))
+    decompose.destroy_decomposition(&d)
+    mesh_destroy(&m)
+}
+
+torus_eight() {
+    m = make_torus()
+    def = decompose.def()
+    def.max_hulls = 8
+    d = run(&m, &def)
+    ensure("a torus is 8 hulls (${d.hull_count})", d.hull_count == 8)
+    valid = true
+    n = 0
+    while n < d.hull_count {
+        if !hull.is_valid_hull(decompose.decomposition_hull(&d, n)) { valid = false }
+        n = n + 1
+    }
+    ensure("the torus's hulls are valid", valid)
+    reach = MAJOR + MINOR
+    ensure("the torus's hulls stay within its bounds",
+           within(&d, math.vec3(0.0 - reach, 0.0 - MINOR, 0.0 - reach), math.vec3(reach, MINOR, reach), 0.02))
+    ensure("no hull covers the torus's hole", !inside_any(&d, math.vec3_zero(), 0.0) && !inside_any(&d, math.vec3(0.5, 0.0, 0.0), 0.0))
+    volume = total_volume(&d)
+    mesh_volume = volume_of(&m)
+    ensure("the torus's hulls hold its volume (${volume} of ${mesh_volume})", volume > 0.9 * mesh_volume && volume < 1.15 * mesh_volume)
+
+    again = run(&m, &def)
+    same = again.hull_count == d.hull_count
+    n = 0
+    while same && n < d.hull_count {
+        same = hull.compare_hull_data(decompose.decomposition_hull(&d, n), decompose.decomposition_hull(&again, n))
+        n = n + 1
+    }
+    ensure("the torus decomposes to the same bytes again", same)
+    decompose.destroy_decomposition(&again)
+    // The same bytes on every platform and at every -O: the hulls' hashes,
+    // folded, as this build first made them.
+    folded = 0 as long
+    n = 0
+    while n < d.hull_count {
+        folded = folded * 1099511628211 + hull.hash_hull_data(decompose.decomposition_hull(&d, n))
+        n = n + 1
+    }
+    ensure("the torus's hulls are the pinned bytes (${folded})", folded == TORUS_HULLS_HASH)
+
+    rod_through_ring(&d)
+    decompose.destroy_decomposition(&d)
+    mesh_destroy(&m)
+}
+
+// The torus's hulls on one moving body, 1 m up around a 3 m rod of 20 cm,
+// fall 2 s to the ground: the ring ends on the ground around the rod.
+rod_through_ring(d: *Decomposition) {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    sdef = dynamics.default_shape_def()
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    floor = hull.make_offset_box_hull(10.0, 0.5, 10.0, math.vec3(0.0, 0.0 - 0.5, 0.0))
+    dynamics.create_hull_shape(ground, &sdef, floor)
+    rod = hull.make_offset_box_hull(0.1, 1.5, 0.1, math.vec3(0.0, 1.5, 0.0))
+    dynamics.create_hull_shape(ground, &sdef, rod)
+    ring_def = dynamics.default_body_def()
+    ring_def.kind = dynamics.BODY_DYNAMIC
+    ring_def.position = math.vec3(0.0, 1.0, 0.0)
+    ring = dynamics.create_body(world_id, &ring_def)
+    n = 0
+    while n < d.hull_count {
+        dynamics.create_hull_shape(ring, &sdef, decompose.decomposition_hull(d, n))
+        n = n + 1
+    }
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    step = 0
+    while step < 120 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        step = step + 1
+    }
+    p = dynamics.body_get_position(ring)
+    ensure("the ring falls around the rod to the ground (at ${p.x}, ${p.y}, ${p.z})",
+           p.y > MINOR - 0.05 && p.y < MINOR + 0.05 && math.abs_float(p.x) < 0.3 && math.abs_float(p.z) < 0.3)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(floor)
+    hull.destroy_hull(rod)
+}
+
+// The torus at 4 hulls: its 8 parts merged pairwise, the cheapest first,
+// neighbours along the ring; a merge across the hole would cover it.
+torus_four() {
+    m = make_torus()
+    def = decompose.def()
+    def.max_hulls = 4
+    d = run(&m, &def)
+    ensure("a torus at 4 hulls is 4 (${d.hull_count} from ${d.leaf_count} parts)", d.hull_count == 4 && d.leaf_count > 4)
+    ensure("no merged hull covers the torus's hole", !inside_any(&d, math.vec3_zero(), 0.0))
+    volume = total_volume(&d)
+    mesh_volume = volume_of(&m)
+    ensure("the 4 hulls hold the torus within half again its volume (${volume} of ${mesh_volume})", volume > 0.9 * mesh_volume && volume < 1.5 * mesh_volume)
+    decompose.destroy_decomposition(&d)
+    mesh_destroy(&m)
+}
+
+l_compound() {
+    m = make_l()
+    def = decompose.def()
+    d = run(&m, &def)
+    c = decompose.decomposition_compound(&d, material.default_surface_material())
+    ensure("the L's compound holds its hulls", c != null && c.hull_count == d.hull_count)
+    decompose.destroy_decomposition(&d)
+    if c != null {
+        sh = shape.compound_shape(c)
+        down = math.vec3(0.0, 0.0, 0.0 - 3.0)
+        miss = shape.ray_cast_shape(&sh, math.transform_identity(), math.vec3(1.5, 1.5, 2.0), down, 1.0)
+        hit = shape.ray_cast_shape(&sh, math.transform_identity(), math.vec3(1.5, 0.5, 2.0), down, 1.0)
+        ensure("a ray down the L's notch misses its compound", !miss.hit)
+        ensure("a ray down the L's foot hits its top (fraction ${hit.fraction})", hit.hit && math.abs_float(hit.fraction - 1.0 / 3.0) < 0.01)
+        compound.destroy_compound(c)
+    }
+    mesh_destroy(&m)
+}
+
+no_hulls() {
+    def = decompose.def()
+    m = mesh_create(4, 2)
+    add_vertex(&m, math.vec3(0.0, 0.0, 0.0))
+    add_vertex(&m, math.vec3(1.0, 0.0, 0.0))
+    add_vertex(&m, math.vec3(1.0, 1.0, 0.0))
+    add_vertex(&m, math.vec3(0.0, 1.0, 0.0))
+    add_triangle(&m, 0, 1, 2)
+    add_triangle(&m, 0, 2, 3)
+    d = run(&m, &def)
+    ensure("a flat square is one thin hull (${d.hull_count})", d.hull_count == 1)
+    if d.hull_count == 1 {
+        h = decompose.decomposition_hull(&d, 0)
+        ensure("the square's hull is a plate around it (volume ${h.volume})",
+               h.volume < 0.02 && within(&d, math.vec3_zero(), math.vec3(1.0, 1.0, 0.0), 0.01))
+    }
+    decompose.destroy_decomposition(&d)
+    (m.indices as int[])[5] = 4
+    d = run(&m, &def)
+    ensure("an index out of range gives no hulls", d.hull_count == 0)
+    decompose.destroy_decomposition(&d)
+    (m.indices as int[])[5] = 3
+    (m.vertices as Vec3[])[2] = math.vec3(1.0, 1.0, 0.0 / 0.0)
+    d = run(&m, &def)
+    ensure("a vertex that is not finite gives no hulls", d.hull_count == 0)
+    decompose.destroy_decomposition(&d)
+    i = 0
+    while i < 4 {
+        (m.vertices as Vec3[])[i] = math.vec3(1.0, 2.0, 3.0)
+        i = i + 1
+    }
+    d = run(&m, &def)
+    ensure("a mesh all at one point gives no hulls", d.hull_count == 0)
+    decompose.destroy_decomposition(&d)
+    mesh_destroy(&m)
+}
+
+main() {
+    box_stays_one()
+    l_two_hulls()
+    torus_eight()
+    torus_four()
+    l_compound()
+    no_hulls()
+    println("decompose: ${checks - failures} of ${checks} checks passed")
+    if failures > 0 { exit(1) }
+}

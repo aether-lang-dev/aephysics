@@ -56,6 +56,11 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   curvature's centre along the way it rolls), so a rocker or an egg swings
   at its curvature's period without gaining and a rolling cone stays
   level (#346).
+- **Convex decomposition** (`aephysics.decompose`): a concave render mesh
+  as a few convex hulls for a moving body, V-HACD 2 as PhysX's Blast
+  ships it, bit for bit the same on every platform, 1.5 to 24 times faster
+  than the reference with hulls as close (#391). See
+  [Convex decomposition](docs/guide.md#convex-decomposition).
 - **Threads:** a step runs over any number of worker threads, or on a job
   system the host lends it. The result is the same at any worker count.
 - **Queries:** ray casts, shape casts, overlaps and the character mover,
@@ -286,6 +291,8 @@ ones are not tested.
 The design, and the tests aephysics is held to, are Box3D's, by Erin Catto
 (MIT). Jolt, by Jorrit Rouwe (MIT), is the second baseline. Neither is
 redistributed here: `scripts/fetch_references.sh` fetches both, unmodified,
-into an ignored `reference/`.
+into an ignored `reference/`. The convex decomposition is V-HACD 2, by
+Khaled Mamou (BSD-3-Clause), as NVIDIA's Blast ships it in PhysX, ported
+from the reference and measured against it.
 
 aephysics is by Nicolas Maman, under the [MIT license](LICENSE).
