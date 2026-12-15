@@ -2944,3 +2944,52 @@ default `b3MeshDef`. PhysX's cooking computes active edges unless
 `eDISABLE_ACTIVE_EDGES_PRECOMPUTE` is set, and `mesh_def()` now does the
 same. Box3D's grid, box and wave meshes pass the flag themselves and are
 unchanged.
+
+## Solver iterations per body (2026-12-15, #383)
+
+PhysX's `setSolverIterationCounts`: a body's contacts and joints go to the
+serial overflow and are solved as many times a sub-step as it asks, the
+rest of the world once. Probe for ae3d's car against ragdolls (ae3d#982,
+#1175): a limp 12-bone figure lying on a static ground and a 1380 kg box
+car on four 0.33 m balls dropped onto it, 60 Hz, 4 sub-steps. The fastest
+the car moves up after it lands, m/s (restitution 0):
+
+| | 0.5 m | 1 m | 1.5 m | 2 m | 2.5 m | 3 m |
+|---|---|---|---|---|---|---|
+| bones at 1 and 1 (Box3D's one pass), wide | 0.24 | 0.88 | 1.00 | 1.17 | 2.01 | 2.12 |
+| bones at 1 and 1, scalar | 0.29 | 0.46 | 1.15 | 1.25 | 2.05 | 2.18 |
+| bones at 4 and 4, wide and scalar | 0.077 | 0.023 | 0.079 | 0.19 | 0.45 | 0.32 |
+
+At 3 m, other passes and settings (wide):
+
+| | car up |
+|---|---|
+| bones at 2 and 2 / 8 and 8 | 0.41 / 0.28 |
+| bones at 4 position, 1 velocity / 1 position, 4 velocity | 0.63 / 0.037 |
+| every contact in the world at 4 and 4 (an experiment) | 0.58 |
+| warm starting off | 0.25 |
+| push-out speed 0.5 instead of 3 | 2.01 |
+| loaded contacts on | 2.22 |
+| 8 sub-steps / 16 sub-steps | 0.89 / 0.17 |
+| the same drop beside the figure, on bare ground | 0.000005 |
+
+The spring back is Gauss-Seidel's convergence at a 100:1 mass ratio, not
+the push-out: the impulse that stopped the car is warm-started into the
+next sub-step and one pass cannot take it back through a limb pressed on
+the ground. Box3D lists extreme mass ratios as a limitation
+(docs/loose_ends.md).
+
+Cost, 25 limp figures lying on the ground (325 bodies, about 1300
+contacts and 350 joints), single thread, ms per step over steps 300 to
+600, three runs each:
+
+| bones | step | of it the solve |
+|---|---|---|
+| 1 and 1 | 0.69 to 0.92 | 0.64 |
+| 2 and 2 | 1.52 to 2.14 | 1.74 |
+| 4 and 4 | 2.77 to 3.72 | 3.44 |
+
+Moving the contacts off the colours' wide lanes costs about 0.26 ms of
+it, each further pass in both stages about 0.85 ms: the serial solver's
+65 ns a constraint a pass. Passes are for the bodies that need them.
+With no body asking, the golden trace is bit for bit.
