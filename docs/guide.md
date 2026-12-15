@@ -617,8 +617,8 @@ What to set:
 - `project_vertices`: off leaves the hulls on the voxels' corners, half a
   voxel out of the mesh.
 
-A torus of 1,024 triangles takes 0.71 s at 200,000 voxels (the reference
-1.29 s); a race car's sidepod cover of 18,000 triangles 0.36 s (2.7 s).
+A torus of 1,024 triangles takes 0.23 s at 200,000 voxels (the reference
+1.29 s); a race car's sidepod cover of 18,000 triangles 0.40 s (2.7 s).
 The numbers against the reference are in
 [bench/RESULTS.md](../bench/RESULTS.md#convex-decomposition-2026-12-15-391).
 
@@ -2494,8 +2494,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   rather than along a ray from its centre (an L's hulls hold 1.008 of its
   volume, 0.957 by the ray), and the grid grows by an exact cube root
   rather than libm's pow, so the hulls are the same bytes everywhere. With
-  only the hulls' possible vertices handed to quickhull, it runs 1.5 to 24
-  times faster than the reference. See
+  only the hulls' possible vertices handed to quickhull, and quickhull
+  picking from a queue on large hulls (#393), it runs 4.6 to 30 times
+  faster than the reference. See
   [Convex decomposition](#convex-decomposition).
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the

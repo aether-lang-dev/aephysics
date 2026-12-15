@@ -3061,13 +3061,17 @@ with no floor, one skin of 10 triangles (a car's panels).
 | shell, 1M | 8 / 8 | open | 0.015 / 0.014 | 5.3 / 5.0 | 5306 / 270 |
 
 Three of Paddock's car parts (private meshes, not in the repo), 200k
-voxels, one run each:
+voxels, fastest of three alternated runs of 3. Corrected with #393: the
+rows first published here came from an earlier state of the module (the
+sidepod's 0.234 m, the tub's 0.235 m, the wing's 0.0006 m); these are the
+module as merged, so the sidepod is the one part where ours reaches
+further out:
 
 | part | hulls | volume over the mesh's | outside, worst (m) | outside, mean (mm) | time (ms) |
 |---|---|---|---|---|---|
-| sidepod cover, 17,958 triangles, open | 8 / 8 | open | 0.287 / 0.234 | 36 / 30 | 2716 / 357 |
-| monocoque tub, 12,044 triangles, open | 8 / 8 | open | 0.260 / 0.235 | 33 / 33 | 2544 / 602 |
-| front wing, 1,748 triangles, closed | 3 / 3 | 1.011 / 0.943 | 0.0079 / 0.0006 | 0.42 / 0.001 | 704 / 139 |
+| sidepod cover, 17,958 triangles, open | 8 / 8 | open | 0.287 / 0.305 | 36 / 31 | 2716 / 575 |
+| monocoque tub, 12,044 triangles, open | 8 / 8 | open | 0.260 / 0.198 | 33 / 30 | 2544 / 1187 |
+| front wing, 1,748 triangles, closed | 3 / 3 | 1.011 / 0.942 | 0.0079 / 0.0026 | 0.42 / 0.003 | 704 / 150 |
 
 What made the difference, each measured on the way:
 
@@ -3091,7 +3095,7 @@ What made the difference, each measured on the way:
   2.5 million after the corner filter, with the same hulls. The time
   stayed (3.1 s of hulls): what is left is the builder walking every face
   for each vertex it adds, which a 500-vertex voxel hull pays and a shape's
-  128-vertex hull does not.
+  128-vertex hull does not (#393, below).
 - **The cut search walks the surface voxels and counts the clipped
   volumes once a part** (an axis's layers summed from the top), where the
   reference walks every voxel for every plane: with the voxel filter
@@ -3104,3 +3108,54 @@ between the reference's middle z cut and our y cut at 0.31 m. Ours leaves
 the top panel joined to the walls' upper strips, which no cut within the
 depth left can part. At 100k and 1M ours comes out ahead.
 The hulls are the same bytes at -O0 and -O3 (the test pins the torus's).
+
+## Hull builder on large hulls (2026-12-15, #393)
+
+Quickhull picked each next vertex by walking every face of the hull for
+the farthest conflict, and found the faces a vertex deleted by walking
+every face again: two whole-hull walks a vertex, nothing for a shape's
+hull of a few dozen vertices, most of a decomposition's time for its
+voxel hulls of several hundred (3.1 s of 3.2 s on the torus at 1M).
+
+Past 128 faces the pick now comes from a max-heap of faces by farthest
+conflict, ties to the face that joined the list first (each face is
+stamped when it joins, and the list only grows at its back), so it picks
+the face the walk picked. A face whose farthest conflict changes is
+queued again before the next pick under a new version, and entries of
+older versions are dropped when they reach the top. Below 128 faces the
+walk stays: under that a walk costs less than the heap's upkeep (a
+64-entry heap from the first vertex made 32-vertex hulls of 64 points 65%
+slower). The deleted faces are recorded as they are marked and retired
+from the record. The order they retire in only decides which free slot
+is handed out next, and no slot index reaches a hull (it is packed by
+walking the face list and each face's ring), so every hull is the same
+bit for bit: test_hull pins a 1,024-point sphere and an all-ties lattice
+shell (222 vertices) to the walk's vertices and volume, test_decompose
+pins the torus's hulls, the golden trace holds, and every hash below is
+unchanged.
+
+`bench/decompose.ae`, main against the branch, fastest of 3 (time in
+ms; the reference's times are in the table above):
+
+| mesh | 100k | 200k | 1M |
+|---|---|---|---|
+| torus | 310 / **147** | 572 / **227** | 2950 / **823** |
+| ring | 208 / **160** | 285 / **199** | 1215 / **909** |
+| shell | 62.5 / 62.3 | 92 / 102 | 266 / 263 |
+| L | 2.0 / 2.1 | 31.8 / 33.3 | 119 / 122 |
+| box | 3.5 / 3.3 | 3.3 / 3.3 | 13.6 / 14.9 |
+
+Paddock's parts at 200k, fastest of three alternated runs of 3: sidepod
+cover 575 / **405**, monocoque tub 1187 / **491**, front wing 150 /
+**129** (the reference 2716, 2544, 704). The shell, the L and the box keep
+small hulls and stay where they were (the 10% on the shell at 200k is
+run to run: 92 / 97 and 142 / 137 in two other runs).
+
+`bench/hull.ae`, the hulls the engine builds, best of 5 alternated: 200
+spheres of 64 points to 32 vertices 4.38 / 3.98 ms, 20 cubes of 4,096
+points 5.34 / 5.38 ms, 2,000 boxes 0.831 / 0.835 ms.
+
+What is left on the ring at 1M: adding each vertex (horizon, cone,
+merges, the orphans' new faces) 24% of the samples, the cut search and
+the extreme filter 19%, and 30% outside the executable (the C runtime and
+the system, not broken down here).

@@ -44,7 +44,7 @@ unoptimized build.
 | test | what it holds the engine to |
 |---|---|
 | `test_dynamic_tree` | Box3D's test_dynamic_tree.c: queries against a linear scan, refit and rebuild, save and load, ten corruptions refused, centimetre boxes at 10,000 km |
-| `test_hull` | Box3D's test_hull.c: analytic cubes and tetrahedra, the vertex limit, redundant input, the stress builds |
+| `test_hull` | Box3D's test_hull.c: analytic cubes and tetrahedra, the vertex limit, redundant input, the stress builds; hulls past the conflict queue's start pinned to the face walk's (#393) |
 | `test_distance` | Box3D's test_distance.c, plus spheres and capsules at analytic distances and warm against cold caches |
 | `test_manifold` | Box3D's test_sat.c (the separating axis against a brute-force oracle over 7,000 random pairs) and test_manifold.c's hull, sphere and capsule parts |
 | `test_triangle_manifold` | the triangle parts of Box3D's test_manifold.c |
