@@ -2993,3 +2993,33 @@ Moving the contacts off the colours' wide lanes costs about 0.26 ms of
 it, each further pass in both stages about 0.85 ms: the serial solver's
 65 ns a constraint a pass. Passes are for the bodies that need them.
 With no body asking, the golden trace is bit for bit.
+
+## Continuous sweeps skip far meshes (2026-12-15, #385)
+
+Paddock's race world (41 bodies, 401 shapes, 9 circuit-wide meshes, cars
+at 40 to 80 m/s, 240 Hz, 4 sub-steps) stepped in 0.83 to 1.32 ms, 0.60 to
+0.98 of it "solve", with no joints. `bench/circuit_cars.ae` reproduces it:
+10 cars of a chassis and 36 small parts at 70 m/s over 9 track bands each
+widened to the whole track, 3330 contacts. The solver stages take 0.003 ms;
+the rest of "solve" is finalize's continuous sweep. A body is fast by its
+smallest shape (a 10 cm part at 240 Hz: above about 12 m/s), so every shape
+of a car is swept, and each sweep met all 9 meshes and walked their
+triangle trees to find nothing. At 1 m/s the same world's solve is 0.009 ms.
+
+Now a fast body with several shapes tries its whole sweep against each mesh
+and height field once and skips the ones with no triangle in it. Single
+thread, 1200 steps, ms per step; finalize is the profile's `transforms`:
+
+| world | finalize before | after | step before | after | state hash |
+|---|---|---|---|---|---|
+| 36 parts, 9 meshes (quiet machine) | 0.43 | 0.080 | 0.79 | 0.46 | same |
+| 36 parts, 9 meshes (loaded, 3 runs) | 0.55 to 0.73 | 0.10 to 0.12 | 1.01 to 1.35 | 0.56 to 0.71 | same |
+| 36 parts and 4 wheels on the road (loaded, 3 runs) | 0.79 to 0.89 | 0.30 to 0.32 | 1.60 to 1.77 | 1.11 to 1.20 | same |
+| + a wall hit at 150 m, spin 3 rad/s (quiet) | 0.234 | 0.097 | 0.59 | 0.46 | same |
+| 36 parts, a wall at 60 m, spin 8, 90 m/s (quiet) | 0.249 | 0.095 | 0.65 | 0.47 | same |
+| 8 parts, 4 wheels, 3 meshes, no rays (loaded, 3 runs) | 0.091 to 0.095 | 0.078 | 0.29 to 0.30 | 0.275 to 0.279 | same |
+| chassis only, 9 meshes (one shape: no cull) | 0.025 to 0.028 | 0.027 to 0.030 | 0.059 to 0.063 | 0.057 to 0.062 | same |
+
+What stays with wheels on the road is the road meshes' sweeps of every
+shape, each finding its few triangles. Skipping the mesh sweeps altogether
+(an experiment, not a fix) gives the floor: 0.049 ms.

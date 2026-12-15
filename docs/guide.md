@@ -2428,6 +2428,15 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   sweep CCD does, instead of keeping its speed into the next step's
   contact. No rebound with no restitution, and no tunnelling through a thin
   wall with one sub-step. See [Bodies](#bodies).
+- **Continuous sweeps skip far meshes** (#385). Box3D treats a body as fast
+  by its smallest shape, so a car with small parts sweeps every shape. Each
+  sweep's query finds every mesh whose bounds reach it, and a circuit's
+  meshes span the circuit, so every shape paid a time of impact against
+  every mesh, finding no triangle. Here a fast body with several shapes
+  tries its whole sweep against each mesh and height field once, and skips
+  the ones with no triangle in it for all its shapes. The result is the
+  same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
+  meshes: the sweep's 0.43 ms a step fell to 0.08.
 - **Kinematic-static softness** (`enable_kinematic_static_softness`): a
   kinematic body's contacts take the stiffer static softness, so a body the
   game drives hard does not sink into what it pushes.
