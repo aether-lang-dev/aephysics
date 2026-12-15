@@ -19,7 +19,10 @@
 # target/max_velocity_physx.exe, and the contact force reports
 # bench/contact_force_physx.cpp into target/contact_force_physx.exe, and
 # the penetration queries bench/penetration_physx.cpp into
-# target/penetration_physx.exe.
+# target/penetration_physx.exe, and the convex decomposition bench
+# bench/decompose_vhacd.cpp with Blast's V-HACD sources (as Blast's premake
+# compiles them: every source, no OpenMP, no OpenCL) into
+# target/decompose_vhacd.exe.
 # Windows only: PhysX does not support MinGW.
 #
 #   scripts/build_physx.sh
@@ -51,6 +54,7 @@ vs="$(cygpath -m "$vs")"
 px="$(cygpath -m "$root/reference/physx/physx")"
 lib="$px/lib/bin/win.x86_64.vc143.mt/release"
 obj="$(cygpath -m "$root/reference/physx/out/sdk_source_bin")"
+vhacd="$(cygpath -m "$root/reference/physx/blast/source/sdk/extensions/authoring/VHACD")"
 libs="$lib/PhysXExtensions_static_64.lib $lib/PhysX_static_64.lib $lib/PhysXPvdSDK_static_64.lib $lib/PhysXCommon_static_64.lib $lib/PhysXFoundation_static_64.lib"
 for part in LowLevel LowLevelAABB LowLevelDynamics PhysXTask SceneQuery SimulationController; do
     libs="$libs $obj/$part.dir/release/$part.lib"
@@ -71,6 +75,8 @@ cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/max_velocity_physx.cpp /Fetarget/max_velocity_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/contact_force_physx.cpp /Fetarget/contact_force_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/penetration_physx.cpp /Fetarget/penetration_physx.exe /Fotarget/ /link $libs
+if not exist target\\vhacd mkdir target\\vhacd
+cl /nologo /O2 /MT /EHsc /DNDEBUG /std:c++17 /I$vhacd/inc /I$vhacd/public bench/decompose_vhacd.cpp $vhacd/src/*.cpp /Fetarget/decompose_vhacd.exe /Fotarget/vhacd/
 BAT
 cmd //c "target\build_bake_physx.bat" >/dev/null
 echo "physx built: $PHYSX_REF, target/bake_physx.exe, target/articulation_physx.exe"

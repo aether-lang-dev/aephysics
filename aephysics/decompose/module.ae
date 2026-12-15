@@ -1,0 +1,1563 @@
+// aephysics.decompose -- a concave triangle mesh as a few convex hulls:
+// approximate convex decomposition, run at load time, with no world. A
+// moving body takes the hulls as a hull shape each (a compound has no
+// mass); decomposition_compound makes a static compound of them.
+//
+// The algorithm is V-HACD 2 (Khaled Mamou, BSD 3-clause) as NVIDIA ships it
+// in Blast's authoring extension, the reference this engine is measured
+// against (reference/physx/blast/source/sdk/extensions/authoring/VHACD):
+//
+// 1. The mesh is voxelised: the grid's longest axis starts at 64 cells and
+//    grows (at most five tries) until the voxels number about `resolution`.
+//    A voxel a triangle touches (the triangle and box separating axis test)
+//    is on the surface; the cells a flood fill from the grid's boundary
+//    cannot reach are inside.
+// 2. The voxels are split recursively, to depth log2(max_hulls) + 1. A part
+//    is split while its concavity (its voxels' hull volume minus their
+//    volume, over the whole mesh's hull volume) is above `concavity` and
+//    above the surface voxels' volume. The cut is an axis-aligned plane
+//    between voxel layers: every `plane_downsampling`th layer first, then
+//    the layers around the best. A cut costs the two halves' concavity
+//    (their hulls from the surface voxels by the cut, every 32
+//    x `hull_downsampling`th surface voxel elsewhere, and the parent hull's
+//    vertices on each side), plus `alpha` times their imbalance, plus `beta`
+//    times the cut's alignment with the part's most symmetric axis.
+// 3. The parts' hulls are merged pairwise, cheapest first (the merged hull's
+//    volume over the two hulls'), down to `max_hulls`.
+// 4. Each hull's vertices are moved onto the mesh (when it is within 5% of
+//    the hull's diagonal), and the hull is rebuilt with at most
+//    `max_vertices` vertices.
+//
+// Differences from the reference:
+// - Hulls come from this engine's quickhull (aephysics.hull), not Bullet's
+//   integer hull, so the hulls are not the reference's bit for bit; they are
+//   measured against it (bench/decompose.ae, bench/RESULTS.md).
+// - A hull of voxels is of the corners that can be its vertices, in one
+//   go: the voxels first or last on their lines along all three axes, then
+//   of their corners those first or last on their lattice lines, each
+//   once. The same hull (the others are inside it) from several times
+//   fewer points; the reference hulls every voxel's 8 corners, in clusters
+//   of 65536 points.
+// - A cut's search walks the part's surface voxels only (the reference
+//   walks them all for the clipped volumes, here counted once a part).
+// - No transcendental function: the grid's growth is a cube root by Newton's
+//   method (the reference raises to the 0.33 with libm's pow), so the same
+//   mesh gives the same hulls on every platform. Single threaded.
+// - The cut's clipped volumes and side tests are integer comparisons of a
+//   voxel's layer with the plane's (the reference evaluates the plane at the
+//   voxel's centre; it is never on the plane, so the sides are the same).
+// - The final hull keeps the vertices quickhull adds first, farthest first,
+//   up to `max_vertices` and the engine's hull limits (128 vertices, faces
+//   and edges); the reference keeps the vertices adding the most volume.
+// - A hull's vertex is moved to the mesh's nearest point, not along a ray
+//   from the hull's centre (see project).
+// - Parts left with no voxels give no hull (the reference merges an empty
+//   one).
+// - The voxel's edge is the longest extent's over the grid; the
+//   reference takes the last axis's when two extents tie, which on a mesh
+//   as wide as it is deep and less tall grows the grid twice over on those
+//   two axes.
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.mesh
+import aephysics.triangle_manifold
+import aephysics.material
+import aephysics.compound
+
+exports (
+    DecomposeDef, Decomposition, def, decompose_mesh, destroy_decomposition, decomposition_hull,
+    decomposition_compound
+)
+
+extern memset(block: ptr, value: int, size: int) -> ptr
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+
+// A grid cell's label; 0 is not yet known.
+const OUTSIDE = 1
+const INSIDE = 2
+const SURFACE = 3
+// No voxel line is this long: the empty end of a line's extremes.
+const NO_LAYER = 1073741824
+// The most vertices an intermediate hull keeps: a voxelised sphere's hull at
+// the default resolution has about two thousand.
+const POINT_HULL_CAP = 8192
+// The surface voxels away from a cut that are sampled: one in this many
+// times hull_downsampling.
+const CUT_SAMPLING = 32
+// The grid stays under this many voxels whatever the resolution asked.
+const MAX_RESOLUTION = 16000000
+
+// The parameters, V-HACD's defaults (Parameters::Init) except two:
+// - max_hulls is Blast's 8 (V-HACD's 1024 means no limit);
+// - resolution is 200,000 voxels, not 100,000: at 100,000 the
+//   surface voxels' volume, which a part's concavity must exceed to be
+//   split, keeps a 2 x 1.9 x 1 L whole, in the reference as here (measured,
+//   bench/RESULTS.md); 200,000 splits it and gives a torus its 8 hulls.
+//   Blast asks for 1,000,000.
+struct DecomposeDef {
+    max_hulls: int              // at most this many hulls
+    resolution: int             // about this many voxels
+    concavity: float            // a part this concave or less is not split (over the mesh's hull volume)
+    plane_downsampling: int     // the first search tries every this many layers
+    hull_downsampling: int      // the first search's hulls sample this many times fewer surface voxels
+    alpha: float                // the weight of the halves' imbalance in a cut's cost
+    beta: float                 // the weight of the cut's alignment with the most symmetric axis
+    max_vertices: int           // at most this many vertices a hull (and the engine's limits)
+    project_vertices: bool      // move the hulls' vertices onto the mesh
+}
+
+def() -> DecomposeDef {
+    return DecomposeDef { max_hulls: 8, resolution: 200000, concavity: 0.001, plane_downsampling: 4,
+                          hull_downsampling: 4, alpha: 0.05, beta: 0.05, max_vertices: 64, project_vertices: true }
+}
+
+// The hulls, owned: destroy_decomposition frees them. The counts say what
+// the run did.
+struct Decomposition {
+    hulls: ptr                  // *HullData, hull_count of them
+    hull_count: int
+    leaf_count: int             // the parts the split left, before the merge
+    voxel_count: int
+    grid: int                   // the voxel grid's cells along the mesh's longest axis
+    voxel_volume: float         // the voxels' volume
+    hull_volume: float          // the whole mesh's voxels' hull volume, the measure of concavity
+}
+
+struct Grid {
+    cells: ptr                  // int per cell: 0, OUTSIDE, INSIDE or SURFACE
+    dim0: int
+    dim1: int
+    dim2: int
+    min_bb: Vec3
+    scale: float                // a voxel's edge
+    inv_scale: float
+    surface: int
+    inside: int
+}
+
+struct Voxel {
+    i: int
+    j: int
+    k: int
+    surface: int
+}
+
+// A growable array of points.
+struct Points {
+    data: ptr
+    count: int
+    capacity: int
+}
+
+// A part of the voxels, with its bounds, rounded barycentre, eigenvalues
+// and hull once measured.
+struct Part {
+    voxels: ptr                 // Voxel[]
+    count: int
+    capacity: int
+    surface_count: int
+    lo_i: int
+    lo_j: int
+    lo_k: int
+    hi_i: int
+    hi_j: int
+    hi_k: int
+    bary_i: int
+    bary_j: int
+    bary_k: int
+    eigen: Vec3
+    hull: ptr                   // Vec3[], hull_count of them
+    hull_count: int
+    hull_volume: float
+    measured: bool
+}
+
+struct PartList {
+    data: ptr
+    count: int
+    capacity: int
+}
+
+// A cut between voxel layers index and index + 1 along axis 0, 1 or 2.
+struct Cut {
+    axis: int
+    index: int
+}
+
+// What a run shares: the voxel frame, the mesh's hull volume and scratch.
+struct Context {
+    min_bb: Vec3
+    scale: float
+    unit_volume: float
+    volume0: float
+    scratch: Points             // a hull's input
+    vertices: Points            // a hull's output
+    right: Points
+    left: Points
+    dim0: int
+    dim1: int
+    dim2: int
+    line_i: ptr                 // int per line along i (at j + dim1 k): its first and last voxel's layer
+    line_j: ptr                 // the same along j (at i + dim0 k)
+    line_k: ptr                 // the same along k (at i + dim0 j)
+    corner_i: ptr               // int per corner line along i (at j + (dim1 + 1) k): its first and last corner, and whether each was put out
+    corner_j: ptr               // first and last corner per line along j (at i + (dim0 + 1) k)
+    corner_k: ptr               // first and last corner per line along k (at i + (dim0 + 1) j)
+}
+
+// --- points ----------------------------------------------------------------------------------
+
+points_create(capacity: int) -> Points {
+    c = math.max_int(capacity, 16)
+    return Points { data: basics.alloc(c * sizeof(Vec3)), count: 0, capacity: c }
+}
+
+points_destroy(p: *Points) {
+    if p.data != null { basics.free_bytes(p.data, p.capacity * sizeof(Vec3)) }
+    p.data = null
+    p.count = 0
+    p.capacity = 0
+}
+
+points_reserve(p: *Points, capacity: int) {
+    if capacity <= p.capacity { return }
+    c = math.max_int(capacity, 2 * p.capacity)
+    block = basics.alloc(c * sizeof(Vec3))
+    if p.count > 0 { memcpy(block, p.data, p.count * sizeof(Vec3)) }
+    if p.data != null { basics.free_bytes(p.data, p.capacity * sizeof(Vec3)) }
+    p.data = block
+    p.capacity = c
+}
+
+points_push(p: *Points, v: Vec3) {
+    if p.count == p.capacity { points_reserve(p, p.count + 1) }
+    (p.data as Vec3[])[p.count] = v
+    p.count = p.count + 1
+}
+
+// The hull of `count` points into `out`; its volume, 0 when the points span
+// no volume.
+hull_into(points: ptr, count: int, out: *Points) -> float {
+    out.count = 0
+    if count < 4 { return 0.0 }
+    points_reserve(out, math.min_int(count, POINT_HULL_CAP))
+    r = hull.point_hull(points as Vec3[], count, math.min_int(count, POINT_HULL_CAP), out.data as Vec3[])
+    out.count = r.vertex_count
+    return r.volume
+}
+
+// A copy of the points, exactly sized; null for none.
+copy_points(p: *Points) -> ptr {
+    if p.count == 0 { return null }
+    block = basics.alloc(p.count * sizeof(Vec3))
+    memcpy(block, p.data, p.count * sizeof(Vec3))
+    return block
+}
+
+// --- parts -----------------------------------------------------------------------------------
+
+part_create(capacity: int) -> Part {
+    c = math.max_int(capacity, 16)
+    return Part { voxels: basics.alloc(c * sizeof(Voxel)), count: 0, capacity: c, surface_count: 0,
+                  lo_i: 0, lo_j: 0, lo_k: 0, hi_i: 0, hi_j: 0, hi_k: 0, bary_i: 0, bary_j: 0, bary_k: 0,
+                  eigen: math.vec3_zero(), hull: null, hull_count: 0, hull_volume: 0.0, measured: false }
+}
+
+part_destroy(p: *Part) {
+    if p.voxels != null { basics.free_bytes(p.voxels, p.capacity * sizeof(Voxel)) }
+    if p.hull != null { basics.free_bytes(p.hull, p.hull_count * sizeof(Vec3)) }
+    p.voxels = null
+    p.hull = null
+    p.count = 0
+    p.capacity = 0
+    p.hull_count = 0
+}
+
+part_push(p: *Part, v: Voxel) {
+    if p.count == p.capacity {
+        c = 2 * p.capacity
+        block = basics.alloc(c * sizeof(Voxel))
+        memcpy(block, p.voxels, p.count * sizeof(Voxel))
+        basics.free_bytes(p.voxels, p.capacity * sizeof(Voxel))
+        p.voxels = block
+        p.capacity = c
+    }
+    (p.voxels as Voxel[])[p.count] = v
+    p.count = p.count + 1
+    if v.surface != 0 { p.surface_count = p.surface_count + 1 }
+}
+
+parts_create(capacity: int) -> PartList {
+    c = math.max_int(capacity, 4)
+    return PartList { data: basics.alloc(c * sizeof(Part)), count: 0, capacity: c }
+}
+
+parts_destroy(l: *PartList) {
+    if l.data != null { basics.free_bytes(l.data, l.capacity * sizeof(Part)) }
+    l.data = null
+    l.count = 0
+    l.capacity = 0
+}
+
+parts_push(l: *PartList, p: @keep Part) {
+    if l.count == l.capacity {
+        c = 2 * l.capacity
+        block = basics.alloc(c * sizeof(Part))
+        memcpy(block, l.data, l.count * sizeof(Part))
+        basics.free_bytes(l.data, l.capacity * sizeof(Part))
+        l.data = block
+        l.capacity = c
+    }
+    (l.data as Part[])[l.count] = p
+    l.count = l.count + 1
+}
+
+parts_at(l: *PartList, index: int) -> *Part { return (l.data + index * sizeof(Part)) as *Part }
+
+voxel_coord(v: Voxel, axis: int) -> int {
+    if axis == 0 { return v.i }
+    if axis == 1 { return v.j }
+    return v.k
+}
+
+vec3_axis(v: Vec3, axis: int) -> float {
+    if axis == 0 { return v.x }
+    if axis == 1 { return v.y }
+    return v.z
+}
+
+// The voxel bounds and the barycentre rounded to a layer (ComputeBB).
+compute_bounds(p: *Part) {
+    if p.count == 0 { return }
+    vox = p.voxels as Voxel[]
+    p.lo_i = vox[0].i
+    p.lo_j = vox[0].j
+    p.lo_k = vox[0].k
+    p.hi_i = vox[0].i
+    p.hi_j = vox[0].j
+    p.hi_k = vox[0].k
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0
+    n = 0
+    while n < p.count {
+        v = vox[n]
+        p.lo_i = math.min_int(p.lo_i, v.i)
+        p.lo_j = math.min_int(p.lo_j, v.j)
+        p.lo_k = math.min_int(p.lo_k, v.k)
+        p.hi_i = math.max_int(p.hi_i, v.i)
+        p.hi_j = math.max_int(p.hi_j, v.j)
+        p.hi_k = math.max_int(p.hi_k, v.k)
+        sx = sx + (v.i as float)
+        sy = sy + (v.j as float)
+        sz = sz + (v.k as float)
+        n = n + 1
+    }
+    count = p.count as float
+    p.bary_i = (sx / count + 0.5) as int
+    p.bary_j = (sy / count + 0.5) as int
+    p.bary_k = (sz / count + 0.5) as int
+}
+
+// The covariance of the voxels about the rounded barycentre, its
+// eigenvalues by the reference's Jacobi rotations (ComputePrincipalAxes).
+compute_principal_axes(p: *Part) {
+    if p.count == 0 { return }
+    vox = p.voxels as Voxel[]
+    c00 = 0.0
+    c11 = 0.0
+    c22 = 0.0
+    c01 = 0.0
+    c02 = 0.0
+    c12 = 0.0
+    n = 0
+    while n < p.count {
+        x = (vox[n].i - p.bary_i) as float
+        y = (vox[n].j - p.bary_j) as float
+        z = (vox[n].k - p.bary_k) as float
+        c00 = c00 + x * x
+        c11 = c11 + y * y
+        c22 = c22 + z * z
+        c01 = c01 + x * y
+        c02 = c02 + x * z
+        c12 = c12 + y * z
+        n = n + 1
+    }
+    count = p.count as float
+    p.eigen = diagonalize(c00 / count, c01 / count, c02 / count, c11 / count, c12 / count, c22 / count)
+}
+
+// The diagonal of Q^T A Q for the symmetric A, Q from up to 24 Jacobi
+// rotations driven by a quaternion: the reference's Diagonalize, term for
+// term (the quaternion's components are updated in place, in order, as
+// there).
+diagonalize(a00: float, a01: float, a02: float, a11: float, a12: float, a22: float) -> Vec3 {
+    q0 = 0.0
+    q1 = 0.0
+    q2 = 0.0
+    q3 = 1.0
+    d00 = a00
+    d11 = a11
+    d22 = a22
+    step = 0
+    while step < 24 {
+        sqx = q0 * q0
+        sqy = q1 * q1
+        sqz = q2 * q2
+        sqw = q3 * q3
+        m00 = sqx - sqy - sqz + sqw
+        m11 = 0.0 - sqx + sqy - sqz + sqw
+        m22 = 0.0 - sqx - sqy + sqz + sqw
+        tmp1 = q0 * q1
+        tmp2 = q2 * q3
+        m10 = 2.0 * (tmp1 + tmp2)
+        m01 = 2.0 * (tmp1 - tmp2)
+        tmp1 = q0 * q2
+        tmp2 = q1 * q3
+        m20 = 2.0 * (tmp1 - tmp2)
+        m02 = 2.0 * (tmp1 + tmp2)
+        tmp1 = q1 * q2
+        tmp2 = q0 * q3
+        m21 = 2.0 * (tmp1 + tmp2)
+        m12 = 2.0 * (tmp1 - tmp2)
+        aq00 = m00 * a00 + m10 * a01 + m20 * a02
+        aq01 = m01 * a00 + m11 * a01 + m21 * a02
+        aq02 = m02 * a00 + m12 * a01 + m22 * a02
+        aq10 = m00 * a01 + m10 * a11 + m20 * a12
+        aq11 = m01 * a01 + m11 * a11 + m21 * a12
+        aq12 = m02 * a01 + m12 * a11 + m22 * a12
+        aq20 = m00 * a02 + m10 * a12 + m20 * a22
+        aq21 = m01 * a02 + m11 * a12 + m21 * a22
+        aq22 = m02 * a02 + m12 * a12 + m22 * a22
+        d00 = aq00 * m00 + aq10 * m10 + aq20 * m20
+        d01 = aq00 * m01 + aq10 * m11 + aq20 * m21
+        d02 = aq00 * m02 + aq10 * m12 + aq20 * m22
+        d11 = aq01 * m01 + aq11 * m11 + aq21 * m21
+        d12 = aq01 * m02 + aq11 * m12 + aq21 * m22
+        d22 = aq02 * m02 + aq12 * m12 + aq22 * m22
+        o0 = d12
+        o1 = d02
+        o2 = d01
+        n0 = math.abs_float(o0)
+        n1 = math.abs_float(o1)
+        n2 = math.abs_float(o2)
+        k0 = 2
+        if n0 > n1 && n0 > n2 {
+            k0 = 0
+        } else if n1 > n2 {
+            k0 = 1
+        }
+        k1 = (k0 + 1) % 3
+        k2 = (k0 + 2) % 3
+        ok0 = o2
+        if k0 == 0 { ok0 = o0 }
+        if k0 == 1 { ok0 = o1 }
+        if ok0 == 0.0 { break }
+        dk1 = d22
+        if k1 == 0 { dk1 = d00 }
+        if k1 == 1 { dk1 = d11 }
+        dk2 = d22
+        if k2 == 0 { dk2 = d00 }
+        if k2 == 1 { dk2 = d11 }
+        thet = (dk2 - dk1) / (2.0 * ok0)
+        sgn = 0.0 - 1.0
+        if thet > 0.0 { sgn = 1.0 }
+        thet = thet * sgn
+        root = thet
+        if thet < 1000000.0 { root = math.sqrt_float(thet * thet + 1.0) }
+        t = sgn / (thet + root)
+        c = 1.0 / math.sqrt_float(t * t + 1.0)
+        if c == 1.0 { break }
+        j0 = 0.0
+        j1 = 0.0
+        j2 = 0.0
+        half = sgn * math.sqrt_float((1.0 - c) / 2.0)
+        half = half * (0.0 - 1.0)
+        if k0 == 0 { j0 = half }
+        if k0 == 1 { j1 = half }
+        if k0 == 2 { j2 = half }
+        j3 = math.sqrt_float(1.0 - half * half)
+        if j3 == 1.0 { break }
+        q0 = q3 * j0 + q0 * j3 + q1 * j2 - q2 * j1
+        q1 = q3 * j1 - q0 * j2 + q1 * j3 + q2 * j0
+        q2 = q3 * j2 + q0 * j1 - q1 * j0 + q2 * j3
+        q3 = q3 * j3 - q0 * j0 - q1 * j1 - q2 * j2
+        mq = math.sqrt_float(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3)
+        q0 = q0 / mq
+        q1 = q1 / mq
+        q2 = q2 / mq
+        q3 = q3 / mq
+        step = step + 1
+    }
+    return math.vec3(d00, d11, d22)
+}
+
+// The corners of the selected voxels (indices into vox) that can be a
+// vertex of their hull, each once: in two exact passes, first the voxels
+// first or last on their line along every axis (a voxel between two
+// others on a line has its corners on the segments between theirs), then
+// of those voxels' corners the ones first or last on their line of the
+// corner lattice along every axis (the same argument). The selection is
+// compacted in place to the voxels kept.
+push_extremes(ctx: *Context, vox: Voxel[], selection: int[], count: int, out: *Points) {
+    li = ctx.line_i as int[]
+    lj = ctx.line_j as int[]
+    lk = ctx.line_k as int[]
+    d0 = ctx.dim0
+    d1 = ctx.dim1
+    n = 0
+    while n < count {
+        v = vox[selection[n]]
+        a = 2 * (v.j + d1 * v.k)
+        b = 2 * (v.i + d0 * v.k)
+        c = 2 * (v.i + d0 * v.j)
+        if v.i < li[a] { li[a] = v.i }
+        if v.i > li[a + 1] { li[a + 1] = v.i }
+        if v.j < lj[b] { lj[b] = v.j }
+        if v.j > lj[b + 1] { lj[b + 1] = v.j }
+        if v.k < lk[c] { lk[c] = v.k }
+        if v.k > lk[c + 1] { lk[c + 1] = v.k }
+        n = n + 1
+    }
+    kept = 0
+    n = 0
+    while n < count {
+        v = vox[selection[n]]
+        a = 2 * (v.j + d1 * v.k)
+        b = 2 * (v.i + d0 * v.k)
+        c = 2 * (v.i + d0 * v.j)
+        if (v.i == li[a] || v.i == li[a + 1]) && (v.j == lj[b] || v.j == lj[b + 1]) && (v.k == lk[c] || v.k == lk[c + 1]) {
+            selection[kept] = selection[n]
+            kept = kept + 1
+        }
+        n = n + 1
+    }
+    n = 0
+    while n < count {
+        v = vox[selection[n]]
+        a = 2 * (v.j + d1 * v.k)
+        b = 2 * (v.i + d0 * v.k)
+        c = 2 * (v.i + d0 * v.j)
+        li[a] = NO_LAYER
+        li[a + 1] = 0 - 1
+        lj[b] = NO_LAYER
+        lj[b + 1] = 0 - 1
+        lk[c] = NO_LAYER
+        lk[c + 1] = 0 - 1
+        n = n + 1
+    }
+    // The corners: (i + x, j + y, k + z) for x, y, z in 0, 1, on lattices
+    // one wider; a line along i has a flag per end so a shared corner is
+    // put out once.
+    ci_lines = ctx.corner_i as int[]
+    cj_lines = ctx.corner_j as int[]
+    ck_lines = ctx.corner_k as int[]
+    e0 = d0 + 1
+    e1 = d1 + 1
+    pass = 0
+    while pass < 3 {
+        n = 0
+        while n < kept {
+            v = vox[selection[n]]
+            corner = 0
+            while corner < 8 {
+                ci = v.i + (corner & 1)
+                cj = v.j + ((corner >> 1) & 1)
+                ck = v.k + ((corner >> 2) & 1)
+                a = 4 * (cj + e1 * ck)
+                b = 2 * (ci + e0 * ck)
+                c = 2 * (ci + e0 * cj)
+                if pass == 0 {
+                    if ci < ci_lines[a] { ci_lines[a] = ci }
+                    if ci > ci_lines[a + 1] { ci_lines[a + 1] = ci }
+                    if cj < cj_lines[b] { cj_lines[b] = cj }
+                    if cj > cj_lines[b + 1] { cj_lines[b + 1] = cj }
+                    if ck < ck_lines[c] { ck_lines[c] = ck }
+                    if ck > ck_lines[c + 1] { ck_lines[c + 1] = ck }
+                } else if pass == 1 {
+                    if (cj == cj_lines[b] || cj == cj_lines[b + 1]) && (ck == ck_lines[c] || ck == ck_lines[c + 1]) {
+                        emit = false
+                        if ci == ci_lines[a] {
+                            if ci_lines[a + 2] == 0 {
+                                emit = true
+                                ci_lines[a + 2] = 1
+                                if ci_lines[a + 1] == ci { ci_lines[a + 3] = 1 }
+                            }
+                        } else if ci == ci_lines[a + 1] {
+                            if ci_lines[a + 3] == 0 {
+                                emit = true
+                                ci_lines[a + 3] = 1
+                            }
+                        }
+                        if emit {
+                            s = ctx.scale
+                            m = ctx.min_bb
+                            points_push(out, math.vec3(((ci as float) - 0.5) * s + m.x, ((cj as float) - 0.5) * s + m.y,
+                                                       ((ck as float) - 0.5) * s + m.z))
+                        }
+                    }
+                } else {
+                    ci_lines[a] = NO_LAYER
+                    ci_lines[a + 1] = 0 - 1
+                    ci_lines[a + 2] = 0
+                    ci_lines[a + 3] = 0
+                    cj_lines[b] = NO_LAYER
+                    cj_lines[b + 1] = 0 - 1
+                    ck_lines[c] = NO_LAYER
+                    ck_lines[c + 1] = 0 - 1
+                }
+                corner = corner + 1
+            }
+            n = n + 1
+        }
+        pass = pass + 1
+    }
+}
+
+// A line array of `count` lines of `width` ints, every one empty: no
+// first layer, no last, no flags.
+lines_create(count: int, width: int) -> ptr {
+    block = basics.alloc(width * count * 4)
+    memset(block, 0, width * count * 4)
+    lines = block as int[]
+    n = 0
+    while n < count {
+        lines[width * n] = NO_LAYER
+        lines[width * n + 1] = 0 - 1
+        n = n + 1
+    }
+    return block
+}
+
+// The hull of the part's surface voxels' corners (VoxelSet::ComputeConvexHull
+// with no sampling), into ctx.vertices; its volume.
+part_hull(ctx: *Context, p: *Part) -> float {
+    buffer = &ctx.scratch
+    buffer.count = 0
+    selection_block = basics.alloc(math.max_int(p.surface_count, 1) * 4)
+    selection = selection_block as int[]
+    vox = p.voxels as Voxel[]
+    count = 0
+    n = 0
+    while n < p.count {
+        if vox[n].surface != 0 {
+            selection[count] = n
+            count = count + 1
+        }
+        n = n + 1
+    }
+    push_extremes(ctx, vox, selection, count, buffer)
+    basics.free_bytes(selection_block, math.max_int(p.surface_count, 1) * 4)
+    return hull_into(buffer.data, buffer.count, &ctx.vertices)
+}
+
+// The part's hull measured and kept with it.
+measure(ctx: *Context, p: *Part) {
+    if p.measured { return }
+    compute_bounds(p)
+    compute_principal_axes(p)
+    p.hull_volume = math.abs_float(part_hull(ctx, p))
+    p.hull = copy_points(&ctx.vertices)
+    p.hull_count = ctx.vertices.count
+    p.measured = true
+}
+
+// --- voxelisation ------------------------------------------------------------------------------
+
+// The cube root of a positive x by Newton's method from 1, in arithmetic
+// only, so every platform gets the same bits.
+cube_root(x: float) -> float {
+    if !(x > 0.0) { return 0.0 }
+    y = 1.0
+    step = 0
+    while step < 200 {
+        next = (2.0 * y + x / (y * y)) / 3.0
+        if next == y { break }
+        y = next
+        step = step + 1
+    }
+    return y
+}
+
+axis_test_x(a: float, b: float, fa: float, fb: float, va: Vec3, vb: Vec3) -> bool {
+    pa = a * va.y - b * va.z
+    pb = a * vb.y - b * vb.z
+    lo = math.min_float(pa, pb)
+    hi = math.max_float(pa, pb)
+    rad = fa * 0.5 + fb * 0.5
+    return !(lo > rad || hi < 0.0 - rad)
+}
+
+axis_test_y(a: float, b: float, fa: float, fb: float, va: Vec3, vb: Vec3) -> bool {
+    pa = 0.0 - a * va.x + b * va.z
+    pb = 0.0 - a * vb.x + b * vb.z
+    lo = math.min_float(pa, pb)
+    hi = math.max_float(pa, pb)
+    rad = fa * 0.5 + fb * 0.5
+    return !(lo > rad || hi < 0.0 - rad)
+}
+
+axis_test_z(a: float, b: float, fa: float, fb: float, va: Vec3, vb: Vec3) -> bool {
+    pa = a * va.x - b * va.y
+    pb = a * vb.x - b * vb.y
+    lo = math.min_float(pa, pb)
+    hi = math.max_float(pa, pb)
+    rad = fa * 0.5 + fb * 0.5
+    return !(lo > rad || hi < 0.0 - rad)
+}
+
+// Does the triangle touch the unit box at c (Akenine-Moller's separating
+// axis test, in the reference's order; touching counts).
+tri_box_overlap(c: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> bool {
+    v0 = math.sub(p0, c)
+    v1 = math.sub(p1, c)
+    v2 = math.sub(p2, c)
+    e0 = math.sub(v1, v0)
+    e1 = math.sub(v2, v1)
+    e2 = math.sub(v0, v2)
+    fex = math.abs_float(e0.x)
+    fey = math.abs_float(e0.y)
+    fez = math.abs_float(e0.z)
+    if !axis_test_x(e0.z, e0.y, fez, fey, v0, v2) { return false }
+    if !axis_test_y(e0.z, e0.x, fez, fex, v0, v2) { return false }
+    if !axis_test_z(e0.y, e0.x, fey, fex, v1, v2) { return false }
+    fex = math.abs_float(e1.x)
+    fey = math.abs_float(e1.y)
+    fez = math.abs_float(e1.z)
+    if !axis_test_x(e1.z, e1.y, fez, fey, v0, v2) { return false }
+    if !axis_test_y(e1.z, e1.x, fez, fex, v0, v2) { return false }
+    if !axis_test_z(e1.y, e1.x, fey, fex, v0, v1) { return false }
+    fex = math.abs_float(e2.x)
+    fey = math.abs_float(e2.y)
+    fez = math.abs_float(e2.z)
+    if !axis_test_x(e2.z, e2.y, fez, fey, v0, v1) { return false }
+    if !axis_test_y(e2.z, e2.x, fez, fex, v0, v1) { return false }
+    if !axis_test_z(e2.y, e2.x, fey, fex, v1, v2) { return false }
+    if math.min_float(v0.x, math.min_float(v1.x, v2.x)) > 0.5 || math.max_float(v0.x, math.max_float(v1.x, v2.x)) < 0.0 - 0.5 { return false }
+    if math.min_float(v0.y, math.min_float(v1.y, v2.y)) > 0.5 || math.max_float(v0.y, math.max_float(v1.y, v2.y)) < 0.0 - 0.5 { return false }
+    if math.min_float(v0.z, math.min_float(v1.z, v2.z)) > 0.5 || math.max_float(v0.z, math.max_float(v1.z, v2.z)) < 0.0 - 0.5 { return false }
+    normal = math.cross(e0, e1)
+    vmin = math.vec3(0.5 - v0.x, 0.5 - v0.y, 0.5 - v0.z)
+    vmax = math.vec3(0.0 - 0.5 - v0.x, 0.0 - 0.5 - v0.y, 0.0 - 0.5 - v0.z)
+    if normal.x > 0.0 {
+        vmin.x = 0.0 - 0.5 - v0.x
+        vmax.x = 0.5 - v0.x
+    }
+    if normal.y > 0.0 {
+        vmin.y = 0.0 - 0.5 - v0.y
+        vmax.y = 0.5 - v0.y
+    }
+    if normal.z > 0.0 {
+        vmin.z = 0.0 - 0.5 - v0.z
+        vmax.z = 0.5 - v0.z
+    }
+    if math.dot(normal, vmin) > 0.0 { return false }
+    return math.dot(normal, vmax) >= 0.0
+}
+
+// The grid at `dim` cells along the longest axis (the first of equals): the surface voxels from
+// the triangles, then the outside by a flood fill from the boundary, then
+// the rest inside (Volume::Voxelize).
+voxelize(g: *Grid, vertices: Vec3[], indices: int[], triangle_count: int, lo: Vec3, d: Vec3, dim: int) {
+    r = d.z
+    g.dim0 = 2 + ((dim as float) * d.x / d.z) as int
+    g.dim1 = 2 + ((dim as float) * d.y / d.z) as int
+    g.dim2 = dim
+    if d.x >= d.y && d.x >= d.z {
+        r = d.x
+        g.dim0 = dim
+        g.dim1 = 2 + ((dim as float) * d.y / d.x) as int
+        g.dim2 = 2 + ((dim as float) * d.z / d.x) as int
+    } else if d.y >= d.z {
+        r = d.y
+        g.dim1 = dim
+        g.dim0 = 2 + ((dim as float) * d.x / d.y) as int
+        g.dim2 = 2 + ((dim as float) * d.z / d.y) as int
+    }
+    g.min_bb = lo
+    g.scale = r / ((dim - 1) as float)
+    g.inv_scale = ((dim - 1) as float) / r
+    g.surface = 0
+    g.inside = 0
+    dim0 = g.dim0
+    dim1 = g.dim1
+    dim2 = g.dim2
+    slab = dim0 * dim1
+    cell_count = slab * dim2
+    g.cells = basics.alloc(cell_count * 4)
+    memset(g.cells, 0, cell_count * 4)
+    cells = g.cells as int[]
+    inv = g.inv_scale
+    t = 0
+    while t < triangle_count {
+        p0 = math.mul_sv(inv, math.sub(vertices[indices[3 * t]], lo))
+        p1 = math.mul_sv(inv, math.sub(vertices[indices[3 * t + 1]], lo))
+        p2 = math.mul_sv(inv, math.sub(vertices[indices[3 * t + 2]], lo))
+        i0 = math.min_int((p0.x + 0.5) as int, math.min_int((p1.x + 0.5) as int, (p2.x + 0.5) as int))
+        j0 = math.min_int((p0.y + 0.5) as int, math.min_int((p1.y + 0.5) as int, (p2.y + 0.5) as int))
+        k0 = math.min_int((p0.z + 0.5) as int, math.min_int((p1.z + 0.5) as int, (p2.z + 0.5) as int))
+        i1 = math.max_int((p0.x + 0.5) as int, math.max_int((p1.x + 0.5) as int, (p2.x + 0.5) as int))
+        j1 = math.max_int((p0.y + 0.5) as int, math.max_int((p1.y + 0.5) as int, (p2.y + 0.5) as int))
+        k1 = math.max_int((p0.z + 0.5) as int, math.max_int((p1.z + 0.5) as int, (p2.z + 0.5) as int))
+        if i0 > 0 { i0 = i0 - 1 }
+        if j0 > 0 { j0 = j0 - 1 }
+        if k0 > 0 { k0 = k0 - 1 }
+        if i1 < dim0 { i1 = i1 + 1 }
+        if j1 < dim1 { j1 = j1 + 1 }
+        if k1 < dim2 { k1 = k1 + 1 }
+        i = i0
+        while i < i1 {
+            j = j0
+            while j < j1 {
+                k = k0
+                while k < k1 {
+                    at = i + j * dim0 + k * slab
+                    if cells[at] == 0 {
+                        if tri_box_overlap(math.vec3(i as float, j as float, k as float), p0, p1, p2) {
+                            cells[at] = SURFACE
+                            g.surface = g.surface + 1
+                        }
+                    }
+                    k = k + 1
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        t = t + 1
+    }
+    // The outside: every unlabelled cell 6-connected to the boundary. Each
+    // cell is pushed once, so the stack holds them all at most.
+    stack_block = basics.alloc(cell_count * 4)
+    stack = stack_block as int[]
+    top = 0
+    k = 0
+    while k < dim2 {
+        j = 0
+        while j < dim1 {
+            i = 0
+            while i < dim0 {
+                at = i + j * dim0 + k * slab
+                boundary = i == 0 || j == 0 || k == 0 || i == dim0 - 1 || j == dim1 - 1 || k == dim2 - 1
+                if boundary && cells[at] == 0 {
+                    cells[at] = OUTSIDE
+                    stack[top] = at
+                    top = top + 1
+                    while top > 0 {
+                        top = top - 1
+                        c = stack[top]
+                        ci = c % dim0
+                        cj = (c / dim0) % dim1
+                        ck = c / slab
+                        if ci + 1 < dim0 && cells[c + 1] == 0 {
+                            cells[c + 1] = OUTSIDE
+                            stack[top] = c + 1
+                            top = top + 1
+                        }
+                        if cj + 1 < dim1 && cells[c + dim0] == 0 {
+                            cells[c + dim0] = OUTSIDE
+                            stack[top] = c + dim0
+                            top = top + 1
+                        }
+                        if ck + 1 < dim2 && cells[c + slab] == 0 {
+                            cells[c + slab] = OUTSIDE
+                            stack[top] = c + slab
+                            top = top + 1
+                        }
+                        if ci > 0 && cells[c - 1] == 0 {
+                            cells[c - 1] = OUTSIDE
+                            stack[top] = c - 1
+                            top = top + 1
+                        }
+                        if cj > 0 && cells[c - dim0] == 0 {
+                            cells[c - dim0] = OUTSIDE
+                            stack[top] = c - dim0
+                            top = top + 1
+                        }
+                        if ck > 0 && cells[c - slab] == 0 {
+                            cells[c - slab] = OUTSIDE
+                            stack[top] = c - slab
+                            top = top + 1
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    basics.free_bytes(stack_block, cell_count * 4)
+    at = 0
+    while at < cell_count {
+        if cells[at] == 0 {
+            cells[at] = INSIDE
+            g.inside = g.inside + 1
+        }
+        at = at + 1
+    }
+}
+
+grid_free(g: *Grid) {
+    if g.cells != null { basics.free_bytes(g.cells, g.dim0 * g.dim1 * g.dim2 * 4) }
+    g.cells = null
+}
+
+// --- cuts ------------------------------------------------------------------------------------
+
+// Where the cut lies along its axis.
+cut_position(ctx: *Context, c: Cut) -> float {
+    return ((c.index as float) + 0.5) * ctx.scale + vec3_axis(ctx.min_bb, c.axis)
+}
+
+// The cut with the least cost among `cuts` (ComputeBestClippingPlane): the
+// first of the least, in the list's order. `above` holds, per axis, the
+// part's voxels at or beyond each layer.
+best_cut(ctx: *Context, p: *Part, surface: int[], surface_count: int, selection_right: int[], selection_left: int[],
+         cuts: Cut[], cut_count: int, above: int[], dir_axis: int, w: float, alpha: float, beta: float, sampling: int) -> Cut {
+    best = cuts[0]
+    least = math.MAX_FLOAT
+    vox = p.voxels as Voxel[]
+    hull_points = p.hull as Vec3[]
+    right = &ctx.right
+    left = &ctx.left
+    x = 0
+    while x < cut_count {
+        cut = cuts[x]
+        axis = cut.axis
+        right.count = 0
+        left.count = 0
+        // The surface voxels by the cut all, the others sampled.
+        count_r = 0
+        count_l = 0
+        sr = 0
+        sl = 0
+        n = 0
+        while n < surface_count {
+            c = voxel_coord(vox[surface[n]], axis)
+            if c > cut.index {
+                take = c == cut.index + 1
+                if !take {
+                    sr = sr + 1
+                    if sr == sampling {
+                        take = true
+                        sr = 0
+                    }
+                }
+                if take {
+                    selection_right[count_r] = surface[n]
+                    count_r = count_r + 1
+                }
+            } else {
+                take = c == cut.index
+                if !take {
+                    sl = sl + 1
+                    if sl == sampling {
+                        take = true
+                        sl = 0
+                    }
+                }
+                if take {
+                    selection_left[count_l] = surface[n]
+                    count_l = count_l + 1
+                }
+            }
+            n = n + 1
+        }
+        push_extremes(ctx, vox, selection_right, count_r, right)
+        push_extremes(ctx, vox, selection_left, count_l, left)
+        // The parent hull's vertices, on the plane to both.
+        position = cut_position(ctx, cut)
+        n = 0
+        while n < p.hull_count {
+            d = vec3_axis(hull_points[n], axis) - position
+            if d >= 0.0 { points_push(right, hull_points[n]) }
+            if d <= 0.0 { points_push(left, hull_points[n]) }
+            n = n + 1
+        }
+        volume_left_hull = hull_into(left.data, left.count, &ctx.vertices)
+        volume_right_hull = hull_into(right.data, right.count, &ctx.vertices)
+        lo = p.lo_k
+        if axis == 0 { lo = p.lo_i }
+        if axis == 1 { lo = p.lo_j }
+        span = p.hi_k - p.lo_k + 1
+        if axis == 0 { span = p.hi_i - p.lo_i + 1 }
+        if axis == 1 { span = p.hi_j - p.lo_j + 1 }
+        beyond = cut.index + 1 - lo
+        count_right = 0
+        if beyond < span { count_right = above[axis * (span_cap(p)) + beyond] }
+        volume_right = ctx.unit_volume * (count_right as float)
+        volume_left = ctx.unit_volume * ((p.count - count_right) as float)
+        concavity_left = math.abs_float(volume_left_hull - volume_left) / ctx.volume0
+        concavity_right = math.abs_float(volume_right_hull - volume_right) / ctx.volume0
+        concavity = concavity_left + concavity_right
+        balance = alpha * math.abs_float(volume_left - volume_right) / ctx.volume0
+        dd = 0.0
+        if axis == dir_axis { dd = w }
+        symmetry = beta * dd
+        total = concavity + balance + symmetry
+        if total < least {
+            least = total
+            best = cut
+        }
+        x = x + 1
+    }
+    return best
+}
+
+// The stride of the per-axis counts: the part's widest span.
+span_cap(p: *Part) -> int {
+    return math.max_int(p.hi_i - p.lo_i + 1, math.max_int(p.hi_j - p.lo_j + 1, p.hi_k - p.lo_k + 1))
+}
+
+// above[axis * span_cap + l]: the part's voxels with their layer along the
+// axis at least lo + l.
+count_above(p: *Part, above: int[]) {
+    cap = span_cap(p)
+    memset(above as ptr, 0, 3 * cap * 4)
+    vox = p.voxels as Voxel[]
+    n = 0
+    while n < p.count {
+        above[vox[n].i - p.lo_i] = above[vox[n].i - p.lo_i] + 1
+        above[cap + vox[n].j - p.lo_j] = above[cap + vox[n].j - p.lo_j] + 1
+        above[2 * cap + vox[n].k - p.lo_k] = above[2 * cap + vox[n].k - p.lo_k] + 1
+        n = n + 1
+    }
+    axis = 0
+    while axis < 3 {
+        l = cap - 2
+        while l >= 0 {
+            above[axis * cap + l] = above[axis * cap + l] + above[axis * cap + l + 1]
+            l = l - 1
+        }
+        axis = axis + 1
+    }
+}
+
+axis_lo(p: *Part, axis: int) -> int {
+    if axis == 0 { return p.lo_i }
+    if axis == 1 { return p.lo_j }
+    return p.lo_k
+}
+
+axis_hi(p: *Part, axis: int) -> int {
+    if axis == 0 { return p.hi_i }
+    if axis == 1 { return p.hi_j }
+    return p.hi_k
+}
+
+// The part split by the cut: beyond it to the right, the rest to the left;
+// the layers either side of it become surface (VoxelSet::Clip).
+clip(p: *Part, cut: Cut, right: *Part, left: *Part) {
+    vox = p.voxels as Voxel[]
+    n = 0
+    while n < p.count {
+        v = vox[n]
+        c = voxel_coord(v, cut.axis)
+        if c == cut.index || c == cut.index + 1 { v.surface = 1 }
+        if c > cut.index {
+            part_push(right, v)
+        } else {
+            part_push(left, v)
+        }
+        n = n + 1
+    }
+}
+
+// Split the part in two at its best cut (one level of ComputeACD).
+split(ctx: *Context, p: *Part, concavity: float, d: *DecomposeDef, right: *Part, left: *Part) {
+    // The most symmetric axis: the one whose other two eigenvalues are
+    // closest (ComputePreferredCuttingDirection).
+    ex = p.eigen.x
+    ey = p.eigen.y
+    ez = p.eigen.z
+    vx = (ey - ez) * (ey - ez)
+    vy = (ex - ez) * (ex - ez)
+    vz = (ex - ey) * (ex - ey)
+    dir_axis = 2
+    e = ex * ex + ey * ey
+    v = vz
+    if vx < vy && vx < vz {
+        dir_axis = 0
+        e = ey * ey + ez * ez
+        v = vx
+    } else if vy < vx && vy < vz {
+        dir_axis = 1
+        e = ex * ex + ez * ez
+        v = vy
+    }
+    w = 0.0
+    if e != 0.0 { w = 1.0 - v / e }
+    surface_bytes = math.max_int(p.surface_count, 1) * 4
+    surface_block = basics.alloc(surface_bytes)
+    surface = surface_block as int[]
+    right_block = basics.alloc(surface_bytes)
+    left_block = basics.alloc(surface_bytes)
+    vox = p.voxels as Voxel[]
+    surface_count = 0
+    n = 0
+    while n < p.count {
+        if vox[n].surface != 0 {
+            surface[surface_count] = n
+            surface_count = surface_count + 1
+        }
+        n = n + 1
+    }
+    cap = span_cap(p)
+    above_block = basics.alloc(3 * cap * 4)
+    above = above_block as int[]
+    count_above(p, above)
+    downsampling = math.max_int(d.plane_downsampling, 1)
+    cuts_block = basics.alloc((3 * cap + 2 * downsampling + 1) * sizeof(Cut))
+    cuts = cuts_block as Cut[]
+    cut_count = 0
+    axis = 0
+    while axis < 3 {
+        i = axis_lo(p, axis)
+        while i <= axis_hi(p, axis) {
+            cuts[cut_count] = Cut { axis: axis, index: i }
+            cut_count = cut_count + 1
+            i = i + downsampling
+        }
+        axis = axis + 1
+    }
+    alpha = concavity * d.alpha
+    beta = concavity * d.beta
+    hull_sampling = math.max_int(d.hull_downsampling, 1)
+    best = best_cut(ctx, p, surface, surface_count, right_block as int[], left_block as int[], cuts, cut_count, above, dir_axis, w, alpha, beta, hull_sampling * CUT_SAMPLING)
+    if downsampling > 1 || hull_sampling > 1 {
+        cut_count = 0
+        i = math.max_int(axis_lo(p, best.axis), best.index - downsampling)
+        last = math.min_int(axis_hi(p, best.axis), best.index + downsampling)
+        while i <= last {
+            cuts[cut_count] = Cut { axis: best.axis, index: i }
+            cut_count = cut_count + 1
+            i = i + 1
+        }
+        best = best_cut(ctx, p, surface, surface_count, right_block as int[], left_block as int[], cuts, cut_count, above, dir_axis, w, alpha, beta, CUT_SAMPLING)
+    }
+    basics.free_bytes(cuts_block, (3 * cap + 2 * downsampling + 1) * sizeof(Cut))
+    basics.free_bytes(above_block, 3 * cap * 4)
+    basics.free_bytes(surface_block, surface_bytes)
+    basics.free_bytes(right_block, surface_bytes)
+    basics.free_bytes(left_block, surface_bytes)
+    clip(p, best, right, left)
+}
+
+// --- merging ---------------------------------------------------------------------------------
+
+struct Leaf {
+    points: ptr                 // Vec3[]
+    count: int
+    volume: float
+}
+
+// The hull of the two leaves' vertices into ctx.vertices, a's first; its
+// volume.
+union_hull(ctx: *Context, a: Leaf, b: Leaf) -> float {
+    buffer = &ctx.scratch
+    buffer.count = 0
+    points_reserve(buffer, a.count + b.count)
+    if a.count > 0 { memcpy(buffer.data, a.points, a.count * sizeof(Vec3)) }
+    if b.count > 0 { memcpy(buffer.data + a.count * sizeof(Vec3), b.points, b.count * sizeof(Vec3)) }
+    buffer.count = a.count + b.count
+    return hull_into(buffer.data, buffer.count, &ctx.vertices)
+}
+
+merge_cost(ctx: *Context, a: Leaf, b: Leaf) -> float {
+    return math.abs_float(union_hull(ctx, a, b) - (a.volume + b.volume)) / ctx.volume0
+}
+
+leaf_free(l: Leaf) {
+    if l.points != null { basics.free_bytes(l.points, l.count * sizeof(Vec3)) }
+}
+
+// Merge the cheapest pair until at most max_hulls are left
+// (MergeConvexHulls): the cost is the merged hull's volume over the two;
+// ties go to the pair met first, rows ascending then columns; the merged
+// hull takes the lower slot and the last moves into the higher.
+merge_leaves(ctx: *Context, leaves: Leaf[], count: int, max_hulls: int) -> int {
+    n = count
+    if n <= max_hulls || n <= 1 { return n }
+    costs_block = basics.alloc(count * count * sizeof(float))
+    costs = costs_block as float[]
+    r = 1
+    while r < n {
+        c = 0
+        while c < r {
+            costs[r * count + c] = merge_cost(ctx, leaves[r], leaves[c])
+            c = c + 1
+        }
+        r = r + 1
+    }
+    while n > max_hulls {
+        best_r = 1
+        best_c = 0
+        least = costs[count]
+        r = 1
+        while r < n {
+            c = 0
+            while c < r {
+                if costs[r * count + c] < least {
+                    least = costs[r * count + c]
+                    best_r = r
+                    best_c = c
+                }
+                c = c + 1
+            }
+            r = r + 1
+        }
+        volume = union_hull(ctx, leaves[best_r], leaves[best_c])
+        leaf_free(leaves[best_c])
+        leaves[best_c] = Leaf { points: copy_points(&ctx.vertices), count: ctx.vertices.count, volume: volume }
+        leaf_free(leaves[best_r])
+        last = n - 1
+        n = n - 1
+        // The last hull moves into best_r with its costs, then the merged
+        // hull's costs are measured again.
+        if best_r < last {
+            leaves[best_r] = leaves[last]
+            i = 0
+            while i < n {
+                if i != best_r { set_cost(costs, count, best_r, i, cost_at(costs, count, last, i)) }
+                i = i + 1
+            }
+        }
+        i = 0
+        while i < n {
+            if i != best_c { set_cost(costs, count, best_c, i, merge_cost(ctx, leaves[best_c], leaves[i])) }
+            i = i + 1
+        }
+    }
+    basics.free_bytes(costs_block, count * count * sizeof(float))
+    return n
+}
+
+cost_at(costs: float[], stride: int, a: int, b: int) -> float {
+    if a > b { return costs[a * stride + b] }
+    return costs[b * stride + a]
+}
+
+set_cost(costs: float[], stride: int, a: int, b: int, value: float) {
+    if a > b {
+        costs[a * stride + b] = value
+    } else {
+        costs[b * stride + a] = value
+    }
+}
+
+// --- projection ----------------------------------------------------------------------------------
+
+// The point of the mesh nearest to p, kept while within reach.
+struct Nearest {
+    p: Vec3
+    best: Vec3
+    distance2: float
+}
+
+nearest_visitor(a: Vec3, b: Vec3, c: Vec3, triangle_index: int, context: ptr) -> bool {
+    n = context as *Nearest
+    q = triangle_manifold.closest_point_on_triangle(a, b, c, n.p).point
+    d2 = math.distance_squared(n.p, q)
+    if d2 < n.distance2 {
+        n.distance2 = d2
+        n.best = q
+    }
+    return true
+}
+
+// The leaf's vertices moved onto the mesh: each to the mesh's nearest
+// point when it is within 5% of the hull's diagonal (the reference's
+// m_projectHullVertices moves it along the ray from the hull's centre to
+// the hit nearest it, which lands a corner voxel's vertex on a face beside
+// the mesh's corner, not on it). Points closer than 1% of the diagonal to
+// an earlier one are dropped, as there; into out.
+project(m: mesh.Mesh, l: Leaf, out: *Points) {
+    out.count = 0
+    points = l.points as Vec3[]
+    lower = points[0]
+    upper = points[0]
+    n = 1
+    while n < l.count {
+        lower = math.min_vec3(lower, points[n])
+        upper = math.max_vec3(upper, points[n])
+        n = n + 1
+    }
+    diagonal = math.length(math.sub(upper, lower))
+    reach = 0.05 * diagonal
+    snap = 0.01 * diagonal
+    snap2 = snap * snap
+    span = math.vec3(reach, reach, reach)
+    n = 0
+    while n < l.count {
+        p = points[n]
+        near = Nearest { p: p, best: p, distance2: reach * reach }
+        mesh.query_mesh(m, math.aabb(math.sub(p, span), math.add(p, span)), nearest_visitor, (&near) as ptr)
+        q = near.best
+        kept = true
+        i = 0
+        while i < out.count {
+            if math.distance_squared(q, (out.data as Vec3[])[i]) < snap2 {
+                kept = false
+                break
+            }
+            i = i + 1
+        }
+        if kept { points_push(out, q) }
+        n = n + 1
+    }
+}
+
+// The engine's hull of the points with at most `max_vertices` vertices,
+// fewer when that many would exceed its edge or face limits.
+final_hull(points: ptr, count: int, max_vertices: int) -> *HullData {
+    limit = math.clamp_int(max_vertices, 4, hull.MAX_HULL_VERTICES)
+    while limit >= 4 {
+        h = hull.create_hull(points as Vec3[], count, limit)
+        if h != null { return h }
+        limit = limit - 4
+    }
+    return null
+}
+
+// --- the decomposition --------------------------------------------------------------------------
+
+empty_decomposition() -> Decomposition {
+    return Decomposition { hulls: null, hull_count: 0, leaf_count: 0, voxel_count: 0, grid: 0, voxel_volume: 0.0, hull_volume: 0.0 }
+}
+
+// The mesh (counter-clockwise triangles, three indices each) as at most
+// d.max_hulls convex hulls. None when the mesh has no volume to voxelise:
+// fewer than one triangle, an index out of range, a vertex not finite, or
+// all of it on one plane.
+decompose_mesh(vertices: Vec3[], vertex_count: int, indices: int[], triangle_count: int, d: *DecomposeDef) -> Decomposition {
+    result = empty_decomposition()
+    if vertices == null || indices == null || vertex_count < 3 || triangle_count < 1 { return result }
+    n = 0
+    while n < 3 * triangle_count {
+        if indices[n] < 0 || indices[n] >= vertex_count { return result }
+        n = n + 1
+    }
+    lo = vertices[0]
+    hi = vertices[0]
+    n = 0
+    while n < vertex_count {
+        if !math.is_valid_vec3(vertices[n]) { return result }
+        lo = math.min_vec3(lo, vertices[n])
+        hi = math.max_vec3(hi, vertices[n])
+        n = n + 1
+    }
+    extent = math.sub(hi, lo)
+    if !(extent.x > 0.0) && !(extent.y > 0.0) && !(extent.z > 0.0) { return result }
+    resolution = math.clamp_int(d.resolution, 64, MAX_RESOLUTION)
+    max_hulls = math.max_int(d.max_hulls, 1)
+
+    // 1. The grid: from 64 cells on the longest axis, grown towards the
+    // resolution at most five times.
+    g = Grid { cells: null, dim0: 0, dim1: 0, dim2: 0, min_bb: lo, scale: 0.0, inv_scale: 0.0, surface: 0, inside: 0 }
+    dim = 64
+    attempt = 0
+    while attempt < 5 {
+        attempt = attempt + 1
+        voxelize(&g, vertices, indices, triangle_count, lo, extent, dim)
+        filled = g.surface + g.inside
+        if filled == 0 { break }
+        next = ((dim as float) * cube_root((resolution as float) / (filled as float)) + 0.5) as int
+        if filled < resolution && attempt < 5 && g.surface < resolution / 8 && next != dim && next >= 2 {
+            grid_free(&g)
+            dim = next
+        } else {
+            break
+        }
+    }
+    ctx = Context { min_bb: g.min_bb, scale: g.scale, unit_volume: g.scale * g.scale * g.scale, volume0: 1.0,
+                    scratch: points_create(1024), vertices: points_create(1024), right: points_create(1024),
+                    left: points_create(1024), dim0: g.dim0, dim1: g.dim1, dim2: g.dim2,
+                    line_i: lines_create(g.dim1 * g.dim2, 2), line_j: lines_create(g.dim0 * g.dim2, 2), line_k: lines_create(g.dim0 * g.dim1, 2),
+                    corner_i: lines_create((g.dim1 + 1) * (g.dim2 + 1), 4), corner_j: lines_create((g.dim0 + 1) * (g.dim2 + 1), 2),
+                    corner_k: lines_create((g.dim0 + 1) * (g.dim1 + 1), 2) }
+    root = part_create(g.surface + g.inside)
+    cells = g.cells as int[]
+    i = 0
+    while i < g.dim0 {
+        j = 0
+        while j < g.dim1 {
+            k = 0
+            while k < g.dim2 {
+                label = cells[i + j * g.dim0 + k * g.dim0 * g.dim1]
+                if label == INSIDE { part_push(&root, Voxel { i: i, j: j, k: k, surface: 0 }) }
+                if label == SURFACE { part_push(&root, Voxel { i: i, j: j, k: k, surface: 1 }) }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    result.grid = dim
+    result.voxel_count = root.count
+    result.voxel_volume = ctx.unit_volume * (root.count as float)
+    grid_free(&g)
+
+    // 2. The split, level by level.
+    depth = 1
+    hull_count = 2
+    while max_hulls > hull_count {
+        depth = depth + 1
+        hull_count = hull_count * 2
+    }
+    depth = depth + 1
+    finals = parts_create(16)
+    inputs = parts_create(2)
+    parts_push(&inputs, root)
+    first = true
+    level = 0
+    failed = false
+    while level < depth && inputs.count > 0 {
+        level = level + 1
+        next_parts = parts_create(2 * inputs.count)
+        q = 0
+        while q < inputs.count {
+            p = parts_at(&inputs, q)
+            measure(&ctx, p)
+            if first {
+                ctx.volume0 = p.hull_volume
+                result.hull_volume = p.hull_volume
+                first = false
+                if !(ctx.volume0 > 0.0) { failed = true }
+            }
+            volume = ctx.unit_volume * (p.count as float)
+            concavity = 0.0
+            error = 0.0
+            if !failed {
+                concavity = math.abs_float(p.hull_volume - volume) / ctx.volume0
+                error = 1.01 * ctx.unit_volume * (p.surface_count as float) / ctx.volume0
+            }
+            if !failed && concavity > d.concavity && concavity > error {
+                right = part_create(p.count / 2)
+                left = part_create(p.count / 2)
+                split(&ctx, p, concavity, d, &right, &left)
+                parts_push(&next_parts, left)
+                parts_push(&next_parts, right)
+                part_destroy(p)
+            } else {
+                parts_push(&finals, (p as Part[])[0])
+            }
+            q = q + 1
+        }
+        parts_destroy(&inputs)
+        inputs = next_parts
+    }
+    q = 0
+    while q < inputs.count {
+        parts_push(&finals, (parts_at(&inputs, q) as Part[])[0])
+        q = q + 1
+    }
+    parts_destroy(&inputs)
+
+    // 3. The leaves' hulls, the empty parts dropped, merged down to max_hulls.
+    leaves_bytes = math.max_int(finals.count, 1) * sizeof(Leaf)
+    leaves_block = basics.alloc(leaves_bytes)
+    leaves = leaves_block as Leaf[]
+    leaf_count = 0
+    q = 0
+    while q < finals.count {
+        p = parts_at(&finals, q)
+        if !failed && p.count > 0 {
+            measure(&ctx, p)
+            if p.hull_count >= 4 {
+                leaves[leaf_count] = Leaf { points: p.hull, count: p.hull_count, volume: p.hull_volume }
+                p.hull = null
+                p.hull_count = 0
+                leaf_count = leaf_count + 1
+            }
+        }
+        part_destroy(p)
+        q = q + 1
+    }
+    parts_destroy(&finals)
+    result.leaf_count = leaf_count
+    kept = merge_leaves(&ctx, leaves, leaf_count, max_hulls)
+
+    // 4. The vertices onto the mesh, and the engine's hulls.
+    mesh_data = null as *MeshData
+    if d.project_vertices && kept > 0 {
+        md = mesh.def()
+        md.vertices = vertices as ptr
+        md.indices = indices as ptr
+        md.vertex_count = vertex_count
+        md.triangle_count = triangle_count
+        md.identify_edges = false
+        mesh_data = mesh.create_mesh(&md, null, 0)
+    }
+    result.hulls = basics.alloc(math.max_int(kept, 1) * sizeof(ptr))
+    out_hulls = result.hulls as ptr[]
+    projected = points_create(64)
+    q = 0
+    while q < kept {
+        l = leaves[q]
+        h = null as *HullData
+        if mesh_data != null {
+            project(mesh.mesh(mesh_data, math.vec3_one()), l, &projected)
+            h = final_hull(projected.data, projected.count, d.max_vertices)
+        }
+        if h == null { h = final_hull(l.points, l.count, d.max_vertices) }
+        if h != null {
+            out_hulls[result.hull_count] = h as ptr
+            result.hull_count = result.hull_count + 1
+        }
+        leaf_free(l)
+        q = q + 1
+    }
+    points_destroy(&projected)
+    if mesh_data != null { mesh.destroy_mesh(mesh_data) }
+    basics.free_bytes(leaves_block, leaves_bytes)
+    points_destroy(&ctx.scratch)
+    points_destroy(&ctx.vertices)
+    points_destroy(&ctx.right)
+    points_destroy(&ctx.left)
+    basics.free_bytes(ctx.line_i, 2 * ctx.dim1 * ctx.dim2 * 4)
+    basics.free_bytes(ctx.line_j, 2 * ctx.dim0 * ctx.dim2 * 4)
+    basics.free_bytes(ctx.line_k, 2 * ctx.dim0 * ctx.dim1 * 4)
+    basics.free_bytes(ctx.corner_i, 4 * (ctx.dim1 + 1) * (ctx.dim2 + 1) * 4)
+    basics.free_bytes(ctx.corner_j, 2 * (ctx.dim0 + 1) * (ctx.dim2 + 1) * 4)
+    basics.free_bytes(ctx.corner_k, 2 * (ctx.dim0 + 1) * (ctx.dim1 + 1) * 4)
+    return result
+}
+
+decomposition_hull(d: *Decomposition, index: int) -> *HullData {
+    if index < 0 || index >= d.hull_count { return null }
+    return (d.hulls as ptr[])[index] as *HullData
+}
+
+destroy_decomposition(d: *Decomposition) {
+    if d.hulls == null { return }
+    hulls = d.hulls as ptr[]
+    n = 0
+    while n < d.hull_count {
+        hull.destroy_hull(hulls[n] as *HullData)
+        n = n + 1
+    }
+    basics.free_bytes(d.hulls, math.max_int(d.hull_count, 1) * sizeof(ptr))
+    d.hulls = null
+    d.hull_count = 0
+}
+
+// A compound of the hulls, each in place, all with the one material; null
+// for no hulls. The hulls are copied: the decomposition can go.
+decomposition_compound(d: *Decomposition, m: SurfaceMaterial) -> *CompoundData {
+    if d.hull_count == 0 { return null }
+    block = basics.alloc(d.hull_count * sizeof(CompoundHullDef))
+    defs = block as CompoundHullDef[]
+    n = 0
+    while n < d.hull_count {
+        defs[n] = compound.hull_def(decomposition_hull(d, n), math.transform_identity(), m)
+        n = n + 1
+    }
+    cd = compound.def()
+    cd.hulls = block
+    cd.hull_count = d.hull_count
+    c = compound.create_compound(&cd)
+    basics.free_bytes(block, d.hull_count * sizeof(CompoundHullDef))
+    return c
+}

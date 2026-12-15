@@ -78,6 +78,7 @@ unoptimized build.
 | `test_solver_iterations` | PhysX's per-body solver iteration counts (#383), wide and scalar: a 1380 kg car dropped 1 to 3 m onto a limp figure springs back up past 1.5 m/s with one pass and under 0.4 with the bones at 4 and 4, hardly at all on bare ground; a 200 kg weight on ten 0.5 kg links stretches less at 8 passes; the settings read back, refused at 0 and 256, kept by a snapshot; a resting box's contact moved to the overflow and back keeps it resting; set and unset before stepping, bit for bit |
 | `test_impact_response` | PhysX's sweep CCD response (#343): the reference's rebound and one-sub-step tunnelling with it off; on, a box at 10 to 240 m/s at rest at a 2 cm wall with 4 sub-steps or 1; restitution 0.5 giving half the speed back; a ball leaving a floor rolling at 5/7 of its slide; a kinematic wall's speed; a bullet on a dynamic body as the reference; the impulse cap; the impact's hit event; the setting and its snapshot |
 | `test_continuous_cull` | The continuous sweep's mesh culling (#385): a body at 90 m/s with a 10 cm part under a 1 m box stops at a wall mesh only the part reaches, whose bounds reach the box too (the box alone sails past); the part lands on a height field patch whose bounds run on under the box as holes; a spinning body stops at a wall; each beside a circuit-wide mesh the sweep culls |
+| `test_decompose` | Convex decomposition (#391), V-HACD 2 as Blast ships it: a box stays one hull, the box; an L becomes two hulls holding every point of it, none over its notch, within 5% of its volume; a torus at 8 hulls gives 8 valid ones in its bounds, none over its hole, the same bytes again and the bytes pinned for every platform and -O; at 4 hulls its parts merge along the ring; the torus's hulls as hull shapes on a body fall around a rod through its hole to the ground; the L's static compound lets a ray down the notch through; a flat square is one plate a voxel thick; no hulls for a mesh at one point, an index out of range or a vertex not finite |
 | `test_rounded_cylinder` | PhysX's cylinder core with a margin (#341): mass to Steiner's volume and sliced moments; bounds tilted 45 degrees; rays on the side, cap and rim's torus to round-off, alone and in a compound; 200 rays against marching the solid, rays grazing each rim a micrometre inside and outside its outline, and a grid of rays' shadow against the closed form (#355); overlaps past the sharp corner; resting heights; a sharp puck stopped by a 1.5 cm step and a rounded one riding over it; a ball rolling off the rounded rim, on a compound's child to the bit; refusals and a snapshot round trip |
 | `test_ellipsoid` | PhysX's ellipsoid core (#342): mass and moments against elliptic slices; exact tilted bounds; the spheroids' closed-form areas and the shadow; rays on the axes and along a surface normal, a cast ball, overlaps; the rolling-ball certificate apart and overlapping; resting heights on a box and a mesh; pads stacked on pads and under a box, a cylinder, a static ball and a static capsule; tipped near upright it falls over; the sweep stopping it at a 2 cm wall at 120 m/s where it touches; refusals, a set and a snapshot round trip |
 | `test_rounded_box` | PhysX's box core with a margin (#351): mass and moments against rows sliced from the solid, sharp and rounded; exact turned bounds; the area as the volume's growth; shadows against a grid of 90000 parallel rays; 400 rays against marching the solid; a ray at an edge and at a corner's inside; a cast ball; a ball clear of a rounded corner it would overlap sharp; flat on a box and a mesh, a stack of three asleep; resting on a ball, a capsule, a cylinder, an ellipsoid, a cone's base and another rounded box; riding up a 3 mm step a sharp box stops at; the sweep stopping it at a 2 cm wall at 120 m/s; refusals, a set and a snapshot round trip |
@@ -166,6 +167,20 @@ scripts/build_physx.sh
 target/articulation_physx.exe           # bench/articulation.ae's scenes at PhysX's recommended setting
 target/articulation_physx.exe 4 tgs 1 1 # at aephysics's budget: four sub-steps, one iteration
 ae build bench/articulation.ae -o target/articulation && target/articulation
+```
+
+It builds the convex decomposition's reference too, Blast's V-HACD as
+Blast compiles it, into `target/decompose_vhacd.exe`. `bench/decompose.ae`
+writes its meshes as OBJ, the reference decomposes one into a file with
+its hulls and time, and the bench measures both sets of hulls the same
+way (count, volume over the mesh's, how far out of the mesh they reach,
+time):
+
+```sh
+ae build bench/decompose.ae -o target/decompose
+WRITE_OBJ=1 target/decompose            # aephysics alone; writes target/decompose_<mesh>.obj
+target/decompose_vhacd.exe target/decompose_torus.obj target/torus.bin 8 200000 3
+MESH_FILE=target/torus.bin target/decompose   # the reference's hulls and ours, side by side
 ```
 
 Every pair runs the same scene through the same code path in both engines,
