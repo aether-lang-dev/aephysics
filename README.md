@@ -67,6 +67,12 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
 - **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a
   body): PhysX's per-body caps, held each sub-step with the world's
   (#369). See [Speed caps](docs/guide.md#speed-caps).
+- **Solver iterations per body** (`position_iterations`,
+  `velocity_iterations`): PhysX's `setSolverIterationCounts`. A body's
+  contacts and joints are solved as many times a sub-step as it asks, the
+  rest of the world once: a car landing on a limp figure no longer springs
+  back off it (2.12 m/s up after a 3 m drop, 0.32 with the bones at 4)
+  (#383). See [Solver iterations per body](docs/guide.md#solver-iterations-per-body).
 - **Contact force reports** (`contact_force_threshold` on a body): PhysX's
   threshold force events, a pair of bodies pressed past a force (begin),
   still pressed (persist), or let go (end), on every solver path where

@@ -767,6 +767,58 @@ scalar paths:
   10.7, the cube sinks into the ground at -0.625 m/s after 0.1 s, the
   6.25 m/s^2 the difference gives.
 
+### Solver iterations per body
+
+PhysX's `setSolverIterationCounts` (#383): `BodyDef.position_iterations` and
+`velocity_iterations`, 1 to 255, 1 by default, with
+`body_set_solver_iterations(body, position, velocity)`,
+`body_get_position_iterations` and `body_get_velocity_iterations`,
+recorded and kept in snapshots. The solver takes one pass over each
+contact and joint a sub-step, as Box3D does. That cannot carry a heavy
+body's impulse through a light one: a car landing on a limp figure lying
+on the ground stops on it, and the impulse that stopped it comes back in
+the next sub-step through a limb one hundredth of its mass, so the car
+springs back up (Box3D lists extreme mass ratios as a limitation).
+
+A dynamic body that asks for more has its contacts and joints solved
+serially, in the graph's overflow, each as many times a sub-step as the
+more demanding of its two bodies asks: `position_iterations` times in the
+pass that pushes out of overlaps, `velocity_iterations` times in the relax
+pass. The rest of the world keeps its one pass. A change moves the body's
+contacts and joints at once. A body asking for 1 and 1 is the reference's,
+bit for bit. Set the light side (the figure's bones, not the car):
+
+```aether
+b = 0
+while b < human.BONE_COUNT {
+    dynamics.body_set_solver_iterations(human.bone_at(&figure, b).body_id, 4, 4)
+    b = b + 1
+}
+```
+
+Measured in tests/test_solver_iterations.ae (60 Hz, 4 sub-steps, the
+wide and scalar paths alike). A 1380 kg car dropped 1, 2 and 3 m onto a
+limp figure on the ground moves up after landing:
+
+| the figure's bones | 1 m | 2 m | 3 m |
+|---|---|---|---|
+| 1 and 1 (Box3D's one pass) | 0.88 m/s | 1.17 | 2.12 |
+| 2 and 2 | 0.20 | 0.74 | 0.41 |
+| 4 and 4 | 0.023 | 0.19 | 0.32 |
+| 8 and 8 | 0.0006 | 0.11 | 0.28 |
+
+The same car landing on bare ground moves up at most 0.06 m/s. Passes do
+not stiffen a soft joint: a 200 kg weight on ten 0.5 kg links stretches
+the chain 0.85 m at one pass and 0.70 at eight, because most of it is the
+joints' spring, sized to the light links.
+
+The cost is the serial solver's, about 65 ns a constraint a pass, where
+the colours' wide passes share out over lanes and threads. In
+bench numbers, 25 limp figures lying on the ground (1300 contacts, 350
+joints) step in 0.7 to 0.9 ms with their bones at 1 and 1, 1.5 to 2.1 at
+2 and 2 and 2.8 to 3.7 at 4 and 4 (single thread, three runs each). Ask for passes on the bodies that need
+them: the figures a car is about to reach, not a whole crowd.
+
 ### Speed caps
 
 PhysX's `setMaxLinearVelocity` and `setMaxAngularVelocity` (#369):
