@@ -397,8 +397,16 @@ cheaper: under plain GJK and EPA a box resting on an ellipsoid pad sinks
 ball falls back to GJK and EPA.
 
 Its contact is predicted through the sub-steps from the centre of the ball
-that fits its surface where it touches (its radius of curvature there,
-abc / |Rn|²), as a wheel's is from its axle. The continuous sweep takes a
+that fits its surface where it touches, as a wheel's is from its axle. At
+rest that ball's radius is the curvature's geometric mean, abc / |Rn|².
+While it rolls it is the normal curvature's along the way its point moves,
+1 / (|Rn| tᵀR⁻²t) for the tangent t the bodies' spin across the normal
+gives (Euler's), and its lever turns with the body about that centre
+(#346). At an egg's end that centre holds still to first order (an
+ellipse's evolute has a cusp there), so a rocking egg swings as a ball
+rocker does: 0.052 rad after 10 s at 60 Hz from 0.052, where it reached
+0.16. An egg rolling on its side rides 0.07 mm off the ground, as it rests,
+where the mean's radius (0.3 for the side's 0.2) held it 0.44 mm up. The continuous sweep takes a
 42-cornered polytope around it (an icosphere's corners and edge middles
 scaled by the radii and pushed out by the icosphere's inradius, at most 7%
 past it), so a fast one stops no later than it would: thrown at a 2 cm
@@ -434,11 +442,11 @@ the body; the lever the normal row pushes at was held where the step
 began, a sub-step behind, and it pumped the rocker to 0.19 rad in 10 s at
 60 Hz (0.40 with stale points). Turned, the rocker never swings past its
 start: 0.048 rad after 10 s at 60 Hz and 0.051 at 480 Hz, from 0.052, and
-a wheel's or a capsule's rocker the same. A cone's side, an ellipsoid's
-ball of curvature and a face keep their levers: their core is one length
+a wheel's or a capsule's rocker the same. A cone's side and a face keep their levers: their core is one length
 for a line or a patch, not a point of the body, and turned with the body
-it pumped a rolling cone (106% of its energy after 10 s) and bounced the
-egg. The egg still gains, 0.16 rad after 10 s at 60 Hz
+it pumped a rolling cone (106% of its energy after 10 s). An ellipsoid's
+turns about its curvature's centre along the way it rolls (#346, above),
+and an egg tipped 3 degrees never swings past its start
 (`tests/test_rolling_contact.ae`).
 
 **Cones (#350).** `create_cone_shape(body, &def, c, rounding)` takes a
