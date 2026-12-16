@@ -2878,3 +2878,20 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   flat lies inside a level area, so such a contact on it is dropped;
   borders, ridges and steps keep Box3D's rule. PhysX 5.13 fixed the same
   kind of ghost in its mesh contacts.
+- **No ghosts at a flat inner edge or corner (#418).** Box3D gives a hull
+  touching a triangle on one of the hull's faces that face's normal, and
+  past an edge or a corner of the triangle the direction between the
+  closest points. Where the surface runs on flat beyond that feature (an
+  edge flat against its neighbour, within 5 degrees, a corner both of
+  whose edges here are, or a seam of #412), that normal is a ghost: a
+  rounded hull's sloping face over an inner edge of a flat road held it
+  off along the slope and threw it up as it slid along the edge, and a
+  hull just past a triangle's corner was pushed back against its motion.
+  A car's floor sliding along a painted line at 47 m/s was thrown 1.7 m.
+  There the contact takes the triangle's normal, each point's separation
+  its height over the triangle's plane, and only the points within the
+  speculative distance, as PhysX 5.13 gives a convex's contacts on a mesh
+  the triangle's normal. A normal within the 5 degrees is left alone, and
+  so is everything at a border, a ridge or a step. A box balanced on its
+  edge over an inner edge of a flat mesh now rests on the floor's normal,
+  where Box3D gives each face at the box's edge its own.

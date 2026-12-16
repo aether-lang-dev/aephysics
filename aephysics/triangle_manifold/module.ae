@@ -76,6 +76,9 @@ const FLAT_EDGE1 = 0x11
 const FLAT_EDGE2 = 0x22
 const FLAT_EDGE3 = 0x44
 const ALL_FLAT_EDGES = 0x77
+// The cosine of the angle within which two triangles' edge is flat (the
+// mesh and height field builders' 5 degrees).
+const FLAT_COS = 0.9962
 
 // The closest point of a triangle to a point, and which feature it is on.
 struct TrianglePoint {
@@ -560,9 +563,78 @@ query_triangle_and_hull_edges(t: *TriangleData, h: *HullData) -> SeparatingAxis 
     return result
 }
 
+// Whether the surface runs on flat past a triangle's feature (#418): an
+// edge flat against its neighbour, or a vertex both of whose edges here
+// are. A contact there whose normal is not the triangle's is a ghost:
+// the surface continues level beyond the feature, so a rounded hull's
+// sloping face over an inner edge of a flat road, or a hull just past a
+// corner of the triangle, would be held off along a slope or sideways
+// and thrown up or stopped as it slides by.
+flat_feature(flags: int, feature: int) -> bool {
+    flat1 = (flags & FLAT_EDGE1) == FLAT_EDGE1
+    flat2 = (flags & FLAT_EDGE2) == FLAT_EDGE2
+    flat3 = (flags & FLAT_EDGE3) == FLAT_EDGE3
+    if feature == FEATURE_EDGE1 { return flat1 }
+    if feature == FEATURE_EDGE2 { return flat2 }
+    if feature == FEATURE_EDGE3 { return flat3 }
+    if feature == FEATURE_VERTEX1 { return flat1 && flat3 }
+    if feature == FEATURE_VERTEX2 { return flat1 && flat2 }
+    if feature == FEATURE_VERTEX3 { return flat2 && flat3 }
+    return false
+}
+
+// The feature of the triangle a hull face (its outward plane) meets: its
+// vertices nearest the plane, within the slop. FEATURE_TRIANGLE_FACE when
+// the face lies along the whole triangle.
+hull_face_support(t: *TriangleData, ref_plane: Plane) -> int {
+    s1 = math.plane_separation(ref_plane, t.v1)
+    s2 = math.plane_separation(ref_plane, t.v2)
+    s3 = math.plane_separation(ref_plane, t.v3)
+    low = math.min_float(s1, math.min_float(s2, s3)) + math.LINEAR_SLOP
+    near1 = s1 <= low
+    near2 = s2 <= low
+    near3 = s3 <= low
+    if near1 && near2 && near3 { return FEATURE_TRIANGLE_FACE }
+    if near1 && near2 { return FEATURE_EDGE1 }
+    if near2 && near3 { return FEATURE_EDGE2 }
+    if near3 && near1 { return FEATURE_EDGE3 }
+    if near1 { return FEATURE_VERTEX1 }
+    if near2 { return FEATURE_VERTEX2 }
+    return FEATURE_VERTEX3
+}
+
+// A manifold at a flat feature given the triangle's normal, as PhysX 5.13
+// gives a convex's contacts on a mesh the triangle's normal: each point
+// (on the hull) separated by its height over the triangle's plane, and
+// only the points within `reach` of it kept, as PhysX keeps those within
+// its contact distance. A hull face's far clip points, speculative along
+// the face, would stand high over the plane, and the cull to four, which
+// keeps the widest, could lose the touching ones for them. The feature
+// stays what it was, so the mesh's own rules still hold back an edge or
+// a corner of a triangle inside a flat area.
+// A normal within the edges' flatness (5 degrees, as a flat edge's
+// neighbour may bend) of the triangle's is no ghost and is left alone.
+level_on_flat(m: *LocalManifold, plane: Plane, reach: float) {
+    if math.dot(m.normal, plane.normal) > FLAT_COS { return }
+    m.normal = plane.normal
+    kept = 0
+    i = 0
+    while i < m.point_count {
+        p = manifold.point(m, i)
+        p.separation = math.plane_separation(plane, p.point)
+        if p.separation <= reach {
+            manifold.set_manifold_point(m, kept, p)
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    m.point_count = kept
+}
+
 // The triangle clipped to a hull face (the reference): the points pushed
 // onto the hull face, the pairs flipped, the normal from the triangle to
-// the hull. Returns the clipped separation.
+// the hull, or the triangle's where the face meets it only at a flat
+// feature (level_on_flat). Returns the clipped separation.
 collide_hull_face(m: *LocalManifold, point_capacity: int, t: *TriangleData, h: *HullData, query: SeparatingAxis,
                   cache: *SATCache, enable_speculative: bool) -> float {
     reach = manifold.speculative_distance()
@@ -626,6 +698,7 @@ collide_hull_face(m: *LocalManifold, point_capacity: int, t: *TriangleData, h: *
     m.point_count = final_count
     m.normal = math.neg(ref_plane.normal)
     m.feature = FEATURE_HULL_FACE
+    if flat_feature(t.flags, hull_face_support(t, ref_plane)) { level_on_flat(m, t.plane, speculative) }
     cache.separation = min_separation
     cache.kind = AXIS_FACE_B
     cache.index_a = query.index_a
@@ -706,7 +779,7 @@ collide_triangle_face(m: *LocalManifold, point_capacity: int, t: *TriangleData, 
 
 // The edge contact: the closest points of the triangle edge and hull edge
 // lines, if within both segments.
-collide_triangle_and_hull_edges(m: *LocalManifold, capacity: int, triangle_point: Vec3, triangle_edge_vector: Vec3, h: *HullData,
+collide_triangle_and_hull_edges(m: *LocalManifold, capacity: int, t: *TriangleData, triangle_point: Vec3, triangle_edge_vector: Vec3, h: *HullData,
                                 query: SeparatingAxis, cache: *SATCache) {
     edges = hull.edges(h)
     points = hull.points(h)
@@ -727,6 +800,10 @@ collide_triangle_and_hull_edges(m: *LocalManifold, capacity: int, triangle_point
     m.normal = query.normal
     m.point_count = 1
     m.feature = edge_feature(query.index_a)
+    if flat_feature(t.flags, m.feature) {
+        set_point(m, 0, result.point2, separation, manifold.make_feature_pair(FEATURE_SHAPE_A, query.index_a, FEATURE_SHAPE_B, query.index_b))
+        level_on_flat(m, t.plane, manifold.speculative_distance())
+    }
 }
 
 // A triangle (in the hull's frame) against the hull. The cache's last
@@ -812,7 +889,7 @@ collide_triangle_and_hull(m: *LocalManifold, capacity: int, v1: Vec3, v2: Vec3, 
                 if math.abs_float(cache.separation - separation) < linear_slop {
                     edge_query = SeparatingAxis { normal: math.neg(axis), separation: separation, index_a: index_a, index_b: index_b, kind: AXIS_EDGE_PAIR }
                     local_cache = copy_of(cache)
-                    collide_triangle_and_hull_edges(m, capacity, tri_point, tri_edge, hull_b, edge_query, &local_cache)
+                    collide_triangle_and_hull_edges(m, capacity, &t, tri_point, tri_edge, hull_b, edge_query, &local_cache)
                     if m.point_count > 0 { return }
                 }
             }
@@ -829,7 +906,7 @@ collide_triangle_and_hull(m: *LocalManifold, capacity: int, v1: Vec3, v2: Vec3, 
     } else if cache.kind == AXIS_MANUAL_EDGE_PAIR {
         query = query_triangle_and_hull_edges(&t, hull_b)
         if query.index_a != NULL_INDEX {
-            collide_triangle_and_hull_edges(m, capacity, triangle_vertex(&t, query.index_a), triangle_edge(&t, query.index_a), hull_b, query, cache)
+            collide_triangle_and_hull_edges(m, capacity, &t, triangle_vertex(&t, query.index_a), triangle_edge(&t, query.index_a), hull_b, query, cache)
         }
         return
     }
@@ -877,7 +954,7 @@ collide_triangle_and_hull(m: *LocalManifold, capacity: int, v1: Vec3, v2: Vec3, 
         if (m.point_count == 0 && edge_query.separation > max_face_separation) ||
            (m.point_count == 1 && edge_query.separation > clip_separation + linear_slop) {
             m.point_count = 0
-            collide_triangle_and_hull_edges(m, capacity, triangle_vertex(&t, edge_query.index_a), triangle_edge(&t, edge_query.index_a), hull_b, edge_query, cache)
+            collide_triangle_and_hull_edges(m, capacity, &t, triangle_vertex(&t, edge_query.index_a), triangle_edge(&t, edge_query.index_a), hull_b, edge_query, cache)
         }
     }
 
@@ -892,6 +969,7 @@ collide_triangle_and_hull(m: *LocalManifold, capacity: int, v1: Vec3, v2: Vec3, 
             m.feature = get_triangle_feature(&simplex_cache)
             m.normal = output.normal
             set_point(m, 0, output.point_b, output.distance, manifold.feature_pair_single())
+            if flat_feature(triangle_flags, m.feature) { level_on_flat(m, plane, speculative) }
         }
         manifold.clear_sat_cache(cache)
     }
