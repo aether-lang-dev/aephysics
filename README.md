@@ -34,7 +34,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   stops at), convex hulls (quickhull),
   triangle meshes (a closed one also as a dynamic body's concave shape, its
   mass from its triangles, and with a signed distance field resting on
-  other meshes and height fields as PhysX's SDF meshes do, #415), height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
+  other meshes and height fields as PhysX's SDF meshes do, #415; a hull
+  sliding over a flat inner edge or corner takes the triangle's normal
+  there, as PhysX does, not a ghost one, #418), height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
   off as the spring's frequency and damping say), and PhysX's torsional

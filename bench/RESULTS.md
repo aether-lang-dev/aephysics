@@ -3735,3 +3735,64 @@ pairing any two surfaces).
 
 The determinism trace is unchanged (1341 lines): no scene of it has two
 surfaces meeting.
+
+## No ghosts at a flat inner edge or corner (2026-12-16, #418)
+
+A car's floor (44 convex pieces whose edges turn up
+in arcs and whose diffuser's tunnels rise), was thrown up crossing a
+flush seam that a plain box crosses cleanly (#412). Taken apart, the
+seams were not the cause: the same kick came over one mesh holding the
+three strips, and over one mesh with a single inner edge along the way
+(0.36 m/s). Two of Box3D's triangle against hull contacts were ghosts
+where the surface runs on flat past the triangle's feature:
+
+- the hull's face nearest the triangle as the axis: a 20 degree face of
+  the arcs over the line's flat border was held off along its own slope
+  (normal 0.34, 0.94), and as the floor slid on, the border's point sank
+  under the face's plane and the floor rose;
+- the GJK fallback beside a triangle's corner: the asphalt's corner at
+  the seam pushed a piece 7 cm away almost straight back (normal 0.20,
+  0.06, -0.98), 19,724 N s in one step, and a car at 47 m/s stopped.
+
+PhysX 5.13 gives a convex face's contacts on a mesh the triangle's normal
+and tests only active edges. Here a hull face, edge pair or GJK contact
+at a flat feature (an edge flat within 5 degrees, a corner both of whose
+edges are, or a seam) more than 5 degrees off the triangle's normal takes
+that normal, each point's separation its height over the plane, and only
+the points within the speculative distance (Box3D keeps a face's far clip
+points, which stood up to 1.9 m over the plane and could cost the cull
+the touching ones). The feature stays, so the mesh's rules still hold
+back an edge or a corner of a triangle inside a flat area.
+
+The issue's repro (the floor's 44 pieces, one 505 kg body with a
+car's inertia, 2 g, 120 Hz, 4 sub-steps; the same scene in
+plain aephysics), most upward speed after settling:
+
+| road | speed | across, yaw | before | after |
+|---|---|---|---|---|
+| seam, rows 4 m against 1 m | 15 m/s | 1 m/s, 0 deg | 0.96 m/s, 54 mm | 0.0001 m/s |
+| | | 3 m/s, 0 deg | 1.24 m/s, 61 mm | 0.0001 m/s |
+| | | 1 m/s, 2 deg | 0.53 m/s, 21 mm | 0.0001 m/s |
+| | | 3 m/s, 2 deg | 1.29 m/s, 40 mm | 0.0001 m/s |
+| | | 1 m/s, 5 deg | 0.0001 m/s | 0.0001 m/s |
+| | | 3 m/s, 5 deg | 0.69 m/s, 32 mm | 0.0001 m/s |
+| | 47 m/s | 1 m/s, 0 deg | 1.28 m/s, 91 mm | 0.0002 m/s |
+| | | 3 m/s, 0 deg | 0.57 m/s, 19 mm | 0.0001 m/s |
+| | | 1 m/s, 2 deg | 1.04 m/s, 61 mm | 0.0003 m/s |
+| | | 3 m/s, 2 deg | 1.74 m/s, 160 mm | 0.0002 m/s |
+| | | 1 m/s, 5 deg | 0.0003 m/s | 0.0003 m/s |
+| | | 3 m/s, 5 deg | 1.72 m/s, 188 mm | 0.0001 m/s |
+| one mesh | 15 and 47 m/s | 1 m/s, 2 deg | 0.0002 m/s | 0.0002 m/s |
+| seam, one hull of all the points | 15 m/s | 1 m/s, 2 deg | 0.0002 m/s | 0.0002 m/s |
+| | 47 m/s | 1 m/s, 2 deg | 5.54 m/s, 1.70 m | 0.0022 m/s |
+
+The test's own rounded floor (tests/test_mesh_seams.ae, a slab with 5 cm
+arcs and a rising back, a car's mass) across the road of rows at 3 m/s:
+0.23 m/s before, under 0.01 after. A box tilted 45 degrees on an inner
+edge of a flat grid rests on one cluster with the grid's normal, where
+Box3D gives the two faces at its edge each their own.
+
+The determinism trace changes in one scene, the wave pile on a height
+field whose edges bend up to the 5 degrees: it sleeps at step 325 where
+it slept at 320 (converting every flat feature's contact, the 5 degrees
+included, made it 362). The other scenes are unchanged.
