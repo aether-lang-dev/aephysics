@@ -195,25 +195,46 @@ scratch_ready() {
     }
 }
 
-// The triangles under the convex shape's world bounds, kept while the
-// shape stays inside the bounds they were last queried with (enlarged
-// by the margin and the speculative distance); a refresh keeps each
-// surviving triangle's warm start.
-refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bounds: AABB) -> int {
+// The triangles under the convex shape's bounds, kept while the shape
+// stays inside the bounds they were last queried with (enlarged by the
+// margin and the speculative distance); a refresh keeps each surviving
+// triangle's warm start. A fixed mesh's (on a static body: `fixed`) are
+// kept in the world, as the reference keeps every mesh's, and dropped
+// when the mesh is moved (invalidate_body_contacts). A moving mesh's are
+// kept in its own frame (#407): in the world they would hold the
+// triangles of where the mesh was while the shape stood still, and a
+// kinematic mesh would pass through a shape at rest.
+refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bounds: AABB, fixed: bool) -> int {
     reach = manifold.speculative_distance()
-    if math.aabb_contains(cache.query_bounds, bounds) { return REFRESH_KEPT }
+    to_local = xf_a
+    shape_bounds = bounds
+    if fixed == false {
+        to_local = math.invert_transform(xf_a)
+        shape_bounds = math.aabb_transform(to_local, bounds)
+    }
+    if math.aabb_contains(cache.query_bounds, shape_bounds) { return REFRESH_KEPT }
     scratch_ready()
     radius = MAX_AABB_MARGIN + reach
     extension = math.vec3(radius, radius, radius)
     previous = cache.query_bounds
-    cache.query_bounds = AABB { lower: math.sub(bounds.lower, extension), upper: math.add(bounds.upper, extension) }
-    to_local = math.invert_transform(xf_a)
-    local_bounds = math.aabb_transform(to_local, cache.query_bounds)
+    cache.query_bounds = AABB { lower: math.sub(shape_bounds.lower, extension), upper: math.add(shape_bounds.upper, extension) }
+    // A fixed, unrotated mesh's room is kept in the world too (#406): the
+    // box is tried there, with no move into the mesh's frame.
+    in_world = fixed && mesh_shape.kind == KIND_MESH && xf_a.q.x == 0.0 && xf_a.q.y == 0.0 && xf_a.q.z == 0.0
+    if in_world && mesh.room_holds(cache.query_bounds, cache.room) {
+        cache.count = 0
+        return REFRESH_ROOM
+    }
+    local_bounds = cache.query_bounds
+    if fixed {
+        to_local = math.invert_transform(xf_a)
+        local_bounds = math.aabb_transform(to_local, cache.query_bounds)
+    }
     q = TriangleQuery { indices: triangle_indices(), capacity: MAX_MESH_CONTACT_TRIANGLES, count: 0 }
     if mesh_shape.kind == KIND_MESH {
         // Inside the room the last empty query proved, this one finds no
         // triangle either: the walk is skipped, with what it would leave.
-        if mesh.room_holds(local_bounds, cache.room) {
+        if in_world == false && mesh.room_holds(local_bounds, cache.room) {
             cache.count = 0
             return REFRESH_ROOM
         }
@@ -224,7 +245,9 @@ refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bou
         if previous.lower.x <= previous.upper.x { ahead = math.mul_sv(ROOM_STEPS, math.sub(math.aabb_center(cache.query_bounds), math.aabb_center(previous))) }
         side = math.vec3(ROOM_SIDE, ROOM_SIDE, ROOM_SIDE)
         room = AABB { lower: math.sub(math.add(cache.query_bounds.lower, math.min_vec3(ahead, math.vec3_zero())), side), upper: math.add(math.add(cache.query_bounds.upper, math.max_vec3(ahead, math.vec3_zero())), side) }
-        cache.room = mesh.query_mesh_room(mesh_shape.mesh, local_bounds, math.aabb_transform(to_local, room), collect_triangle, (&q) as ptr)
+        if fixed { room = math.aabb_transform(to_local, room) }
+        proved = mesh.query_mesh_room(mesh_shape.mesh, local_bounds, room, collect_triangle, (&q) as ptr)
+        if in_world { cache.room = world_room(proved, xf_a.p) } else { cache.room = proved }
     } else {
         height_field.query_height_field(mesh_shape.height_field, local_bounds, collect_triangle, (&q) as ptr)
     }
@@ -253,6 +276,22 @@ refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bou
     if triangle_count > 0 { memcpy(cache.triangles, matched_caches(), triangle_count * sizeof(TriangleCache)) }
     cache.count = triangle_count
     return REFRESH_WALKED
+}
+
+// A room proven in an unrotated mesh's frame, moved into the world by
+// the mesh's position p: a box it holds, moved back as refresh_cache
+// moves it (its centre less p, its half extents kept), is inside the
+// room. Taken in by what the rounding of that move and of the narrowing
+// to floats could add; empty when nothing is left.
+world_room(room: AABBf, p: Vec3) -> AABBf {
+    lower = math.add(math.widen3(room.lower), p)
+    upper = math.add(math.widen3(room.upper), p)
+    reach = math.max_element(math.max_vec3(math.abs_vec3(lower), math.abs_vec3(upper)))
+    shrink = 1.0e-6 + 2.4e-7 * reach
+    lower = math.add(lower, math.vec3(shrink, shrink, shrink))
+    upper = math.sub(upper, math.vec3(shrink, shrink, shrink))
+    if (lower.x < upper.x && lower.y < upper.y && lower.z < upper.z) == false { return math.aabbf_empty() }
+    return AABBf { lower: math.narrow3(lower), upper: math.narrow3(upper) }
 }
 
 // --- the seams -------------------------------------------------------------------------------------
@@ -523,10 +562,10 @@ struct Tentative {
 // drops a cached edge axis (a fast hull can turn around an edge and
 // tunnel); enable_speculative keeps points ahead of contact.
 compute_mesh_manifolds(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, convex: *Shape, xf_b: Transform,
-                       bounds_b: AABB, is_fast: bool, enable_speculative: bool, arena: *Arena) -> MeshManifolds {
+                       bounds_b: AABB, is_fast: bool, enable_speculative: bool, fixed: bool, arena: *Arena) -> MeshManifolds {
     scratch_ready()
     result = MeshManifolds { clusters: null, cluster_count: 0, sat_calls: 0, sat_cache_hits: 0 }
-    refresh_cache(cache, mesh_shape, xf_a, bounds_b)
+    refresh_cache(cache, mesh_shape, xf_a, bounds_b, fixed)
     triangle_count = cache.count
     if triangle_count == 0 { return result }
 

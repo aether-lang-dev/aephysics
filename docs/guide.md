@@ -2581,6 +2581,22 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   inside it the walk is skipped, with the same result bit for bit. Ten
   37-shape cars over nine circuit-wide meshes: collide 0.33 ms a step to
   0.27, the step 10% cheaper; 24 cars 0.81 to 0.66.
+- **Fast cars over fixed meshes** (#406). A fixed mesh (on a static
+  body) with no rotation keeps its proven empty rooms in the world, so a
+  far part's contact skips the move into the mesh's frame. A fast shape
+  takes its own part of a sweep against a surface (its swept bounds,
+  extent and centroid) once for every surface, the bounds at a full step
+  from the mesh culling. Same bits. 24 cars of 36 parts over nine
+  circuit-wide meshes: step 1.50 ms to 1.33, collide 0.76 to 0.67. Track
+  meshes made in world coordinates at the origin get all of it; a rotated
+  mesh gets the sweep half.
+- **Moving meshes refresh their triangles** (#407). A mesh contact kept
+  its triangles while the shape stayed inside its last query box, as
+  Box3D's does, so a kinematic mesh, or a static one moved with
+  `body_set_transform`, kept the triangles of where it had been: a
+  kinematic wall passed through a ball at rest. A moving mesh's query box
+  is now kept in its own frame, and a fixed mesh's is dropped when its
+  body is moved.
 - **Stage workers scaled to the work** (#403). Each of a step's solver
   stages ends in a barrier every worker meets, about 140 a step with four
   sub-steps, so on many workers a small world paid more in barriers than
