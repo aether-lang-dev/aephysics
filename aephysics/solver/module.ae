@@ -42,6 +42,7 @@ import aephysics.articulation
 
 exports (
     solve, integrate_velocities, integrate_positions, finalize_bodies, solve_continuous, set_wide_contacts, wide_contacts_enabled,
+    set_island_batches, island_batches_enabled, set_island_batch_limit,
     stage_report, stage_step, stage_worker_count, barrier_count, STAGE_UNITS_PER_BARRIER,
     MAX_ROTATION, GYROSCOPIC_ITERATIONS, RESTITUTION_ITERATIONS
 )
@@ -155,12 +156,19 @@ integrate_velocities(ctx: *StepContext) {
 // subnormal vertical velocity (6e-39) that every later step paid for in
 // microcode assists (a row of eight resting spheres stepped at 9.0 us,
 // the reference at 5.1).
-integrate_velocities_range(ctx: *StepContext, start: int, end: int) {
+integrate_velocities_range(ctx: *StepContext, start: int, end: int) { integrate_velocities_span(ctx, start, end, ctx.sub_step_index) }
+
+// The same over positions [start, end) of the step's body order, on
+// sub-step `sub` (an island batch runs its own sub-steps, #410).
+integrate_velocities_span(ctx: *StepContext, start: int, end: int, sub: int) {
     w = ctx.world
     gravity = math.narrow3(w.gravity)
     h = ctx.h as f32
-    i = start
-    while i < end {
+    order = ctx.body_order as int[]
+    k = start
+    while k < end {
+        i = k
+        if ctx.body_order != null { i = order[k] }
         sim = sim_at(ctx.sims, i)
         state = state_at(ctx.states, i)
         v = state.v
@@ -191,7 +199,7 @@ integrate_velocities_range(ctx: *StepContext, start: int, end: int) {
         f32 i12 = 0.0
         f32 i22 = 0.0
         kept = ctx.body_inertias as float[]
-        if ctx.body_inertias != null && ctx.sub_step_index > 0 {
+        if ctx.body_inertias != null && sub > 0 {
             i00 = kept[i * 6] as f32
             i01 = kept[i * 6 + 1] as f32
             i02 = kept[i * 6 + 2] as f32
@@ -235,7 +243,7 @@ integrate_velocities_range(ctx: *StepContext, start: int, end: int) {
         }
         state.v = v
         state.w = math.rotate_vectorf(q, omega2)
-        i = i + 1
+        k = k + 1
     }
 }
 
@@ -258,8 +266,11 @@ integrate_positions_range(ctx: *StepContext, start: int, end: int) {
     max_angular_speed = (MAX_ROTATION * ctx.inv_dt) as f32
     max_linear_squared = max_linear_speed * max_linear_speed
     max_angular_squared = max_angular_speed * max_angular_speed
-    i = start
-    while i < end {
+    order = ctx.body_order as int[]
+    k = start
+    while k < end {
+        i = k
+        if ctx.body_order != null { i = order[k] }
         state = state_at(ctx.states, i)
         v = state.v
         wv = state.w
@@ -297,7 +308,7 @@ integrate_positions_range(ctx: *StepContext, start: int, end: int) {
         state.w = wv
         state.dp = math.mul_addf(state.dp, h, v)
         state.dq = integrate_rotationf(state.dq, math.mul_svf(h, wv))
-        i = i + 1
+        k = k + 1
     }
 }
 
@@ -931,7 +942,7 @@ solve_joints_flagging_range(ctx: *StepContext, color: *GraphColor, start: int, e
     max = math.MAX_FLOAT
     i = start
     while i < end {
-        sim = dynamics.joint_sim_at(&color.joint_sims, i)
+        sim = dynamics.color_joint_at(color, i)
         joint_solver.solve_joint(sim, ctx, use_bias)
         if use_bias && (sim.force_threshold < max || sim.torque_threshold < max) && basics.bitset_get(joint_bits, sim.joint_id) == false {
             reaction = dynamics.get_joint_reaction(w, sim, ctx.inv_h)
@@ -1209,7 +1220,7 @@ execute_block(stage: *SolverStage, sc: *SolverContext, b: *SolverBlock, worker: 
     if b.kind == BLOCK_WIDE {
         slots = color.wide_constraints + start * sizeof(WideConstraint)
         first = start * contact_solver_wide.WIDTH
-        last = math.min_int(end * contact_solver_wide.WIDTH, color.convex_contacts.count)
+        last = math.min_int(end * contact_solver_wide.WIDTH, color.graph_convex_count)
         if w.simd_width == 8 {
             if kind == STAGE_PREPARE_WIDE {
                 contact_solver_wide8.prepare_wide_range(ctx, color, first, last)
@@ -1679,6 +1690,661 @@ orchestrate(sc: *SolverContext) {
     native.atomic_store((&sc.sync_bits) as ptr, SYNC_DONE)
 }
 
+// --- island batches (#410) ------------------------------------------------------------------------------------
+//
+// PhysX's CPU solver hands each small island to one task whole (DyDynamics'
+// island batches): prepared, iterated through every sub-step, restituted
+// and stored with no barrier between, where the colours ask every worker
+// to meet after each colour of each pass. A scene of many small islands (a
+// crowd of figures, a car park) gives each colour a few constraints a
+// worker and the meetings cost more than the work. Here an island whose
+// constraints are few is taken out of the colours' stages and run by one
+// task, its constraints colour by colour in the graph's order: one colour's
+// constraints share no body and two islands share no moving body, so every
+// body meets the same operations in the same order, with the same bits,
+// whichever way it is solved and on however many workers.
+//
+// An island is batched when every constraint it has is in a colour (none
+// in the overflow), joins bodies of that island alone (or a static body),
+// and no body of it is an articulation's link or asks for passes of its
+// own. Its constraints take positions after the graph's in each colour's
+// orders (GraphColor.joint_order, spec_order; the convex contacts in a
+// step's copy of the list, each island's run starting a wide slot), and
+// its bodies after the graph's in the step's body order.
+
+var g_island_batches = 1
+// The most constraints a batched island may have; 0 for the step's own
+// choice: a worker's even share of the colours' constraints, and never
+// under MIN_BATCH_LIMIT. A larger island keeps the colours' workers, so a
+// few large islands are not left to a few workers while the rest wait.
+var g_batch_limit = 0
+const MIN_BATCH_LIMIT = 64
+
+set_island_batches(enabled: bool) {
+    g_island_batches = 0
+    if enabled { g_island_batches = 1 }
+}
+island_batches_enabled() -> bool { return g_island_batches == 1 }
+set_island_batch_limit(limit: int) { g_batch_limit = limit }
+
+struct IslandBatch {
+    island_id: int
+    body_start: int                // positions in the step's body order
+    body_end: int
+    entry_start: int               // its BatchEntry run
+    entry_end: int
+    // Whether a contact of it has restitution, read as the prepares read
+    // it. A restitution pass skips a constraint without any (unless the
+    // world propagates it), so an island without any is left as it was by
+    // the passes the colours' stages make, and the batch need not make them.
+    restitution: bool
+}
+
+// A batched island's constraints in one colour, as positions in the
+// colour's orders: its joints, its convex contacts (from a slot's start)
+// and its specs.
+struct BatchEntry {
+    color: int
+    joint_start: int
+    joint_end: int
+    convex_first: int
+    convex_last: int
+    spec_start: int
+    spec_end: int
+}
+
+const KIND_JOINT = 0
+const KIND_SPEC = 1
+const KIND_CONVEX = 2
+const ROW_WIDTH = 3 * 23           // a batch's counts: per colour (OVERFLOW_INDEX of them), joints, specs, convex contacts
+
+struct IslandPlan {
+    batch_count: int
+    batches: ptr                   // IslandBatch[batch_count]
+    entries: ptr                   // BatchEntry[]
+    graph_body_count: int          // the body order's first, the colours' stages'
+    saved_convex: ptr              // Ints[OVERFLOW_INDEX]: the colours' own convex lists, back after the solve
+    scratch: ptr                   // the plan's two stack blocks, freed last first
+    layout: ptr
+    // Each colour's constraints' batch (NULL_INDEX for the graph's), by
+    // kind and place in the colour: owners[bases[3 c + kind] + local index].
+    owners: ptr                    // int[]
+    bases: ptr                     // int[3 * OVERFLOW_INDEX]
+    body_owners: ptr               // int[awake bodies]: each body's batch, NULL_INDEX for the graph's
+    rows: ptr                      // int[batch_count * ROW_WIDTH]
+}
+
+// The stack blocks' slices, 8-byte aligned.
+struct Carve {
+    base: ptr
+    at: int
+}
+
+carve(c: *Carve, bytes: int) -> ptr {
+    p = c.base + c.at
+    c.at = c.at + ((bytes + 7) & (0 - 8))
+    return p
+}
+
+carve_size(bytes: int) -> int { return (bytes + 7) & (0 - 8) }
+
+batch_at(base: @into ptr, index: int) -> *IslandBatch { return (base + index * sizeof(IslandBatch)) as *IslandBatch }
+entry_at(base: @into ptr, index: int) -> *BatchEntry { return (base + index * sizeof(BatchEntry)) as *BatchEntry }
+saved_at(base: @into ptr, index: int) -> *Ints { return (base + index * sizeof(Ints)) as *Ints }
+
+// Whether a contact's prepare notes restitution (contact_solver.note_restitution):
+// the scalar prepare's value above zero, the wide one's any lane not zero.
+scalar_restitution(w: *World, c: *Contact) -> bool {
+    modified = dynamics.contact_modify_of(w, c)
+    restitution = c.restitution as float
+    if modified != null { restitution = modified.restitution }
+    return restitution > 0.0
+}
+
+wide_restitution(w: *World, c: *Contact) -> bool {
+    modified = dynamics.contact_modify_of(w, c)
+    f32 restitution = c.restitution
+    if modified != null { restitution = modified.restitution as f32 }
+    return restitution != 0.0
+}
+
+// An overflow constraint's island kept in the colours.
+keep_out(ok: int[], slot_of_island: int[], island_id: int) {
+    if island_id == NULL_INDEX { return }
+    s = slot_of_island[island_id]
+    if s >= 0 { ok[s] = 0 }
+}
+
+// More constraints than this among the batches and their marking is
+// spread over the workers; fewer, and one thread is quicker than waking them.
+const PARALLEL_MARKING = 4096
+
+struct MarkTask {
+    w: *World
+    plan: *IslandPlan
+}
+
+// A batch's island read from its own lists: its bodies' and its
+// constraints' places marked with the batch, its counts per colour, and
+// whether it has restitution. Only the batches' constraints are read.
+mark_batch(w: *World, plan: *IslandPlan, b: int) {
+    batch = batch_at(plan.batches, b)
+    island = dynamics.island_at(w, batch.island_id)
+    owners = plan.owners as int[]
+    bases = plan.bases as int[]
+    body_owners = plan.body_owners as int[]
+    row = ((plan.rows as int[]) as ptr + 4 * b * ROW_WIDTH) as int[]
+    i = 0
+    while i < ROW_WIDTH {
+        row[i] = 0
+        i = i + 1
+    }
+    i = 0
+    while i < island.bodies.count {
+        body_owners[dynamics.body_at(w, basics.ints_get(&island.bodies, i)).local_index] = b
+        i = i + 1
+    }
+    i = 0
+    while i < island.joints.count {
+        j = dynamics.joint_at(w, dynamics.joint_link_at(island, i).joint_id)
+        c = j.color_index
+        if c >= 0 && c < dynamics.OVERFLOW_INDEX {
+            owners[bases[3 * c + KIND_JOINT] + j.local_index] = b
+            row[3 * c + KIND_JOINT] = row[3 * c + KIND_JOINT] + 1
+        }
+        i = i + 1
+    }
+    restitution = false
+    i = 0
+    while i < island.contacts.count {
+        k = dynamics.contact_at(w, dynamics.contact_link_at(island, i).contact_id)
+        c = k.color_index
+        if c >= 0 && c < dynamics.OVERFLOW_INDEX {
+            if (k.flags & dynamics.SIM_MESH_CONTACT) != 0 {
+                owners[bases[3 * c + KIND_SPEC] + k.local_index] = b
+                row[3 * c + KIND_SPEC] = row[3 * c + KIND_SPEC] + 1
+                if scalar_restitution(w, k) { restitution = true }
+            } else {
+                owners[bases[3 * c + KIND_CONVEX] + k.local_index] = b
+                row[3 * c + KIND_CONVEX] = row[3 * c + KIND_CONVEX] + 1
+                if wide_restitution(w, k) { restitution = true }
+            }
+        }
+        i = i + 1
+    }
+    batch.restitution = restitution
+}
+
+mark_batches_range(start: int, end: int, worker: int, context: ptr) {
+    task = context as *MarkTask
+    b = start
+    while b < end {
+        mark_batch(task.w, task.plan, b)
+        b = b + 1
+    }
+}
+
+// The step's batches planned: the islands chosen, the colours' orders,
+// convex copies and graph counts set, the body order on the context.
+// False, with nothing set, when no two islands batch.
+//
+// The islands are chosen from their own lists' lengths, so the graph's
+// constraints are never read: a step with one large island beside a few
+// small ones pays for the small ones' constraints and the colours'
+// lists of ids, not for the large one's contacts.
+plan_island_batches(w: *World, ctx: *StepContext, plan: *IslandPlan) -> bool {
+    plan.batch_count = 0
+    plan.scratch = null
+    plan.layout = null
+    // One worker gains nothing from them: the same work, and the plan's on top.
+    if g_island_batches == 0 || g_wide_contacts == false || w.worker_count <= 1 { return false }
+    awake = dynamics.get_solver_set(w, dynamics.AWAKE_SET)
+    body_count = awake.body_sims.count
+    island_count = awake.island_sims.count
+    if island_count < 2 { return false }
+    total = 0
+    c = 0
+    while c < dynamics.OVERFLOW_INDEX {
+        color = dynamics.graph_color(w, c)
+        total = total + color.joint_sims.count + color.contacts.count + color.convex_contacts.count
+        c = c + 1
+    }
+    if total == 0 { return false }
+    stack = &w.stack
+    island_capacity = w.islands.count
+    first_bytes = carve_size(4 * island_capacity) + 2 * carve_size(4 * island_count)
+    plan.scratch = basics.stack_alloc(stack, first_bytes)
+    carver = Carve { base: plan.scratch, at: 0 }
+    slot_of_island = carve(&carver, 4 * island_capacity) as int[]
+    ok = carve(&carver, 4 * island_count) as int[]
+    batch_of = carve(&carver, 4 * island_count) as int[]
+    i = 0
+    while i < island_capacity {
+        slot_of_island[i] = NULL_INDEX
+        i = i + 1
+    }
+    i = 0
+    while i < island_count {
+        slot_of_island[dynamics.island_sim_at(awake, i).island_id] = i
+        ok[i] = 1
+        i = i + 1
+    }
+    // An island with a constraint in the overflow (a pair the graph could
+    // not colour, an articulation's link, a body asking for passes of its
+    // own) stays in the colours, whose stages run the overflow beside them.
+    overflow = dynamics.graph_color(w, dynamics.OVERFLOW_INDEX)
+    i = 0
+    while i < overflow.joint_sims.count {
+        keep_out(ok, slot_of_island, dynamics.joint_at(w, dynamics.joint_sim_at(&overflow.joint_sims, i).joint_id).island_id)
+        i = i + 1
+    }
+    i = 0
+    while i < overflow.contacts.count {
+        keep_out(ok, slot_of_island, dynamics.contact_at(w, dynamics.contact_spec_at(overflow, i).contact_id).island_id)
+        i = i + 1
+    }
+    i = 0
+    while i < overflow.convex_contacts.count {
+        keep_out(ok, slot_of_island, dynamics.contact_at(w, basics.ints_get(&overflow.convex_contacts, i)).island_id)
+        i = i + 1
+    }
+    limit = g_batch_limit
+    if limit <= 0 { limit = math.max_int(MIN_BATCH_LIMIT, total / w.worker_count) }
+    batches = 0
+    batched_constraints = 0
+    i = 0
+    while i < island_count {
+        island = dynamics.island_at(w, dynamics.island_sim_at(awake, i).island_id)
+        size = island.contacts.count + island.joints.count
+        batch_of[i] = NULL_INDEX
+        if ok[i] == 1 && size > 0 && size <= limit {
+            batch_of[i] = batches
+            batches = batches + 1
+            batched_constraints = batched_constraints + size
+        }
+        i = i + 1
+    }
+    if batches < 2 {
+        basics.stack_free(stack, plan.scratch)
+        plan.scratch = null
+        return false
+    }
+    plan.batch_count = batches
+
+    // What the marking fills: owners, body owners, counts, the batches.
+    joint_total = 0
+    spec_total = 0
+    convex_total = 0
+    c = 0
+    while c < dynamics.OVERFLOW_INDEX {
+        color = dynamics.graph_color(w, c)
+        joint_total = joint_total + color.joint_sims.count
+        spec_total = spec_total + color.contacts.count
+        convex_total = convex_total + color.convex_contacts.count
+        c = c + 1
+    }
+    width = contact_solver_wide.WIDTH
+    // A colour's convex copy holds the graph's run, then each batch's from
+    // a slot's start: at most width - 1 places more for each batch's run in
+    // a colour, and a batch has a run in a colour only for a constraint there.
+    entry_bound = math.min_int(batched_constraints, batches * dynamics.OVERFLOW_INDEX)
+    copies_bound = convex_total + entry_bound * (width - 1)
+    layout_bytes = carve_size(4 * total) + carve_size(4 * 3 * dynamics.OVERFLOW_INDEX) + carve_size(4 * body_count) + carve_size(4 * batches * ROW_WIDTH) +
+                   carve_size(batches * sizeof(IslandBatch)) + carve_size(4 * body_count) + carve_size(4 * joint_total) + carve_size(4 * spec_total) +
+                   carve_size(4 * copies_bound) + carve_size(entry_bound * sizeof(BatchEntry)) +
+                   carve_size(dynamics.OVERFLOW_INDEX * sizeof(Ints)) + carve_size(4 * 4 * batches)
+    plan.layout = basics.stack_alloc(stack, layout_bytes)
+    carver = Carve { base: plan.layout, at: 0 }
+    plan.owners = carve(&carver, 4 * total)
+    plan.bases = carve(&carver, 4 * 3 * dynamics.OVERFLOW_INDEX)
+    plan.body_owners = carve(&carver, 4 * body_count)
+    plan.rows = carve(&carver, 4 * batches * ROW_WIDTH)
+    plan.batches = carve(&carver, batches * sizeof(IslandBatch))
+    body_order = carve(&carver, 4 * body_count) as int[]
+    joint_orders = carve(&carver, 4 * joint_total)
+    spec_orders = carve(&carver, 4 * spec_total)
+    convex_copies = carve(&carver, 4 * copies_bound)
+    plan.entries = carve(&carver, entry_bound * sizeof(BatchEntry))
+    plan.saved_convex = carve(&carver, dynamics.OVERFLOW_INDEX * sizeof(Ints))
+    next = carve(&carver, 4 * 4 * batches) as int[]   // per batch: the next joint, spec, convex and body place
+    owners = plan.owners as int[]
+    bases = plan.bases as int[]
+    body_owners = plan.body_owners as int[]
+    rows = plan.rows as int[]
+    at = 0
+    c = 0
+    while c < dynamics.OVERFLOW_INDEX {
+        color = dynamics.graph_color(w, c)
+        bases[3 * c + KIND_JOINT] = at
+        at = at + color.joint_sims.count
+        bases[3 * c + KIND_SPEC] = at
+        at = at + color.contacts.count
+        bases[3 * c + KIND_CONVEX] = at
+        at = at + color.convex_contacts.count
+        c = c + 1
+    }
+    i = 0
+    while i < total {
+        owners[i] = NULL_INDEX
+        i = i + 1
+    }
+    i = 0
+    while i < body_count {
+        body_owners[i] = NULL_INDEX
+        i = i + 1
+    }
+    i = 0
+    while i < island_count {
+        if batch_of[i] >= 0 {
+            batch = batch_at(plan.batches, batch_of[i])
+            batch.island_id = dynamics.island_sim_at(awake, i).island_id
+        }
+        i = i + 1
+    }
+    if batched_constraints > PARALLEL_MARKING {
+        task = MarkTask { w: w, plan: plan }
+        parallel.parallel_for(w.scheduler as *Scheduler, mark_batches_range, batches, 1, (&task) as ptr)
+    } else {
+        b = 0
+        while b < batches {
+            mark_batch(w, plan, b)
+            b = b + 1
+        }
+    }
+
+    // The bodies: the graph's first, then each batch's.
+    b = 0
+    while b < batches {
+        next[4 * b + 3] = 0
+        b = b + 1
+    }
+    graph_bodies = 0
+    i = 0
+    while i < body_count {
+        if body_owners[i] < 0 { graph_bodies = graph_bodies + 1 } else { next[4 * body_owners[i] + 3] = next[4 * body_owners[i] + 3] + 1 }
+        i = i + 1
+    }
+    pos = graph_bodies
+    b = 0
+    while b < batches {
+        batch = batch_at(plan.batches, b)
+        n = next[4 * b + 3]
+        batch.body_start = pos
+        batch.body_end = pos + n
+        next[4 * b + 3] = pos
+        pos = pos + n
+        b = b + 1
+    }
+    graph_pos = 0
+    i = 0
+    while i < body_count {
+        o = body_owners[i]
+        if o < 0 {
+            body_order[graph_pos] = i
+            graph_pos = graph_pos + 1
+        } else {
+            body_order[next[4 * o + 3]] = i
+            next[4 * o + 3] = next[4 * o + 3] + 1
+        }
+        i = i + 1
+    }
+    plan.graph_body_count = graph_bodies
+    ctx.body_order = body_order as ptr
+
+    // The entries: each batch's run, in colour order.
+    pos = 0
+    b = 0
+    while b < batches {
+        batch = batch_at(plan.batches, b)
+        row = ((rows as ptr) + 4 * b * ROW_WIDTH) as int[]
+        n = 0
+        c = 0
+        while c < dynamics.OVERFLOW_INDEX {
+            if row[3 * c] + row[3 * c + 1] + row[3 * c + 2] > 0 { n = n + 1 }
+            c = c + 1
+        }
+        batch.entry_start = pos
+        batch.entry_end = pos
+        pos = pos + n
+        b = b + 1
+    }
+
+    // Each colour laid out: the graph's places first, then each batch's.
+    joint_at = 0
+    spec_at = 0
+    convex_at = 0
+    c = 0
+    while c < dynamics.OVERFLOW_INDEX {
+        color = dynamics.graph_color(w, c)
+        jorder = (joint_orders + 4 * joint_at) as int[]
+        sorder = (spec_orders + 4 * spec_at) as int[]
+        copy = (convex_copies + 4 * convex_at) as int[]
+        batched_j = 0
+        batched_s = 0
+        batched_c = 0
+        b = 0
+        while b < batches {
+            row = ((rows as ptr) + 4 * b * ROW_WIDTH) as int[]
+            batched_j = batched_j + row[3 * c + KIND_JOINT]
+            batched_s = batched_s + row[3 * c + KIND_SPEC]
+            batched_c = batched_c + row[3 * c + KIND_CONVEX]
+            b = b + 1
+        }
+        jpos = color.joint_sims.count - batched_j
+        spos = color.contacts.count - batched_s
+        graph_convex = color.convex_contacts.count - batched_c
+        cpos = graph_convex
+        color.graph_joint_count = jpos
+        color.graph_spec_count = spos
+        color.graph_convex_count = graph_convex
+        b = 0
+        while b < batches {
+            row = ((rows as ptr) + 4 * b * ROW_WIDTH) as int[]
+            nj = row[3 * c + KIND_JOINT]
+            ns = row[3 * c + KIND_SPEC]
+            nc = row[3 * c + KIND_CONVEX]
+            if nc > 0 { cpos = ((cpos + width - 1) / width) * width }
+            if nj + ns + nc > 0 {
+                batch = batch_at(plan.batches, b)
+                e = entry_at(plan.entries, batch.entry_end)
+                batch.entry_end = batch.entry_end + 1
+                e.color = c
+                e.joint_start = jpos
+                e.joint_end = jpos + nj
+                e.spec_start = spos
+                e.spec_end = spos + ns
+                e.convex_first = cpos
+                e.convex_last = cpos + nc
+            }
+            next[4 * b + KIND_JOINT] = jpos
+            next[4 * b + KIND_SPEC] = spos
+            next[4 * b + KIND_CONVEX] = cpos
+            jpos = jpos + nj
+            spos = spos + ns
+            cpos = cpos + nc
+            b = b + 1
+        }
+        // Gaps in the copy, read by nothing.
+        i = graph_convex
+        while i < cpos {
+            copy[i] = NULL_INDEX
+            i = i + 1
+        }
+        fill_order(owners, bases[3 * c + KIND_JOINT], color.joint_sims.count, jorder, next, KIND_JOINT, null)
+        fill_order(owners, bases[3 * c + KIND_SPEC], color.contacts.count, sorder, next, KIND_SPEC, null)
+        fill_order(owners, bases[3 * c + KIND_CONVEX], color.convex_contacts.count, copy, next, KIND_CONVEX, color.convex_contacts.data)
+        color.joint_order = jorder as ptr
+        color.spec_order = sorder as ptr
+        saved = saved_at(plan.saved_convex, c)
+        saved.data = color.convex_contacts.data
+        saved.count = color.convex_contacts.count
+        saved.capacity = color.convex_contacts.capacity
+        color.convex_contacts.data = copy as ptr
+        color.convex_contacts.count = cpos
+        color.convex_contacts.capacity = cpos
+        joint_at = joint_at + color.joint_sims.count
+        spec_at = spec_at + color.contacts.count
+        convex_at = convex_at + cpos
+        c = c + 1
+    }
+    return true
+}
+
+// One colour's kind laid out by owner: the graph's places first, in
+// order, then each batch's at its next place (next[4 b + kind]). The
+// order holds the places, or with `ids` the ids at them.
+fill_order(owners: int[], base: int, count: int, order: int[], next: int[], kind: int, ids: ptr) {
+    graph = 0
+    i = 0
+    while i < count {
+        o = owners[base + i]
+        value = i
+        if ids != null { value = (ids as int[])[i] }
+        if o < 0 {
+            order[graph] = value
+            graph = graph + 1
+        } else {
+            order[next[4 * o + kind]] = value
+            next[4 * o + kind] = next[4 * o + kind] + 1
+        }
+        i = i + 1
+    }
+}
+
+// The colours' own lists and orders back, the plan's blocks freed.
+end_island_batches(w: *World, ctx: *StepContext, plan: *IslandPlan) {
+    ctx.body_order = null
+    c = 0
+    while c < dynamics.OVERFLOW_INDEX {
+        color = dynamics.graph_color(w, c)
+        if plan.layout != null {
+            saved = saved_at(plan.saved_convex, c)
+            color.convex_contacts.data = saved.data
+            color.convex_contacts.count = saved.count
+            color.convex_contacts.capacity = saved.capacity
+        }
+        color.joint_order = null
+        color.spec_order = null
+        c = c + 1
+    }
+    if plan.layout != null { basics.stack_free(&w.stack, plan.layout) }
+    if plan.scratch != null { basics.stack_free(&w.stack, plan.scratch) }
+    plan.layout = null
+    plan.scratch = null
+    plan.batch_count = 0
+}
+
+struct BatchTask {
+    ctx: *StepContext
+    plan: *IslandPlan
+    restitution_passes: int        // the world's, for a batch with restitution or a world propagating it
+    // The stage times worker 0 took, as the profile takes the colours' (#404).
+    times: ptr                     // float[STAGE_COUNT]
+}
+
+// A batch prepared: its joints, wide and scalar contacts.
+prepare_batch(ctx: *StepContext, plan: *IslandPlan, batch: *IslandBatch) {
+    w = ctx.world
+    e = batch.entry_start
+    while e < batch.entry_end {
+            entry = entry_at(plan.entries, e)
+            color = dynamics.graph_color(w, entry.color)
+            joint_solver.prepare_joints_range(ctx, color, entry.joint_start, entry.joint_end)
+            if entry.convex_last > entry.convex_first {
+                if w.simd_width == 8 { contact_solver_wide8.prepare_wide_range(ctx, color, entry.convex_first, entry.convex_last) }
+                else { contact_solver_wide.prepare_wide_range(ctx, color, entry.convex_first, entry.convex_last) }
+            }
+            contact_solver.prepare_contacts_range(ctx, color, false, entry.spec_start, entry.spec_end)
+            e = e + 1
+    }
+}
+
+// One pass of a batch over its constraints, colour by colour as the
+// colours' stages take them.
+batch_pass(ctx: *StepContext, plan: *IslandPlan, batch: *IslandBatch, kind: int, tc: *TaskContext) {
+    w = ctx.world
+    e = batch.entry_start
+    while e < batch.entry_end {
+        entry = entry_at(plan.entries, e)
+        color = dynamics.graph_color(w, entry.color)
+        slots = color.wide_constraints + (entry.convex_first / contact_solver_wide.WIDTH) * sizeof(WideConstraint)
+        slot_count = contact_solver_wide.wide_constraint_count(entry.convex_last - entry.convex_first)
+        constraints = contact_solver.contact_constraint_at(color.contact_constraints, entry.spec_start) as ptr
+        count = entry.spec_end - entry.spec_start
+        wide8 = w.simd_width == 8
+        if kind == STAGE_WARM_START {
+            joint_solver.warm_start_joints_range(ctx, color, entry.joint_start, entry.joint_end)
+            if wide8 { contact_solver_wide8.warm_start_wide_contacts(ctx, slots, slot_count) } else { contact_solver_wide.warm_start_wide_contacts(ctx, slots, slot_count) }
+            contact_solver.warm_start_contacts(ctx, constraints, count)
+        } else if kind == STAGE_SOLVE || kind == STAGE_RELAX {
+            use_bias = kind == STAGE_SOLVE
+            solve_joints_flagging_range(ctx, color, entry.joint_start, entry.joint_end, use_bias, &tc.joint_state_bits)
+            if wide8 { contact_solver_wide8.solve_wide_contacts(ctx, slots, slot_count, use_bias) } else { contact_solver_wide.solve_wide_contacts(ctx, slots, slot_count, use_bias) }
+            contact_solver.solve_contacts(ctx, constraints, count, use_bias)
+        } else if kind == STAGE_RESTITUTION {
+            if wide8 { contact_solver_wide8.apply_wide_restitution(ctx, slots, slot_count) } else { contact_solver_wide.apply_wide_restitution(ctx, slots, slot_count) }
+            contact_solver.apply_restitution(ctx, constraints, count)
+        } else {
+            hits = false
+            if entry.convex_last > entry.convex_first {
+                if wide8 { hits = contact_solver_wide8.store_wide_range(ctx, color, entry.convex_first, entry.convex_last, &tc.hit_event_bits) }
+                else { hits = contact_solver_wide.store_wide_range(ctx, color, entry.convex_first, entry.convex_last, &tc.hit_event_bits) }
+            }
+            if contact_solver.store_impulses(ctx, constraints, count, &tc.hit_event_bits) { hits = true }
+            if hits { tc.has_hit_events = true }
+        }
+        e = e + 1
+    }
+}
+
+// A stage's time added on worker 0.
+batch_lap(task: *BatchTask, worker: int, kind: int, ticks: *Lap) {
+    if worker != 0 { return }
+    times = task.times as float[]
+    times[kind] = times[kind] + lap(ticks)
+}
+
+// The batches [start, end) whole: prepared, through every sub-step, restitution and the stores.
+solve_batches_range(start: int, end: int, worker: int, context: ptr) {
+    task = context as *BatchTask
+    ctx = task.ctx
+    plan = task.plan
+    tc = dynamics.task_context_at(ctx.world, worker)
+    ticks = Lap { mark: os.now_monotonic_ns() }
+    b = start
+    while b < end {
+        batch = batch_at(plan.batches, b)
+        prepare_batch(ctx, plan, batch)
+        batch_lap(task, worker, STAGE_PREPARE_JOINTS, &ticks)
+        sub = 0
+        while sub < ctx.sub_step_count {
+            integrate_velocities_span(ctx, batch.body_start, batch.body_end, sub)
+            batch_lap(task, worker, STAGE_INTEGRATE_VELOCITIES, &ticks)
+            batch_pass(ctx, plan, batch, STAGE_WARM_START, tc)
+            batch_lap(task, worker, STAGE_WARM_START, &ticks)
+            batch_pass(ctx, plan, batch, STAGE_SOLVE, tc)
+            batch_lap(task, worker, STAGE_SOLVE, &ticks)
+            integrate_positions_range(ctx, batch.body_start, batch.body_end)
+            batch_lap(task, worker, STAGE_INTEGRATE_POSITIONS, &ticks)
+            batch_pass(ctx, plan, batch, STAGE_RELAX, tc)
+            batch_lap(task, worker, STAGE_RELAX, &ticks)
+            sub = sub + 1
+        }
+        // An island without restitution is left as it was by the passes (see IslandBatch).
+        passes = 0
+        if batch.restitution || ctx.world.enable_restitution_propagation { passes = task.restitution_passes }
+        i = 0
+        while i < passes {
+            batch_pass(ctx, plan, batch, STAGE_RESTITUTION, tc)
+            i = i + 1
+        }
+        batch_lap(task, worker, STAGE_RESTITUTION, &ticks)
+        batch_pass(ctx, plan, batch, STAGE_STORE_WIDE, tc)
+        batch_lap(task, worker, STAGE_STORE_WIDE, &ticks)
+        b = b + 1
+    }
+}
+
 // --- the solve ------------------------------------------------------------------------------------------------
 
 // The step's solve (b3Solve). The world's step counter advances; with
@@ -1709,6 +2375,7 @@ solve_step(w: *World, ctx: *StepContext) {
     profile.relax_impulses = 0.0
     profile.apply_restitution = 0.0
     profile.store_impulses = 0.0
+    w.island_batch_count = 0
     if awake_body_count == 0 { return }
     ticks = Lap { mark: os.now_monotonic_ns() }
     stack = &w.stack
@@ -1730,6 +2397,12 @@ solve_step(w: *World, ctx: *StepContext) {
     // read the step's copies.
     dynamics.modify_contacts(w)
 
+    // The small islands batched (#410): their constraints after the
+    // graph's in each colour's orders, their bodies after its in the body order.
+    plan = IslandPlan { batch_count: 0, batches: null, entries: null, graph_body_count: awake_body_count, saved_convex: null, scratch: null, layout: null }
+    batched = plan_island_batches(w, ctx, &plan)
+    w.island_batch_count = plan.batch_count
+
     // The constraints' scratch: one block each over the active colours (the
     // wide constraints of the convex contacts, the scalar ones of the mesh
     // contacts), the overflow's own (scalar throughout).
@@ -1739,16 +2412,30 @@ solve_step(w: *World, ctx: *StepContext) {
     contact_total = 0
     manifold_total = 0
     active_count = 0
+    // What the colours' stages take: all of it unless islands are batched.
+    graph_wide_total = 0
+    graph_contact_total = 0
+    graph_joint_total = 0
     c = 0
     while c < dynamics.OVERFLOW_INDEX {
         color = dynamics.graph_color(w, c)
         contact_solver.count_color_constraints(color, scalar_convex)
         color.wide_constraint_count = 0
         if wide { color.wide_constraint_count = contact_solver_wide.wide_constraint_count(color.convex_contacts.count) }
+        if batched == false {
+            color.graph_joint_count = color.joint_sims.count
+            color.graph_spec_count = color.contact_constraint_count
+            color.graph_convex_count = color.convex_contacts.count
+        }
         wide_total = wide_total + color.wide_constraint_count
         contact_total = contact_total + color.contact_constraint_count
         manifold_total = manifold_total + color.manifold_constraint_count
-        if color.wide_constraint_count + color.contact_constraint_count + color.joint_sims.count > 0 { active_count = active_count + 1 }
+        graph_wide = 0
+        if wide { graph_wide = contact_solver_wide.wide_constraint_count(color.graph_convex_count) }
+        graph_wide_total = graph_wide_total + graph_wide
+        graph_contact_total = graph_contact_total + color.graph_spec_count
+        graph_joint_total = graph_joint_total + color.graph_joint_count
+        if graph_wide + color.graph_spec_count + color.graph_joint_count > 0 { active_count = active_count + 1 }
         c = c + 1
     }
     ctx.active_color_count = active_count
@@ -1790,15 +2477,15 @@ solve_step(w: *World, ctx: *StepContext) {
     // task contexts below are still cleared and merged for every worker,
     // whose ranges the finalize and the other passes spread over.
     all_workers = worker_count
-    units = awake_body_count + contact_total + manifold_total + 4 * wide_total + overflow.contact_constraint_count
-    c = 0
-    while c <= dynamics.OVERFLOW_INDEX {
-        units = units + dynamics.graph_color(w, c).joint_sims.count
-        c = c + 1
-    }
+    graph_bodies = plan.graph_body_count
+    // The batches' manifolds left out in proportion to their contacts.
+    graph_manifolds = manifold_total
+    if batched && contact_total > 0 { graph_manifolds = (manifold_total * graph_contact_total) / contact_total }
+    units = graph_bodies + graph_contact_total + graph_manifolds + 4 * graph_wide_total + overflow.contact_constraint_count +
+            graph_joint_total + overflow.joint_sims.count
     worker_count = stage_worker_count(units, barrier_count(ctx.sub_step_count, active_count, w.restitution_iterations), all_workers)
     max_block_count = 4 * worker_count
-    body_dim = block_dim(awake_body_count, MIN_BODIES_PER_BLOCK, max_block_count)
+    body_dim = block_dim(graph_bodies, MIN_BODIES_PER_BLOCK, max_block_count)
     colors_block = basics.stack_alloc(stack, active_count * sizeof(ColorBlocks))
     graph_block_count = 0
     joint_block_count = 0
@@ -1808,12 +2495,14 @@ solve_step(w: *World, ctx: *StepContext) {
     c = 0
     while c < dynamics.OVERFLOW_INDEX {
         color = dynamics.graph_color(w, c)
-        if color.wide_constraint_count + color.contact_constraint_count + color.joint_sims.count > 0 {
+        graph_wide = 0
+        if wide { graph_wide = contact_solver_wide.wide_constraint_count(color.graph_convex_count) }
+        if graph_wide + color.graph_spec_count + color.graph_joint_count > 0 {
             cb = color_blocks_at(colors_block, active)
             cb.color = c
-            cb.joint_dim = block_dim(color.joint_sims.count, MIN_JOINTS_PER_BLOCK, max_block_count)
-            cb.wide_dim = block_dim(color.wide_constraint_count, MIN_CONTACTS_PER_BLOCK, max_block_count)
-            cb.contact_dim = block_dim(color.contact_constraint_count, MIN_CONTACTS_PER_BLOCK, max_block_count)
+            cb.joint_dim = block_dim(color.graph_joint_count, MIN_JOINTS_PER_BLOCK, max_block_count)
+            cb.wide_dim = block_dim(graph_wide, MIN_CONTACTS_PER_BLOCK, max_block_count)
+            cb.contact_dim = block_dim(color.graph_spec_count, MIN_CONTACTS_PER_BLOCK, max_block_count)
             cb.block_count = cb.joint_dim.count + cb.wide_dim.count + cb.contact_dim.count
             graph_block_count = graph_block_count + cb.block_count
             joint_block_count = joint_block_count + cb.joint_dim.count
@@ -1832,7 +2521,7 @@ solve_step(w: *World, ctx: *StepContext) {
     stage_count = 3 + (1 + active_count + active_count + 1 + active_count) + w.restitution_iterations * active_count + 2
     stages = basics.stack_alloc(stack, stage_count * sizeof(SolverStage))
 
-    init_blocks(body_blocks, body_dim, awake_body_count, BLOCK_BODY, NULL_INDEX)
+    init_blocks(body_blocks, body_dim, graph_bodies, BLOCK_BODY, NULL_INDEX)
     graph_next = graph_blocks
     joint_next = joint_blocks
     wide_next = wide_blocks
@@ -1842,17 +2531,19 @@ solve_step(w: *World, ctx: *StepContext) {
         cb = color_blocks_at(colors_block, i)
         color = dynamics.graph_color(w, cb.color)
         cb.blocks = graph_next
-        init_blocks(graph_next, cb.joint_dim, color.joint_sims.count, BLOCK_JOINT, cb.color)
+        graph_wide = 0
+        if wide { graph_wide = contact_solver_wide.wide_constraint_count(color.graph_convex_count) }
+        init_blocks(graph_next, cb.joint_dim, color.graph_joint_count, BLOCK_JOINT, cb.color)
         graph_next = graph_next + cb.joint_dim.count * sizeof(SolverBlock)
-        init_blocks(graph_next, cb.wide_dim, color.wide_constraint_count, BLOCK_WIDE, cb.color)
+        init_blocks(graph_next, cb.wide_dim, graph_wide, BLOCK_WIDE, cb.color)
         graph_next = graph_next + cb.wide_dim.count * sizeof(SolverBlock)
-        init_blocks(graph_next, cb.contact_dim, color.contact_constraint_count, BLOCK_CONTACT, cb.color)
+        init_blocks(graph_next, cb.contact_dim, color.graph_spec_count, BLOCK_CONTACT, cb.color)
         graph_next = graph_next + cb.contact_dim.count * sizeof(SolverBlock)
-        init_blocks(joint_next, cb.joint_dim, color.joint_sims.count, BLOCK_JOINT, cb.color)
+        init_blocks(joint_next, cb.joint_dim, color.graph_joint_count, BLOCK_JOINT, cb.color)
         joint_next = joint_next + cb.joint_dim.count * sizeof(SolverBlock)
-        init_blocks(wide_next, cb.wide_dim, color.wide_constraint_count, BLOCK_WIDE, cb.color)
+        init_blocks(wide_next, cb.wide_dim, graph_wide, BLOCK_WIDE, cb.color)
         wide_next = wide_next + cb.wide_dim.count * sizeof(SolverBlock)
-        init_blocks(contact_next, cb.contact_dim, color.contact_constraint_count, BLOCK_CONTACT, cb.color)
+        init_blocks(contact_next, cb.contact_dim, color.graph_spec_count, BLOCK_CONTACT, cb.color)
         contact_next = contact_next + cb.contact_dim.count * sizeof(SolverBlock)
         i = i + 1
     }
@@ -1883,6 +2574,28 @@ solve_step(w: *World, ctx: *StepContext) {
     sc = SolverContext { sync_bits: 0, ctx: ctx, stages: stages, stage_count: stage_count, active_color_count: active_count,
                          worker_count: worker_count, scalar_convex: scalar_convex }
     profile.solver_setup = lap(&ticks)
+    // The batches prepared first, over every worker: the restitution the
+    // colours' stages decide on asks of every prepare.
+    stage_times = basics.stack_alloc(stack, STAGE_COUNT * 8)
+    times = stage_times as float[]
+    i = 0
+    while i < STAGE_COUNT {
+        times[i] = 0.0
+        i = i + 1
+    }
+    batch_task = BatchTask { ctx: ctx, plan: &plan, restitution_passes: 0, times: stage_times }
+    if batched {
+        batch_task.restitution_passes = w.restitution_iterations
+        parallel.parallel_for(w.scheduler as *Scheduler, solve_batches_range, plan.batch_count, 1, (&batch_task) as ptr)
+        profile.prepare_constraints = profile.prepare_constraints + times[STAGE_PREPARE_JOINTS]
+        profile.integrate_velocities = profile.integrate_velocities + times[STAGE_INTEGRATE_VELOCITIES]
+        profile.warm_start = profile.warm_start + times[STAGE_WARM_START]
+        profile.solve_impulses = profile.solve_impulses + times[STAGE_SOLVE]
+        profile.integrate_positions = profile.integrate_positions + times[STAGE_INTEGRATE_POSITIONS]
+        profile.relax_impulses = profile.relax_impulses + times[STAGE_RELAX]
+        profile.apply_restitution = profile.apply_restitution + times[STAGE_RESTITUTION]
+        profile.store_impulses = profile.store_impulses + times[STAGE_STORE_WIDE]
+    }
     workers_block = basics.stack_alloc(stack, worker_count * sizeof(WorkerContext))
     handles_block = basics.stack_alloc(stack, worker_count * 8)
     workers = workers_block as WorkerContext[]
@@ -1905,6 +2618,8 @@ solve_step(w: *World, ctx: *StepContext) {
     }
     basics.stack_free(stack, handles_block)
     basics.stack_free(stack, workers_block)
+
+    basics.stack_free(stack, stage_times)
 
     // The workers' joint and hit bits merged.
     basics.bitset_set_count_and_clear(&w.joint_state_bits, joint_capacity)
@@ -1955,6 +2670,7 @@ solve_step(w: *World, ctx: *StepContext) {
     basics.stack_free(stack, manifold_block)
     basics.stack_free(stack, contact_block)
     basics.stack_free(stack, wide_block)
+    end_island_batches(w, ctx, &plan)
     basics.stack_free(stack, ctx.body_inertias)
     ctx.body_inertias = null
     dynamics.finish_contact_modify(w)

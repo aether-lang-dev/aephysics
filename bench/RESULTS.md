@@ -3500,3 +3500,79 @@ trace has a new scene, eight bodies of three shapes thrown at 30 to
 compound's grid wall and a height field. Its 180 traced steps were
 written from main and are matched bit for bit. Kinematic mesh contacts
 change: they now see the mesh where it is.
+
+## Island batches (2026-12-16, #410)
+
+After #403 the stages of a crowd of ragdolls still ended in about 100
+barriers a step: seven colours, each met by every worker after each
+pass of each sub-step. A colour of 24 figures holds a few constraints
+for each of 24 workers, so the meetings cost more than the work, and
+past 8 workers the step stopped getting faster.
+
+PhysX's CPU solver gives each small island to one task whole (its
+island batches): prepared, iterated and stored with no barrier between.
+That works here because of how the colours are made. Constraints of
+one colour share no moving body, and two islands share no moving body.
+So an island's constraints, taken colour by colour in the graph's
+order, meet every body in the same order as the colour stages do, with
+the same bits.
+
+A step now sorts its islands before the prepares:
+
+- An island is batched when it has at most a worker's even share of the
+  step's constraints (or 64), has none in the overflow colour, and the
+  step has at least two such islands on more than one worker.
+- Each batched island's joints and mesh contacts take places after the
+  graph's in their colour's order. Its convex contacts are put in a copy
+  of the colour's list, each island's run starting a wide slot. Its
+  bodies take places after the graph's in the step's body order.
+- The graph's stages run over the graph's part alone, sized by #403's
+  rule on the graph's work.
+- One parallel pass hands each batch to a task. The task prepares the
+  batch, runs the velocities, warm start, solve, positions and relax of
+  each sub-step, then the restitution and the stores. A batch runs the
+  restitution passes only when a contact of its island bounces; a pass
+  skips a contact with none, so the bits are the same.
+- The lists are restored after the step.
+
+The marks are taken from each island's own lists, in parallel past 4096
+batched constraints: 0.29 ms of setup on 10,780 cubes, 0.61 marked on
+one thread. With one worker it never runs. `solver.set_island_batches`
+and `set_island_batch_limit` turn it off or size it, and the counters
+give `island_batch_count`.
+
+`bench/joint_chains.ae` (BATCHES=0 turns it off), 600 steps, main and
+this branch interleaved, three rounds, median ms a step, checksums
+equal:
+
+| figures | workers | main | this branch |
+|---|---|---|---|
+| 1 | 24 | 0.036 | 0.045 |
+| 6 | 24 | 0.161 | **0.101** |
+| 24 | 24 | 0.358 | **0.197** |
+| 48 | 24 | 0.555 | **0.299** |
+| 150 | 24 | 1.351 | **0.770** |
+| 1 | 4 | 0.037 | 0.040 |
+| 24 | 4 | 0.372 | **0.341** |
+| 150 | 4 | 1.839 | 1.877 |
+| 24 | 1 | 0.756 | 0.682 |
+
+One figure is one island and runs as before (its spread is 0.029 to
+0.048 on both), and on one worker nothing is batched. On 24 figures and 24 workers the constraints fell from
+0.249 ms to 0.099; on 8 workers the step went from 0.315 to 0.208.
+
+`bench/parallel.ae`, two interleaved rounds of main and this branch
+(machine at 45 to 60% load), mean ms a step, height sums equal:
+
+| scene | workers | main step | branch step | main setup | branch setup | main constraints | branch constraints |
+|---|---|---|---|---|---|---|---|
+| many pyramids | 24 | 4.23 | **2.34** | 0.05 | 0.26 | 2.90 | **0.97** |
+| many pyramids | 8 | 4.22 | **3.51** | 0.04 | 0.28 | 2.79 | **1.91** |
+| many pyramids | 4 | 6.51 | **5.70** | 0.04 | 0.33 | 4.53 | **3.46** |
+| many pyramids | 2 | 10.98 | **9.20** | 0.04 | 0.45 | 8.06 | **5.96** |
+| large pyramid | 24 | 2.03 | 2.07 | | | | |
+| joint grid | 24 | 2.33 | 2.36 | | | | |
+
+The large pyramid and the joint grid are each one island and are
+level. The setup grows by the sorting (0.2 to 0.4 ms on 10,780 cubes),
+well under what the constraints save.

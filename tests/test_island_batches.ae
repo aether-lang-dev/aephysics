@@ -1,0 +1,271 @@
+// Island batches (#410): a small island's constraints solved whole by one
+// task, colour by colour in the graph's order, give the coloured solve's
+// bits. Each scene steps with batches off (the colours' stages for every
+// island) and on, on 1, 4 and 24 workers, and the world's hash, its hit
+// events and its joint events must agree at every step:
+// - figures: aephysics.human figures on a slab and on a mesh, their joints
+//   (spherical, revolute, filter) with low force thresholds so joint events
+//   fire, the bones with hit events;
+// - piles: boxes and balls in separate piles, some bouncing (a batch runs
+//   the restitution passes only when a contact of its island bounces,
+//   which gives the same bits: a pass skips a contact with none), two
+//   boxes on a sliding kinematic plank (the plank is of their island), one
+//   body asking for passes of its own (its contacts go to the overflow, so
+//   its island stays in the colours);
+// - crowded: a plank under thirty boxes, so its contacts fill the colours
+//   and spill into the overflow (that island stays in the colours), beside
+//   small islands that batch; the only restitution is a ball bouncing on a
+//   mesh (a scalar contact), which its batch must find among its island's
+//   contacts.
+// Batches must have run in every scene on 4 and 24 workers (the counters'
+// island_batch_count), and never on one, which they would not speed up.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.mesh
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.human
+import aephysics.parallel
+import aephysics.physics_world
+import aephysics.solver
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("island batches: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const SCENE_FIGURES = 0
+const SCENE_PILES = 1
+const SCENE_CROWDED = 2
+
+// What a run gives per step: the hash, the hit and joint event counts.
+struct Trace {
+    hashes: ptr                    // long[steps]
+    hits: ptr                      // int[steps]
+    joints: ptr                    // int[steps]
+    most_batches: int              // the most islands any step batched
+}
+
+new_trace(steps: int) -> Trace {
+    return Trace { hashes: calloc(steps, 8), hits: calloc(steps, 4), joints: calloc(steps, 4), most_batches: 0 }
+}
+
+free_trace(t: *Trace) {
+    free(t.hashes)
+    free(t.hits)
+    free(t.joints)
+}
+
+box_body(world_id: WorldId, position: Vec3, kind: int, half: Vec3, restitution: float) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = kind
+    bdef.position = position
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.restitution = restitution
+    sdef.enable_hit_events = true
+    box = hull.make_box_hull(half.x, half.y, half.z)
+    dynamics.create_hull_shape(body, &sdef, box)
+    hull.destroy_hull(box)
+    return body
+}
+
+ball_body(world_id: WorldId, position: Vec3, radius: float, restitution: float) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = position
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.restitution = restitution
+    sdef.enable_hit_events = true
+    dynamics.create_sphere_shape(body, &sdef, manifold.sphere(math.vec3_zero(), radius))
+    return body
+}
+
+// Figures in a row on a slab, a second row on a grid mesh beside it.
+build_figures(world_id: WorldId, humans: ptr, count: int, grid: *MeshData) {
+    box_body(world_id, math.vec3(0.0, 0.0 - 0.5, 0.0), dynamics.BODY_STATIC, math.vec3(2.0 * (count as float) + 4.0, 0.5, 4.0), 0.0)
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0 - 8.0, 0.0, 12.0)
+    ground = dynamics.create_body(world_id, &gdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+    i = 0
+    while i < count {
+        h = (humans + i * sizeof(Human)) as *Human
+        z = 0.0
+        if i % 2 == 1 { z = 12.0 }
+        human.create_human(h, world_id, math.vec3(1.3 * ((i / 2) as float) - 0.6 * (count as float) + 0.3, 1.4 + 0.1 * ((i % 3) as float), z), 5.0, 1.0, 0.7, i + 1, null)
+        b = 0
+        while b < h.bone_count {
+            joint = human.bone_at(h, b).joint_id
+            if dynamics.joint_is_valid(joint) {
+                dynamics.joint_set_force_threshold(joint, 40.0 + 5.0 * (b as float))
+                dynamics.joint_set_torque_threshold(joint, 8.0 + (b as float))
+            }
+            b = b + 1
+        }
+        i = i + 1
+    }
+}
+
+// Piles of boxes and balls, some bouncing; a kinematic plank under two of
+// them; a box asking for passes of its own on another.
+build_piles(world_id: WorldId) {
+    box_body(world_id, math.vec3(0.0, 0.0 - 0.5, 0.0), dynamics.BODY_STATIC, math.vec3(40.0, 0.5, 40.0), 0.0)
+    p = 0
+    while p < 8 {
+        x = 3.0 * ((p % 4) as float) - 4.5
+        z = 3.0 * ((p / 4) as float) - 1.5
+        bounce = 0.0
+        if p % 3 == 0 { bounce = 0.6 }
+        k = 0
+        while k < 4 {
+            box_body(world_id, math.vec3(x + 0.03 * (k as float), 0.25 + 0.52 * (k as float), z), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), bounce)
+            k = k + 1
+        }
+        ball_body(world_id, math.vec3(x, 2.6 + 0.2 * (p as float), z + 0.05), 0.2, bounce)
+        p = p + 1
+    }
+    // A kinematic plank under the edges of two piles of its own, sliding.
+    plank = box_body(world_id, math.vec3(0.0, 0.1, 8.0), dynamics.BODY_KINEMATIC, math.vec3(2.0, 0.1, 0.5), 0.0)
+    dynamics.body_set_linear_velocity(plank, math.vec3(0.3, 0.0, 0.0))
+    box_body(world_id, math.vec3(0.0 - 1.5, 0.46, 8.0), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), 0.0)
+    box_body(world_id, math.vec3(1.5, 0.46, 8.0), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), 0.3)
+    // A box with passes of its own on a box of a pile.
+    iterated = box_body(world_id, math.vec3(8.0, 0.25, 8.0), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), 0.0)
+    dynamics.body_set_solver_iterations(iterated, 3, 2)
+    box_body(world_id, math.vec3(8.02, 0.77, 8.0), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), 0.0)
+}
+
+// A plank under thirty boxes (its contacts spill into the overflow),
+// beside small piles, and a ball bouncing on a mesh.
+build_crowded(world_id: WorldId, grid: *MeshData) {
+    box_body(world_id, math.vec3(0.0, 0.0 - 0.5, 0.0), dynamics.BODY_STATIC, math.vec3(40.0, 0.5, 40.0), 0.0)
+    box_body(world_id, math.vec3(0.0, 0.1, 0.0), dynamics.BODY_DYNAMIC, math.vec3(3.2, 0.1, 1.2), 0.0)
+    i = 0
+    while i < 30 {
+        box_body(world_id, math.vec3(0.4 * ((i % 15) as float) - 2.8, 0.36, 0.5 * ((i / 15) as float) - 0.25), dynamics.BODY_DYNAMIC, math.vec3(0.15, 0.15, 0.15), 0.0)
+        i = i + 1
+    }
+    p = 0
+    while p < 6 {
+        x = 2.0 * (p as float) - 5.0
+        box_body(world_id, math.vec3(x, 0.25, 5.0), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), 0.0)
+        box_body(world_id, math.vec3(x + 0.02, 0.77, 5.0), dynamics.BODY_DYNAMIC, math.vec3(0.25, 0.25, 0.25), 0.0)
+        ball_body(world_id, math.vec3(x, 1.4, 5.02), 0.2, 0.0)
+        p = p + 1
+    }
+    gdef = dynamics.default_body_def()
+    // Raised over the slab, so the ball meets the mesh alone.
+    gdef.position = math.vec3(12.0, 1.0, 0.0)
+    patch = dynamics.create_body(world_id, &gdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_mesh_shape(patch, &sdef, grid, math.vec3_one())
+    ball_body(world_id, math.vec3(15.3, 2.5, 3.2), 0.3, 0.7)
+}
+
+// A scene stepped `steps` times on `workers` workers, batches on or off, into `trace`.
+run_scene(scene: int, workers: int, batches: bool, steps: int, trace: *Trace) {
+    solver.set_island_batches(batches)
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    wdef.hit_event_threshold = 0.5
+    scheduler = parallel.create_scheduler(math.max_int(workers, 1))
+    if workers > 1 {
+        wdef.scheduler = scheduler as ptr
+        wdef.worker_count = workers
+    }
+    world_id = dynamics.create_world(&wdef)
+    w = dynamics.get_world(world_id.index1 - 1)
+    figures = 10
+    humans = calloc(figures, sizeof(Human))
+    grid = mesh.create_grid_mesh(16, 16, 1.0, 0, true)
+    if scene == SCENE_FIGURES { build_figures(world_id, humans, figures, grid) }
+    else if scene == SCENE_PILES { build_piles(world_id) }
+    else { build_crowded(world_id, grid) }
+    s = 0
+    while s < steps {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        (trace.hashes as long[])[s] = dynamics.hash_world_state(w)
+        (trace.hits as int[])[s] = w.contact_hit_events.count
+        (trace.joints as int[])[s] = w.joint_events.count
+        trace.most_batches = math.max_int(trace.most_batches, physics_world.get_counters(world_id).island_batch_count)
+        s = s + 1
+    }
+    if scene == SCENE_FIGURES {
+        i = 0
+        while i < figures {
+            human.destroy_human((humans + i * sizeof(Human)) as *Human)
+            i = i + 1
+        }
+    }
+    dynamics.destroy_world(world_id)
+    mesh.destroy_mesh(grid)
+    free(humans)
+    parallel.destroy_scheduler(scheduler)
+    solver.set_island_batches(true)
+}
+
+// The first step two traces differ at, NULL_INDEX for none.
+first_apart(a: *Trace, b: *Trace, steps: int) -> int {
+    s = 0
+    while s < steps {
+        if (a.hashes as long[])[s] != (b.hashes as long[])[s] || (a.hits as int[])[s] != (b.hits as int[])[s] || (a.joints as int[])[s] != (b.joints as int[])[s] { return s }
+        s = s + 1
+    }
+    return 0 - 1
+}
+
+test_scene(name: string, scene: int, steps: int) {
+    reference = new_trace(steps)
+    run_scene(scene, 1, false, steps, &reference)
+    ensure("${name}: nothing batched with batches off", reference.most_batches == 0)
+    hits = 0
+    joints = 0
+    s = 0
+    while s < steps {
+        hits = hits + (reference.hits as int[])[s]
+        joints = joints + (reference.joints as int[])[s]
+        s = s + 1
+    }
+    ensure("${name}: hit events happen (${hits})", hits > 0)
+    if scene == SCENE_FIGURES { ensure("${name}: joint events happen (${joints})", joints > 0) }
+    workers = 1
+    while workers <= 24 {
+        t = new_trace(steps)
+        run_scene(scene, workers, true, steps, &t)
+        if workers == 1 { ensure("${name}: nothing batched on one worker (${t.most_batches})", t.most_batches == 0) }
+        else { ensure("${name}: islands batched on ${workers} workers (${t.most_batches})", t.most_batches >= 2) }
+        apart = first_apart(&reference, &t, steps)
+        ensure("${name}: batches give the colours' bits on ${workers} workers (first step apart ${apart})", apart < 0)
+        free_trace(&t)
+        if workers == 1 { workers = 4 } else { workers = workers * 6 }
+    }
+    free_trace(&reference)
+}
+
+main() {
+    test_scene("figures", SCENE_FIGURES, 240)
+    test_scene("piles", SCENE_PILES, 240)
+    test_scene("crowded", SCENE_CROWDED, 240)
+    println("island batches: ${checks} checks")
+    if failures == 0 {
+        println("island batches: all checks passed")
+    } else {
+        println("island batches: ${failures} failure(s)")
+        exit(1)
+    }
+}
