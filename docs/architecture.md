@@ -277,7 +277,8 @@ Inside, the differences are of form, not of result:
   changes or its world goes, where Box3D keeps a stale one or leaves it to
   the host.
 - Bad input is refused and the world left as it was, where Box3D asserts.
-- A mesh query has no 256-triangle cap.
+- A mesh query has no 256-triangle cap, and since #415 neither has a mesh
+  contact (that one changed results; see the guide's past-Box3D list).
 
 ## What it is the ground for
 

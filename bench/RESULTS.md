@@ -3632,3 +3632,47 @@ differed from the flags identified on the mirrored geometry; now none.
 
 The determinism trace is unchanged (1341 lines): none of its scenes has
 two static surfaces meeting.
+
+## Dynamic meshes (2026-12-16, #415)
+
+Slice 1 of PhysX's dynamic triangle meshes: a closed mesh as a dynamic
+body's shape, its mass, centre and inertia from its triangles (Kallay's
+sums, as a hull's), still touching only convex shapes. A box mesh gives
+the box hull's mass, centre and inertia to its float vertices; a torus
+of 96 by 48 segments the analytic torus's within 0.65%, the polygons'
+error falling about fourfold from 48 by 24 (the test checks both).
+
+Found on the way: a mesh contact stopped at 256 triangles under the
+other shape's bounds (Box3D's `B3_MAX_MESH_CONTACT_TRIANGLES`) and
+dropped the rest. A dynamic ring of 2,304 triangles lying flat has about
+a thousand under the ground's bounds; held by the first 256, a quarter
+of it, it sank to 0.31 m below the ground. The cap hit static meshes too:
+a 4 m box hull dropped on a static grid of 10 cm cells, 3,200 triangles
+under it, was held by one strip at its edge, tipped and fell to 41 m
+below. The gather now grows per worker as PhysX's does; both rest, the
+box level at 0.255 (its half height and the 5 mm rest offset).
+
+Cost (bench/mesh_body.ae): 64 rings, radius 0.5 m and tube 0.1 m, in an
+8 by 8 grid on a box ground, 600 steps of 1/60 s in 4 sub-steps, sleep
+off, the wall time a step over the last 300, the world's default
+workers. Flat: laid
+on the ground; tumbling: turned about all three axes and dropped 1 m.
+
+| ring | flat ms a step | manifolds, points a ring | tumbling ms a step | manifolds, points a ring | rests at |
+|---|---|---|---|---|---|
+| 16 capsules on one body | 0.197 | 16, 32 | 0.245 | 17, 31 | 0.100 |
+| mesh 24 x 12 (576 triangles) | 1.278 | 20, 81 | 1.235 | 19, 74 | 0.105 |
+| mesh 48 x 24 (2,304 triangles) | 4.236 | 65, 261 | 2.946 | 48, 190 | 0.105 |
+
+A ring against the ground is then 3.1 microseconds a step as 16
+capsules, 20 as a coarse mesh and 66 as a fine one: every triangle near
+the ground is a triangle-against-hull test each step, and the clusters
+(Box3D's, by both the contact and the triangle normal within 5 degrees)
+keep a curved mesh's rings of triangles apart, 65 manifolds where one
+normal would do. A mesh body is for a few concave props, not a crowd;
+the capsules stay the cheap ring. Some capsule rings were still rocking
+at the end of the tumbling run (the highest centre 0.24 m); every mesh
+ring lay flat.
+
+The determinism trace is unchanged (1341 lines): none of its scenes has
+a mesh with more than 256 triangles under a shape.

@@ -251,8 +251,24 @@ The ten kinds:
 
 Meshes and height fields, and a compound's mesh children, collide only with
 spheres, capsules, hulls, cylinders, ellipsoids, cones and rounded boxes, never with each
-other, so they belong on static and kinematic bodies. A compound's children are spheres,
-capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes.
+other. A compound's children are spheres, capsules, hulls, meshes,
+cylinders, ellipsoids, cones and rounded boxes.
+
+**A mesh on a dynamic body (#415).** A closed mesh (every edge used once
+each way, so it bounds a solid and is wound one way) takes its mass,
+centre and inertia from its triangles at the shape's density, as a hull
+does; one wound inside out is the same solid. An open mesh bounds nothing
+and gives no mass. A ring, a chair or a crate's shell can then fall, roll
+and rest as one concave shape: a ring dropped around a pole falls past
+it, where a convex hull of it would sit on the pole's top. It still
+touches only the convex kinds above, never another mesh or height field,
+and the continuous pass never sweeps it (PhysX gives a mesh no thickness
+for its sweep either), so a fast one can pass through a thin wall. Each
+triangle near what it touches is a contact to solve, so a ring of 2,304
+triangles lying flat costs several convex bodies; see
+[bench/RESULTS.md](../bench/RESULTS.md#dynamic-meshes-2026-12-16-415).
+Edges pair by vertex index, so a mesh whose triangles carry their own
+copies of a vertex wants `weld_vertices` to be closed.
 
 **A mesh's edges (#380).** `mesh_def()` identifies a mesh's edges by
 default (`identify_edges`), as PhysX's cooking computes a mesh's active
@@ -599,9 +615,10 @@ material and rest offset can change (`shape_set_density`, `shape_set_filter`, `s
 
 ### Convex decomposition
 
-A moving body cannot take a triangle mesh: its contacts need volumes. A
+A closed triangle mesh can move (see [Shapes](#shapes)), but it touches
+only convex shapes and pays a contact for each triangle near them. A
 render mesh that is not convex (a chair, a ring, a car's bodywork) is
-given to it as a few convex hulls instead, made once at load time by
+usually better given as a few convex hulls, made once at load time by
 `aephysics.decompose`, the V-HACD 2 that PhysX ships in Blast's authoring
 tools:
 
@@ -2606,6 +2623,16 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   the ones with no triangle in it for all its shapes. The result is the
   same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
   meshes: the sweep's 0.43 ms a step fell to 0.08.
+- **Dynamic meshes, and no triangle cap** (#415). Box3D's meshes are
+  static, and a mesh contact takes at most 256 triangles under the
+  other shape's bounds. Here a closed mesh can be a dynamic body's shape,
+  its mass from its triangles (Kallay's sums, as a hull's), and a mesh
+  contact takes every triangle the bounds hold, as PhysX's does. The cap
+  was a defect for static meshes too: a 4 m box dropped on a grid of
+  10 cm cells (3,200 triangles under it) was held by the first 256, one
+  strip at its edge, and fell through to 41 m below; a ring lying flat
+  (about a thousand triangles under the ground's bounds) sank. Both now
+  rest, the box level. See [Shapes](#shapes).
 - **Mesh contacts skip proven empty rooms** (#388). A mesh contact keeps
   the triangles near its shape and walks the mesh's tree again when the
   shape leaves that box, as Box3D's does, which a fast shape does every
