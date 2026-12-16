@@ -3430,3 +3430,73 @@ apply_restitution, store_impulses) were declared but never set, and read
 0. They are now taken on the main worker as Box3D's are (#404). On 24
 figures and 24 workers: prepare 0.017 ms, warm start 0.048, solve 0.089,
 relax 0.086 of 0.30 constraints.
+
+## Fast cars over fixed meshes (2026-12-16, #406, #407)
+
+`bench/circuit_cars.ae` with 24 cars of 36 parts (CARS=24 PARTS=36
+WHEELS=1 MESHES=9 AGGREGATES=1) has 8856 contacts. Nearly all of them pair
+a part with one of the nine circuit-wide meshes, and most of those meshes
+have no triangle near the part.
+
+**Rooms in the world.** A mesh contact's refresh (`refresh_cache`) runs
+for each of those contacts on every step. In a step:
+
+- 8227 refreshes ended in a proven empty room (#388), with no walk of
+  the mesh's tree;
+- 269 walked the tree and found nothing;
+- 360 found triangles;
+- 221 kept their triangles.
+
+Each room hit still inverted the mesh's transform and moved the query
+box into the mesh's frame. A fixed mesh (on a static body) with no
+rotation now keeps its room in the world: the room is shifted by the
+mesh's position, then taken in by 1 µm plus 2.4e-7 of the coordinates'
+size, which covers the rounding of that move and of the narrowing to
+floats. A query box inside it is inside the room, so the refresh returns
+with no transform. A rotated mesh keeps its rooms in its own frame. An
+axis-aligned box inside a tilted room, which is long and thin, holds
+next to nothing: in the test a tilt of 0.12 rad left no room hits at all.
+
+**Continuous sweeps.** 984 swept shapes a step made 1640 times of impact
+against surfaces. Each call recomputed the fast shape's swept bounds,
+its extent (a loop over every hull vertex, only for the smallest extent)
+and its centroid. Those are now taken once per shape and per fraction,
+and the bounds at fraction 1 come from the mesh culling (#385), which had
+already computed them.
+
+**Moving meshes (#407).** A mesh contact kept its triangles while the
+shape's world bounds stayed inside the bounds of the last query, as
+Box3D's `b3RefreshCache` does. A mesh that moved under a shape at rest
+therefore kept the triangles of where it had been:
+
+- a kinematic wall mesh at 1 m/s passed through a ball at rest;
+- a static mesh moved onto a ball found no triangle.
+
+A fixed mesh's query bounds stay in the world and are dropped when its
+body is moved. A moving mesh's are kept in its own frame.
+
+Five interleaved rounds, 1200 steps, median ms a step (machine at 40 to
+60% load), hashes equal:
+
+| | main | this branch |
+|---|---|---|
+| step | 1.503 | **1.331** |
+| collide | 0.760 | **0.667** |
+| transforms (finalize with the sweeps) | 0.534 | **0.459** |
+
+Sampling profile, same steps (samples over the whole run):
+
+| function | main | this branch |
+|---|---|---|
+| all | 4712 | **3975** |
+| refresh_cache | 679 | **310** |
+| compute_swept_shape_aabb | 334 | **99** |
+| shape time of impact | 272 | 238 |
+
+The default circuit (10 one-hull cars) is level with an equal hash.
+Static meshes that never move give the same bits as before: the golden
+trace has a new scene, eight bodies of three shapes thrown at 30 to
+60 m/s over a wave mesh, a circuit-wide grid, a tilted grid wall, a
+compound's grid wall and a height field. Its 180 traced steps were
+written from main and are matched bit for bit. Kinematic mesh contacts
+change: they now see the mesh where it is.

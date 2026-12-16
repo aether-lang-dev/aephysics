@@ -62,8 +62,8 @@ unoptimized build.
 |---|---|
 | `test_broad_phase` | the pairs found against a brute force through every kind of proxy change; with aggregates, the pairs equal a plain broad phase's step by step through member changes, resets and a save and load |
 | `test_aggregates` | a world of ragdolls, crates, a bullet and an explosion in aggregates stepped bit for bit as one without them, through members joining and leaving, bodies made static, an aggregate destroyed, a filter changed, a snapshot and a recording; self collision off and on |
-| `test_mesh_contact` | the four-point cull, the triangle cache, spheres across seams, height fields; a fast box's cache skipping walks inside proven empty rooms, step by step the same as a twin that always walks, on a plain mesh and on a mirrored one under a turning transform |
-| `test_dynamics` | the step-free parts of Box3D's test_body.c, test_world.c and test_joint.c: bodies, shapes, contacts, islands, sleep, joints, sensors; a ball lifted off a tilted mesh at 41 heights, its contact bit for bit the same mesh's as a compound's child (which always runs the manifold pass), and on the mesh and a height field touching exactly when it has manifolds, with contacts left alive with no triangle (#400) |
+| `test_mesh_contact` | the four-point cull, the triangle cache, spheres across seams, height fields; a fast box's cache skipping walks inside proven empty rooms, step by step the same as a twin that always walks, on a plain mesh and on a mirrored one under a turning transform, and on fixed meshes (rooms in the world when unrotated, #406) near the origin and 12 km out, the box also lowered in sub-millimetre steps onto the surface |
+| `test_dynamics` | the step-free parts of Box3D's test_body.c, test_world.c and test_joint.c: bodies, shapes, contacts, islands, sleep, joints, sensors; a ball lifted off a tilted mesh at 41 heights, its contact bit for bit the same mesh's as a compound's child (which always runs the manifold pass), and on the mesh and a height field touching exactly when it has manifolds, with contacts left alive with no triangle (#400); a static mesh moved through a ball at rest, its contact finding the wall's triangles (#407) |
 | `test_sensor_overlaps` | 80 sensors against 240 visitors of every kind, against brute force |
 | `test_world_queries` | 300 bodies of every kind; 3,000 rays, overlaps and casts against brute force |
 | `test_threads` | four threads querying meshes, height fields, compounds and hulls at once, every answer the serial one |
@@ -95,9 +95,9 @@ unoptimized build.
 
 | test | what it holds the engine to |
 |---|---|
-| `test_physics_world` | Box3D's test_world.c and test_body_query.c whole: HelloWorld, events, the explosion near and ten million metres away, the hull database |
+| `test_physics_world` | Box3D's test_world.c and test_body_query.c whole: HelloWorld, events, the explosion near and ten million metres away, the hull database; a kinematic wall mesh pushing a ball at rest ahead of it (#407) |
 | `test_stage_workers` | the stage worker count (one for a figure's work, all for a great deal, never fewer for more); one and thirty falling figures the same bit for bit every step on 1, 4 and 24 workers; every solver stage's time taken, within the constraints' |
-| `test_determinism` | Box3D's determinism scenes (a wave pile, a query spawn, a mesh drop, falling ragdolls, a rolling mix), each run twice, on four workers and on a host's scheduler, at both SIMD widths, compared bit for bit |
+| `test_determinism` | Box3D's determinism scenes (a wave pile, a query spawn, a mesh drop, falling ragdolls, a rolling mix) and fast three-shape bodies swept over meshes, a compound and a height field (#406), each run twice, on four workers and on a host's scheduler, at both SIMD widths, compared bit for bit |
 | `test_large_world` | Box3D's test_large_world.c: a stack, a bullet and the queries at x = 0 and x = 10,000 km agree |
 | `test_restitution` | Box3D's test_restitution.c whole; its numbers are Box3D's own to every printed digit |
 | `test_edge_cases` | every number a world takes refused when it is NaN, infinite or out of range, the world left as it was; degenerate geometry; heavy chains, perfect bounces, free spins; a box gliding at 72 m/s 5 to 15 mm over a flat mesh made with the defaults keeps its velocity (#380) |

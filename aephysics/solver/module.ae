@@ -336,19 +336,32 @@ struct ContinuousContext {
     gathered: ptr                  // int[]: a bullet's moving shapes, swept in id order (#397)
     gathered_count: int
     gathered_capacity: int
+    // The fast shape's own part of a time of impact against a surface (a
+    // compound, mesh or height field), the same against every one: its
+    // swept bounds at swept_fraction (below 0 for none yet; the culling's,
+    // at 1, from seeds), and its smallest extent (below 0 for none yet).
+    swept: AABB
+    swept_fraction: float
+    min_extent: float
+    seeds: ptr                     // AABB[MAX_SEEDED_SHAPES]: the culling's swept bounds per swept shape
+    seed_count: int
 }
 
 const MAX_CULLED_MESHES = 16
+const MAX_SEEDED_SHAPES = 64
 
 var g_sensor_hits: ptr = null
 sensor_hits() -> ptr { return native.scratch(g_sensor_hits, MAX_CONTINUOUS_SENSOR_HITS * sizeof(SensorHit)) }
 var g_sensor_fractions: ptr = null
 sensor_fractions() -> ptr { return native.scratch(g_sensor_fractions, MAX_CONTINUOUS_SENSOR_HITS * 8) }
+var g_seeds: ptr = null
+seeds() -> ptr { return native.scratch(g_seeds, MAX_SEEDED_SHAPES * sizeof(AABB)) }
 
 continuous_buffers_ready() {
-    if g_sensor_hits == null || g_sensor_fractions == null {
+    if g_sensor_hits == null || g_sensor_fractions == null || g_seeds == null {
         g_sensor_hits = basics.alloc(native.MAX_WORKERS * (MAX_CONTINUOUS_SENSOR_HITS * sizeof(SensorHit)))
         g_sensor_fractions = basics.alloc(native.MAX_WORKERS * (MAX_CONTINUOUS_SENSOR_HITS * 8))
+        g_seeds = basics.alloc(native.MAX_WORKERS * (MAX_SEEDED_SHAPES * sizeof(AABB)))
     }
 }
 
@@ -374,6 +387,23 @@ gather_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
     gathered[ctx.gathered_count] = user_data as int
     ctx.gathered_count = ctx.gathered_count + 1
     return true
+}
+
+// The fast shape's time of impact against s. Against a surface its own
+// part, the same for every surface, is taken once per fraction (#406).
+fast_time_of_impact(ctx: *ContinuousContext, s: *WorldShape, sweep_a: Sweep, is_sensor: bool) -> TOIOutput {
+    fast_shape = ctx.fast_shape
+    kind = s.geometry.kind
+    if kind == shape.SHAPE_COMPOUND || kind == shape.SHAPE_MESH || kind == shape.SHAPE_HEIGHT_FIELD {
+        if ctx.swept_fraction != ctx.fraction {
+            ctx.swept = shape.compute_swept_shape_aabb(&fast_shape.geometry, ctx.sweep, ctx.fraction)
+            ctx.swept_fraction = ctx.fraction
+        }
+        if ctx.min_extent < 0.0 { ctx.min_extent = shape.compute_shape_extent(&fast_shape.geometry, fast_shape.local_centroid).min_extent }
+        return shape.surface_time_of_impact(&s.geometry, &fast_shape.geometry, sweep_a, ctx.sweep, ctx.fraction, is_sensor,
+                                            fast_shape.local_centroid, ctx.min_extent, ctx.swept)
+    }
+    return shape.time_of_impact(&s.geometry, &fast_shape.geometry, sweep_a, ctx.sweep, ctx.fraction, is_sensor)
 }
 
 continuous_query_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
@@ -404,7 +434,7 @@ continuous_query_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
         if filter(dynamics.make_shape_id(w, s), dynamics.make_shape_id(w, fast_shape), w.custom_filter_context) == false { return true }
     }
     sweep_a = dynamics.make_relative_sweep(sim, ctx.base)
-    output = shape.time_of_impact(&s.geometry, &fast_shape.geometry, sweep_a, ctx.sweep, ctx.fraction, is_sensor)
+    output = fast_time_of_impact(ctx, s, sweep_a, is_sensor)
     if is_sensor {
         if output.fraction <= ctx.fraction && ctx.sensor_count < MAX_CONTINUOUS_SENSOR_HITS {
             hits = ctx.sensor_hits as SensorHit[]
@@ -487,12 +517,15 @@ cull_meshes(w: *World, ctx: *ContinuousContext, fast_body: *Body, static_tree: *
         kind = s.geometry.kind
         if kind == shape.SHAPE_MESH || kind == shape.SHAPE_HEIGHT_FIELD || s.sensor_index != NULL_INDEX { continue }
         swept = shape.compute_swept_shape_aabb(&s.geometry, sweep, 1.0)
+        // Kept for the shape's own times of impact, at a fraction of 1.
+        if count < MAX_SEEDED_SHAPES { (ctx.seeds as AABB[])[count] = swept }
         r = math.length(shape.compute_shape_extent(&s.geometry, sweep.local_center).max_extent)
         pad = 2.0 * r * turn + math.LINEAR_SLOP
         swept = AABB { lower: math.sub(swept.lower, math.vec3(pad, pad, pad)), upper: math.add(swept.upper, math.vec3(pad, pad, pad)) }
         if count == 0 { box = swept } else { box = math.aabb_union(box, swept) }
         count = count + 1
     }
+    ctx.seed_count = math.min_int(count, MAX_SEEDED_SHAPES)
     // One shape's own sweep finds the same triangles: nothing to share.
     if count < 2 { return }
     ctx.body_box = box
@@ -546,10 +579,13 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
                               distance_iterations: 0, push_back_iterations: 0, root_iterations: 0,
                               hit_shape: NULL_INDEX, hit_point: math.vec3_zero(), hit_normal: math.vec3_zero(),
                               body_box: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, culled_count: 0,
-                              gathered: null, gathered_count: 0, gathered_capacity: 0 }
+                              gathered: null, gathered_count: 0, gathered_capacity: 0,
+                              swept: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, swept_fraction: 0.0 - 1.0, min_extent: 0.0 - 1.0,
+                              seeds: seeds(), seed_count: 0 }
     is_bullet = (fast_sim.flags & dynamics.IS_BULLET) != 0
     mask = dynamic_tree.default_mask_bits()
     cull_meshes(w, &ctx, fast_body, static_tree, mask)
+    swept_index = 0
     shape_id = fast_body.head_shape_id
     while shape_id != NULL_INDEX {
         fast_shape = dynamics.world_shape_at(w, shape_id)
@@ -562,6 +598,14 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
         kind = fast_shape.geometry.kind
         if kind == shape.SHAPE_MESH || kind == shape.SHAPE_HEIGHT_FIELD { continue }
         if fast_shape.sensor_index != NULL_INDEX { continue }
+        // The culling's sweep of this shape (the same shapes in the same order).
+        ctx.swept_fraction = 0.0 - 1.0
+        ctx.min_extent = 0.0 - 1.0
+        if swept_index < ctx.seed_count {
+            ctx.swept = (ctx.seeds as AABB[])[swept_index]
+            ctx.swept_fraction = 1.0
+        }
+        swept_index = swept_index + 1
         swept = math.aabb_union(box1, box2)
         dynamic_tree.tree_query(static_tree, swept, mask, false, continuous_query_visitor, (&ctx) as ptr)
         if is_bullet {
