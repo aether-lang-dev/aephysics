@@ -1388,6 +1388,19 @@ The narrow phase, the solver's stages, the bodies' finalize and the bullets
 are split over the workers in Box3D's way. The result does not depend on
 the count: a world steps to the same bits on one worker or twenty-four.
 
+A world of many small islands (a crowd of ragdolls, separate piles) is
+solved as PhysX solves one: each small island goes whole to one task,
+which prepares it, runs every sub-step and stores it with no wait on the
+other workers, while the large islands keep the colours' stages (#410).
+An island is small when it has at most a worker's even share of the
+step's constraints, or at most 64 of them. An island
+with a constraint in the overflow colour (an articulation's link, a body
+with passes of its own, a colour run out) keeps the colours. The bits are
+the same either way. `solver.set_island_batches(false)` turns it off for
+the process, `solver.set_island_batch_limit(n)` sets the size by hand (0
+for the step's own), and `get_counters(world).island_batch_count` gives
+how many islands the last step batched. With one worker it never runs.
+
 A host with its own job system lends it instead: create an
 `aephysics.parallel` scheduler, keep it, and set `world_def.scheduler` to
 it. The scheduler's worker count then rules.
@@ -2597,6 +2610,16 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   kinematic wall passed through a ball at rest. A moving mesh's query box
   is now kept in its own frame, and a fixed mesh's is dropped when its
   body is moved.
+- **Island batches** (#410). Every solver stage ends in a barrier all
+  the step's workers meet, so a crowd of small islands gave each worker a
+  few constraints per colour and paid more to meet than to solve. PhysX
+  hands each small island to one task whole; here an island of at most a
+  worker's share of the constraints is prepared, sub-stepped, restituted
+  and stored by one task, colour by colour in the graph's order, while the
+  rest keep the colours' stages. Every body meets the same operations in
+  the same order, so the bits are the same. On 24 workers: 24 figures
+  0.36 ms a step to 0.20, 150 figures 1.35 to 0.77, 10,780 cubes in
+  separate pyramids 4.23 to 2.34. See [Threads](#threads).
 - **Stage workers scaled to the work** (#403). Each of a step's solver
   stages ends in a barrier every worker meets, about 140 a step with four
   sub-steps, so on many workers a small world paid more in barriers than
