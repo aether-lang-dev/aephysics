@@ -3576,3 +3576,44 @@ One figure is one island and runs as before (its spread is 0.029 to
 The large pyramid and the joint grid are each one island and are
 level. The setup grows by the sorting (0.2 to 0.4 ms on 10,780 cubes),
 well under what the constraints save.
+
+## Seams between static surfaces (2026-12-16, #412, #413)
+
+ae3d#1547: a body sliding across the seam where two flush static meshes
+meet was kicked up, where one seamless mesh gives nothing. Box3D flags
+only the edges two triangles of one mesh share, so each side's border
+is a convex edge and a hull or ball crossing it takes that edge's
+normal. The world now matches its static meshes' and height fields'
+border edges and flags those that meet another surface flat or concave
+(`aephysics.mesh_seam`, `enable_mesh_seams`, on by default).
+
+The probe is the ae3d case: a 600 kg box 1.2 x 2.8 m (or the same as 24
+boxes on one body) at 47 m/s along a road, 2 m/s across a 15 cm painted
+line laid as its own mesh between two asphalt meshes, 120 Hz, 4
+sub-steps, friction 0.4, 2 g. The number is the most upward speed after
+a quarter second of settling, in m/s.
+
+| road | one box before | after | 24 boxes before | after |
+|---|---|---|---|---|
+| one mesh | 0.0006 | 0.0006 | 0.000006 | 0.000006 |
+| line flush | 0.518 | 0.0005 | 0.728 | 0.000003 |
+| line 3 mm lower | 0.456 | 0.0006 | 1.015 | 0.00009 |
+| line 6 mm lower | 0.430 | 0.0006 | 0.991 | 0.00009 |
+
+A 0.3 m ball rolling at 8 m/s across the same line, flush or cut in a
+T-junction: 1.216 m/s up before, 0 after.
+
+Cost, on two flush meshes of 37,500 triangles each: matching takes 4.2 to
+5.0 ms on the first step (0.13 to 0.16 ms without seams), then 0.0002 ms
+a step either way. A static box moved every step changes the static
+version but not the surfaces, so the match is skipped: 0.00036 ms a
+step with seams and without (1.9 ms before the surfaces' signature).
+
+Mirrored meshes (#413): a mesh scaled with an odd number of negative
+axes took each edge's inverse-concave bit as its concave bit. A mirror
+reverses the winding, which renumbers the edges and keeps concave edges
+concave. On a 6 x 6 wave mesh mirrored in x, 98 of 192 shared edges
+differed from the flags identified on the mirrored geometry; now none.
+
+The determinism trace is unchanged (1341 lines): none of its scenes has
+two static surfaces meeting.

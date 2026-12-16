@@ -1,0 +1,382 @@
+// aephysics.mesh_seam -- the seams between separate static surfaces
+// (#412). A mesh flags each edge two of its triangles share and meet flat
+// or concave at, so a hull sliding over it takes no normal from that edge
+// (Box3D's mesh.c, #380). An edge only one of its triangles has, an open
+// border, is never flagged: it acts as a convex edge. Where two separate
+// meshes (or height fields) meet, a road's asphalt beside its painted
+// line, each one's border along the seam is then a ghost edge to a body
+// crossing it, and kicks it up.
+//
+// Here the borders of a world's static surfaces are matched to each
+// other: a border edge along which other borders lie (within
+// SEAM_TOLERANCE of its line, over its whole length, the vertices
+// needing no match: a T-junction is a seam too), on the other side of it,
+// meeting flat or concave by the mesh's own rule, takes the flags the
+// edge would have had in one mesh. The flags are a shape's, in the
+// numbering of the triangle as the shape reads it (scaled and wound), so
+// a mirrored mesh and a clockwise field need nothing more, and a mesh
+// shared by several shapes keeps its own.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.mesh
+import aephysics.height_field
+import aephysics.shape
+import aephysics.triangle_manifold
+import aephysics.dynamic_tree
+
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+
+exports ( SeamEdge, Boundary, SEAM_TOLERANCE, is_seam_surface, surface_triangle, surface_triangle_count, boundary_edges, free_boundary,
+          match_seams, seam_bits, free_seams )
+
+// How far a border may lie from another's line and still be its seam: two
+// linear slops (1 cm), so surfaces a few millimetres apart (a road's
+// unevenness between its meshes) still meet.
+const SEAM_TOLERANCE = 0.01
+const COS_5_DEG = 0.9962
+
+// A border edge in world space: from the triangle's vertex `edge` to the
+// next, as the shape reads the triangle.
+struct SeamEdge {
+    p0: Vec3
+    p1: Vec3
+    far: Vec3          // the triangle's third vertex
+    normal: Vec3       // the triangle's
+    owner: int         // the caller's (a shape)
+    triangle: int
+    edge: int          // 0, 1 or 2
+    bits: int          // what match_seams found: the edge's flags
+}
+
+// A surface's border edges: pairs of (triangle, edge), by triangle.
+struct Boundary {
+    data: ptr
+    count: int
+}
+
+is_seam_surface(g: *Shape) -> bool { return g.kind == shape.SHAPE_MESH || g.kind == shape.SHAPE_HEIGHT_FIELD }
+
+surface_triangle_count(g: *Shape) -> int {
+    if g.kind == shape.SHAPE_MESH { return g.mesh.data.triangle_count }
+    h = g.height_field
+    return 2 * (h.column_count - 1) * (h.row_count - 1)
+}
+
+surface_vertex_count(g: *Shape) -> int {
+    if g.kind == shape.SHAPE_MESH { return g.mesh.data.vertex_count }
+    return g.height_field.column_count * g.height_field.row_count
+}
+
+surface_triangle(g: *Shape, index: int) -> Triangle {
+    if g.kind == shape.SHAPE_MESH { return mesh.get_mesh_triangle(g.mesh, index) }
+    return height_field.get_height_field_triangle(g.height_field, index)
+}
+
+// A hole's triangles are not there.
+surface_has_triangle(g: *Shape, index: int) -> bool {
+    if g.kind == shape.SHAPE_HEIGHT_FIELD {
+        return height_field.get_height_field_material(g.height_field, index) != height_field.HEIGHT_FIELD_HOLE
+    }
+    return true
+}
+
+triangle_index_at(t: Triangle, k: int) -> int {
+    if k == 0 { return t.i1 }
+    if k == 1 { return t.i2 }
+    return t.i3
+}
+
+triangle_vertex_at(t: Triangle, k: int) -> Vec3 {
+    if k == 0 { return t.v1 }
+    if k == 1 { return t.v2 }
+    return t.v3
+}
+
+// The edges only one triangle has. Each edge is put in the bucket of its
+// lower vertex, and a bucket's edges are compared by their upper one, as
+// mesh.identify_edges pairs them; an edge with two or more triangles is
+// no border.
+boundary_edges(g: *Shape) -> Boundary {
+    triangle_count = surface_triangle_count(g)
+    vertex_count = surface_vertex_count(g)
+    edge_count = 3 * triangle_count
+    lower_block = basics.alloc(math.max_int(edge_count, 1) * 4)
+    lower = lower_block as int[]
+    upper_block = basics.alloc(math.max_int(edge_count, 1) * 4)
+    upper = upper_block as int[]
+    seen_block = basics.alloc(math.max_int(edge_count, 1) * 4)
+    seen = seen_block as int[]           // the triangles on the edge; 0 for a hole's
+    t = 0
+    while t < triangle_count {
+        present = surface_has_triangle(g, t)
+        tri = surface_triangle(g, t)
+        k = 0
+        while k < 3 {
+            a = triangle_index_at(tri, k)
+            b = triangle_index_at(tri, (k + 1) % 3)
+            e = 3 * t + k
+            lower[e] = math.min_int(a, b)
+            upper[e] = math.max_int(a, b)
+            seen[e] = 0
+            if present { seen[e] = 1 }
+            k = k + 1
+        }
+        t = t + 1
+    }
+    starts_block = basics.alloc((vertex_count + 1) * 4)
+    starts = starts_block as int[]
+    v = 0
+    while v <= vertex_count {
+        starts[v] = 0
+        v = v + 1
+    }
+    e = 0
+    while e < edge_count {
+        if seen[e] == 1 { starts[lower[e] + 1] = starts[lower[e] + 1] + 1 }
+        e = e + 1
+    }
+    v = 0
+    while v < vertex_count {
+        starts[v + 1] = starts[v + 1] + starts[v]
+        v = v + 1
+    }
+    bucket_count = starts[vertex_count]
+    buckets_block = basics.alloc(math.max_int(bucket_count, 1) * 4)
+    buckets = buckets_block as int[]
+    fill_block = basics.alloc(math.max_int(vertex_count, 1) * 4)
+    fill = fill_block as int[]
+    v = 0
+    while v < vertex_count {
+        fill[v] = 0
+        v = v + 1
+    }
+    e = 0
+    while e < edge_count {
+        if seen[e] == 1 {
+            buckets[starts[lower[e]] + fill[lower[e]]] = e
+            fill[lower[e]] = fill[lower[e]] + 1
+        }
+        e = e + 1
+    }
+    // seen[e] becomes the number of triangles on the edge.
+    v = 0
+    while v < vertex_count {
+        first = starts[v]
+        end = starts[v + 1]
+        i = first
+        while i < end {
+            j = i + 1
+            while j < end {
+                if upper[buckets[i]] == upper[buckets[j]] {
+                    seen[buckets[i]] = seen[buckets[i]] + 1
+                    seen[buckets[j]] = seen[buckets[j]] + 1
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        v = v + 1
+    }
+    count = 0
+    e = 0
+    while e < edge_count {
+        if seen[e] == 1 { count = count + 1 }
+        e = e + 1
+    }
+    result = Boundary { data: null, count: count }
+    if count > 0 {
+        result.data = basics.alloc(2 * count * 4)
+        pairs = result.data as int[]
+        n = 0
+        e = 0
+        while e < edge_count {
+            if seen[e] == 1 {
+                pairs[2 * n] = e / 3
+                pairs[2 * n + 1] = e - 3 * (e / 3)
+                n = n + 1
+            }
+            e = e + 1
+        }
+    }
+    basics.free_bytes(fill_block, math.max_int(vertex_count, 1) * 4)
+    basics.free_bytes(buckets_block, math.max_int(bucket_count, 1) * 4)
+    basics.free_bytes(starts_block, (vertex_count + 1) * 4)
+    basics.free_bytes(seen_block, math.max_int(edge_count, 1) * 4)
+    basics.free_bytes(upper_block, math.max_int(edge_count, 1) * 4)
+    basics.free_bytes(lower_block, math.max_int(edge_count, 1) * 4)
+    return result
+}
+
+free_boundary(g: *Shape) {
+    if g.boundary != null { basics.free_bytes(g.boundary as ptr, 2 * g.boundary_count * 4) }
+    g.boundary = null
+    g.boundary_count = 0
+}
+
+free_seams(g: *Shape) {
+    if g.seams != null { basics.free_bytes(g.seams as ptr, 2 * g.seam_count * 4) }
+    g.seams = null
+    g.seam_count = 0
+}
+
+// A shape's seam flags for a triangle, by binary search of its pairs.
+seam_bits(g: *Shape, triangle: int) -> int {
+    if g.seams == null { return 0 }
+    pairs = (g.seams as ptr) as int[]
+    low = 0
+    high = g.seam_count - 1
+    while low <= high {
+        middle = (low + high) / 2
+        at = pairs[2 * middle]
+        if at == triangle { return pairs[2 * middle + 1] }
+        if at < triangle { low = middle + 1 } else { high = middle - 1 }
+    }
+    return 0
+}
+
+// --- matching ---------------------------------------------------------------
+
+edge_at(block: @into ptr, index: int) -> *SeamEdge { return (block + index * sizeof(SeamEdge)) as *SeamEdge }
+
+struct Candidates {
+    data: ptr
+    count: int
+    capacity: int
+}
+
+collect_candidate(proxy_id: int, user_data: long, context: ptr) -> bool {
+    c = context as *Candidates
+    if c.count == c.capacity {
+        capacity = 2 * c.capacity
+        grown = basics.alloc(capacity * 4)
+        memcpy(grown, c.data, c.count * 4)
+        basics.free_bytes(c.data, c.capacity * 4)
+        c.data = grown
+        c.capacity = capacity
+    }
+    (c.data as int[])[c.count] = user_data as int
+    c.count = c.count + 1
+    return true
+}
+
+edge_box(e: *SeamEdge, margin: float) -> AABB {
+    m = math.vec3(margin, margin, margin)
+    return AABB { lower: math.sub(math.min_vec3(e.p0, e.p1), m), upper: math.add(math.max_vec3(e.p0, e.p1), m) }
+}
+
+// What lies off the line through p along u: q's part across it.
+across(q: Vec3, p: Vec3, u: Vec3) -> Vec3 {
+    d = math.sub(q, p)
+    return math.sub(d, math.mul_sv(math.dot(d, u), u))
+}
+
+// Whether intervals [lows[i], highs[i]] cover [0, length] but for the
+// tolerance at its ends and in its gaps. The intervals are sorted here.
+covers(lows: float[], highs: float[], count: int, length: float, tolerance: float) -> bool {
+    if count == 0 { return false }
+    // Insertion sort by low: a border has few seams.
+    i = 1
+    while i < count {
+        low = lows[i]
+        high = highs[i]
+        j = i - 1
+        while j >= 0 && lows[j] > low {
+            lows[j + 1] = lows[j]
+            highs[j + 1] = highs[j]
+            j = j - 1
+        }
+        lows[j + 1] = low
+        highs[j + 1] = high
+        i = i + 1
+    }
+    reach = tolerance
+    i = 0
+    while i < count {
+        if lows[i] > reach { return false }
+        reach = math.max_float(reach, highs[i] + tolerance)
+        i = i + 1
+    }
+    return reach >= length
+}
+
+// Each edge's flags from the borders along it: FLAT_EDGE when every part
+// of it meets another surface flat, CONCAVE_EDGE when every part meets one
+// flat or concave, none otherwise. Results do not depend on the edges'
+// order.
+match_seams(edges_block: ptr, count: int, tolerance: float) {
+    if count < 2 { return }
+    tree = dynamic_tree.tree_create(count)
+    i = 0
+    while i < count {
+        dynamic_tree.tree_create_proxy(&tree, edge_box(edge_at(edges_block, i), tolerance), dynamic_tree.default_category_bits(), i as long)
+        i = i + 1
+    }
+    found = Candidates { data: basics.alloc(64 * 4), count: 0, capacity: 64 }
+    span_capacity = 16
+    spans_block = basics.alloc(4 * span_capacity * 8)
+    i = 0
+    while i < count {
+        e = edge_at(edges_block, i)
+        e.bits = 0
+        d = math.sub(e.p1, e.p0)
+        length = math.length(d)
+        if length > tolerance {
+            u = math.mul_sv(1.0 / length, d)
+            side = across(e.far, e.p0, u)
+            found.count = 0
+            dynamic_tree.tree_query(&tree, edge_box(e, tolerance), dynamic_tree.default_mask_bits(), false, collect_candidate, (&found) as ptr)
+            if found.count > span_capacity {
+                basics.free_bytes(spans_block, 4 * span_capacity * 8)
+                span_capacity = found.count
+                spans_block = basics.alloc(4 * span_capacity * 8)
+            }
+            // Four arrays: the lows and highs of the flat and of the
+            // concave-or-flat spans.
+            flat_lows = spans_block as float[]
+            flat_highs = (spans_block + span_capacity * 8) as float[]
+            concave_lows = (spans_block + 2 * span_capacity * 8) as float[]
+            concave_highs = (spans_block + 3 * span_capacity * 8) as float[]
+            flat_count = 0
+            concave_count = 0
+            ids = found.data as int[]
+            c = 0
+            while c < found.count {
+                j = ids[c]
+                f = edge_at(edges_block, j)
+                other = j != i && (f.owner != e.owner || f.triangle != e.triangle)
+                // Along the line, within the tolerance at both ends.
+                if other && math.length(across(f.p0, e.p0, u)) <= tolerance && math.length(across(f.p1, e.p0, u)) <= tolerance {
+                    s0 = math.dot(math.sub(f.p0, e.p0), u)
+                    s1 = math.dot(math.sub(f.p1, e.p0), u)
+                    low = math.max_float(math.min_float(s0, s1), 0.0)
+                    high = math.min_float(math.max_float(s0, s1), length)
+                    // Its triangle beyond the edge, not over this one's.
+                    if high - low > tolerance && math.dot(across(f.far, e.p0, u), side) < 0.0 {
+                        flat = math.dot(e.normal, f.normal) > COS_5_DEG
+                        if flat {
+                            flat_lows[flat_count] = low
+                            flat_highs[flat_count] = high
+                            flat_count = flat_count + 1
+                        }
+                        if flat || math.dot(e.normal, math.sub(f.far, e.p0)) > 0.0 {
+                            concave_lows[concave_count] = low
+                            concave_highs[concave_count] = high
+                            concave_count = concave_count + 1
+                        }
+                    }
+                }
+                c = c + 1
+            }
+            if covers(flat_lows, flat_highs, flat_count, length, tolerance) {
+                e.bits = triangle_manifold.FLAT_EDGE1 << e.edge
+            } else if covers(concave_lows, concave_highs, concave_count, length, tolerance) {
+                e.bits = triangle_manifold.CONCAVE_EDGE1 << e.edge
+            }
+        }
+        i = i + 1
+    }
+    basics.free_bytes(spans_block, 4 * span_capacity * 8)
+    basics.free_bytes(found.data, found.capacity * 4)
+    dynamic_tree.tree_destroy(&tree)
+}
