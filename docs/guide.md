@@ -2570,6 +2570,14 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   the ones with no triangle in it for all its shapes. The result is the
   same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
   meshes: the sweep's 0.43 ms a step fell to 0.08.
+- **Mesh contacts skip proven empty rooms** (#388). A mesh contact keeps
+  the triangles near its shape and walks the mesh's tree again when the
+  shape leaves that box, as Box3D's does, which a fast shape does every
+  step. A walk that finds nothing here also proves a larger box empty,
+  stretched along the shape's motion, and while the shape's next boxes stay
+  inside it the walk is skipped, with the same result bit for bit. Ten
+  37-shape cars over nine circuit-wide meshes: collide 0.33 ms a step to
+  0.27, the step 10% cheaper; 24 cars 0.81 to 0.66.
 - **Aggregates** (`create_aggregate`, `aggregate_add_body`, #397): PhysX's
   PxAggregate, a group of bodies one box in the broad phase, with or
   without collisions among its own. Same pairs, same bits; a car of 36
