@@ -61,6 +61,12 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   ships it, bit for bit the same on every platform, 4.6 to 30 times faster
   than the reference with hulls as close (#391, #393, #395). See
   [Convex decomposition](docs/guide.md#convex-decomposition).
+- **Aggregates** (`dynamics.create_aggregate`): PhysX's PxAggregate, a
+  group of bodies seen by the broad phase as one box, with or without
+  collisions among them. The pairs are the same and the step is bit for
+  bit the same. For 24 cars of 36 parts, candidate pairs fall from 10,205
+  a step to 15 and the step is 8% faster (#397). See
+  [Aggregates](docs/guide.md#aggregates).
 - **Threads:** a step runs over any number of worker threads, or on a job
   system the host lends it. The result is the same at any worker count.
 - **Queries:** ray casts, shape casts, overlaps and the character mover,
