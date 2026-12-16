@@ -277,7 +277,9 @@ other triangle on its far side) is flagged as an inner edge, flat when the
 two faces are within 5 degrees, concave when the other face rises, as a
 wall does. A convex seam, and a border with nothing beyond it, stay
 borders. Contacts then treat the seam as they treat a flat or concave edge
-inside one mesh. Matching runs on the first step after a static surface is
+inside one mesh. A border vertex whose border edges are all flat seams
+lies inside the level area too: a road cut in rows has one every row, and
+a contact on it from the mesh ahead is dropped as well. Matching runs on the first step after a static surface is
 added, moved, removed or changed, about 4 ms for 75,000 triangles, and not
 again while the static surfaces stay as they are.
 `physics_world.enable_mesh_seams(world_id, flag)` turns it on or off on a
@@ -2647,7 +2649,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   8 m/s at 1.22 m/s. The world now matches its static surfaces' border
   edges and flags those that meet another surface flat or concave, as
   PhysX's cooking does inside one mesh; the same box and ball cross with
-  under 0.001 m/s up, as on one mesh. See [Shapes](#shapes).
+  under 0.001 m/s up, as on one mesh. Where the meshes are cut in rows,
+  each row puts a vertex on the seam, and a box whose long side runs along
+  the seam met each one's speculative contact from the mesh ahead (0.72
+  m/s up at 47 m/s and 3 m/s across); such vertices are marked level too,
+  and it crosses at 0.002 m/s. See [Shapes](#shapes).
 - **Mirrored meshes keep their concave edges** (#413). A mesh scaled with
   an odd number of negative axes reverses its triangles' winding, and
   Box3D (and aephysics until now) took each edge's inverse-concave bit

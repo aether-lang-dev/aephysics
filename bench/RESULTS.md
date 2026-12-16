@@ -3600,6 +3600,21 @@ a quarter second of settling, in m/s.
 | line 3 mm lower | 0.456 | 0.0006 | 1.015 | 0.00009 |
 | line 6 mm lower | 0.430 | 0.0006 | 0.991 | 0.00009 |
 
+Paddock's road cut in rows (#412, found on this PR): each strip one cell
+wide, so the triangle beside the seam reaches the road's open edge, with
+rows every 1 m on both sides (a vertex on the seam every metre). The box
+with its long side along the seam met each row vertex's speculative
+contact from the mesh ahead. A border vertex whose border edges are all
+flat seams is now marked level, and a contact on it dropped:
+
+| speed, across, yaw | edges only | with seam vertices | one mesh |
+|---|---|---|---|
+| 15 m/s, 3 m/s, 0 deg | 0.652 | 0.0006 | |
+| 47 m/s, 1 m/s, 0 deg | 0.303 | 0.0024 | |
+| 47 m/s, 3 m/s, 0 deg | 0.718 | 0.0018 | 0.0028 |
+
+Yawed 2 or 5 degrees it was already under 0.003 m/s.
+
 A 0.3 m ball rolling at 8 m/s across the same line, flush or cut in a
 T-junction: 1.216 m/s up before, 0 after.
 
