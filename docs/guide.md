@@ -132,7 +132,10 @@ Most settings can change between steps through `physics_world`:
 
 `physics_world.get_counters(world)` reports the world's sizes (bodies,
 shapes, contacts, joints, islands, the bytes it holds, the tasks it ran),
-`get_profile(world)` the milliseconds each stage of the last step took, and
+`get_profile(world)` the milliseconds each stage of the last step took
+(the solver's stages among them: prepare, velocities, warm start, solve,
+positions, relax, restitution and stores, taken on the main worker as
+Box3D's are, #404), and
 `dump_memory_stats(world)` the memory part by part to the host's log.
 `physics_world.explode(world, &def)` pushes bodies away from a point
 (`default_explosion_def()`: position, radius, falloff, impulse per area).
@@ -2578,6 +2581,14 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   inside it the walk is skipped, with the same result bit for bit. Ten
   37-shape cars over nine circuit-wide meshes: collide 0.33 ms a step to
   0.27, the step 10% cheaper; 24 cars 0.81 to 0.66.
+- **Stage workers scaled to the work** (#403). Each of a step's solver
+  stages ends in a barrier every worker meets, about 140 a step with four
+  sub-steps, so on many workers a small world paid more in barriers than
+  it saved: one ragdoll was 2.7 times slower on 24 workers than on one.
+  The stages now run on sqrt(work / (0.25 barriers)) of the world's
+  workers, from one to all of them; the other passes still use every
+  worker. Same bits on any count. On 24 workers: one figure 0.108 ms a
+  step to 0.045, 24 figures 0.58 to 0.40, 48 figures 0.84 to 0.60.
 - **Mesh contacts with no triangle skip the manifold pass** (#400). A far
   mesh contact (its shape's box over the mesh's, no triangle under it)
   still ran the whole manifold pass each step to find nothing. It now

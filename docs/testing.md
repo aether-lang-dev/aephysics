@@ -96,6 +96,7 @@ unoptimized build.
 | test | what it holds the engine to |
 |---|---|
 | `test_physics_world` | Box3D's test_world.c and test_body_query.c whole: HelloWorld, events, the explosion near and ten million metres away, the hull database |
+| `test_stage_workers` | the stage worker count (one for a figure's work, all for a great deal, never fewer for more); one and thirty falling figures the same bit for bit every step on 1, 4 and 24 workers; every solver stage's time taken, within the constraints' |
 | `test_determinism` | Box3D's determinism scenes (a wave pile, a query spawn, a mesh drop, falling ragdolls, a rolling mix), each run twice, on four workers and on a host's scheduler, at both SIMD widths, compared bit for bit |
 | `test_large_world` | Box3D's test_large_world.c: a stack, a bullet and the queries at x = 0 and x = 10,000 km agree |
 | `test_restitution` | Box3D's test_restitution.c whole; its numbers are Box3D's own to every printed digit |
