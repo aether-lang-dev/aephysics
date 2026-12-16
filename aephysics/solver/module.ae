@@ -42,7 +42,7 @@ import aephysics.articulation
 
 exports (
     solve, integrate_velocities, integrate_positions, finalize_bodies, solve_continuous, set_wide_contacts, wide_contacts_enabled,
-    stage_report, stage_step,
+    stage_report, stage_step, stage_worker_count, barrier_count, STAGE_UNITS_PER_BARRIER,
     MAX_ROTATION, GYROSCOPIC_ITERATIONS, RESTITUTION_ITERATIONS
 )
 
@@ -1499,6 +1499,9 @@ orchestrate(sc: *SolverContext) {
     active = sc.active_color_count
     overflow = dynamics.graph_color(w, dynamics.OVERFLOW_INDEX)
     tc0 = dynamics.task_context_at(w, 0)
+    // The stages' times, as the reference's main worker takes them (#404).
+    profile = &w.profile
+    ticks = Lap { mark: os.now_monotonic_ns() }
     stage_index = 0
     body_sync = 1
     joint_sync = 1
@@ -1527,6 +1530,7 @@ orchestrate(sc: *SolverContext) {
     iterated = overflow_iterations(w, overflow, linked)
     position_passes = iterated & 255
     velocity_passes = (iterated >> 8) & 255
+    profile.prepare_constraints = profile.prepare_constraints + lap(&ticks)
 
     sub = 0
     while sub < ctx.sub_step_count {
@@ -1542,6 +1546,7 @@ orchestrate(sc: *SolverContext) {
             joint_solver.refresh_articulated_joints(ctx, overflow, false)
             if w.articulations.count > 0 { joint_rows(w, ctx.h, ROWS_REFRESH) }
         }
+        profile.integrate_velocities = profile.integrate_velocities + lap(&ticks)
         // Warm start: the overflow, then each colour.
         joint_solver.warm_start_overflow_joints(ctx, overflow)
         contact_solver.warm_start_contacts(ctx, overflow.contact_constraints, linked)
@@ -1554,6 +1559,7 @@ orchestrate(sc: *SolverContext) {
             c = c + 1
         }
         graph_sync = graph_sync + 1
+        profile.warm_start = profile.warm_start + lap(&ticks)
         // Solve with bias.
         joint_solver.solve_overflow_joints(ctx, overflow, true, &tc0.joint_state_bits)
         contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, true)
@@ -1567,6 +1573,7 @@ orchestrate(sc: *SolverContext) {
             c = c + 1
         }
         graph_sync = graph_sync + 1
+        profile.solve_impulses = profile.solve_impulses + lap(&ticks)
         execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(body_sync, iteration_stage))
         iteration_stage = iteration_stage + 1
         body_sync = body_sync + 1
@@ -1577,6 +1584,7 @@ orchestrate(sc: *SolverContext) {
             contact_solver.refresh_articulated_contacts(ctx, overflow.contact_constraints, linked, overflow_count, true)
             joint_solver.refresh_articulated_joints(ctx, overflow, true)
         }
+        profile.integrate_positions = profile.integrate_positions + lap(&ticks)
         // Relax.
         joint_solver.solve_overflow_joints(ctx, overflow, false, &tc0.joint_state_bits)
         contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, false)
@@ -1590,6 +1598,7 @@ orchestrate(sc: *SolverContext) {
             c = c + 1
         }
         graph_sync = graph_sync + 1
+        profile.relax_impulses = profile.relax_impulses + lap(&ticks)
         sub = sub + 1
     }
     stage_index = stage_index + 1 + active + active + 1 + active
@@ -1614,6 +1623,7 @@ orchestrate(sc: *SolverContext) {
         stage_index = stage_index + active
         iteration = iteration + 1
     }
+    profile.apply_restitution = profile.apply_restitution + lap(&ticks)
 
     // Store: the overflow's impulses, then the colours' wide and scalar ones.
     if contact_solver.store_impulses(ctx, overflow.contact_constraints, overflow.contact_constraint_count, &tc0.hit_event_bits) { tc0.has_hit_events = true }
@@ -1621,6 +1631,7 @@ orchestrate(sc: *SolverContext) {
     stage_index = stage_index + 1
     execute_main_stage(stage_at(stages, stage_index), sc, sync_bits(contact_sync, stage_index))
     stage_index = stage_index + 1
+    profile.store_impulses = profile.store_impulses + lap(&ticks)
     native.atomic_store((&sc.sync_bits) as ptr, SYNC_DONE)
 }
 
@@ -1646,6 +1657,14 @@ solve_step(w: *World, ctx: *StepContext) {
     profile.refit = 0.0
     profile.bullets = 0.0
     profile.sleep_islands = 0.0
+    profile.prepare_constraints = 0.0
+    profile.integrate_velocities = 0.0
+    profile.warm_start = 0.0
+    profile.solve_impulses = 0.0
+    profile.integrate_positions = 0.0
+    profile.relax_impulses = 0.0
+    profile.apply_restitution = 0.0
+    profile.store_impulses = 0.0
     if awake_body_count == 0 { return }
     ticks = Lap { mark: os.now_monotonic_ns() }
     stack = &w.stack
@@ -1723,6 +1742,17 @@ solve_step(w: *World, ctx: *StepContext) {
     // scalar constraints, at most four blocks a worker so the workers can
     // steal from each other. The prepare and store stages walk the same
     // items colour by colour through block arrays of their own.
+    // The stages run on as many workers as the work pays for (#403); the
+    // task contexts below are still cleared and merged for every worker,
+    // whose ranges the finalize and the other passes spread over.
+    all_workers = worker_count
+    units = awake_body_count + contact_total + manifold_total + 4 * wide_total + overflow.contact_constraint_count
+    c = 0
+    while c <= dynamics.OVERFLOW_INDEX {
+        units = units + dynamics.graph_color(w, c).joint_sims.count
+        c = c + 1
+    }
+    worker_count = stage_worker_count(units, barrier_count(ctx.sub_step_count, active_count, w.restitution_iterations), all_workers)
     max_block_count = 4 * worker_count
     body_dim = block_dim(awake_body_count, MIN_BODIES_PER_BLOCK, max_block_count)
     colors_block = basics.stack_alloc(stack, active_count * sizeof(ColorBlocks))
@@ -1799,7 +1829,7 @@ solve_step(w: *World, ctx: *StepContext) {
     joint_capacity = basics.idpool_capacity(&w.joint_id_pool)
     contact_capacity = basics.idpool_capacity(&w.contact_id_pool)
     i = 0
-    while i < worker_count {
+    while i < all_workers {
         tc = dynamics.task_context_at(w, i)
         basics.bitset_set_count_and_clear(&tc.joint_state_bits, joint_capacity)
         basics.bitset_set_count_and_clear(&tc.hit_event_bits, contact_capacity)
@@ -1837,7 +1867,7 @@ solve_step(w: *World, ctx: *StepContext) {
     basics.bitset_set_count_and_clear(&w.hit_event_bits, contact_capacity)
     has_hits = false
     i = 0
-    while i < worker_count {
+    while i < all_workers {
         tc = dynamics.task_context_at(w, i)
         basics.bitset_union(&w.joint_state_bits, &tc.joint_state_bits)
         basics.bitset_union(&w.hit_event_bits, &tc.hit_event_bits)
@@ -1852,7 +1882,7 @@ solve_step(w: *World, ctx: *StepContext) {
     }
     island_count = awake.island_sims.count
     i = 0
-    while i < worker_count {
+    while i < all_workers {
         tc = dynamics.task_context_at(w, i)
         basics.buffer_clear(&tc.sensor_hits)
         basics.buffer_clear(&tc.impact_hits)
@@ -1942,7 +1972,7 @@ solve_step(w: *World, ctx: *StepContext) {
     w.split_sleep_time = 0.0
     first_impact = w.contact_hit_events.count
     i = 0
-    while i < worker_count {
+    while i < all_workers {
         tc = dynamics.task_context_at(w, i)
         h = 0
         while h < tc.impact_hits.count {
@@ -1982,6 +2012,36 @@ solve_step(w: *World, ctx: *StepContext) {
         }
     }
     profile.sleep_islands = lap(&ticks)
+}
+
+// --- the stage workers (#403) ---------------------------------------------------------------------------------
+
+// Every stage is a barrier all the step's workers meet, whatever their
+// share of its blocks, so each worker adds a cost per barrier as well as
+// taking a share of the work. With W the work in units (a body, a
+// joint, a contact constraint; four for a wide one) and B the barriers,
+// a step's time goes as W / n + k B n on n workers, least at
+// n = sqrt(W / (k B)). k is the units one worker's barrier costs as
+// much as, measured on bench/joint_chains.ae: one figure was 2.7 times
+// slower on 24 workers than on one, and past 8 workers every size from
+// one figure to 48 got slower. Jolt likewise sizes its jobs by the work.
+// The colours and blocks set the results, not the worker count, so the
+// results are the same bit for bit on any number.
+const STAGE_UNITS_PER_BARRIER = 0.25
+
+// The barriers a step's stages meet: the three prepares and two stores,
+// each sub-step's two body stages and three passes over the active
+// colours, and the restitution's passes.
+barrier_count(sub_steps: int, active_colors: int, restitution_iterations: int) -> int {
+    return 5 + sub_steps * (2 + 3 * active_colors) + restitution_iterations * active_colors
+}
+
+// The workers a step's stages run on: sqrt(units / (k barriers)), within
+// one and the world's.
+stage_worker_count(units: int, barriers: int, workers: int) -> int {
+    if workers <= 1 || barriers <= 0 { return 1 }
+    n = math.sqrt_float((units as float) / (STAGE_UNITS_PER_BARRIER * (barriers as float))) as int
+    return math.clamp_int(n, 1, workers)
 }
 
 // A stopwatch: the milliseconds since its mark, and the mark moved to now.

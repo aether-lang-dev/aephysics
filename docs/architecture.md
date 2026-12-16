@@ -51,7 +51,7 @@ the world's bookkeeping is one module, `dynamics`. From the bottom up:
 | solving | `contact_solver` | contact_solver.c (scalar) | contact constraints one at a time: meshes and the overflow colour |
 | | `contact_solver_wide` | contact_solver.c (SIMD) | a colour's convex contacts eight at a time |
 | | `joint_solver` | joint.c and the nine joint files | each joint kind's prepare, warm start, solve and accessors |
-| | `solver` | solver.c | the Soft Step stages over the workers |
+| | `solver` | solver.c | the Soft Step stages over as many workers as the step's work pays for (#403), each stage timed into the profile (#404) |
 | face | `physics_world` | physics_world.c | the step, settings, events, queries, explosions, counters, drawing |
 | tools | `debug_draw` | debug_draw | the host's drawing callbacks and colours |
 | | `snapshot` | world_snapshot.c | a world as bytes and back |

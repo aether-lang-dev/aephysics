@@ -3372,3 +3372,61 @@ What remains of these contacts is the refresh itself (the inverse
 transform and the room check), 13% of the 24-car step's samples, and
 the continuous pass's transforms phase (0.65 ms of the 1.1 ms step),
 mesh time of impact alone 0.25 ms.
+
+## Stage workers scaled to the work (2026-12-16, #403)
+
+The solver runs a step as a series of stages: the prepares, then for
+each sub-step the velocities, the warm start, the solve, the positions
+and the relax over each active colour, then the restitution and the
+stores. Every stage ends in a barrier that all of the step's workers
+meet, whatever their share of its blocks. Box3D does the same. With
+four sub-steps and ten colours that is about 140 barriers a step, so
+each worker adds a fixed cost, while its share of the work shrinks as
+workers are added. ae3d steps on 24 threads, and in its motion scenes
+the joint constraints were 87 to 92% of the step.
+
+`bench/joint_chains.ae` stands in for those scenes: figures of
+aephysics.human, each bone held by a motor joint to a swaying kinematic
+anchor (the pose drive of an active ragdoll). On main, one figure took
+2.7 times as long on 24 workers as on one, and past 8 workers every
+size from one figure to 48 got slower. The times fit W / n + k B n on
+n workers, W being the work and B the barriers, least at n = sqrt(W / (k B)).
+
+A step's stages now run on sqrt(units / (0.25 barriers)) of the world's
+workers, at least one and at most all of them. A unit is a body, a joint
+or a contact constraint (four for a wide one), and the barriers are
+counted from the sub-steps, the active colours and the restitution's
+passes. The constant 0.25 was the best of 0.25, 0.5, 1 and 2 across 1
+to 150 figures. The colours and blocks set the results, not the worker
+count, so the results are the same bit for bit on any number of workers.
+The other passes (pairs, collide, finalize) still spread over every
+worker, and the task contexts are cleared and merged for all of them.
+Jolt likewise sizes its job counts by the work.
+
+`bench/joint_chains.ae`, 300 steps, main / this branch, three
+interleaved rounds, median ms a step (ranges did not overlap except
+where level), checksums equal:
+
+| figures | workers | main | this branch |
+|---|---|---|---|
+| 1 | 24 | 0.108 | **0.045** |
+| 6 | 24 | 0.255 | **0.190** |
+| 24 | 24 | 0.576 | **0.401** |
+| 48 | 24 | 0.837 | **0.598** |
+| 150 | 24 | 1.527 | **1.403** |
+| 1 | 4 | 0.061 | **0.043** |
+| 24 | 4 | 0.427 | 0.424 |
+| 150 | 4 | 2.075 | 2.075 |
+| 24 | 1 | 0.899 | 0.874 |
+
+One figure on 24 workers now costs what it does on one thread (0.036 to
+0.045 on main). Large worlds and few workers are level.
+The rain (`bench/human.ae`, one thread) is level, with the same height
+sum.
+
+The profile's stage times (prepare_constraints, integrate_velocities,
+warm_start, solve_impulses, integrate_positions, relax_impulses,
+apply_restitution, store_impulses) were declared but never set, and read
+0. They are now taken on the main worker as Box3D's are (#404). On 24
+figures and 24 workers: prepare 0.017 ms, warm start 0.048, solve 0.089,
+relax 0.086 of 0.30 constraints.
