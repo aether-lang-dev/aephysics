@@ -32,7 +32,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   its apex), rounded boxes (PhysX's box core with a margin: flat faces
   that rest and stack, round edges that slide over a step a sharp box
   stops at), convex hulls (quickhull),
-  triangle meshes, height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
+  triangle meshes (a closed one also as a dynamic body's concave shape, its
+  mass from its triangles, #415), height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
   surface can be soft as rubber or foam (a body sinks into it and bounces
   off as the spring's frequency and damping say), and PhysX's torsional

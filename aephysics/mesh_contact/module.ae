@@ -59,6 +59,7 @@ exports (
 extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 
 const NULL_INDEX = 0 - 1
+// A worker's first room for a query's triangles (Box3D's cap), grown past.
 const MAX_MESH_CONTACT_TRIANGLES = 256
 // What refresh_cache did: kept the triangles (the shape stayed in its
 // query box), walked the mesh again, or found the new query box inside its
@@ -160,25 +161,50 @@ empty_triangle_cache(triangle_index: int) -> TriangleCache {
 
 // --- the triangle cache ------------------------------------------------------------------------
 
-struct TriangleQuery {
-    indices: ptr                 // int[]
+// A worker's triangle indices and the caches matched to them, grown as
+// a query needs (#415). Box3D stops at B3_MAX_MESH_CONTACT_TRIANGLES, its
+// meshes being static under small shapes; a dynamic mesh lying on a
+// floor has every triangle near its underside under the floor's bounds
+// (a ring's are about a thousand), and the triangles past the cap were
+// dropped: a quarter of the ring held it and it sank through. PhysX's
+// mesh contacts take every triangle the bounds hold, as these do.
+struct TriangleScratch {
+    indices: ptr                 // int[capacity]
+    matched: ptr                 // TriangleCache[capacity]
     capacity: int
+}
+
+struct TriangleQuery {
+    scratch: *TriangleScratch
     count: int
+}
+
+// Room for `count` triangles in the worker's scratch: doubled from
+// MAX_MESH_CONTACT_TRIANGLES, the indices found so far kept.
+reserve_triangles(t: *TriangleScratch, count: int) {
+    if count <= t.capacity { return }
+    capacity = math.max_int(t.capacity, MAX_MESH_CONTACT_TRIANGLES)
+    while capacity < count { capacity = 2 * capacity }
+    indices = basics.alloc(capacity * 4)
+    if t.capacity > 0 { memcpy(indices, t.indices, t.capacity * 4) }
+    basics.free_bytes(t.indices, t.capacity * 4)
+    basics.free_bytes(t.matched, t.capacity * sizeof(TriangleCache))
+    t.indices = indices
+    t.matched = basics.alloc(capacity * sizeof(TriangleCache))
+    t.capacity = capacity
 }
 
 collect_triangle(a: Vec3, b: Vec3, c: Vec3, triangle_index: int, context: ptr) -> bool {
     q = context as *TriangleQuery
-    if q.count == q.capacity { return false }
-    indices = q.indices as int[]
+    reserve_triangles(q.scratch, q.count + 1)
+    indices = q.scratch.indices as int[]
     indices[q.count] = triangle_index
     q.count = q.count + 1
-    return q.count < q.capacity
+    return true
 }
 
-var g_indices: ptr = null      // int[MAX_MESH_CONTACT_TRIANGLES]
-triangle_indices() -> ptr { return native.scratch(g_indices, MAX_MESH_CONTACT_TRIANGLES * 4) }
-var g_matched: ptr = null      // TriangleCache[MAX_MESH_CONTACT_TRIANGLES]
-matched_caches() -> ptr { return native.scratch(g_matched, MAX_MESH_CONTACT_TRIANGLES * sizeof(TriangleCache)) }
+var g_triangles: ptr = null    // TriangleScratch[MAX_WORKERS]
+triangle_scratch() -> *TriangleScratch { return native.scratch(g_triangles, sizeof(TriangleScratch)) as *TriangleScratch }
 var g_edges: ptr = null        // long[MAX_EDGE_COUNT]
 edge_keys() -> ptr { return native.scratch(g_edges, MAX_EDGE_COUNT * 8) }
 var g_vertices: ptr = null     // int[MAX_VERTEX_COUNT]
@@ -187,9 +213,8 @@ var g_triangle: ptr = null     // Vec3[3]
 triangle_points() -> ptr { return native.scratch(g_triangle, 3 * sizeof(Vec3)) }
 
 scratch_ready() {
-    if g_indices == null {
-        g_indices = basics.alloc(native.MAX_WORKERS * (MAX_MESH_CONTACT_TRIANGLES * 4))
-        g_matched = basics.alloc(native.MAX_WORKERS * (MAX_MESH_CONTACT_TRIANGLES * sizeof(TriangleCache)))
+    if g_triangles == null {
+        g_triangles = basics.alloc(native.MAX_WORKERS * sizeof(TriangleScratch))
         g_edges = basics.alloc(native.MAX_WORKERS * (MAX_EDGE_COUNT * 8))
         g_vertices = basics.alloc(native.MAX_WORKERS * (MAX_VERTEX_COUNT * 4))
         g_triangle = basics.alloc(native.MAX_WORKERS * (3 * sizeof(Vec3)))
@@ -231,7 +256,9 @@ refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bou
         to_local = math.invert_transform(xf_a)
         local_bounds = math.aabb_transform(to_local, cache.query_bounds)
     }
-    q = TriangleQuery { indices: triangle_indices(), capacity: MAX_MESH_CONTACT_TRIANGLES, count: 0 }
+    scratch = triangle_scratch()
+    reserve_triangles(scratch, MAX_MESH_CONTACT_TRIANGLES)
+    q = TriangleQuery { scratch: scratch, count: 0 }
     if mesh_shape.kind == KIND_MESH {
         // Inside the room the last empty query proved, this one finds no
         // triangle either: the walk is skipped, with what it would leave.
@@ -252,12 +279,12 @@ refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bou
     } else {
         height_field.query_height_field(mesh_shape.height_field, local_bounds, collect_triangle, (&q) as ptr)
     }
-    indices = triangle_indices() as int[]
+    indices = scratch.indices as int[]
     triangle_count = q.count
     // The indices arrive sorted (both queries walk in index order), so
     // the old cache is matched in one pass.
     old = cache.triangles as TriangleCache[]
-    matched = matched_caches() as TriangleCache[]
+    matched = scratch.matched as TriangleCache[]
     index2 = 0
     index1 = 0
     while index1 < triangle_count {
@@ -274,7 +301,7 @@ refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bou
         cache.capacity = math.max_int(triangle_count, 8)
         cache.triangles = basics.alloc(cache.capacity * sizeof(TriangleCache))
     }
-    if triangle_count > 0 { memcpy(cache.triangles, matched_caches(), triangle_count * sizeof(TriangleCache)) }
+    if triangle_count > 0 { memcpy(cache.triangles, scratch.matched, triangle_count * sizeof(TriangleCache)) }
     cache.count = triangle_count
     return REFRESH_WALKED
 }
