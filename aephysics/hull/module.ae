@@ -32,7 +32,7 @@ exports (
     HULL_SOA_PADDING, hull_soa_stride, hull_soa_vertices, hull_soa_normals, hull_edge_cosines,
     hull_edge_words, edge_word, edge_word_face0, edge_word_face1, edge_word_origin0, edge_word_origin1,
     hull_soa_plane_offsets, hull_half_edge_words, half_edge_word, half_edge_next, half_edge_twin, half_edge_origin, half_edge_face,
-    create_hull, destroy_hull, PointHull, point_hull, clone_hull, clone_and_transform_hull, is_valid_hull, hull_bytes_valid,
+    create_hull, destroy_hull, PointHull, point_hull, HullWorkspace, create_hull_workspace, destroy_hull_workspace, point_hull_in, clone_hull, clone_and_transform_hull, is_valid_hull, hull_bytes_valid,
     hash_hull_data, compare_hull_data,
     create_cylinder, create_cone, create_rock, create_complex_hull,
     make_box_hull, make_cube_hull, make_offset_box_hull, make_transformed_box_hull,
@@ -228,6 +228,10 @@ const FRAME_INTS = 4
 // length of the records of faces changed or deleted while one vertex is
 // added.
 const QUEUE_FROM = 128
+
+// The builder's pools start sized for this many hull vertices and grow
+// with the hull.
+const POOL_START = 32
 const QUEUE_START = 512
 const FACE_RECORD = 64
 
@@ -243,6 +247,7 @@ struct HullBuilder {
 
     vertices: ptr        // QHVertex[]: vertex_capacity + 2 + face_capacity
     vertex_capacity: int
+    vertex_slots_held: int // the slots the vertex block holds: at least vertex_slots
     vertex_count: int
     vertex_list_head: int
     orphaned_head: int
@@ -405,7 +410,6 @@ new_face(b: *HullBuilder, v1: int, v2: int, v3: int) -> int {
     } else {
         f = b.face_count
         b.face_count = f + 1
-        faces[f].dirty = false
     }
     faces[f].prev = NULL_INDEX
     faces[f].next = NULL_INDEX
@@ -912,10 +916,15 @@ next_conflict_vertex(b: *HullBuilder) -> int {
         // From here on every change is recorded, and the first flush builds
         // the queue from the list.
         b.use_queue = true
-        b.queue_capacity = math.max_int(QUEUE_START, 4 * b.list_face_count)
-        b.queue = basics.alloc(b.queue_capacity * sizeof(QHConflictEntry))
-        b.dirty_capacity = FACE_RECORD
-        b.dirty_faces = basics.alloc(b.dirty_capacity * 4)
+        queue_needed = math.max_int(QUEUE_START, 4 * b.list_face_count)
+        if queue_needed > b.queue_capacity {
+            b.queue = fit_block(b.queue, b.queue_capacity * sizeof(QHConflictEntry), queue_needed * sizeof(QHConflictEntry))
+            b.queue_capacity = queue_needed
+        }
+        if b.dirty_faces == null {
+            b.dirty_capacity = FACE_RECORD
+            b.dirty_faces = basics.alloc(b.dirty_capacity * 4)
+        }
         b.dirty_overflow = true
     }
     flush_dirty_faces(b)
@@ -1435,8 +1444,13 @@ construct(b: *HullBuilder, points: Vec3[], count: int, max_vertex_count: int, li
     compute_tolerance(b, count, shifted)
     if build_initial_hull(b, count, shifted) == false { return false }
     budget = math.clamp_int(max_vertex_count - 4, 0, limit - 4)
+    added = 0
     vertex = next_conflict_vertex(b)
     while vertex != NULL_INDEX && budget > 0 {
+        // Pools grow only here, between vertices: the builder's functions
+        // read them once at their start.
+        added = added + 1
+        reserve_pools(b, 4 + added)
         add_vertex_to_hull(b, vertex)
         vertex = next_conflict_vertex(b)
         budget = budget - 1
@@ -1445,55 +1459,180 @@ construct(b: *HullBuilder, points: Vec3[], count: int, max_vertex_count: int, li
     return has_hull(b)
 }
 
-// The builder's pools, sized from the input count and the vertex limit.
-builder_create(count: int, clamped_max: int) -> HullBuilder {
-    m = clamped_max
-    b = HullBuilder {
+// A block of `new_bytes` holding the first `old_bytes` of `old`, which is
+// released.
+grow_block(old: ptr, old_bytes: int, new_bytes: int) -> ptr {
+    block = basics.alloc(new_bytes)
+    if old != null {
+        memcpy(block, old, old_bytes)
+        basics.free_bytes(old, old_bytes)
+    }
+    return block
+}
+
+// A block of at least `needed` bytes for a pool whose old contents are not
+// kept: `block` itself when it holds `held` bytes and they are enough.
+fit_block(block: @into ptr, held: int, needed: int) -> ptr {
+    if block != null && held >= needed { return block }
+    basics.free_bytes(block, held)
+    return basics.alloc(needed)
+}
+
+// The vertex block: the points, the vertex list's and the orphans'
+// sentinels, then one conflict list sentinel for each face slot (slot 0
+// is the face list's sentinel and keeps one unused).
+vertex_slots(b: *HullBuilder) -> int { return b.vertex_capacity + 2 + b.face_capacity + 1 }
+
+// The pools for a hull of up to m vertices: a build that adds its m-th
+// vertex has done no more than one capped at m vertices, whose pools
+// these bounds size. They grow, never shrink, keeping every index: the
+// face list's sentinel is slot 0 and the conflict sentinels follow the
+// points, so a bigger block is the old one copied and extended.
+reserve_pools(b: *HullBuilder, m: int) {
+    faces_needed = math.max_int(16, 5 * m - 10)
+    if faces_needed > b.face_capacity {
+        old_faces = b.face_capacity
+        b.face_capacity = math.max_int(faces_needed, 2 * old_faces)
+        b.faces = grow_block(b.faces, (old_faces + 1) * sizeof(QHFace), (b.face_capacity + 1) * sizeof(QHFace))
+        if vertex_slots(b) > b.vertex_slots_held {
+            b.vertices = grow_block(b.vertices, b.vertex_slots_held * sizeof(QHVertex), vertex_slots(b) * sizeof(QHVertex))
+            b.vertex_slots_held = vertex_slots(b)
+        }
+    }
+    edges_needed = math.max_int(48, 24 * m - 48)
+    if edges_needed > b.edge_capacity {
+        old_edges = b.edge_capacity
+        b.edge_capacity = math.max_int(edges_needed, 2 * old_edges)
+        b.edges = grow_block(b.edges, old_edges * sizeof(QHHalfEdge), b.edge_capacity * sizeof(QHHalfEdge))
+    }
+    ring_needed = math.max_int(6, 3 * m - 6)
+    if ring_needed > b.horizon_capacity {
+        old_rings = b.horizon_capacity
+        b.horizon_capacity = math.max_int(ring_needed, 2 * old_rings)
+        b.cone_capacity = b.horizon_capacity
+        b.horizon = grow_block(b.horizon, old_rings * 4, b.horizon_capacity * 4)
+        b.cone = grow_block(b.cone, old_rings * 4, b.cone_capacity * 4)
+    }
+    region_needed = math.max_int(4, 2 * m - 4)
+    if region_needed > b.merged_capacity {
+        old_region = b.merged_capacity
+        b.merged_capacity = math.max_int(region_needed, 2 * old_region)
+        b.horizon_stack_capacity = b.merged_capacity
+        b.merged_faces = grow_block(b.merged_faces, old_region * 4, b.merged_capacity * 4)
+        b.horizon_stack = grow_block(b.horizon_stack, old_region * FRAME_INTS * 4, b.horizon_stack_capacity * FRAME_INTS * 4)
+    }
+}
+
+// A builder that holds no memory yet: builder_reset readies it for a build.
+builder_empty() -> HullBuilder {
+    return HullBuilder {
         tolerance: 0.0, min_radius: 0.0, min_outside: 0.0, interior_point: math.vec3_zero(),
-        vertices: null, vertex_capacity: count + 4, vertex_count: 0,
+        vertices: null, vertex_capacity: 0, vertex_slots_held: 0, vertex_count: 0,
         vertex_list_head: 0, orphaned_head: 0, conflict_head_base: 0,
-        edges: null, edge_capacity: math.max_int(48, 24 * m - 48), edge_count: 0, edge_free_head: NULL_INDEX,
-        faces: null, face_capacity: math.max_int(16, 5 * m - 10), face_count: 0, face_free_head: NULL_INDEX,
+        edges: null, edge_capacity: 0, edge_count: 0, edge_free_head: NULL_INDEX,
+        faces: null, face_capacity: 0, face_count: 1, face_free_head: NULL_INDEX,
         face_list_head: 0,
-        horizon: null, horizon_capacity: math.max_int(6, 3 * m - 6), horizon_count: 0,
-        cone: null, cone_capacity: math.max_int(6, 3 * m - 6), cone_count: 0,
-        merged_faces: null, merged_capacity: math.max_int(4, 2 * m - 4), merged_count: 0,
-        horizon_stack: null, horizon_stack_capacity: math.max_int(4, 2 * m - 4),
+        horizon: null, horizon_capacity: 0, horizon_count: 0,
+        cone: null, cone_capacity: 0, cone_count: 0,
+        merged_faces: null, merged_capacity: 0, merged_count: 0,
+        horizon_stack: null, horizon_stack_capacity: 0,
         queue: null, queue_capacity: 0, queue_count: 0,
         dirty_faces: null, dirty_capacity: 0, dirty_count: 0, dirty_overflow: false,
         next_stamp: 0, next_version: 0, use_queue: false, list_face_count: 0,
         deleted_faces: null, deleted_capacity: 0, deleted_count: 0, deleted_overflow: false,
         final_vertex_count: 0, final_half_edge_count: 0, final_face_count: 0
     }
-    // The face pool is sized for the vertex limit, which a decomposition's
-    // point clouds put in the thousands while their hulls stay small: the
-    // queue and the dirty record come with the switch to the queue, the
-    // queue grows at a rebuild, and the records fall back to a walk of the
-    // list past their end.
-    b.deleted_capacity = FACE_RECORD
-    b.deleted_faces = basics.alloc(b.deleted_capacity * 4)
-    vertex_slots = b.vertex_capacity + 2 + b.face_capacity
-    b.vertices = basics.alloc(vertex_slots * sizeof(QHVertex))
+}
+
+// The builder readied for a build of `count` points, its state that of a
+// new one. Its pools hold at least the hull of POOL_START vertices, or of
+// the limit if lower, and construct grows them as the hull does. A pool
+// already bigger, from an earlier build, is kept whole: a build writes
+// every slot before it reads it, so what an earlier build left there is
+// never seen. The one field read first is a face's mark for the dirty
+// record (touch_face records a face only while it is unmarked), and no
+// build leaves one marked: marks are set only with a record, and every
+// build ends with a pick, whose flush clears every record. Pools sized
+// for the limit at once were mostly never touched: a decomposition's part
+// clouds put the limit in the thousands while their hulls end with a few
+// hundred vertices (#395).
+builder_reset(b: *HullBuilder, count: int, clamped_max: int) {
+    b.tolerance = 0.0
+    b.min_radius = 0.0
+    b.min_outside = 0.0
+    b.interior_point = math.vec3_zero()
+    b.vertex_count = 0
+    b.edge_count = 0
+    b.edge_free_head = NULL_INDEX
+    b.face_count = 1
+    b.face_free_head = NULL_INDEX
+    b.face_list_head = 0
+    b.horizon_count = 0
+    b.cone_count = 0
+    b.merged_count = 0
+    b.queue_count = 0
+    b.dirty_count = 0
+    b.dirty_overflow = false
+    b.next_stamp = 0
+    b.next_version = 0
+    b.use_queue = false
+    b.list_face_count = 0
+    b.deleted_count = 0
+    b.deleted_overflow = false
+    b.final_vertex_count = 0
+    b.final_half_edge_count = 0
+    b.final_face_count = 0
+    // The queue and the dirty record come with the switch to the queue,
+    // the queue grows at a rebuild, and the records fall back to a walk of
+    // the list past their end.
+    if b.deleted_faces == null {
+        b.deleted_capacity = FACE_RECORD
+        b.deleted_faces = basics.alloc(b.deleted_capacity * 4)
+    }
+    // The capacities first, then the blocks, the vertex block first: with
+    // it allocated last, 64 points capped at 32 vertices took twice as long
+    // to build (bench/hull.ae's spheres), the same work in the same sizes,
+    // only where the C runtime's heap put the blocks.
+    m = math.min_int(clamped_max, POOL_START)
+    old_faces = b.face_capacity
+    old_edges = b.edge_capacity
+    old_rings = b.horizon_capacity
+    old_region = b.merged_capacity
+    b.face_capacity = math.max_int(old_faces, math.max_int(16, 5 * m - 10))
+    b.edge_capacity = math.max_int(old_edges, math.max_int(48, 24 * m - 48))
+    b.horizon_capacity = math.max_int(old_rings, math.max_int(6, 3 * m - 6))
+    b.cone_capacity = b.horizon_capacity
+    b.merged_capacity = math.max_int(old_region, math.max_int(4, 2 * m - 4))
+    b.horizon_stack_capacity = b.merged_capacity
+    b.vertex_capacity = count + 4
+    if vertex_slots(b) > b.vertex_slots_held {
+        b.vertices = fit_block(b.vertices, b.vertex_slots_held * sizeof(QHVertex), vertex_slots(b) * sizeof(QHVertex))
+        b.vertex_slots_held = vertex_slots(b)
+    }
+    b.edges = fit_block(b.edges, old_edges * sizeof(QHHalfEdge), b.edge_capacity * sizeof(QHHalfEdge))
+    b.faces = fit_block(b.faces, (old_faces + 1) * sizeof(QHFace), (b.face_capacity + 1) * sizeof(QHFace))
+    b.horizon = fit_block(b.horizon, old_rings * 4, b.horizon_capacity * 4)
+    b.cone = fit_block(b.cone, old_rings * 4, b.cone_capacity * 4)
+    b.merged_faces = fit_block(b.merged_faces, old_region * 4, b.merged_capacity * 4)
+    b.horizon_stack = fit_block(b.horizon_stack, old_region * FRAME_INTS * 4, b.horizon_stack_capacity * FRAME_INTS * 4)
     b.vertex_list_head = b.vertex_capacity
     b.orphaned_head = b.vertex_capacity + 1
     b.conflict_head_base = b.vertex_capacity + 2
-    b.edges = basics.alloc(b.edge_capacity * sizeof(QHHalfEdge))
-    b.faces = basics.alloc((b.face_capacity + 1) * sizeof(QHFace))
-    b.face_list_head = b.face_capacity
-    b.horizon = basics.alloc(b.horizon_capacity * 4)
-    b.cone = basics.alloc(b.cone_capacity * 4)
-    b.merged_faces = basics.alloc(b.merged_capacity * 4)
-    b.horizon_stack = basics.alloc(b.horizon_stack_capacity * FRAME_INTS * 4)
     vertices = b.vertices as QHVertex[]
     vlist_init(vertices, b.vertex_list_head)
     vlist_init(vertices, b.orphaned_head)
     faces = b.faces as QHFace[]
     flist_init(faces, b.face_list_head)
+}
+
+builder_create(count: int, clamped_max: int) -> HullBuilder {
+    b = builder_empty()
+    builder_reset(&b, count, clamped_max)
     return b
 }
 
 builder_destroy(b: *HullBuilder) {
-    basics.free_bytes(b.vertices, (b.vertex_capacity + 2 + b.face_capacity) * sizeof(QHVertex))
+    basics.free_bytes(b.vertices, b.vertex_slots_held * sizeof(QHVertex))
     basics.free_bytes(b.edges, b.edge_capacity * sizeof(QHHalfEdge))
     basics.free_bytes(b.faces, (b.face_capacity + 1) * sizeof(QHFace))
     basics.free_bytes(b.horizon, b.horizon_capacity * 4)
@@ -1969,7 +2108,30 @@ struct PointHull {
     vertex_count: int
 }
 
-point_hull(points: Vec3[], count: int, max_vertex_count: int, out: Vec3[]) -> PointHull {
+// Memory that outlives one build, for a caller that builds many hulls:
+// the builder's pools and the shifted points, grown to the largest build
+// so far, so that a build past it allocates nothing. One workspace serves
+// one build at a time.
+struct HullWorkspace {
+    pools: HullBuilder
+    shifted: ptr         // Vec3[]
+    shifted_capacity: int
+}
+
+create_hull_workspace() -> HullWorkspace {
+    return HullWorkspace { pools: builder_empty(), shifted: null, shifted_capacity: 0 }
+}
+
+destroy_hull_workspace(w: *HullWorkspace) {
+    builder_destroy(&w.pools)
+    basics.free_bytes(w.shifted, w.shifted_capacity * sizeof(Vec3))
+    w.pools = builder_empty()
+    w.shifted = null
+    w.shifted_capacity = 0
+}
+
+// The hull of the points as point_hull gives it, built in the workspace.
+point_hull_in(w: *HullWorkspace, points: Vec3[], count: int, max_vertex_count: int, out: Vec3[]) -> PointHull {
     empty = PointHull { volume: 0.0, vertex_count: 0 }
     if count < 4 { return empty }
     i = 0
@@ -1979,14 +2141,13 @@ point_hull(points: Vec3[], count: int, max_vertex_count: int, out: Vec3[]) -> Po
     }
     cap = math.max_int(max_vertex_count, 4)
     origin = points[0]
-    b = builder_create(count, math.min_int(cap, count))
-    shifted_block = basics.alloc(count * sizeof(Vec3))
-    ok = construct(&b, points, count, cap, cap, origin, shifted_block as Vec3[])
-    basics.free_bytes(shifted_block, count * sizeof(Vec3))
-    if ok == false {
-        builder_destroy(&b)
-        return empty
+    b = &w.pools
+    builder_reset(b, count, math.min_int(cap, count))
+    if count > w.shifted_capacity {
+        w.shifted = fit_block(w.shifted, w.shifted_capacity * sizeof(Vec3), count * sizeof(Vec3))
+        w.shifted_capacity = count
     }
+    if construct(b, points, count, cap, cap, origin, w.shifted as Vec3[]) == false { return empty }
     vertices = b.vertices as QHVertex[]
     edges = b.edges as QHHalfEdge[]
     faces = b.faces as QHFace[]
@@ -2013,8 +2174,15 @@ point_hull(points: Vec3[], count: int, max_vertex_count: int, out: Vec3[]) -> Po
         n = n + 1
         v = vertices[v].next
     }
-    builder_destroy(&b)
     return PointHull { volume: total / 6.0, vertex_count: n }
+}
+
+// point_hull_in in a workspace of its own.
+point_hull(points: Vec3[], count: int, max_vertex_count: int, out: Vec3[]) -> PointHull {
+    w = create_hull_workspace()
+    r = point_hull_in(&w, points, count, max_vertex_count, out)
+    destroy_hull_workspace(&w)
+    return r
 }
 
 // The convex hull of the points, with at most max_vertex_count vertices

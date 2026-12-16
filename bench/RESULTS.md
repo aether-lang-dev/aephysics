@@ -3159,3 +3159,64 @@ What is left on the ring at 1M: adding each vertex (horizon, cone,
 merges, the orphans' new faces) 24% of the samples, the cut search and
 the extreme filter 19%, and 30% outside the executable (the C runtime and
 the system, not broken down here).
+
+## Hull builder memory (2026-12-15, #395)
+
+The hull builder sized its pools for the most vertices a build may end
+with, which for `point_hull` is the cloud's point count: a decomposition's
+part of 2,000 voxel corners got pools for a 2,000-vertex hull, allocated
+and zeroed, while its hull ends with a few hundred (the torus at 1M: 1,956
+points and 483 hull vertices a build on average; the L: 867 and 9). Every
+build paid for it, and a decomposition builds thousands.
+
+The pools now start sized for a 32-vertex hull and grow, doubling, as the
+hull does: before each vertex is added, to what a hull of that many
+vertices can need, the bounds the full sizes came from. They grow between
+vertices only, keeping every index (the face list's sentinel moved to
+slot 0 and the conflict lists' sentinels follow the points, so a bigger
+block is the old one copied and extended). That alone made the torus at
+1M 3 to 4% slower, every build growing its pools from 32 again: with
+realloc, which grows in place where it can and zeroes nothing it copies,
+it was slower still.
+
+So the memory also outlives a build. `hull.HullWorkspace` holds the
+builder's pools and its scratch, `hull.point_hull_in` builds in one, and a
+decomposition keeps one for its run: once its pools have grown to its
+largest hull, a build allocates nothing. `point_hull` builds in a
+workspace of its own, and `create_hull` is unchanged. A build writes every
+slot before it reads it, so what an earlier build left in a pool is never
+seen. The one field read first is a face's mark for the record of changed
+faces, and no build leaves a face marked: every build ends with a pick,
+which clears the record and its marks.
+
+One finding on the way: with the vertex block allocated after the faces
+and edges rather than before, `bench/hull.ae`'s 200 hulls of 64 points
+capped at 32 vertices took twice as long (5.7 to 10.8 ms), with the same
+work in the same sizes. The blocks are allocated in their old order.
+
+Every hull is the same bit for bit: every hash below is unchanged, the
+golden trace holds, and `test_hull` builds the large sphere, the lattice
+shell, smaller clouds and a flat one in one workspace in an order where
+each build finds what a different build left, each equal to a fresh
+builder's, and checks that a second round allocates nothing.
+
+`bench/decompose.ae`, #394 against this branch, fastest of two
+alternated runs (each the fastest of 3), in ms. The machine was running
+other work, so the times are higher than the #393 table's; the two builds
+ran in turn under the same load:
+
+| mesh | 100k | 200k | 1M |
+|---|---|---|---|
+| torus | 182 / **148** | 331 / **284** | 1310 / **1168** |
+| ring | 201 / **155** | 280 / **238** | 1453 / **1172** |
+| shell | 68 / **48** | 117 / **92** | 415 / **353** |
+| L | 2.7 / 2.6 | 46 / **18** | 194 / **98** |
+| box | 5.3 / 4.1 | 5.2 / 4.4 | 22.4 / 23.1 |
+
+1.12 to 2.5 times faster, the box level (24.4 to 25.8 ms on both over six
+more alternated runs at 1M). Paddock's parts at 200k: front wing 204 /
+**123**, sidepod cover 616 / **475**, monocoque tub 800 / **594**.
+
+`bench/hull.ae`, the hulls the engine builds, three alternated runs:
+spheres 5.7 to 6.1 / 5.5 to 6.8 ms, cubes 7.2 to 8.0 / 5.6 to 7.8 ms,
+boxes 1.16 to 1.55 / 0.83 to 1.55 ms: level.
