@@ -6,7 +6,8 @@
 // nothing moved, moves finding only the new pairs and a destroyed proxy
 // finding none, the kinematic tree, the filter visitor, a static proxy
 // forced into pairs, a compound's pairs one per child, the sort, and
-// the keys' layout.
+// the keys' layout. Aggregates (#397): the same scene with and without
+// them gives the same keys at every update.
 
 import std.string
 import aephysics.math
@@ -25,6 +26,7 @@ import aephysics.broad_phase
 extern calloc(count: int, size: int) -> ptr
 extern exit(code: int)
 extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 
 var failures = 0
 var checks = 0
@@ -367,6 +369,381 @@ test_compound_pairs() {
     free(spheres_block)
 }
 
+
+// --- aggregates (#397) ---------------------------------------------------------------------------
+
+// The aggregates scene: fast cars of five shapes on one body each, ragdolls
+// of four one-shape bodies, loose bodies, a kinematic body, static bands.
+const CAR_COUNT = 6
+const CAR_SHAPES = 5
+const DOLL_COUNT = 3
+const DOLL_SHAPES = 4
+const LOOSE_COUNT = 4
+const STATIC_COUNT = 4
+const ACTIVE_CAPACITY = 8192
+
+struct AggregateWorld {
+    bp: *BroadPhase
+    keys: ptr            // int[]: a proxy key per shape
+    active: ptr          // long[]: the pairs that are contacts
+    active_count: int
+}
+
+agg_shape_count() -> int { return CAR_COUNT * CAR_SHAPES + DOLL_COUNT * DOLL_SHAPES + LOOSE_COUNT + 1 + STATIC_COUNT }
+first_doll() -> int { return CAR_COUNT * CAR_SHAPES }
+first_loose() -> int { return first_doll() + DOLL_COUNT * DOLL_SHAPES }
+kinematic_shape() -> int { return first_loose() + LOOSE_COUNT }
+first_static() -> int { return kinematic_shape() + 1 }
+
+// A deterministic stream.
+struct Stream {
+    state: long
+}
+
+next_unit(r: *Stream) -> float {
+    // Below 2^31, so the product stays below 2^62: no signed overflow.
+    r.state = (r.state * (1103515245 as long) + (12345 as long)) & (0x7FFFFFFF as long)
+    return ((basics.lsr(r.state, 7) & (0xFFFFFF as long)) as float) / 16777216.0
+}
+
+// The moving trees refit after a step's marks, as the solver does.
+refit_trees(bp: *BroadPhase) {
+    dynamic_tree.tree_refit(broad_phase.tree(bp, broad_phase.BODY_KINEMATIC))
+    dynamic_tree.tree_refit(broad_phase.tree(bp, broad_phase.BODY_DYNAMIC))
+    dynamic_tree.tree_refit(broad_phase.tree(bp, broad_phase.TREE_MEMBER))
+}
+
+// Shape i's proxy, in a world with (`grouped`) or without aggregates.
+make_agg_proxy(w: *AggregateWorld, scene: *Scene, i: int, grouped: bool, aggregates: int[], force: bool) -> int {
+    boxes = scene.boxes as AABB[]
+    box = math.aabb_round_out(boxes[i])
+    if i >= first_static() { return broad_phase.create_proxy(w.bp, broad_phase.BODY_STATIC, box, all_bits(), i, force) }
+    if i == kinematic_shape() { return broad_phase.create_proxy(w.bp, broad_phase.BODY_KINEMATIC, box, all_bits(), i, false) }
+    if grouped && i < first_loose() {
+        group = i / CAR_SHAPES
+        if i >= first_doll() { group = CAR_COUNT + (i - first_doll()) / DOLL_SHAPES }
+        return broad_phase.create_member_proxy(w.bp, aggregates[group], box, all_bits(), i)
+    }
+    return broad_phase.create_proxy(w.bp, broad_phase.BODY_DYNAMIC, box, all_bits(), i, false)
+}
+
+// The update's keys become contacts; contacts whose boxes parted end, as
+// a world's collide ends them.
+settle_contacts(w: *AggregateWorld, scene: *Scene) {
+    active = w.active as long[]
+    n = broad_phase.pair_key_count(w.bp)
+    i = 0
+    while i < n && w.active_count < ACTIVE_CAPACITY {
+        key = broad_phase.pair_key(w.bp, i)
+        broad_phase.add_pair(w.bp, key)
+        active[w.active_count] = key
+        w.active_count = w.active_count + 1
+        i = i + 1
+    }
+    boxes = scene.boxes as AABB[]
+    kept = 0
+    i = 0
+    while i < w.active_count {
+        key = active[i]
+        a = broad_phase.pair_key_shape_a(key)
+        b = broad_phase.pair_key_shape_b(key)
+        if math.aabbf_overlaps(math.aabb_round_out(boxes[a]), math.aabb_round_out(boxes[b])) {
+            active[kept] = key
+            kept = kept + 1
+        } else {
+            broad_phase.remove_pair(w.bp, key)
+        }
+        i = i + 1
+    }
+    w.active_count = kept
+}
+
+// The shape's contacts end, as a world ends them when it destroys the
+// shape or resets its proxy.
+drop_shape_pairs(w: *AggregateWorld, shape: int) {
+    active = w.active as long[]
+    kept = 0
+    i = 0
+    while i < w.active_count {
+        key = active[i]
+        if broad_phase.pair_key_shape_a(key) == shape || broad_phase.pair_key_shape_b(key) == shape {
+            broad_phase.remove_pair(w.bp, key)
+        } else {
+            active[kept] = key
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    w.active_count = kept
+}
+
+same_keys(a: *BroadPhase, b: *BroadPhase) -> bool {
+    n = broad_phase.pair_key_count(a)
+    if n != broad_phase.pair_key_count(b) { return false }
+    i = 0
+    while i < n {
+        if broad_phase.pair_key(a, i) != broad_phase.pair_key(b, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+test_aggregates() {
+    count = agg_shape_count()
+    scene_block = calloc(1, sizeof(Scene))
+    scene = scene_block as *Scene
+    scene.boxes = calloc(count, sizeof(AABB))
+    scene.bodies = calloc(count, 4)
+    scene.keys = calloc(count, 4)
+    scene.count = count
+    scene.compound_shape = 0 - 1
+    boxes = scene.boxes as AABB[]
+    bodies = scene.bodies as int[]
+    // Bodies: a car's shapes share one; every other shape has its own.
+    i = 0
+    while i < count {
+        bodies[i] = i
+        if i < first_doll() { bodies[i] = 1000 + i / CAR_SHAPES }
+        i = i + 1
+    }
+    // Where everything starts: cars in a pack along z, dolls beside them,
+    // loose bodies among them, statics: a ground and three bands.
+    centers_block = calloc(count, sizeof(Vec3))
+    centers = centers_block as Vec3[]
+    i = 0
+    while i < count {
+        centers[i] = math.vec3(0.0, 1.0, 0.0)
+        if i < first_doll() {
+            car = i / CAR_SHAPES
+            part = i % CAR_SHAPES
+            centers[i] = math.vec3(((car % 3) as float) * 2.5 - 2.5 + 0.3 * ((part % 2) as float), 0.6 + 0.2 * (part as float), 4.0 * ((car / 3) as float) + 0.5 * (part as float))
+        } else if i < first_loose() {
+            doll = (i - first_doll()) / DOLL_SHAPES
+            limb = (i - first_doll()) % DOLL_SHAPES
+            centers[i] = math.vec3(5.0 + 1.5 * (doll as float), 0.5 + 0.45 * (limb as float), 3.0)
+        } else if i < kinematic_shape() {
+            centers[i] = math.vec3(0.0 - 4.0 + 2.0 * ((i - first_loose()) as float), 0.8, 6.0)
+        } else if i == kinematic_shape() {
+            centers[i] = math.vec3(0.0, 1.0, 9.0)
+        }
+        boxes[i] = box_at(centers[i], 0.35)
+        i = i + 1
+    }
+    boxes[first_static()] = AABB { lower: math.vec3(0.0 - 20.0, 0.0 - 1.0, 0.0 - 20.0), upper: math.vec3(20.0, 0.3, 40.0) }
+    k = 1
+    while k < STATIC_COUNT {
+        boxes[first_static() + k] = AABB { lower: math.vec3(0.0 - 8.0 + 5.0 * (k as float), 0.0 - 0.5, 0.0 - 20.0), upper: math.vec3(0.0 - 7.0 + 5.0 * (k as float), 0.4, 40.0) }
+        k = k + 1
+    }
+
+    capacity = Capacity { static_shape_count: 8, dynamic_shape_count: 64, contact_count: 256, static_body_count: 0, dynamic_body_count: 0 }
+    plain_block = calloc(1, sizeof(BroadPhase))
+    grouped_block = calloc(1, sizeof(BroadPhase))
+    plain = AggregateWorld { bp: plain_block as *BroadPhase, keys: calloc(count, 4), active: calloc(ACTIVE_CAPACITY, 8), active_count: 0 }
+    grouped = AggregateWorld { bp: grouped_block as *BroadPhase, keys: calloc(count, 4), active: calloc(ACTIVE_CAPACITY, 8), active_count: 0 }
+    broad_phase.create_broad_phase(plain.bp, capacity)
+    broad_phase.create_broad_phase(grouped.bp, capacity)
+    aggregates_block = calloc(CAR_COUNT + DOLL_COUNT, 4)
+    aggregates = aggregates_block as int[]
+    // Cars without self-collision (one body: it would find nothing), dolls with it.
+    g = 0
+    while g < CAR_COUNT + DOLL_COUNT {
+        aggregates[g] = broad_phase.create_aggregate(grouped.bp, g >= CAR_COUNT)
+        g = g + 1
+    }
+    plain_keys = plain.keys as int[]
+    grouped_keys = grouped.keys as int[]
+    i = 0
+    while i < count {
+        plain_keys[i] = make_agg_proxy(&plain, scene, i, false, aggregates, false)
+        grouped_keys[i] = make_agg_proxy(&grouped, scene, i, true, aggregates, false)
+        i = i + 1
+    }
+    ensure("aggregates: members in the members' tree", broad_phase.proxy_type(grouped_keys[0]) == broad_phase.TREE_MEMBER && broad_phase.aggregate_of_proxy(grouped.bp, grouped_keys[0]) == aggregates[0])
+    ensure("aggregates: member counts", broad_phase.aggregate_member_count(grouped.bp, aggregates[0]) == CAR_SHAPES && broad_phase.aggregate_member_count(grouped.bp, aggregates[CAR_COUNT]) == DOLL_SHAPES)
+
+    stream = Stream { state: 12345 as long }
+    plain_scene = scene
+    grouped_scene_block = calloc(1, sizeof(Scene))
+    grouped_scene = grouped_scene_block as *Scene
+    memcpy(grouped_scene_block, scene_block, sizeof(Scene))
+    all_same = true
+    first_bad = 0 - 1
+    total = 0
+    grouped_calls = 0
+    step = 0
+    while step < 200 {
+        // Events, the same in both.
+        removed = CAR_SHAPES * 2 + 3
+        if step == 50 {
+            drop_shape_pairs(&plain, removed)
+            drop_shape_pairs(&grouped, removed)
+            broad_phase.destroy_proxy(plain.bp, plain_keys[removed])
+            broad_phase.destroy_proxy(grouped.bp, grouped_keys[removed])
+            plain_keys[removed] = 0 - 1
+            grouped_keys[removed] = 0 - 1
+        }
+        if step == 60 {
+            plain_keys[removed] = make_agg_proxy(&plain, scene, removed, false, aggregates, false)
+            grouped_keys[removed] = make_agg_proxy(&grouped, scene, removed, true, aggregates, false)
+        }
+        band = first_static() + 2
+        if step == 80 {
+            drop_shape_pairs(&plain, band)
+            drop_shape_pairs(&grouped, band)
+            broad_phase.destroy_proxy(plain.bp, plain_keys[band])
+            broad_phase.destroy_proxy(grouped.bp, grouped_keys[band])
+            plain_keys[band] = make_agg_proxy(&plain, scene, band, false, aggregates, true)
+            grouped_keys[band] = make_agg_proxy(&grouped, scene, band, true, aggregates, true)
+        }
+        // The ground destroyed and made again unforced: the moving shapes
+        // find it again (no record may keep the old proxy's bits).
+        other_band = first_static()
+        if step == 140 {
+            drop_shape_pairs(&plain, other_band)
+            drop_shape_pairs(&grouped, other_band)
+            broad_phase.destroy_proxy(plain.bp, plain_keys[other_band])
+            broad_phase.destroy_proxy(grouped.bp, grouped_keys[other_band])
+            plain_keys[other_band] = make_agg_proxy(&plain, scene, other_band, false, aggregates, false)
+            grouped_keys[other_band] = make_agg_proxy(&grouped, scene, other_band, true, aggregates, false)
+        }
+        // A static band's contacts end and its proxy moves in place (a
+        // world's reset of its proxy): its pairs are found again.
+        first_band = first_static() + 1
+        if step == 160 {
+            drop_shape_pairs(&plain, first_band)
+            drop_shape_pairs(&grouped, first_band)
+            broad_phase.move_proxy(plain.bp, plain_keys[first_band], math.aabb_round_out(boxes[first_band]))
+            broad_phase.move_proxy(grouped.bp, grouped_keys[first_band], math.aabb_round_out(boxes[first_band]))
+        }
+        // Members' contacts end while their boxes still overlap, and the
+        // proxies reset in place (a filter change, say): every pair they
+        // overlap is found again, the ones their records hold included.
+        if step == 100 {
+            k = 0
+            while k < 2 {
+                member = 1
+                if k == 1 { member = first_doll() }
+                drop_shape_pairs(&plain, member)
+                drop_shape_pairs(&grouped, member)
+                broad_phase.move_proxy(plain.bp, plain_keys[member], math.aabb_round_out(boxes[member]))
+                broad_phase.move_proxy(grouped.bp, grouped_keys[member], math.aabb_round_out(boxes[member]))
+                k = k + 1
+            }
+        }
+        if step == 120 {
+            // A reset: the plain world marks the doll's proxies moved, the grouped one resets its aggregate.
+            k = 0
+            while k < DOLL_SHAPES {
+                broad_phase.mark_proxy_moved_serial(plain.bp, plain_keys[first_doll() + k])
+                k = k + 1
+            }
+            broad_phase.reset_aggregate(grouped.bp, aggregates[CAR_COUNT])
+        }
+        // Moves: cars fast along z (wrapping round to the start), dolls'
+        // limbs in turns, loose bodies a little, the kinematic body along x.
+        i = 0
+        while i < count && i < first_static() {
+            moved = true
+            if i < first_doll() {
+                car = i / CAR_SHAPES
+                if i % CAR_SHAPES == 0 {
+                    dz = 0.25 + 0.1 * next_unit(&stream)
+                    dx = 0.2 * next_unit(&stream) - 0.1
+                    if centers[i].z > 30.0 { dz = 0.0 - 30.0 }
+                    k = 0
+                    while k < CAR_SHAPES {
+                        centers[i + k] = math.add(centers[i + k], math.vec3(dx, 0.0, dz))
+                        k = k + 1
+                    }
+                }
+            } else if i < first_loose() {
+                limb = (i - first_doll()) % DOLL_SHAPES
+                moved = (limb % 2) == (step % 2)
+                if moved {
+                    centers[i] = math.add(centers[i], math.vec3(0.3 * next_unit(&stream) - 0.15, 0.2 * next_unit(&stream) - 0.1, 0.3 * next_unit(&stream) - 0.15))
+                    if centers[i].y < 0.2 { centers[i].y = 0.2 }
+                }
+            } else if i < kinematic_shape() {
+                moved = next_unit(&stream) < 0.5
+                if moved { centers[i] = math.add(centers[i], math.vec3(0.4 * next_unit(&stream) - 0.2, 0.0, 0.6 * next_unit(&stream) - 0.2)) }
+            } else {
+                centers[i] = math.add(centers[i], math.vec3(0.15, 0.0, 0.0))
+                if centers[i].x > 8.0 { centers[i].x = 0.0 - 8.0 }
+            }
+            if moved {
+                boxes[i] = box_at(centers[i], 0.35)
+                if plain_keys[i] >= 0 {
+                    // A step's move, as the solver makes it: the leaf's box
+                    // set and marked, the trees refit before the update.
+                    broad_phase.mark_proxy_moved(plain.bp, plain_keys[i], math.aabb_round_out(boxes[i]))
+                    broad_phase.mark_proxy_moved(grouped.bp, grouped_keys[i], math.aabb_round_out(boxes[i]))
+                }
+            }
+            i = i + 1
+        }
+        refit_trees(plain.bp)
+        refit_trees(grouped.bp)
+        plain_scene.should_calls = 0
+        grouped_scene.should_calls = 0
+        n = broad_phase.update_broad_phase_pairs(plain.bp, visitors(plain_scene), false)
+        m = broad_phase.update_broad_phase_pairs(grouped.bp, visitors(grouped_scene), false)
+        if n != m || same_keys(plain.bp, grouped.bp) == false {
+            if first_bad < 0 { first_bad = step }
+            all_same = false
+        }
+        total = total + n
+        grouped_calls = grouped_calls + grouped_scene.should_calls
+        settle_contacts(&plain, plain_scene)
+        settle_contacts(&grouped, grouped_scene)
+        step = step + 1
+    }
+    ensure("aggregates: the same keys at every update (first differing at ${first_bad})", all_same)
+    ensure("aggregates: pairs were found (${total})", total > 100)
+    ensure("aggregates: the same contacts at the end", plain.active_count == grouped.active_count)
+    plain_tested = broad_phase.candidate_total(plain.bp)
+    grouped_tested = broad_phase.candidate_total(grouped.bp)
+    ensure("aggregates: known pairs not tested again (${grouped_tested} of ${plain_tested} candidates)", grouped_tested * (3 as long) < plain_tested)
+    ensure("aggregates: persistent pairs held (${broad_phase.aggregate_pair_count(grouped.bp)})", broad_phase.aggregate_pair_count(grouped.bp) > 0)
+    ensure("aggregates: trees valid", broad_phase.validate_broad_phase(grouped.bp))
+
+    // Self-collision off: a doll's limbs never pair with each other.
+    lone = broad_phase.create_aggregate(grouped.bp, false)
+    lone_a = broad_phase.create_member_proxy(grouped.bp, lone, math.aabb_round_out(box_at(math.vec3(50.0, 5.0, 50.0), 0.5)), all_bits(), first_doll())
+    lone_b = broad_phase.create_member_proxy(grouped.bp, lone, math.aabb_round_out(box_at(math.vec3(50.2, 5.0, 50.0), 0.5)), all_bits(), first_doll() + 1)
+    boxes[first_doll()] = box_at(math.vec3(50.0, 5.0, 50.0), 0.5)
+    boxes[first_doll() + 1] = box_at(math.vec3(50.2, 5.0, 50.0), 0.5)
+    broad_phase.update_broad_phase_pairs(grouped.bp, visitors(grouped_scene), false)
+    lone_pair = basics.shape_pair_key(first_doll(), first_doll() + 1, 0)
+    found_lone = false
+    i = 0
+    while i < broad_phase.pair_key_count(grouped.bp) {
+        if broad_phase.pair_key(grouped.bp, i) == lone_pair { found_lone = true }
+        i = i + 1
+    }
+    ensure("aggregates: no self pairs with self-collision off", found_lone == false)
+    broad_phase.destroy_proxy(grouped.bp, lone_a)
+    broad_phase.destroy_proxy(grouped.bp, lone_b)
+    broad_phase.destroy_aggregate(grouped.bp, lone)
+    ensure("aggregates: a destroyed aggregate is free", broad_phase.aggregate_in_use(grouped.bp, lone) == false)
+
+    broad_phase.destroy_broad_phase(plain.bp)
+    broad_phase.destroy_broad_phase(grouped.bp)
+    free(plain.keys)
+    free(plain.active)
+    free(grouped.keys)
+    free(grouped.active)
+    free(plain_block)
+    free(grouped_block)
+    free(aggregates_block)
+    free(centers_block)
+    free(scene.keys)
+    free(scene.bodies)
+    free(scene.boxes)
+    free(scene_block)
+    free(grouped_scene_block)
+}
+
 main() {
     // The compound's scratch (its baked trees' per-worker stacks) is the module's, reserved before the count.
     compound.reserve_scratch()
@@ -374,6 +751,7 @@ main() {
     test_keys()
     test_grid()
     test_compound_pairs()
+    test_aggregates()
     ensure("every counted allocation was freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
 
     println("broad_phase: ${checks} checks")
