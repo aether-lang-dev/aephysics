@@ -118,13 +118,14 @@ The world definition's fields, with their defaults:
 | `hit_event_threshold` | 1 | approach speed that makes a hit event |
 | `maximum_linear_speed` | 400 | m/s |
 | `friction_callback`, `restitution_callback` | geometric mean, maximum | how two materials mix, unless a material sets a combine mode |
+| `enable_mesh_seams` | true | static meshes and height fields that meet edge to edge treat the seam as an inner edge (#412; see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)) |
 | `enable_kinematic_static_softness`, `enable_kinematic_speculation`, `enable_travel_speculation`, `enable_round_contacts`, `enable_impact_response`, `canonical_begin_order`, `loaded_contacts`, `loaded_limits` | false | see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d) |
 
 Most settings can change between steps through `physics_world`:
 `enable_sleeping`, `enable_continuous`, `enable_warm_starting`,
 `set_gravity`, `set_contact_tuning`, `set_restitution_threshold`,
 `set_hit_event_threshold`, `set_maximum_linear_speed`,
-`set_worker_count`, and the callbacks `set_friction_callback`,
+`set_worker_count`, `enable_mesh_seams`, and the callbacks `set_friction_callback`,
 `set_restitution_callback`, `set_custom_filter_callback`,
 `set_pre_solve_callback` and `set_contact_modify_callback` (see
 [Contact modification](#contact-modification)), cleared by
@@ -264,6 +265,25 @@ corner, a normal 51 degrees from up closing at 6.8 m/s, and left the road
 at 2.3 m/s up. Edges pair by vertex index, so a mesh whose triangles carry
 their own copies of a vertex wants `weld_vertices` with a small
 `weld_tolerance` too (`tests/test_edge_cases.ae`).
+
+**Seams between surfaces (#412).** A road laid as several static meshes,
+a painted line as its own strip between two asphalt pieces say, leaves
+each piece's border edges unflagged, and a box sliding across the line
+was lifted off at 0.4 to 1.0 m/s, flush or a few millimetres lower. With
+`enable_mesh_seams` (on by default) the world matches the border edges of
+its static meshes and height fields: a border edge that runs along other
+surfaces' border edges (within 1 cm of the line, covered end to end, the
+other triangle on its far side) is flagged as an inner edge, flat when the
+two faces are within 5 degrees, concave when the other face rises, as a
+wall does. A convex seam, and a border with nothing beyond it, stay
+borders. Contacts then treat the seam as they treat a flat or concave edge
+inside one mesh. A border vertex whose border edges are all flat seams
+lies inside the level area too: a road cut in rows has one every row, and
+a contact on it from the mesh ahead is dropped as well. Matching runs on the first step after a static surface is
+added, moved, removed or changed, about 4 ms for 75,000 triangles, and not
+again while the static surfaces stay as they are.
+`physics_world.enable_mesh_seams(world_id, flag)` turns it on or off on a
+live world; kinematic and moving meshes are never matched.
 
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
@@ -2620,6 +2640,28 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   the same order, so the bits are the same. On 24 workers: 24 figures
   0.36 ms a step to 0.20, 150 figures 1.35 to 0.77, 10,780 cubes in
   separate pyramids 4.23 to 2.34. See [Threads](#threads).
+- **Seams between static surfaces** (`enable_mesh_seams`, on by default,
+  #412). Box3D flags only the edges two triangles of one mesh share, so
+  where two static meshes or height fields meet, each side's border is a
+  convex edge and a body sliding across takes its normal: a 600 kg box at
+  47 m/s crossing a painted line laid as its own mesh was lifted at 0.52
+  m/s flush and 1.02 m/s with the line 3 mm lower, and a ball rolling at
+  8 m/s at 1.22 m/s. The world now matches its static surfaces' border
+  edges and flags those that meet another surface flat or concave, as
+  PhysX's cooking does inside one mesh; the same box and ball cross with
+  under 0.001 m/s up, as on one mesh. Where the meshes are cut in rows,
+  each row puts a vertex on the seam, and a box whose long side runs along
+  the seam met each one's speculative contact from the mesh ahead (0.72
+  m/s up at 47 m/s and 3 m/s across); such vertices are marked level too,
+  and it crosses at 0.002 m/s. See [Shapes](#shapes).
+- **Mirrored meshes keep their concave edges** (#413). A mesh scaled with
+  an odd number of negative axes reverses its triangles' winding, and
+  Box3D (and aephysics until now) took each edge's inverse-concave bit
+  as its concave bit and dropped the rest. A mirror keeps a concave edge
+  concave and only renumbers the edges, so 98 of 192 shared edges of a
+  wave mesh mirrored in x came out wrong. Both bit sets now follow the
+  renumbering, and a mirrored mesh's flags match those identified on the
+  mirrored geometry itself.
 - **Stage workers scaled to the work** (#403). Each of a step's solver
   stages ends in a barrier every worker meets, about 140 a step with four
   sub-steps, so on many workers a small world paid more in barriers than

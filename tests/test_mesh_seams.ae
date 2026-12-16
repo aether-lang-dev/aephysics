@@ -1,0 +1,510 @@
+// Seams between separate static surfaces (#412) and mirrored meshes'
+// edges (#413).
+//
+// ae3d#1547: a body sliding across the seam between two flush static
+// meshes was kicked up (0.52 m/s for one box, 0.73 for 24 boxes on one
+// body) where one seamless mesh gives nothing. A border edge along which
+// another static surface lies now takes the flags one mesh would give it:
+// - a ball rolling across a seam at 8 m/s is not thrown up (1.2 m/s
+//   without seams);
+// - the floor (600 kg, 1.2 x 2.8 m, 47 m/s along the seam, 2 m/s across,
+//   120 Hz, friction 0.4, 2 g) crosses flush seams, a 3 mm step, a
+//   T-junction seam, a rotated road and a road of mirrored strips with
+//   no more than the seamless mesh's upward speed, and with seams off the
+//   kick is back (the scene holds the defect);
+// - two height fields side by side meet flat;
+// - a floor meeting a wall mesh at a seam is concave there, not flat;
+// - a lone mesh, a strip 5 cm lower or 5 cm away (on a turned road, whose
+//   borders' boxes span metres), a surface laid over another and a border
+//   only half along another get no seams; a strip moved away loses them,
+//   one moved back or given its mesh again gets them again;
+// - a snapshot's world finds its seams again;
+// - a mirrored mesh's concave edges are those of the geometry, every
+//   shared edge of a wave mesh mirrored in x and in y (#413);
+// - Paddock's road (#412): strips one cell wide cut in rows, so each
+//   border has a vertex every row on the seam and the triangle beside it
+//   reaches the road's open edge. The floor crossing at 3 m/s with its
+//   long side along the seam met each row vertex's speculative contact
+//   from the mesh ahead (0.72 m/s up); with seam vertices it crosses
+//   flat, rows lined up or 4 m against 1 m, and a seam's end vertex
+//   (where the strip's open end starts) is not a level one.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.shape
+import aephysics.mesh
+import aephysics.mesh_seam
+import aephysics.height_field
+import aephysics.triangle_manifold
+import aephysics.dynamics
+import aephysics.snapshot
+import aephysics.physics_world
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+var failures = 0
+var checks = 0
+
+ensure(label: string, ok: bool) {
+    checks = checks + 1
+    if ok == false {
+        println("mesh seams: FAIL ${label}")
+        failures = failures + 1
+    }
+}
+
+const STEP = 0.008333333333333333
+const SPEED = 47.0
+const ACROSS = 2.0
+const MASS = 600.0
+const HALF_W = 0.6
+const HALF_D = 0.035
+const HALF_L = 1.4
+const LINE_HALF = 0.075
+const ROAD_HALF = 20.0
+const ROAD_LONG = 200.0
+// The seamless mesh's own kick is under a millimetre a second.
+const SMOOTH = 0.01
+
+// A road's layout.
+const ROAD_ONE = 0          // one mesh
+const ROAD_SEAMS = 1        // asphalt, a line `step` lower, asphalt
+const ROAD_T = 2            // the same, the line's mesh cut in 7 along z (its vertices off the asphalt's)
+const ROAD_MIRRORED = 3     // the line mirrored in x
+const ROAD_ROWS = 4         // strips one cell wide cut in 1 m rows
+const ROAD_ROWS_T = 5       // the same, the asphalt's rows every 4 m
+
+struct Road {
+    world_id: WorldId
+    grid: *MeshData
+    fine: *MeshData
+    rows: *MeshData        // one cell wide, 200 rows
+    rows4: *MeshData       // one cell wide, 50 rows
+    yaw: float
+    across: float
+}
+
+// A point of the road's frame in the world: turned by yaw about y.
+turn(r: *Road, p: Vec3) -> Vec3 {
+    c = cos(r.yaw)
+    s = sin(r.yaw)
+    return math.vec3(c * p.x + s * p.z, p.y, 0.0 - s * p.x + c * p.z)
+}
+
+strip(r: *Road, data: *MeshData, at: float, half: float, y: float, mirrored: bool) -> ShapeId {
+    bdef = dynamics.default_body_def()
+    bdef.position = turn(r, math.vec3(at, y, 0.5 * ROAD_LONG))
+    bdef.rotation = math.make_quat_from_axis_angle(math.vec3(0.0, 1.0, 0.0), r.yaw)
+    b = dynamics.create_body(r.world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = 0.4
+    sx = half
+    if mirrored { sx = 0.0 - half }
+    // The coarse grid spans -1..1 in x and z, the fine one -3.5..3.5 in z.
+    sz = 0.5 * ROAD_LONG
+    if data == r.fine { sz = sz / 3.5 }
+    // The row grids span -0.5..0.5 in x and +-100 in z, 1 or 4 m a row.
+    if data == r.rows || data == r.rows4 {
+        sx = 2.0 * sx
+        sz = 1.0
+        if data == r.rows4 { sz = 4.0 }
+    }
+    return dynamics.create_mesh_shape(b, &sdef, data, math.vec3(sx, 1.0, sz))
+}
+
+new_world() -> WorldId {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - 2.0 * 9.81, 0.0)
+    return dynamics.create_world(&wdef)
+}
+
+build_road(r: *Road, layout: int, step: float) {
+    if layout == ROAD_ONE {
+        _a = strip(r, r.grid, 0.0, ROAD_HALF, 0.0, false)
+        return
+    }
+    line = r.grid
+    asphalt = r.grid
+    if layout == ROAD_T { line = r.fine }
+    if layout == ROAD_ROWS || layout == ROAD_ROWS_T {
+        line = r.rows
+        asphalt = r.rows
+        if layout == ROAD_ROWS_T { asphalt = r.rows4 }
+    }
+    _l = strip(r, asphalt, 0.0 - LINE_HALF - ROAD_HALF, ROAD_HALF, 0.0, false)
+    _m = strip(r, line, 0.0, LINE_HALF, 0.0 - step, layout == ROAD_MIRRORED)
+    _n = strip(r, asphalt, LINE_HALF + ROAD_HALF, ROAD_HALF, 0.0, false)
+}
+
+// The floor, one box or 4 by 6 boxes on one body, across the road: its
+// largest upward speed (in the road's up, y) after it settles.
+crossing(r: *Road, layout: int, step: float, pieces: bool, seams: bool) -> float {
+    r.world_id = new_world()
+    physics_world.enable_mesh_seams(r.world_id, seams)
+    build_road(r, layout, step)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = turn(r, math.vec3(0.0 - 1.5, HALF_D + 0.001, 10.0))
+    bdef.rotation = math.make_quat_from_axis_angle(math.vec3(0.0, 1.0, 0.0), r.yaw)
+    bdef.linear_velocity = turn(r, math.vec3(r.across, 0.0, SPEED))
+    body = dynamics.create_body(r.world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = 0.4
+    sdef.density = MASS / (HALF_W * HALF_D * HALF_L * 8.0)
+    if pieces {
+        i = 0
+        while i < 4 {
+            j = 0
+            while j < 6 {
+                hw = HALF_W / 4.0
+                hl = HALF_L / 6.0
+                centre = math.vec3(0.0 - HALF_W + hw * (2.0 * (i as float) + 1.0), 0.0, 0.0 - HALF_L + hl * (2.0 * (j as float) + 1.0))
+                dynamics.create_hull_shape(body, &sdef, hull.make_offset_box_hull(hw, HALF_D, hl, centre))
+                j = j + 1
+            }
+            i = i + 1
+        }
+    } else {
+        dynamics.create_hull_shape(body, &sdef, hull.make_box_hull(HALF_W, HALF_D, HALF_L))
+    }
+    up = 0.0
+    k = 0
+    steps = (3.0 / r.across / STEP) as int
+    settle = (0.25 / STEP) as int
+    while k < steps {
+        physics_world.step(r.world_id, STEP, 4)
+        v = dynamics.body_get_linear_velocity(body)
+        if k >= settle && v.y > up { up = v.y }
+        k = k + 1
+    }
+    dynamics.destroy_world(r.world_id)
+    return up
+}
+
+// The floor across Paddock's road of rows, 3 m/s across.
+rows_crossings(r: *Road) {
+    r.across = 3.0
+    lined = crossing(r, ROAD_ROWS, 0.0, false, true)
+    lined_t = crossing(r, ROAD_ROWS_T, 0.0, false, true)
+    lined_off = crossing(r, ROAD_ROWS, 0.0, false, false)
+    ensure("rows on the seam, its long side along it: no kick (${lined}, ${lined_t} m/s; ${lined_off} with seams off)", lined < SMOOTH && lined_t < SMOOTH && lined_off > 0.2)
+    r.across = ACROSS
+    // The line's corners: level along the seam, not at its ends.
+    r.world_id = new_world()
+    _l = strip(r, r.rows, 0.0 - LINE_HALF - ROAD_HALF, ROAD_HALF, 0.0, false)
+    line = strip(r, r.rows, 0.0, LINE_HALF, 0.0, false)
+    _n = strip(r, r.rows, LINE_HALF + ROAD_HALF, ROAD_HALF, 0.0, false)
+    physics_world.step(r.world_id, STEP, 4)
+    level = level_corners(r.world_id, line, false)
+    ends = level_corners(r.world_id, line, true)
+    ensure("rows: the line's vertices along the seam are level (${level} corners), its end ones not (${ends})", level > 0 && ends == 0)
+    dynamics.destroy_world(r.world_id)
+}
+
+// A mesh shape's corners marked level seam vertices, or of those only the
+// ones at the mesh's ends in z (+-100).
+level_corners(world_id: WorldId, id: ShapeId, at_ends: bool) -> int {
+    w = dynamics.get_world(world_id.index1 - 1)
+    g = dynamics.get_shape_full_id(w, id).geometry
+    pairs = (g.seams as ptr) as int[]
+    count = 0
+    i = 0
+    while i < g.seam_count {
+        t = mesh.get_mesh_triangle(g.mesh, pairs[2 * i])
+        k = 0
+        while k < 3 {
+            if (pairs[2 * i + 1] & (mesh_seam.SEAM_VERTEX1 << k)) != 0 {
+                v = triangle_vertex_at(t, k)
+                end = v.z > 99.999 || v.z < 0.0 - 99.999
+                if at_ends == false || end { count = count + 1 }
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+seam_count(world_id: WorldId, id: ShapeId) -> int {
+    w = dynamics.get_world(world_id.index1 - 1)
+    return dynamics.get_shape_full_id(w, id).geometry.seam_count
+}
+
+// Whether any of the shape's seams has `bits` on some edge.
+seam_has(world_id: WorldId, id: ShapeId, bits: int) -> bool {
+    w = dynamics.get_world(world_id.index1 - 1)
+    g = dynamics.get_shape_full_id(w, id).geometry
+    pairs = (g.seams as ptr) as int[]
+    i = 0
+    while i < g.seam_count {
+        f = pairs[2 * i + 1]
+        k = 0
+        while k < 3 {
+            if (f & (bits << k)) == (bits << k) { return true }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// A ball rolling across the road at 8 m/s: its largest upward speed.
+rolling(r: *Road, layout: int, seams: bool) -> float {
+    r.world_id = new_world()
+    physics_world.enable_mesh_seams(r.world_id, seams)
+    build_road(r, layout, 0.0)
+    radius = 0.3
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = turn(r, math.vec3(0.0 - 1.5, radius, 57.0))
+    bdef.linear_velocity = turn(r, math.vec3(8.0, 0.0, 0.0))
+    bdef.angular_velocity = turn(r, math.vec3(0.0, 0.0, 0.0 - 8.0 / radius))
+    body = dynamics.create_body(r.world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = 0.4
+    dynamics.create_sphere_shape(body, &sdef, Sphere { center: math.vec3_zero(), radius: radius })
+    up = 0.0
+    k = 0
+    while k < 240 {
+        physics_world.step(r.world_id, STEP, 4)
+        v = dynamics.body_get_linear_velocity(body)
+        if k > 10 && v.y > up { up = v.y }
+        k = k + 1
+    }
+    dynamics.destroy_world(r.world_id)
+    return up
+}
+
+crossings(r: *Road) {
+    one_box = crossing(r, ROAD_ONE, 0.0, false, true)
+    one_pieces = crossing(r, ROAD_ONE, 0.0, true, true)
+    ensure("one mesh: the floor slides flat (${one_box}, ${one_pieces} m/s)", one_box < SMOOTH && one_pieces < SMOOTH)
+    flush_box = crossing(r, ROAD_SEAMS, 0.0, false, true)
+    flush_pieces = crossing(r, ROAD_SEAMS, 0.0, true, true)
+    ensure("flush seams: no kick (${flush_box}, ${flush_pieces} m/s)", flush_box < SMOOTH && flush_pieces < SMOOTH)
+    off_box = crossing(r, ROAD_SEAMS, 0.0, false, false)
+    off_pieces = crossing(r, ROAD_SEAMS, 0.0, true, false)
+    ensure("seams off: the ghost edges kick (${off_box}, ${off_pieces} m/s)", off_box > 0.2 && off_pieces > 0.2)
+    step_box = crossing(r, ROAD_SEAMS, 0.003, false, true)
+    step_pieces = crossing(r, ROAD_SEAMS, 0.003, true, true)
+    ensure("a 3 mm step under a floor wider than the line: no kick (${step_box}, ${step_pieces} m/s)", step_box < SMOOTH && step_pieces < SMOOTH)
+    t_box = crossing(r, ROAD_T, 0.0, false, true)
+    t_pieces = crossing(r, ROAD_T, 0.0, true, true)
+    ensure("a T-junction seam: no kick (${t_box}, ${t_pieces} m/s)", t_box < SMOOTH && t_pieces < SMOOTH)
+    ball_flush = rolling(r, ROAD_SEAMS, true)
+    ball_t = rolling(r, ROAD_T, true)
+    ball_off = rolling(r, ROAD_SEAMS, false)
+    ensure("a ball rolls across flush and T-junction seams (${ball_flush}, ${ball_t} m/s; ${ball_off} with seams off)", ball_flush < SMOOTH && ball_t < SMOOTH && ball_off > 0.2)
+    m_box = crossing(r, ROAD_MIRRORED, 0.0, false, true)
+    m_pieces = crossing(r, ROAD_MIRRORED, 0.0, true, true)
+    ensure("a mirrored line: no kick (${m_box}, ${m_pieces} m/s)", m_box < SMOOTH && m_pieces < SMOOTH)
+}
+
+// Which shapes get seams, and when.
+bookkeeping(r: *Road) {
+    r.world_id = new_world()
+    lone = strip(r, r.grid, 100.0, 5.0, 0.0, false)
+    left = strip(r, r.grid, 0.0 - 1.0, 1.0, 0.0, false)
+    right = strip(r, r.grid, 1.0, 1.0, 0.0, false)
+    low = strip(r, r.grid, 3.0, 1.0, 0.0 - 0.05, false)    // 5 cm under right's far border
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("a lone mesh has no seams", seam_count(r.world_id, lone) == 0)
+    ensure("flush strips meet flat", seam_count(r.world_id, left) > 0 && seam_has(r.world_id, left, triangle_manifold.FLAT_EDGE1) && seam_has(r.world_id, right, triangle_manifold.FLAT_EDGE1))
+    ensure("a strip 5 cm lower is no seam", seam_count(r.world_id, low) == 0)
+    dynamics.destroy_world(r.world_id)
+    // A short strip (z 0 to 50) beside a long one (its border edges 100 m
+    // long): the short one's border is all along the long one's, the long
+    // one's only half along anything, so it keeps its edge.
+    r.world_id = new_world()
+    long_strip = strip(r, r.grid, 0.0 - 1.0, 1.0, 0.0, false)
+    short_body_def = dynamics.default_body_def()
+    short_body_def.position = math.vec3(1.0, 0.0, 0.125 * ROAD_LONG)
+    short_def = dynamics.default_shape_def()
+    short_strip = dynamics.create_mesh_shape(dynamics.create_body(r.world_id, &short_body_def), &short_def, r.grid, math.vec3(1.0, 1.0, 0.125 * ROAD_LONG))
+    // And the same with the short strip along the other half (z 50 to
+    // 100), so a gap at either end of an edge counts.
+    long_other = strip(r, r.grid, 10.0 - 1.0, 1.0, 0.0, false)
+    short_other_def = dynamics.default_body_def()
+    short_other_def.position = math.vec3(10.0 + 1.0, 0.0, 0.375 * ROAD_LONG)
+    short_other = dynamics.create_mesh_shape(dynamics.create_body(r.world_id, &short_other_def), &short_def, r.grid, math.vec3(1.0, 1.0, 0.125 * ROAD_LONG))
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("a border half along another keeps its edge; the other's is a seam",
+           seam_count(r.world_id, short_strip) > 0 && seam_count(r.world_id, long_strip) == 0 && seam_count(r.world_id, short_other) > 0 && seam_count(r.world_id, long_other) == 0)
+    dynamics.destroy_world(r.world_id)
+    // The same strip twice in one place: on the same side, no seam.
+    r.world_id = new_world()
+    first_copy = strip(r, r.grid, 0.0, 1.0, 0.0, false)
+    second_copy = strip(r, r.grid, 0.0, 1.0, 0.0, false)
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("a surface laid over another is no seam", seam_count(r.world_id, first_copy) == 0 && seam_count(r.world_id, second_copy) == 0)
+    dynamics.destroy_world(r.world_id)
+    r.world_id = new_world()
+    left = strip(r, r.grid, 0.0 - 1.0, 1.0, 0.0, false)
+    right = strip(r, r.grid, 1.0, 1.0, 0.0, false)
+    physics_world.step(r.world_id, STEP, 4)
+    // Moved away, then back.
+    body = dynamics.shape_get_body(right)
+    dynamics.body_set_transform(body, math.vec3(30.0, 0.0, 0.5 * ROAD_LONG), math.quat_identity())
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("moved away: no seams on either", seam_count(r.world_id, left) == 0 && seam_count(r.world_id, right) == 0)
+    dynamics.body_set_transform(body, math.vec3(1.0, 0.0, 0.5 * ROAD_LONG), math.quat_identity())
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("moved back: the seam again", seam_count(r.world_id, left) > 0 && seam_count(r.world_id, right) > 0)
+    // Its mesh set again, the same one at the same scale: found again.
+    dynamics.shape_set_mesh(right, r.grid, math.vec3(1.0, 1.0, 0.5 * ROAD_LONG))
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("its mesh set again: the seam again", seam_count(r.world_id, right) > 0)
+    // Off, then on.
+    physics_world.enable_mesh_seams(r.world_id, false)
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("seams off: none kept", seam_count(r.world_id, left) == 0)
+    physics_world.enable_mesh_seams(r.world_id, true)
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("seams on again", seam_count(r.world_id, left) > 0)
+    // A snapshot's world finds them again.
+    snap, size = snapshot.save_world(r.world_id)
+    wdef = dynamics.default_world_def()
+    loaded = snapshot.load_world(&wdef, snap, size)
+    snapshot.free_snapshot(snap, size)
+    ensure("loaded", dynamics.world_is_valid(loaded))
+    if dynamics.world_is_valid(loaded) {
+        physics_world.step(loaded, STEP, 4)
+        ensure("a loaded world's seams", seam_count(loaded, left) > 0 && seam_count(loaded, right) > 0)
+        dynamics.destroy_world(loaded)
+    }
+    // A wall mesh standing on the floor's border: concave there, not flat.
+    wall_body_def = dynamics.default_body_def()
+    wall_body_def.position = math.vec3(0.0 - 2.0, 1.0, 0.5 * ROAD_LONG)
+    wall_body_def.rotation = math.make_quat_from_axis_angle(math.vec3(0.0, 0.0, 1.0), 0.0 - 0.5 * math.PI)
+    wall_body = dynamics.create_body(r.world_id, &wall_body_def)
+    sdef = dynamics.default_shape_def()
+    wall = dynamics.create_mesh_shape(wall_body, &sdef, r.grid, math.vec3(1.0, 1.0, 0.5 * ROAD_LONG))
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("a wall on the floor's border: concave, not flat", seam_has(r.world_id, wall, triangle_manifold.CONCAVE_EDGE1) && seam_has(r.world_id, wall, triangle_manifold.FLAT_EDGE1) == false)
+    dynamics.destroy_world(r.world_id)
+}
+
+// Two height fields side by side meet flat at their shared border.
+fields() {
+    count = 5
+    heights = calloc(count * count, 8) as float[]
+    hdef = height_field.height_field_def()
+    hdef.heights = heights as ptr
+    hdef.count_x = count
+    hdef.count_z = count
+    field = height_field.create_height_field(&hdef)
+    world_id = new_world()
+    sdef = dynamics.default_shape_def()
+    bdef = dynamics.default_body_def()
+    a = dynamics.create_height_field_shape(dynamics.create_body(world_id, &bdef), &sdef, field)
+    bdef.position = math.vec3((count - 1) as float, 0.0, 0.0)
+    b = dynamics.create_height_field_shape(dynamics.create_body(world_id, &bdef), &sdef, field)
+    physics_world.step(world_id, STEP, 4)
+    ensure("height fields side by side meet flat", seam_has(world_id, a, triangle_manifold.FLAT_EDGE1) && seam_has(world_id, b, triangle_manifold.FLAT_EDGE1))
+    dynamics.destroy_world(world_id)
+    height_field.destroy_height_field(field)
+    free(heights as ptr)
+}
+
+// --- #413 ---------------------------------------------------------------------
+
+concave(flags: int, k: int) -> int {
+    if (flags & (triangle_manifold.CONCAVE_EDGE1 << k)) != 0 { return 1 }
+    return 0
+}
+
+triangle_index_at(t: Triangle, k: int) -> int {
+    if k == 0 { return t.i1 }
+    if k == 1 { return t.i2 }
+    return t.i3
+}
+
+triangle_vertex_at(t: Triangle, k: int) -> Vec3 {
+    if k == 0 { return t.v1 }
+    if k == 1 { return t.v2 }
+    return t.v3
+}
+
+// Shared edges whose concave flag the geometry does not give: concave (or
+// flat) when the other triangle's far vertex is not below this one's
+// plane, or the two meet within 5 degrees.
+wrong_edges(m: Mesh, count: int) -> int {
+    wrong = 0
+    i = 0
+    while i < count {
+        t = mesh.get_mesh_triangle(m, i)
+        normal = math.normalize(math.cross(math.sub(t.v2, t.v1), math.sub(t.v3, t.v1)))
+        k = 0
+        while k < 3 {
+            a = triangle_index_at(t, k)
+            b = triangle_index_at(t, (k + 1) % 3)
+            j = 0
+            while j < count {
+                if j != i {
+                    u = mesh.get_mesh_triangle(m, j)
+                    q = 0
+                    while q < 3 {
+                        if triangle_index_at(u, q) == b && triangle_index_at(u, (q + 1) % 3) == a {
+                            far = triangle_vertex_at(u, (q + 2) % 3)
+                            other = math.normalize(math.cross(math.sub(u.v2, u.v1), math.sub(u.v3, u.v1)))
+                            truth = 0
+                            if math.dot(normal, math.sub(far, t.v1)) > 0.0 || math.dot(normal, other) > 0.9962 { truth = 1 }
+                            if truth != concave(t.flags, k) { wrong = wrong + 1 }
+                        }
+                        q = q + 1
+                    }
+                }
+                j = j + 1
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return wrong
+}
+
+mirrored_edges() {
+    wave = mesh.create_wave_mesh(6, 6, 1.0, 0.5, 0.25, 0.3)
+    plain = wrong_edges(mesh.mesh(wave, math.vec3_one()), wave.triangle_count)
+    in_x = wrong_edges(mesh.mesh(wave, math.vec3(0.0 - 1.0, 1.0, 1.0)), wave.triangle_count)
+    in_y = wrong_edges(mesh.mesh(wave, math.vec3(1.0, 0.0 - 1.0, 1.0)), wave.triangle_count)
+    in_xyz = wrong_edges(mesh.mesh(wave, math.vec3(0.0 - 1.0, 0.0 - 2.0, 0.0 - 0.5)), wave.triangle_count)
+    ensure("a wave mesh's concave edges are the geometry's, plain ${plain}, mirrored in x ${in_x}, in y ${in_y}, in all three ${in_xyz} wrong", plain == 0 && in_x == 0 && in_y == 0 && in_xyz == 0)
+    mesh.destroy_mesh(wave)
+}
+
+main() {
+    r = Road { world_id: WorldId { index1: 0, generation: 0 }, grid: mesh.create_grid_mesh(2, 2, 1.0, 0, true),
+               fine: mesh.create_grid_mesh(2, 7, 1.0, 0, true), rows: mesh.create_grid_mesh(1, 200, 1.0, 0, true),
+               rows4: mesh.create_grid_mesh(1, 50, 1.0, 0, true), yaw: 0.0, across: ACROSS }
+    crossings(&r)
+    rows_crossings(&r)
+    // The same road turned 30 degrees.
+    r.yaw = math.PI / 6.0
+    turned = crossing(&r, ROAD_SEAMS, 0.0, true, true)
+    turned_off = crossing(&r, ROAD_SEAMS, 0.0, true, false)
+    ensure("a turned road: no kick (${turned} m/s; ${turned_off} with seams off)", turned < SMOOTH && turned_off > 0.2)
+    // Turned, a border's box spans metres across, so only the distance to
+    // its line keeps out a strip 5 cm away.
+    r.world_id = new_world()
+    near = strip(&r, r.grid, 1.0, 1.0, 0.0, false)
+    apart = strip(&r, r.grid, 3.05, 1.0, 0.0, false)
+    physics_world.step(r.world_id, STEP, 4)
+    ensure("turned: a strip 5 cm away is no seam", seam_count(r.world_id, near) == 0 && seam_count(r.world_id, apart) == 0)
+    dynamics.destroy_world(r.world_id)
+    r.yaw = 0.0
+    bookkeeping(&r)
+    fields()
+    mirrored_edges()
+    mesh.destroy_mesh(r.grid)
+    mesh.destroy_mesh(r.fine)
+    mesh.destroy_mesh(r.rows)
+    mesh.destroy_mesh(r.rows4)
+    println("mesh seams: ${checks} checks")
+    if failures > 0 { exit(1) }
+    println("mesh seams: all checks passed")
+}
