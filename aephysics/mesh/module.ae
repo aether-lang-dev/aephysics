@@ -37,7 +37,7 @@ exports (
     create_grid_mesh, create_wave_mesh, create_torus_mesh, create_box_mesh, create_hollow_box_mesh,
     create_platform_mesh,
     overlap_mesh, compute_mesh_aabb, ray_cast_mesh, shape_cast_mesh, get_mesh_triangle,
-    collide_mover_and_mesh, collide_mover_and_hull, query_mesh,
+    collide_mover_and_mesh, collide_mover_and_hull, query_mesh, query_mesh_room, room_holds, separating_reach,
     test_bounds_triangle_overlap, intersect_ray_triangle, ray_frame, intersect_ray_frame_triangle, make_local_proxy, compute_proxy_aabb
 )
 
@@ -54,6 +54,7 @@ const DESIRED_TRIANGLES_PER_LEAF = 4
 const LEAF_NODE = 3
 const MAXIMUM_TRIANGLES_PER_LEAF = 8
 const MESH_STACK_SIZE = 256
+const ROOM_KEEP = 0.999          // of a triangle's separating reach a room takes, the rest a margin for rounding (#388)
 const MAX_SHAPE_CAST_POINTS = 128
 const FLOAT_EPSILON = 0.00000011920929
 
@@ -1902,6 +1903,246 @@ query_mesh(sh: Mesh, bounds: AABB, visitor: fn(Vec3, Vec3, Vec3, int, ptr) -> bo
     stack = begin_traversal()
     query_mesh_on(stack, sh, bounds, visitor, context)
     end_traversal(stack)
+}
+
+// query_mesh, and, when it finds no triangle, a box around the query that
+// holds none (#388), in the mesh's local space like `bounds`, for
+// room_holds.
+// The walk prunes by `room` (the query's box and more, in the mesh's local
+// space) and shrinks it at each leaf and triangle it meets apart from the
+// query, cutting along the axis that keeps the most of it; once a triangle
+// overlaps the query's box, or a subtree is dropped, it proves nothing and
+// returns aabbf_empty(). Every node the query's box overlaps is still
+// visited in the same order, so the visitor sees what query_mesh shows it.
+query_mesh_room(sh: Mesh, bounds: AABB, room: AABB, visitor: fn(Vec3, Vec3, Vec3, int, ptr) -> bool, context: ptr) -> AABBf {
+    stack = begin_traversal()
+    proved = query_mesh_room_on(stack, sh, bounds, room, visitor, context)
+    end_traversal(stack)
+    return proved
+}
+
+// The room cut back to leave out the box b, which lies apart from the
+// query q along some axis: each cut that keeps q is tried, and the one
+// leaving the largest volume taken.
+cut_room(room: AABB, q: AABB, b: AABB) -> AABB {
+    best = 0.0 - 1.0
+    best_axis = 0 - 1
+    best_upper = false
+    best_value = 0.0
+    axis = 0
+    while axis < 3 {
+        lower = axis_of(room.lower, axis)
+        upper = axis_of(room.upper, axis)
+        others = 1.0
+        k = 0
+        while k < 3 {
+            if k != axis { others = others * (axis_of(room.upper, k) - axis_of(room.lower, k)) }
+            k = k + 1
+        }
+        b_lower = axis_of(b.lower, axis)
+        b_upper = axis_of(b.upper, axis)
+        if b_lower > axis_of(q.upper, axis) && b_lower < upper {
+            volume = (b_lower - lower) * others
+            if volume > best {
+                best = volume
+                best_axis = axis
+                best_upper = true
+                best_value = b_lower
+            }
+        }
+        if b_upper < axis_of(q.lower, axis) && b_upper > lower {
+            volume = (upper - b_upper) * others
+            if volume > best {
+                best = volume
+                best_axis = axis
+                best_upper = false
+                best_value = b_upper
+            }
+        }
+        axis = axis + 1
+    }
+    if best_axis < 0 { return room }
+    if best_upper { return AABB { lower: room.lower, upper: with_axis(room.upper, best_axis, best_value) } }
+    return AABB { lower: with_axis(room.lower, best_axis, best_value), upper: room.upper }
+}
+
+// The room made clear of a triangle that misses the query's box: kept
+// where the triangle's bounds stay out of it, else cut at those bounds
+// where they lie apart from the query, else drawn in to the query grown by
+// as much as keeps it apart from the triangle along a separating axis
+// (false when the test finds none: no proof).
+clear_room(room: AABB, q: AABB, center: Vec3, extent: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> (AABB, bool) {
+    triangle_box = AABB { lower: math.min_vec3(v1, math.min_vec3(v2, v3)), upper: math.max_vec3(v1, math.max_vec3(v2, v3)) }
+    if inside_overlaps(triangle_box, room) == false { return room, true }
+    if math.aabb_overlaps(triangle_box, q) == false { return cut_room(room, q, triangle_box), true }
+    apart, reach = separating_reach(center, extent, v1, v2, v3)
+    if apart == false || reach <= 0.0 { return room, false }
+    kept = ROOM_KEEP * reach
+    grown = math.vec3(kept, kept, kept)
+    return AABB { lower: math.max_vec3(room.lower, math.sub(q.lower, grown)), upper: math.min_vec3(room.upper, math.add(q.upper, grown)) }, true
+}
+
+// test_bounds_triangle_overlap and, when the triangle misses the box, how
+// far the box can grow on every side and still miss it: the widest gap of
+// the separating axes over the rate the box's radius on that axis grows.
+// Each gap is the test's own expression, so whether any is positive (the
+// first result) is exactly the test's answer, negated; an axis with no
+// growth rate is degenerate, its gap never positive.
+separating_reach(center: Vec3, extent: Vec3, vertex1: Vec3, vertex2: Vec3, vertex3: Vec3) -> (bool, float) {
+    v1 = math.sub(vertex1, center)
+    v2 = math.sub(vertex2, center)
+    v3 = math.sub(vertex3, center)
+    tri_min = math.min_vec3(v1, math.min_vec3(v2, v3))
+    tri_max = math.max_vec3(v1, math.max_vec3(v2, v3))
+    gaps = math.max_vec3(math.sub(tri_min, extent), math.sub(math.vec3_zero(), math.add(tri_max, extent)))
+    apart = tri_min.x - extent.x > 0.0 || tri_min.y - extent.y > 0.0 || tri_min.z - extent.z > 0.0
+    apart = apart || 0.0 - (tri_max.x + extent.x) > 0.0 || 0.0 - (tri_max.y + extent.y) > 0.0 || 0.0 - (tri_max.z + extent.z) > 0.0
+    reach = math.max_float(0.0, math.max_float(gaps.x, math.max_float(gaps.y, gaps.z)))
+
+    edge1 = math.sub(v2, v1)
+    edge2 = math.sub(v3, v2)
+    edge3 = math.sub(v1, v3)
+    normal = math.cross(edge1, edge2)
+    an = math.abs_vec3(normal)
+    gap = math.abs_float(math.dot(normal, v1)) - math.dot(an, extent)
+    if gap > 0.0 {
+        apart = true
+        reach = math.max_float(reach, gap / (an.x + an.y + an.z))
+    }
+    apart1, reach1 = edge_reach(edge1, v1, v3, edge3, extent)
+    apart2, reach2 = edge_reach(edge2, v1, v2, edge1, extent)
+    apart3, reach3 = edge_reach(edge3, v2, v3, edge2, extent)
+    reach = math.max_float(reach, math.max_float(reach1, math.max_float(reach2, reach3)))
+    return apart || apart1 || apart2 || apart3, reach
+}
+
+// edge_separates' three axes, each positive gap over twice the growth of
+// its radius (0 when none is positive).
+edge_reach(edge: Vec3, a: Vec3, b: Vec3, other_edge: Vec3, extent: Vec3) -> (bool, float) {
+    p = math.abs_vec3(math.cross(edge, math.add(a, b)))
+    q = math.abs_vec3(math.cross(edge, other_edge))
+    ae = math.abs_vec3(edge)
+    rx = 2.0 * (ae.y * extent.z + ae.z * extent.y)
+    ry = 2.0 * (ae.z * extent.x + ae.x * extent.z)
+    rz = 2.0 * (ae.x * extent.y + ae.y * extent.x)
+    apart = false
+    reach = 0.0
+    gap = p.x - q.x - rx
+    if gap > 0.0 {
+        apart = true
+        reach = math.max_float(reach, gap / (2.0 * (ae.y + ae.z)))
+    }
+    gap = p.y - q.y - ry
+    if gap > 0.0 {
+        apart = true
+        reach = math.max_float(reach, gap / (2.0 * (ae.z + ae.x)))
+    }
+    gap = p.z - q.z - rz
+    if gap > 0.0 {
+        apart = true
+        reach = math.max_float(reach, gap / (2.0 * (ae.x + ae.y)))
+    }
+    return apart, reach
+}
+
+// Whether the box reaches into the room's inside: a box that only touches
+// a face is no matter, as mesh_room_holds keeps its boxes clear of them.
+inside_overlaps(box: AABB, room: AABB) -> bool {
+    if box.upper.x <= room.lower.x || box.lower.x >= room.upper.x { return false }
+    if box.upper.y <= room.lower.y || box.lower.y >= room.upper.y { return false }
+    if box.upper.z <= room.lower.z || box.lower.z >= room.upper.z { return false }
+    return true
+}
+
+
+with_axis(v: Vec3, axis: int, value: float) -> Vec3 {
+    if axis == 0 { return math.vec3(value, v.y, v.z) }
+    if axis == 1 { return math.vec3(v.x, value, v.z) }
+    return math.vec3(v.x, v.y, value)
+}
+
+query_mesh_room_on(stack_block: ptr, sh: Mesh, bounds: AABB, room: AABB, visitor: fn(Vec3, Vec3, Vec3, int, ptr) -> bool, context: ptr) -> AABBf {
+    scale = sh.scale
+    ccw = scale.x * scale.y * scale.z > 0.0
+    inv_bounds = inverse_scaled_bounds(bounds, scale)
+    inv_center = math.aabb_center(inv_bounds)
+    inv_extent = math.aabb_extents(inv_bounds)
+    proving = true
+    proved = math.aabb_union(inverse_scaled_bounds(room, scale), inv_bounds)
+    scratch_ready()
+    nodes = mesh_nodes(sh.data)
+    triangles = mesh_triangles(sh.data)
+    vertices = mesh_vertices(sh.data)
+    stack = stack_block as int[]
+    count = 0
+    index = 0
+    while true {
+        n = nodes[index]
+        box = node_aabb(n)
+        in_query = math.aabb_overlaps(box, inv_bounds)
+        if in_query || (proving && inside_overlaps(box, proved)) {
+            if is_leaf(n) {
+                i = 0
+                while i < node_count(n) {
+                        triangle_index = n.triangle_offset + i
+                        t = triangles[triangle_index]
+                        v1 = math.widen3(vertices[t.index1])
+                        v2 = math.widen3(vertices[t.index2])
+                        v3 = math.widen3(vertices[t.index3])
+                        if in_query && test_bounds_triangle_overlap(inv_center, inv_extent, v1, v2, v3) {
+                            proving = false
+                            a = math.mul(scale, v1)
+                            b = math.mul(scale, v2)
+                            c = math.mul(scale, v3)
+                            if ccw == false {
+                                swap = b
+                                b = c
+                                c = swap
+                            }
+                            if visitor(a, b, c, triangle_index, context) == false { return math.aabbf_empty() }
+                        } else if proving {
+                            proved, proving = clear_room(proved, inv_bounds, inv_center, inv_extent, v1, v2, v3)
+                        }
+                        i = i + 1
+                }
+            } else {
+                if count < MESH_STACK_SIZE {
+                    stack[count] = index + node_count(n)
+                    count = count + 1
+                } else {
+                    proving = false
+                }
+                index = index + 1
+                continue
+            }
+        }
+        if count == 0 { break }
+        count = count - 1
+        index = stack[count]
+    }
+    if proving == false { return math.aabbf_empty() }
+    // Back to the mesh's scaled space, each face drawn in by a millionth of
+    // its distance from the origin (and a micrometre): far more than the
+    // rounding of the scale, of the floats or of the query's own test.
+    a = math.mul(scale, proved.lower)
+    b = math.mul(scale, proved.upper)
+    lower = math.min_vec3(a, b)
+    upper = math.max_vec3(a, b)
+    lower = math.add(lower, room_slack(lower))
+    upper = math.sub(upper, room_slack(upper))
+    return AABBf { lower: math.narrow3(lower), upper: math.narrow3(upper) }
+}
+
+room_slack(v: Vec3) -> Vec3 { return math.vec3(0.000001 * (1.0 + math.abs_float(v.x)), 0.000001 * (1.0 + math.abs_float(v.y)), 0.000001 * (1.0 + math.abs_float(v.z))) }
+
+// Whether the box (in the mesh's local space, at its scale) lies strictly
+// inside a room query_mesh_room proved, so a query with it finds no
+// triangle. An empty room (aabbf_empty) holds nothing.
+room_holds(bounds: AABB, room: AABBf) -> bool {
+    if bounds.lower.x <= (room.lower.x as float) || bounds.upper.x >= (room.upper.x as float) { return false }
+    if bounds.lower.y <= (room.lower.y as float) || bounds.upper.y >= (room.upper.y as float) { return false }
+    if bounds.lower.z <= (room.lower.z as float) || bounds.upper.z >= (room.upper.z as float) { return false }
+    return true
 }
 
 query_mesh_on(stack_block: ptr, sh: Mesh, bounds: AABB, visitor: fn(Vec3, Vec3, Vec3, int, ptr) -> bool, context: ptr) {

@@ -3271,3 +3271,56 @@ They are level standing and up to 0.015 ms slower in a heap, so the guide
 recommends aggregates for rigid assemblies of many parts, not for
 ragdolls. Contacts are the same either way: 872 standing, 1,898 in the
 heap.
+
+## Mesh queries skip proven empty rooms (2026-12-16, #388)
+
+A mesh contact keeps the triangles within the shape's bounds, grown by a
+5 cm margin and the speculative distance. At 70 m/s and 240 Hz a shape
+moves 29 cm a step, so a fast shape leaves that box every step, and each
+of its contacts walks its mesh's triangle tree again. Box3D does the
+same. A circuit's meshes span the circuit, so most of these walks are
+against meshes far from the car, and they find nothing.
+
+When a walk finds no triangle, it now also proves a larger box empty: the
+room. The walk prunes by the room rather than by the query box. At each
+leaf and each triangle it meets apart from the query, the room shrinks to
+leave that triangle out:
+- by the triangle's bounds where they lie apart from the query, along the
+  axis that keeps the most of the room;
+- otherwise, to the query box grown by the triangle's separating reach:
+  how far the box can grow on every side and still miss the triangle,
+  read from the same separating axes as the query's own triangle test.
+
+The room tried is the query box stretched 32 times as far as it moved
+since the last query, plus 5 cm all round. A fast shape's next queries
+lie along that stretch, and a long, narrow room meets few triangles. A
+uniform room of 1 to 6 m skipped as many walks but met the road's
+triangles and the neighbouring bands, and proving it cost more than the
+walks it saved.
+
+While a later query box lies strictly inside the room, the walk is
+skipped: no triangle, as the walk would give. The same nodes are visited
+in the same order, so the triangles and their order are the reference's.
+The room is stored in the mesh's local space, its faces drawn in by a
+millionth of their size, far more than any rounding. Meshes only; height
+fields walk as before. A contact is 8 bytes longer, and the snapshot
+format moves to version 37 (body sets to 10).
+
+`bench/circuit_cars.ae` (PARTS=36 WHEELS=1 STEPS=600, 9 meshes unless
+noted), main / this branch, three interleaved rounds, ms a step, hashes
+equal:
+
+| scene | collide | step |
+|---|---|---|
+| 10 cars | 0.327 to 0.332 / **0.265 to 0.271** | 0.586 to 0.591 / **0.522 to 0.530** |
+| 24 cars | 0.805 to 0.813 / **0.661 to 0.664** | 1.389 to 1.396 / **1.246 to 1.248** |
+| 24 cars in aggregates | 0.796 to 0.813 / **0.653 to 0.655** | 1.276 to 1.299 / **1.128 to 1.135** |
+| 10 cars, no wheels | 0.280 to 0.292 / **0.218 to 0.219** | 0.408 to 0.426 / **0.349** |
+| 10 cars, 1 mesh | 0.075 / 0.075 to 0.076 | 0.229 to 0.231 / 0.225 to 0.231 |
+
+Collide is 18 to 25% cheaper and the step 10 to 16% cheaper. A bound,
+wrong on purpose (a walk that found nothing never made again), gives
+0.264 ms against these 0.268: the rooms take nearly all of it. The rain
+(`bench/human.ae`: 5.07 to 5.16 / 5.08 to 5.19 ms) and
+`bench/mesh_contact.ae` (box 320 to 329 / 320 ms) are level, with the
+same checksums.

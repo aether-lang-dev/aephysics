@@ -51,6 +51,7 @@ exports (
     TriangleCache, MeshContactCache, Cluster, MeshManifolds,
     MAX_MESH_CONTACT_TRIANGLES, MAX_POINTS_PER_TRIANGLE, MAX_MANIFOLD_POINTS, MESH_REST_OFFSET, NULL_INDEX,
     mesh_contact_cache_create, mesh_contact_cache_destroy, refresh_cache, compute_mesh_manifolds,
+    REFRESH_KEPT, REFRESH_WALKED, REFRESH_ROOM,
     cull_points, reduce_cluster
 )
 
@@ -58,6 +59,12 @@ extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 
 const NULL_INDEX = 0 - 1
 const MAX_MESH_CONTACT_TRIANGLES = 256
+// What refresh_cache did: kept the triangles (the shape stayed in its
+// query box), walked the mesh again, or found the new query box inside its
+// proven empty room and left none without a walk (#388).
+const REFRESH_KEPT = 0
+const REFRESH_WALKED = 1
+const REFRESH_ROOM = 2
 const MAX_POINTS_PER_TRIANGLE = 32
 const MAX_MANIFOLD_POINTS = 4
 const MAX_EDGE_COUNT = 64
@@ -65,6 +72,13 @@ const MAX_VERTEX_COUNT = 64
 // The gap left after a time of impact (the "rest offset").
 const MESH_REST_OFFSET = 0.005
 const MAX_AABB_MARGIN = 0.05
+// How far past its query box a refresh that finds no triangle tries to
+// prove the mesh empty (#388): ROOM_STEPS times the box's last move ahead
+// and ROOM_SIDE all round, measured on bench/circuit_cars.ae (16 to 32
+// steps alike; 64 reach so far the proving walks cost more than they save).
+// The walk prunes by the room, which shrinks at whatever it meets.
+const ROOM_STEPS = 32.0
+const ROOM_SIDE = 0.05
 // A triangle's manifold and one accepted for the reduction: the
 // triangle_manifold module's features and the manifold module's axes,
 // restated (a module constant does not reach every expression).
@@ -100,12 +114,15 @@ struct TriangleCache {
 }
 
 // The contact's memory of the mesh: the bounds the triangles were
-// queried with and the triangles, sorted by index.
+// queried with and the triangles, sorted by index; and a box the last
+// query that found none proved empty (#388), in the mesh's local space,
+// so later queries inside it find none without a walk.
 struct MeshContactCache {
     query_bounds: AABB
     triangles: ptr               // TriangleCache[]
     count: int
     capacity: int
+    room: AABBf
 }
 
 // A cluster of accepted manifolds with alike normals, reduced.
@@ -126,7 +143,7 @@ struct MeshManifolds {
 }
 
 mesh_contact_cache_create() -> MeshContactCache {
-    return MeshContactCache { query_bounds: math.aabb_empty(), triangles: null, count: 0, capacity: 0 }
+    return MeshContactCache { query_bounds: math.aabb_empty(), triangles: null, count: 0, capacity: 0, room: math.aabbf_empty() }
 }
 
 mesh_contact_cache_destroy(cache: *MeshContactCache) {
@@ -182,17 +199,32 @@ scratch_ready() {
 // shape stays inside the bounds they were last queried with (enlarged
 // by the margin and the speculative distance); a refresh keeps each
 // surviving triangle's warm start.
-refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bounds: AABB) {
+refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bounds: AABB) -> int {
     reach = manifold.speculative_distance()
-    if math.aabb_contains(cache.query_bounds, bounds) { return }
+    if math.aabb_contains(cache.query_bounds, bounds) { return REFRESH_KEPT }
     scratch_ready()
     radius = MAX_AABB_MARGIN + reach
     extension = math.vec3(radius, radius, radius)
+    previous = cache.query_bounds
     cache.query_bounds = AABB { lower: math.sub(bounds.lower, extension), upper: math.add(bounds.upper, extension) }
-    local_bounds = math.aabb_transform(math.invert_transform(xf_a), cache.query_bounds)
+    to_local = math.invert_transform(xf_a)
+    local_bounds = math.aabb_transform(to_local, cache.query_bounds)
     q = TriangleQuery { indices: triangle_indices(), capacity: MAX_MESH_CONTACT_TRIANGLES, count: 0 }
     if mesh_shape.kind == KIND_MESH {
-        mesh.query_mesh(mesh_shape.mesh, local_bounds, collect_triangle, (&q) as ptr)
+        // Inside the room the last empty query proved, this one finds no
+        // triangle either: the walk is skipped, with what it would leave.
+        if mesh.room_holds(local_bounds, cache.room) {
+            cache.count = 0
+            return REFRESH_ROOM
+        }
+        // The room tried: the query's box stretched ROOM_STEPS times as far
+        // as it moved since the last query (a fast shape's next ones lie
+        // that way), and ROOM_SIDE more on every side.
+        ahead = math.vec3_zero()
+        if previous.lower.x <= previous.upper.x { ahead = math.mul_sv(ROOM_STEPS, math.sub(math.aabb_center(cache.query_bounds), math.aabb_center(previous))) }
+        side = math.vec3(ROOM_SIDE, ROOM_SIDE, ROOM_SIDE)
+        room = AABB { lower: math.sub(math.add(cache.query_bounds.lower, math.min_vec3(ahead, math.vec3_zero())), side), upper: math.add(math.add(cache.query_bounds.upper, math.max_vec3(ahead, math.vec3_zero())), side) }
+        cache.room = mesh.query_mesh_room(mesh_shape.mesh, local_bounds, math.aabb_transform(to_local, room), collect_triangle, (&q) as ptr)
     } else {
         height_field.query_height_field(mesh_shape.height_field, local_bounds, collect_triangle, (&q) as ptr)
     }
@@ -220,6 +252,7 @@ refresh_cache(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, bou
     }
     if triangle_count > 0 { memcpy(cache.triangles, matched_caches(), triangle_count * sizeof(TriangleCache)) }
     cache.count = triangle_count
+    return REFRESH_WALKED
 }
 
 // --- the seams -------------------------------------------------------------------------------------
