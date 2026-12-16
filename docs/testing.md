@@ -60,7 +60,8 @@ unoptimized build.
 
 | test | what it holds the engine to |
 |---|---|
-| `test_broad_phase` | the pairs found against a brute force through every kind of proxy change |
+| `test_broad_phase` | the pairs found against a brute force through every kind of proxy change; with aggregates, the pairs equal a plain broad phase's step by step through member changes, resets and a save and load |
+| `test_aggregates` | a world of ragdolls, crates, a bullet and an explosion in aggregates stepped bit for bit as one without them, through members joining and leaving, bodies made static, an aggregate destroyed, a filter changed, a snapshot and a recording; self collision off and on |
 | `test_mesh_contact` | the four-point cull, the triangle cache, spheres across seams, height fields |
 | `test_dynamics` | the step-free parts of Box3D's test_body.c, test_world.c and test_joint.c: bodies, shapes, contacts, islands, sleep, joints, sensors |
 | `test_sensor_overlaps` | 80 sensors against 240 visitors of every kind, against brute force |

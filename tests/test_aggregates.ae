@@ -1,0 +1,458 @@
+// Aggregates in a world (#397, PhysX's PxAggregate): bodies under one box
+// in the broad phase. The same scene runs in two worlds, one with no
+// aggregates and one with each figure, the crate stack and the cart in
+// its own (self-collision on), and the two must stay alike to the bit at
+// every step:
+// - six limp figures dropped in a heap on the ground among pillars, a
+//   crate stack, loose boxes, a kinematic paddle sweeping through and a
+//   bullet shot into the heap;
+// - a body leaves its aggregate and joins again, a crate turns static and
+//   dynamic again, an aggregate is destroyed (its bodies stay), a joint
+//   that kept two limbs apart is destroyed, an explosion, shapes made on a
+//   member body mid-run;
+// - a snapshot of the grouped world loads into a world that steps on alike;
+// - a recording of the grouped world replays alike;
+// - queries see member shapes: a ray down onto the heap, a box overlap, a
+//   sensor over the heap;
+// - with self-collision off, a figure's limbs never touch each other; an
+//   aggregate's API refuses what PhysX's does.
+
+extern exit(code: int)
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.shape
+import aephysics.broad_phase
+import aephysics.dynamics
+import aephysics.human
+import aephysics.snapshot
+import aephysics.recording
+import aephysics.physics_world
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("aggregates: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const FIGURES = 6
+const CRATES = 4
+const LOOSE = 3
+const STEPS = 240
+
+var g_slab: ptr = null
+var g_pillar: ptr = null
+var g_crate: ptr = null
+
+fixtures() {
+    if g_slab == null { g_slab = hull.make_box_hull(50.0, 1.0, 50.0) as ptr }
+    if g_pillar == null { g_pillar = hull.make_box_hull(0.3, 1.5, 0.3) as ptr }
+    if g_crate == null { g_crate = hull.make_box_hull(0.3, 0.3, 0.3) as ptr }
+}
+
+// What a scene holds: its world, the figures, the crates (dynamic, one
+// stack), the loose boxes, the paddle, the bullet, the sensor's shape and
+// each group's aggregate (-1 in the plain world).
+struct Scene {
+    world_id: WorldId
+    figures: ptr                   // Human[FIGURES]
+    crates: ptr                    // BodyId[CRATES]
+    loose: ptr                     // BodyId[LOOSE]
+    paddle: BodyId
+    bullet: BodyId
+    sensor: ShapeId
+    groups: ptr                    // int[FIGURES + 1]: the figures', then the crates'
+}
+
+figure_at(sc: *Scene, i: int) -> *Human { return (sc.figures + i * sizeof(Human)) as *Human }
+crate_at(sc: *Scene, i: int) -> BodyId { return (sc.crates as BodyId[])[i] }
+loose_at(sc: *Scene, i: int) -> BodyId { return (sc.loose as BodyId[])[i] }
+group_at(sc: *Scene, i: int) -> int { return (sc.groups as int[])[i] }
+
+hull_body(world_id: WorldId, kind: int, p: Vec3, h: ptr) -> BodyId {
+    def = dynamics.default_body_def()
+    def.kind = kind
+    def.position = p
+    id = dynamics.create_body(world_id, &def)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(id, &sdef, h as *HullData)
+    return id
+}
+
+build(sc: *Scene, grouped: bool) {
+    fixtures()
+    def = dynamics.default_world_def()
+    def.enable_sleep = false
+    sc.world_id = dynamics.create_world(&def)
+    world_id = sc.world_id
+    hull_body(world_id, dynamics.BODY_STATIC, math.vec3(0.0, 0.0 - 1.0, 0.0), g_slab)
+    hull_body(world_id, dynamics.BODY_STATIC, math.vec3(1.6, 1.5, 0.0), g_pillar)
+    hull_body(world_id, dynamics.BODY_STATIC, math.vec3(0.0 - 1.4, 1.5, 0.8), g_pillar)
+    sc.figures = basics.alloc(FIGURES * sizeof(Human))
+    sc.groups = basics.alloc((FIGURES + 1) * 4)
+    groups = sc.groups as int[]
+    i = 0
+    while i < FIGURES {
+        h = figure_at(sc, i)
+        h.bones = null
+        h.filter_joints = null
+        h.filter_joint_count = 0
+        h.friction_torque = 0.0
+        h.is_spawned = false
+        p = math.vec3(0.5 * ((i % 3) as float) - 0.5, 1.0 + 0.8 * (i as float), 0.4 * ((i / 3) as float))
+        human.create_human(h, world_id, p, 0.05, 0.0, 0.0, 1, null)
+        groups[i] = 0 - 1
+        if grouped {
+            groups[i] = dynamics.create_aggregate(world_id, true)
+            b = 0
+            while b < human.BONE_COUNT {
+                dynamics.aggregate_add_body(world_id, groups[i], human.bone_at(h, b).body_id)
+                b = b + 1
+            }
+        }
+        i = i + 1
+    }
+    sc.crates = basics.alloc(CRATES * sizeof(BodyId))
+    crates = sc.crates as BodyId[]
+    groups[FIGURES] = 0 - 1
+    if grouped { groups[FIGURES] = dynamics.create_aggregate(world_id, true) }
+    i = 0
+    while i < CRATES {
+        crates[i] = hull_body(world_id, dynamics.BODY_DYNAMIC, math.vec3(3.0, 0.3 + 0.61 * (i as float), 0.0 - 1.0), g_crate)
+        if grouped { dynamics.aggregate_add_body(world_id, groups[FIGURES], crates[i]) }
+        i = i + 1
+    }
+    sc.loose = basics.alloc(LOOSE * sizeof(BodyId))
+    loose = sc.loose as BodyId[]
+    i = 0
+    while i < LOOSE {
+        loose[i] = hull_body(world_id, dynamics.BODY_DYNAMIC, math.vec3(0.0 - 0.3 + 0.4 * (i as float), 7.0 + 0.7 * (i as float), 0.2), g_crate)
+        i = i + 1
+    }
+    sc.paddle = hull_body(world_id, dynamics.BODY_KINEMATIC, math.vec3(0.0 - 4.0, 0.4, 0.3), g_crate)
+    dynamics.body_set_linear_velocity(sc.paddle, math.vec3(1.0, 0.0, 0.0))
+    // The bullet waits far off until it is shot.
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 1.0, 0.0 - 30.0)
+    bdef.gravity_scale = 0.0
+    sc.bullet = dynamics.create_body(world_id, &bdef)
+    ssdef = dynamics.default_shape_def()
+    dynamics.create_sphere_shape(sc.bullet, &ssdef, Sphere { center: math.vec3_zero(), radius: 0.08 })
+    dynamics.body_set_bullet(sc.bullet, true)
+    // The bullet goes with the crates: its proxy grows in the members' tree.
+    if grouped { dynamics.aggregate_add_body(world_id, groups[FIGURES], sc.bullet) }
+    // A sensor over the heap.
+    sensor_def = dynamics.default_body_def()
+    sensor_body = dynamics.create_body(world_id, &sensor_def)
+    sdef = dynamics.default_shape_def()
+    sdef.is_sensor = true
+    sdef.enable_sensor_events = true
+    sc.sensor = dynamics.create_sphere_shape(sensor_body, &sdef, Sphere { center: math.vec3(0.0, 0.6, 0.2), radius: 0.9 })
+    // Every shape reports to sensors.
+    i = 0
+    while i < FIGURES {
+        b = 0
+        while b < human.BONE_COUNT {
+            enable_sensor_events(human.bone_at(figure_at(sc, i), b).body_id)
+            b = b + 1
+        }
+        i = i + 1
+    }
+}
+
+enable_sensor_events(body_id: BodyId) {
+    n = dynamics.body_get_shape_count(body_id)
+    if n == 0 { return }
+    block = basics.alloc(n * sizeof(ShapeId))
+    got = dynamics.body_get_shapes(body_id, block as ShapeId[], n)
+    k = 0
+    while k < got {
+        dynamics.shape_enable_sensor_events((block as ShapeId[])[k], true)
+        k = k + 1
+    }
+    basics.free_bytes(block, n * sizeof(ShapeId))
+}
+
+release_scene(sc: *Scene) {
+    dynamics.destroy_world(sc.world_id)
+    i = 0
+    while i < FIGURES {
+        h = figure_at(sc, i)
+        if h.bones != null { basics.free_bytes(h.bones, human.MAX_BONE_COUNT * sizeof(HumanBone)) }
+        if h.filter_joints != null { basics.free_bytes(h.filter_joints, human.MAX_FILTER_JOINT_COUNT * sizeof(JointId)) }
+        i = i + 1
+    }
+    basics.free_bytes(sc.figures, FIGURES * sizeof(Human))
+    basics.free_bytes(sc.crates, CRATES * sizeof(BodyId))
+    basics.free_bytes(sc.loose, LOOSE * sizeof(BodyId))
+    basics.free_bytes(sc.groups, (FIGURES + 1) * 4)
+}
+
+state_hash(world_id: WorldId) -> long { return dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1)) }
+
+// The step's events, the same in both worlds (the aggregate calls only
+// where there are aggregates).
+events(sc: *Scene, step: int) {
+    world_id = sc.world_id
+    grouped = group_at(sc, 0) >= 0
+    first = figure_at(sc, 0)
+    if step == 40 {
+        dynamics.body_set_transform(sc.bullet, math.vec3(0.0, 1.0, 0.0 - 6.0), math.quat_identity())
+        dynamics.body_set_linear_velocity(sc.bullet, math.vec3(0.0, 0.0 - 1.0, 200.0))
+    }
+    if step == 60 && grouped { ensure("a member leaves", dynamics.aggregate_remove_body(human.bone_at(first, 3).body_id)) }
+    if step == 75 && grouped { ensure("and joins again", dynamics.aggregate_add_body(world_id, group_at(sc, 0), human.bone_at(first, 3).body_id)) }
+    if step == 80 { dynamics.body_set_type(crate_at(sc, 1), dynamics.BODY_STATIC) }
+    if step == 95 { dynamics.body_set_type(crate_at(sc, 1), dynamics.BODY_DYNAMIC) }
+    if step == 100 {
+        // The joints a figure's limbs are kept apart by go: those limbs
+        // may touch from now on.
+        h = figure_at(sc, 1)
+        k = 0
+        while k < h.filter_joint_count {
+            dynamics.destroy_joint(human.filter_joint_at(h, k), true)
+            k = k + 1
+        }
+        h.filter_joint_count = 0
+    }
+    if step == 110 {
+        edef = physics_world.default_explosion_def()
+        edef.position = math.vec3(0.0, 0.2, 0.2)
+        edef.radius = 1.5
+        edef.falloff = 1.0
+        edef.impulse_per_area = 4.0
+        physics_world.explode(world_id, &edef)
+    }
+    if step == 120 && grouped { dynamics.destroy_aggregate(world_id, group_at(sc, 2)) }
+    if step == 125 {
+        // New category bits on a member's shape: its proxy made again.
+        id = human.bone_at(figure_at(sc, 4), 2).shape_id
+        f = dynamics.shape_get_filter(id)
+        f.category_bits = 3 as long
+        dynamics.shape_set_filter(id, f)
+    }
+    if step == 130 {
+        // A shape made on a member body.
+        sdef = dynamics.default_shape_def()
+        dynamics.create_sphere_shape(human.bone_at(figure_at(sc, 3), 0).body_id, &sdef, Sphere { center: math.vec3(0.0, 0.0, 0.15), radius: 0.07 })
+    }
+}
+
+run_steps(sc: *Scene, from: int, to: int) {
+    step = from
+    while step < to {
+        events(sc, step)
+        physics_world.step(sc.world_id, 1.0 / 60.0, 4)
+        step = step + 1
+    }
+}
+
+hits_seen(shape_id: ShapeId, context: ptr) -> bool {
+    count = context as int[]
+    count[0] = count[0] + 1
+    return true
+}
+
+alike_worlds() {
+    plain = Scene { world_id: WorldId { index1: 0, generation: 0 }, figures: null, crates: null, loose: null, paddle: dynamics.null_body_id(), bullet: dynamics.null_body_id(), sensor: dynamics.null_shape_id(), groups: null }
+    grouped = plain
+    build(&plain, false)
+    build(&grouped, true)
+    ensure("members joined", dynamics.aggregate_get_body_count(grouped.world_id, group_at(&grouped, 0)) == human.BONE_COUNT && dynamics.body_get_aggregate(human.bone_at(figure_at(&grouped, 0), 0).body_id) == group_at(&grouped, 0))
+    first_bad = 0 - 1
+    step = 0
+    while step < 150 {
+        events(&plain, step)
+        events(&grouped, step)
+        physics_world.step(plain.world_id, 1.0 / 60.0, 4)
+        physics_world.step(grouped.world_id, 1.0 / 60.0, 4)
+        if first_bad < 0 && state_hash(plain.world_id) != state_hash(grouped.world_id) { first_bad = step }
+        if step == 85 {
+            // The crate made static left the members' tree; the bullet is one.
+            crates_bp = &dynamics.get_world(grouped.world_id.index1 - 1).broad_phase
+            ensure("a static body's shapes are no members (${broad_phase.aggregate_member_count(crates_bp, group_at(&grouped, FIGURES))})", broad_phase.aggregate_member_count(crates_bp, group_at(&grouped, FIGURES)) == CRATES)
+        }
+        step = step + 1
+    }
+    ensure("alike at every step (first apart at ${first_bad})", first_bad < 0)
+    grouped_bp = &dynamics.get_world(grouped.world_id.index1 - 1).broad_phase
+    plain_bp = &dynamics.get_world(plain.world_id.index1 - 1).broad_phase
+    ensure("the figures' shapes are members (${broad_phase.aggregate_member_count(grouped_bp, group_at(&grouped, 0))})", broad_phase.aggregate_member_count(grouped_bp, group_at(&grouped, 0)) == human.BONE_COUNT + 2)
+    ensure("a remade proxy stays a member (${broad_phase.aggregate_member_count(grouped_bp, group_at(&grouped, 4))})", broad_phase.aggregate_member_count(grouped_bp, group_at(&grouped, 4)) == human.BONE_COUNT + 2)
+    plain_tested = broad_phase.candidate_total(plain_bp)
+    grouped_tested = broad_phase.candidate_total(grouped_bp)
+    ensure("known pairs not asked again (${grouped_tested} of ${plain_tested})", grouped_tested * (2 as long) < plain_tested)
+    plain_counters = physics_world.get_counters(plain.world_id)
+    grouped_counters = physics_world.get_counters(grouped.world_id)
+    ensure("the same contacts (${plain_counters.contact_count}, ${grouped_counters.contact_count})", plain_counters.contact_count == grouped_counters.contact_count && plain_counters.contact_count > 50)
+    ensure("the destroyed aggregate is gone, its bodies stay", dynamics.aggregate_is_valid(grouped.world_id, group_at(&grouped, 2)) == false && dynamics.body_get_aggregate(human.bone_at(figure_at(&grouped, 2), 0).body_id) == 0 - 1)
+    ensure("the bullet went through the heap's side", dynamics.body_get_position(grouped.bullet).z < 30.0)
+
+    // Queries see the members: the same hit and the same counts.
+    filter = shape.default_query_filter()
+    plain_ray = physics_world.cast_ray_closest(plain.world_id, math.vec3(0.0, 8.0, 0.2), math.vec3(0.0, 0.0 - 10.0, 0.0), filter)
+    grouped_ray = physics_world.cast_ray_closest(grouped.world_id, math.vec3(0.0, 8.0, 0.2), math.vec3(0.0, 0.0 - 10.0, 0.0), filter)
+    ensure("a ray finds the same shape", plain_ray.hit && grouped_ray.hit && plain_ray.shape_id.index1 == grouped_ray.shape_id.index1 && plain_ray.fraction == grouped_ray.fraction)
+    box = AABB { lower: math.vec3(0.0 - 1.5, 0.0, 0.0 - 1.5), upper: math.vec3(1.5, 2.0, 1.5) }
+    plain_hits = 0
+    grouped_hits = 0
+    physics_world.overlap_aabb(plain.world_id, box, filter, hits_seen, (&plain_hits) as ptr)
+    physics_world.overlap_aabb(grouped.world_id, box, filter, hits_seen, (&grouped_hits) as ptr)
+    ensure("a box overlaps the same shapes (${plain_hits}, ${grouped_hits})", plain_hits == grouped_hits && plain_hits > 20)
+    plain_sensed = dynamics.shape_get_sensor_capacity(plain.sensor)
+    grouped_sensed = dynamics.shape_get_sensor_capacity(grouped.sensor)
+    ensure("the sensor holds the same shapes (${plain_sensed}, ${grouped_sensed})", plain_sensed == grouped_sensed && plain_sensed > 0)
+
+    // A snapshot of the grouped world steps on as the world does.
+    snap, size = snapshot.save_world(grouped.world_id)
+    ensure("saved", size > 0)
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    loaded = grouped
+    loaded.world_id = snapshot.load_world(&wdef, snap, size)
+    snapshot.free_snapshot(snap, size)
+    ensure("loaded", dynamics.world_is_valid(loaded.world_id))
+    if dynamics.world_is_valid(loaded.world_id) {
+        ensure("loaded with its aggregates", dynamics.aggregate_get_body_count(loaded.world_id, group_at(&grouped, 0)) == human.BONE_COUNT)
+        apart = 0 - 1
+        step = 150
+        while step < STEPS {
+            events(&grouped, step)
+            events(&plain, step)
+            physics_world.step(grouped.world_id, 1.0 / 60.0, 4)
+            physics_world.step(plain.world_id, 1.0 / 60.0, 4)
+            physics_world.step(loaded.world_id, 1.0 / 60.0, 4)
+            if apart < 0 && (state_hash(loaded.world_id) != state_hash(grouped.world_id) || state_hash(plain.world_id) != state_hash(grouped.world_id)) { apart = step }
+            step = step + 1
+        }
+        ensure("the loaded world steps alike (first apart at ${apart})", apart < 0)
+        dynamics.destroy_world(loaded.world_id)
+    }
+    release_scene(&plain)
+    release_scene(&grouped)
+}
+
+// A recording of the grouped world, its aggregate calls in it, replays alike.
+replayed() {
+    sc = Scene { world_id: WorldId { index1: 0, generation: 0 }, figures: null, crates: null, loose: null, paddle: dynamics.null_body_id(), bullet: dynamics.null_body_id(), sensor: dynamics.null_shape_id(), groups: null }
+    build(&sc, true)
+    r = recording.create_recording()
+    ensure("records", recording.start_recording(sc.world_id, r))
+    run_steps(&sc, 0, 140)
+    final_hash = state_hash(sc.world_id)
+    recording.stop_recording(sc.world_id)
+    p = recording.create_player(recording.recording_data(r), recording.recording_size(r), 1)
+    ensure("plays", p != null)
+    if p != null {
+        while recording.player_step_frame(p) {}
+        ensure("replays alike", state_hash(recording.player_world(p)) == final_hash)
+        recording.destroy_player(p)
+    }
+    recording.destroy_recording(r)
+    release_scene(&sc)
+}
+
+// Limbs of a figure whose aggregate has self-collision off never touch
+// each other, its filter joints gone too; with it on they do.
+limb_contacts(self_collision: bool) -> int {
+    fixtures()
+    def = dynamics.default_world_def()
+    def.enable_sleep = false
+    world_id = dynamics.create_world(&def)
+    hull_body(world_id, dynamics.BODY_STATIC, math.vec3(0.0, 0.0 - 1.0, 0.0), g_slab)
+    h = Human { bones: null, filter_joints: null, filter_joint_count: 0, friction_torque: 0.0, is_spawned: false }
+    human.create_human(&h, world_id, math.vec3(0.0, 1.0, 0.0), 0.05, 0.0, 0.0, 1, null)
+    group = dynamics.create_aggregate(world_id, self_collision)
+    ensure("self-collision read back", dynamics.aggregate_get_self_collision(world_id, group) == self_collision)
+    b = 0
+    while b < human.BONE_COUNT {
+        dynamics.aggregate_add_body(world_id, group, human.bone_at(&h, b).body_id)
+        b = b + 1
+    }
+    k = 0
+    while k < h.filter_joint_count {
+        dynamics.destroy_joint(human.filter_joint_at(&h, k), true)
+        k = k + 1
+    }
+    h.filter_joint_count = 0
+    worst = 0
+    i = 0
+    while i < 120 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        worst = math.max_int(worst, own_contacts(&h))
+        i = i + 1
+    }
+    dynamics.destroy_world(world_id)
+    basics.free_bytes(h.bones, human.MAX_BONE_COUNT * sizeof(HumanBone))
+    basics.free_bytes(h.filter_joints, human.MAX_FILTER_JOINT_COUNT * sizeof(JointId))
+    return worst
+}
+
+// Contacts between two bones of the figure.
+own_contacts(h: *Human) -> int {
+    n = 0
+    data = basics.alloc(64 * sizeof(ContactData))
+    b = 0
+    while b < human.BONE_COUNT {
+        id = human.bone_at(h, b).body_id
+        got = dynamics.body_get_contact_data(id, data as ContactData[], 64)
+        k = 0
+        while k < got {
+            c = (data as ContactData[])[k]
+            other = dynamics.shape_get_body(c.shape_id_a)
+            if other.index1 == id.index1 { other = dynamics.shape_get_body(c.shape_id_b) }
+            m = 0
+            while m < human.BONE_COUNT {
+                if human.bone_at(h, m).body_id.index1 == other.index1 { n = n + 1 }
+                m = m + 1
+            }
+            k = k + 1
+        }
+        b = b + 1
+    }
+    basics.free_bytes(data, 64 * sizeof(ContactData))
+    return n
+}
+
+refusals() {
+    def = dynamics.default_world_def()
+    world_id = dynamics.create_world(&def)
+    other_world = dynamics.create_world(&def)
+    a = dynamics.create_aggregate(world_id, true)
+    b = dynamics.create_aggregate(world_id, false)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    body = dynamics.create_body(world_id, &bdef)
+    foreign = dynamics.create_body(other_world, &bdef)
+    ensure("an aggregate's index", a >= 0 && b >= 0 && a != b)
+    ensure("joins one", dynamics.aggregate_add_body(world_id, a, body))
+    ensure("not two", dynamics.aggregate_add_body(world_id, b, body) == false && dynamics.body_get_aggregate(body) == a)
+    ensure("not another world's body", dynamics.aggregate_add_body(world_id, a, foreign) == false)
+    ensure("not an aggregate that is not", dynamics.aggregate_add_body(world_id, 99, foreign) == false)
+    ensure("leaves", dynamics.aggregate_remove_body(body) && dynamics.body_get_aggregate(body) == 0 - 1)
+    ensure("leaves only once", dynamics.aggregate_remove_body(body) == false)
+    dynamics.destroy_aggregate(world_id, a)
+    ensure("destroyed", dynamics.aggregate_is_valid(world_id, a) == false && dynamics.aggregate_get_body_count(world_id, a) == 0)
+    ensure("its slot made again", dynamics.create_aggregate(world_id, true) == a)
+    dynamics.destroy_world(world_id)
+    dynamics.destroy_world(other_world)
+}
+
+main() {
+    alike_worlds()
+    replayed()
+    off = limb_contacts(false)
+    on = limb_contacts(true)
+    ensure("self-collision off: limbs never touch (${off}), on: they do (${on})", off == 0 && on > 0)
+    refusals()
+    println("aggregates: ${checks} checks")
+    if failures > 0 { exit(1) }
+    println("aggregates: all checks passed")
+}

@@ -994,6 +994,67 @@ floor) and scalar (mesh floor) paths:
   within 6 micrometres of under its centre;
 - the pusher's side scaled to zero is bit for bit a dominance group.
 
+### Aggregates
+
+An aggregate is PhysX's `PxAggregate`: a group of bodies that the broad
+phase sees as one box, the union of their shapes' boxes. The static
+shapes, the kinematic and loose dynamic shapes and the other aggregates
+are tested against that box. The members are tested one by one only
+where it overlaps something. Member pairs that were already overlapping
+are kept per pair of aggregates and are not passed to the pair set again
+each step. A car of 36 parts is then one box that moves along the
+circuit, instead of 36 boxes that each find the others and the track's
+pieces again.
+
+```aether
+car = dynamics.create_aggregate(world, false)   // its parts never collide with each other
+i = 0
+while i < part_count {
+    dynamics.aggregate_add_body(world, car, parts[i])
+    i = i + 1
+}
+
+doll = dynamics.create_aggregate(world, true)   // its limbs collide with each other
+```
+
+- `self_collision` decides whether one aggregate's bodies collide with
+  each other. With it off they never do, whatever their filters say. Use
+  it off for an assembly held by its joints.
+- `aggregate_add_body` and `aggregate_remove_body` return false when the
+  body is already in an aggregate, or in none, or when the world is
+  locked. `body_get_aggregate` returns the aggregate's index, or -1.
+  `aggregate_get_body_count` walks the bodies.
+- `destroy_aggregate` takes the bodies out of it. They stay in the world.
+- Only dynamic bodies' shapes join. A member body made static or
+  kinematic keeps its aggregate, and its shapes rejoin when it is dynamic
+  again.
+- Contacts carry across joining and leaving: the pair set keys shapes,
+  not proxies.
+- Queries, sensors and explosions also visit members, after the other
+  dynamic shapes.
+- Aggregates are kept in snapshots and recordings.
+
+A world with aggregates finds the same pairs as one without them, and it
+steps bit for bit the same. There is one exception, which PhysX shares: a
+custom filter whose answer changes for a pair that still overlaps. A pair
+outside any aggregate is passed to the filter again whenever one side
+moves. A member pair is passed again only when it starts to overlap, or
+after `dynamics.body_reset_aggregate_pairs(body)`. Call that after
+changing what such a filter answers for a body. Changing a shape's filter
+data, or destroying a joint whose bodies do not collide, does this by
+itself.
+
+When aggregates pay off (`bench/RESULTS.md`, Aggregates):
+- 24 cars of 36 parts: candidate pairs go from 10,205 a step to 15, the
+  pairs pass becomes 2.6 times faster, and the step 8% faster.
+- 24 limp ragdolls: level when they stand, and up to 0.015 ms slower a
+  step in a heap. A limp body moves every limb every step, so the members
+  are tested anyway, and overlapping aggregates test member against
+  member.
+
+Use aggregates for rigid assemblies of many parts that move together.
+Leave ragdolls loose.
+
 ## Joints
 
 A joint ties two bodies. Each kind has a definition whose `base` holds what
@@ -1368,6 +1429,11 @@ The same world stepped the same way gives the same bits:
   arm64), optimized or not;
 - at any worker count, and at either SIMD width;
 - after a snapshot is saved and loaded.
+
+Where a step sums or stops on what a query visits, it sorts what it
+visits by shape id first: an explosion's impulses and a bullet's sweep
+against the moving shapes do not depend on which tree a shape is in or
+the order a tree returns it (#397).
 
 `dynamics.hash_world_state(physics_world.world_of(world))` is a hash of
 every body's state, for checking that two runs agree.
@@ -2504,6 +2570,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   the ones with no triangle in it for all its shapes. The result is the
   same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
   meshes: the sweep's 0.43 ms a step fell to 0.08.
+- **Aggregates** (`create_aggregate`, `aggregate_add_body`, #397): PhysX's
+  PxAggregate, a group of bodies one box in the broad phase, with or
+  without collisions among its own. Same pairs, same bits; a car of 36
+  parts is one box, and 24 such cars' pairs pass 2.6 times faster. See
+  [Aggregates](#aggregates).
 - **Convex decomposition** (`aephysics.decompose`, #391): Box3D has none;
   PhysX has V-HACD in Blast. Ported here with three changes, each
   measured: the grid's voxel is set by the mesh's longest extent (V-HACD

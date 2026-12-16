@@ -116,6 +116,8 @@ stage_report() {
     g_stage_steps = 0
 }
 
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+
 const NULL_INDEX = 0 - 1
 const MAX_ROTATION = 0.78539816339744830962   // a quarter turn per step at most
 const GYROSCOPIC_ITERATIONS = 1
@@ -331,6 +333,9 @@ struct ContinuousContext {
     body_box: AABB                 // the whole body's sweep, relative to base, for the culling
     culled: int[16]                // static meshes and height fields the whole body's sweep meets no triangle of (#385)
     culled_count: int
+    gathered: ptr                  // int[]: a bullet's moving shapes, swept in id order (#397)
+    gathered_count: int
+    gathered_capacity: int
 }
 
 const MAX_CULLED_MESHES = 16
@@ -352,6 +357,25 @@ continuous_buffers_ready() {
 // sensor that does not want events; a sensor hit is kept for the sensor
 // pass, a solid hit that comes sooner (and that the pre-solve callback
 // accepts) becomes the fraction.
+// A moving shape a bullet's sweep may meet, noted.
+gather_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
+    ctx = context as *ContinuousContext
+    if ctx.gathered_count == ctx.gathered_capacity {
+        grown = math.max_int(32, 2 * ctx.gathered_capacity)
+        block = basics.alloc(grown * 4)
+        if ctx.gathered != null {
+            memcpy(block, ctx.gathered, ctx.gathered_count * 4)
+            basics.free_bytes(ctx.gathered, ctx.gathered_capacity * 4)
+        }
+        ctx.gathered = block
+        ctx.gathered_capacity = grown
+    }
+    gathered = ctx.gathered as int[]
+    gathered[ctx.gathered_count] = user_data as int
+    ctx.gathered_count = ctx.gathered_count + 1
+    return true
+}
+
 continuous_query_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
     ctx = context as *ContinuousContext
     shape_id = user_data as int
@@ -515,12 +539,14 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
     static_tree = broad_phase.tree(&w.broad_phase, dynamics.BODY_STATIC)
     kinematic_tree = broad_phase.tree(&w.broad_phase, dynamics.BODY_KINEMATIC)
     dynamic_tree_ = broad_phase.tree(&w.broad_phase, dynamics.BODY_DYNAMIC)
+    member_tree = broad_phase.tree(&w.broad_phase, broad_phase.TREE_MEMBER)
     fast_body = dynamics.body_at(w, fast_sim.body_id)
     ctx = ContinuousContext { w: w, fast_sim: fast_sim, fast_shape: null, sweep: sweep, base: base, fraction: 1.0,
                               sensor_hits: sensor_hits(), sensor_fractions: sensor_fractions(), sensor_count: 0,
                               distance_iterations: 0, push_back_iterations: 0, root_iterations: 0,
                               hit_shape: NULL_INDEX, hit_point: math.vec3_zero(), hit_normal: math.vec3_zero(),
-                              body_box: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, culled_count: 0 }
+                              body_box: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, culled_count: 0,
+                              gathered: null, gathered_count: 0, gathered_capacity: 0 }
     is_bullet = (fast_sim.flags & dynamics.IS_BULLET) != 0
     mask = dynamic_tree.default_mask_bits()
     cull_meshes(w, &ctx, fast_body, static_tree, mask)
@@ -539,10 +565,23 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
         swept = math.aabb_union(box1, box2)
         dynamic_tree.tree_query(static_tree, swept, mask, false, continuous_query_visitor, (&ctx) as ptr)
         if is_bullet {
-            dynamic_tree.tree_query(kinematic_tree, swept, mask, false, continuous_query_visitor, (&ctx) as ptr)
-            dynamic_tree.tree_query(dynamic_tree_, swept, mask, false, continuous_query_visitor, (&ctx) as ptr)
+            // The moving shapes in id order, whatever trees hold them and
+            // however they lie there: each sweep is bounded by the earliest
+            // hit so far, so the order is in the bits of the result (#397).
+            ctx.gathered_count = 0
+            dynamic_tree.tree_query(kinematic_tree, swept, mask, false, gather_visitor, (&ctx) as ptr)
+            dynamic_tree.tree_query(dynamic_tree_, swept, mask, false, gather_visitor, (&ctx) as ptr)
+            dynamic_tree.tree_query(member_tree, swept, mask, false, gather_visitor, (&ctx) as ptr)
+            gathered = ctx.gathered as int[]
+            basics.sort_ints(gathered, ctx.gathered_count)
+            k = 0
+            while k < ctx.gathered_count {
+                continuous_query_visitor(NULL_INDEX, gathered[k] as long, (&ctx) as ptr)
+                k = k + 1
+            }
         }
     }
+    if ctx.gathered != null { basics.free_bytes(ctx.gathered, ctx.gathered_capacity * 4) }
     if ctx.fraction < 1.0 {
         q = math.nlerp(sweep.q1, sweep.q2, ctx.fraction)
         c = math.lerp(sweep.c1, sweep.c2, ctx.fraction)
@@ -1860,6 +1899,7 @@ solve_step(w: *World, ctx: *StepContext) {
 
     dynamic_tree.tree_refit(broad_phase.tree(&w.broad_phase, dynamics.BODY_KINEMATIC))
     dynamic_tree.tree_refit(broad_phase.tree(&w.broad_phase, dynamics.BODY_DYNAMIC))
+    dynamic_tree.tree_refit(broad_phase.tree(&w.broad_phase, broad_phase.TREE_MEMBER))
     profile.refit = lap(&ticks)
 
     // Bullets: swept against everything now that the trees hold the step's
@@ -1868,7 +1908,6 @@ solve_step(w: *World, ctx: *StepContext) {
     bullets = ctx.bullet_bodies as int[]
     basics.sort_ints(bullets, ctx.bullet_body_count)
     parallel.parallel_for(w.scheduler as *Scheduler, bullet_range, ctx.bullet_body_count, 8, ctx as ptr)
-    tree = broad_phase.tree(&w.broad_phase, dynamics.BODY_DYNAMIC)
     i = 0
     while i < ctx.bullet_body_count {
         bullet_sim = dynamics.body_sim_at(awake, bullets[i])
@@ -1878,6 +1917,8 @@ solve_step(w: *World, ctx: *StepContext) {
             shape_id = bullet_body.head_shape_id
             while shape_id != NULL_INDEX {
                 s = dynamics.world_shape_at(w, shape_id)
+                // The dynamic tree's, or the members' (#397).
+                tree = broad_phase.tree(&w.broad_phase, broad_phase.proxy_type(s.proxy_key))
                 proxy_id = broad_phase.proxy_id(s.proxy_key)
                 fat = dynamics.shape_fat_aabb(w, shape_id)
                 if math.aabbf_contains(dynamic_tree.tree_get_aabbf(tree, proxy_id), fat) == false {

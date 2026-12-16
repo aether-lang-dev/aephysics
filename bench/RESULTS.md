@@ -3220,3 +3220,54 @@ more alternated runs at 1M). Paddock's parts at 200k: front wing 204 /
 `bench/hull.ae`, the hulls the engine builds, three alternated runs:
 spheres 5.7 to 6.1 / 5.5 to 6.8 ms, cubes 7.2 to 8.0 / 5.6 to 7.8 ms,
 boxes 1.16 to 1.55 / 0.83 to 1.55 ms: level.
+
+## Aggregates (2026-12-15, #397)
+
+PhysX's `PxAggregate` gives the broad phase one box for a group of
+actors: a car's 36 parts or a ragdoll's limbs are one proxy against the
+world, and their pairs among themselves are kept in the aggregate. Here a
+world's aggregate holds dynamic bodies; their shapes go to a fourth tree,
+the members' tree, and the aggregate tree holds each aggregate's union
+box. Two aggregates whose boxes overlap test their members against each
+other, a member and a static or kinematic shape meet through the
+aggregate's box, and an aggregate's own members meet only when it asks
+for self collision.
+
+Each pair of aggregates (and each aggregate against a static proxy) keeps
+a record: a bitset of which member pairs overlap. A member pair is tested
+only when one side moved, and reported as a candidate only when it is new
+or one side was refreshed (a proxy remade, a joint between them gone, a
+filter changed). The candidates go through the world's pair set like any
+others, so a world with aggregates steps bit for bit like one without:
+every hash below is equal on both sides, and `test_aggregates` steps 6
+figures, crates, a bullet and an explosion through member changes, a body
+set static and back, an aggregate destroyed, a filter changed, a snapshot
+and a recording, comparing each step's hash with the plain world.
+
+On the way, two orders the world did not fix before: an explosion's
+impulses are applied in shape id order, and a bullet's sweep visits the
+moving shapes in shape id order. A shape in a different tree visits in a
+different order, and a time of impact taken against the fraction so far,
+or a body's impulses summed, depends on it. The static pass and non-bullet
+bodies are unchanged, and the golden trace has neither.
+
+`bench/circuit_cars.ae` (PARTS=36 MESHES=9 WHEELS=1 STEPS=600, each car
+its own aggregate without self collision) and `bench/ragdolls.ae` (24
+figures, each its own aggregate with self collision, STEPS=300), plain /
+aggregates, three interleaved rounds, ms a step:
+
+| scene | step | pairs | candidates a step |
+|---|---|---|---|
+| 10 cars | 1.010 to 1.019 / **0.915 to 0.932** | 0.136 to 0.139 / **0.044 to 0.048** | 4,252 / **6** |
+| 24 cars | 2.416 to 2.452 / **2.225 to 2.262** | 0.281 to 0.286 / **0.108** | 10,205 / **15** |
+| 24 ragdolls standing | 1.050 to 1.072 / 1.050 to 1.063 | 0.016 to 0.017 / 0.019 to 0.020 | 108 / 5.6 |
+| 24 ragdolls in a heap | 1.093 to 1.107 / 1.098 to 1.120 | 0.050 to 0.051 / 0.063 to 0.066 | 430 / 35 |
+
+Cars gain: the pairs pass 2.6 to 3 times faster and the step 8 to 9%.
+Ragdolls do not: a limp body moves every limb every step, so the members'
+pairs are tested anyway, and in a heap the aggregates overlap and test
+member against member (about 2,400 visits an update, 36 us of the 63).
+They are level standing and up to 0.015 ms slower in a heap, so the guide
+recommends aggregates for rigid assemblies of many parts, not for
+ragdolls. Contacts are the same either way: 872 standing, 1,898 in the
+heap.
