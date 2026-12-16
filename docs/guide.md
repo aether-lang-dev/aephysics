@@ -2578,6 +2578,14 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   inside it the walk is skipped, with the same result bit for bit. Ten
   37-shape cars over nine circuit-wide meshes: collide 0.33 ms a step to
   0.27, the step 10% cheaper; 24 cars 0.81 to 0.66.
+- **Mesh contacts with no triangle skip the manifold pass** (#400). A far
+  mesh contact (its shape's box over the mesh's, no triangle under it)
+  still ran the whole manifold pass each step to find nothing. It now
+  refreshes its triangle cache first, as the pass would, and with no
+  triangle and no manifold it only clears its touching flags, which is
+  all the pass would have changed. Recycling is untouched. Same bits;
+  24 cars of 36 parts over nine circuit-wide meshes: collide 0.85 ms a
+  step to 0.55, the step 1.45 to 1.10.
 - **Aggregates** (`create_aggregate`, `aggregate_add_body`, #397): PhysX's
   PxAggregate, a group of bodies one box in the broad phase, with or
   without collisions among its own. Same pairs, same bits; a car of 36

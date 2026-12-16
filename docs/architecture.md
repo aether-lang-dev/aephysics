@@ -45,7 +45,7 @@ the world's bookkeeping is one module, `dynamics`. From the bottom up:
 | | `shape` | shape.c (geometry half) | any shape kind under a transform: bounds, mass, casts, overlap, filters |
 | | `material`, `files`, `mover` | material.h, file I/O, mover.c | surface materials; trees and height fields on disk; the character mover's plane solver |
 | collision | `broad_phase` | broad_phase.c | a tree per body type and one for aggregates' members, the moved proxies, pair finding against the pair set; aggregates (PhysX's PxAggregate): one box a group, member pairs kept per pair of aggregates |
-| | `mesh_contact` | mesh_contact.c | a convex shape against a mesh: the triangle cache and its proven empty room (#388), the ghost-collision rules, clusters |
+| | `mesh_contact` | mesh_contact.c | a convex shape against a mesh: the triangle cache and its proven empty room (#388), the ghost-collision rules, clusters; a contact whose refreshed cache holds no triangle skips the rest (#400) |
 | | `articulation` | (PhysX's reduced-coordinate articulations; Featherstone) | trees of links in joint coordinates: the articulated-body algorithm, the explicit midpoint and implicit steps, a link's impulse response, joint limits, drives, friction and armature, mimic joints (deferred joint impulses), inverse dynamics (RNEA, CRBA, Jacobians) |
 | world | `dynamics` | body.c, shape.c, contact.c, joint.c, island.c, solver_set.c, constraint_graph.c, sensor.c, world.c | worlds, bodies, shapes, contacts, joints, islands, solver sets, the constraint graph, sensors, events |
 | solving | `contact_solver` | contact_solver.c (scalar) | contact constraints one at a time: meshes and the overflow colour |

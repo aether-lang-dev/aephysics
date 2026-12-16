@@ -63,7 +63,7 @@ unoptimized build.
 | `test_broad_phase` | the pairs found against a brute force through every kind of proxy change; with aggregates, the pairs equal a plain broad phase's step by step through member changes, resets and a save and load |
 | `test_aggregates` | a world of ragdolls, crates, a bullet and an explosion in aggregates stepped bit for bit as one without them, through members joining and leaving, bodies made static, an aggregate destroyed, a filter changed, a snapshot and a recording; self collision off and on |
 | `test_mesh_contact` | the four-point cull, the triangle cache, spheres across seams, height fields; a fast box's cache skipping walks inside proven empty rooms, step by step the same as a twin that always walks, on a plain mesh and on a mirrored one under a turning transform |
-| `test_dynamics` | the step-free parts of Box3D's test_body.c, test_world.c and test_joint.c: bodies, shapes, contacts, islands, sleep, joints, sensors |
+| `test_dynamics` | the step-free parts of Box3D's test_body.c, test_world.c and test_joint.c: bodies, shapes, contacts, islands, sleep, joints, sensors; a ball lifted off a tilted mesh at 41 heights, its contact bit for bit the same mesh's as a compound's child (which always runs the manifold pass), and on the mesh and a height field touching exactly when it has manifolds, with contacts left alive with no triangle (#400) |
 | `test_sensor_overlaps` | 80 sensors against 240 visitors of every kind, against brute force |
 | `test_world_queries` | 300 bodies of every kind; 3,000 rays, overlaps and casts against brute force |
 | `test_threads` | four threads querying meshes, height fields, compounds and hulls at once, every answer the serial one |

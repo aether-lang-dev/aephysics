@@ -3324,3 +3324,51 @@ wrong on purpose (a walk that found nothing never made again), gives
 (`bench/human.ae`: 5.07 to 5.16 / 5.08 to 5.19 ms) and
 `bench/mesh_contact.ae` (box 320 to 329 / 320 ms) are level, with the
 same checksums.
+
+## Mesh contacts with no triangle skip the manifold pass (2026-12-16, #400)
+
+After #388 most far mesh contacts refresh their triangle cache to
+nothing, with no walk. They still ran the rest of the manifold pass
+every step: the contact's dispatch, the scratch checks, the mesh
+manifold call, freeing no manifold, the hit event flag, the per-point
+loop. In the car scenes that pass, finding nothing, was most of collide.
+
+A lone mesh or height field contact with no manifold now refreshes its
+cache first, with the speculative distance the pass would use. With no
+triangle, the pass could only free no manifold and clear the touching
+and hit event flags; it does that and returns. With triangles, the pass
+runs, and its own refresh keeps this one's triangles and warm starts
+(the new query bounds hold the shape's). The recycle test and the cached
+transforms it reads come before, as they were. A bound that skips such
+contacts before the recycle test is not exact, since recycling a contact
+with no manifold keeps it empty while its shape moves.
+
+`bench/circuit_cars.ae` (PARTS=36 WHEELS=1 STEPS=600, 9 meshes unless
+noted). First, one binary with the skip behind a switch, on a quiet
+machine, three rounds, ms a step:
+
+| scene | collide | step |
+|---|---|---|
+| 24 cars in aggregates, without / with | 0.82 to 0.88 / **0.54 to 0.57** | 1.42 to 1.51 / **1.08 to 1.14** |
+| a bound, wrong on purpose (no refresh in an empty room) | 0.34 to 0.40 | 0.86 to 1.01 |
+
+Then main / this branch, five interleaved rounds on a machine loaded by
+other work (every time about 1.5 times the quiet one), medians and
+ranges, hashes equal:
+
+| scene | collide | step |
+|---|---|---|
+| 10 cars | 0.50 (0.49 to 0.57) / **0.35 (0.32 to 0.37)** | 0.96 / **0.80** |
+| 24 cars | 1.18 (1.14 to 1.20) / **0.85 (0.80 to 0.96)** | 2.19 / **1.87** |
+| 24 cars in aggregates | 1.10 (1.05 to 1.15) / **0.66 (0.59 to 0.84)** | 1.89 / **1.31** |
+| 10 cars, no wheels | 0.37 (0.29 to 0.37) / **0.23 (0.17 to 0.27)** | 0.58 / **0.41** |
+| 10 cars, 1 mesh | 0.128 / 0.124 | 0.378 / 0.389 |
+
+Collide is 28 to 40% cheaper with nine meshes, level with one. The rain
+(`bench/human.ae`, 8.68 / 8.90 ms median on the loaded machine, ranges
+overlapping) is level, with the same height sum.
+
+What remains of these contacts is the refresh itself (the inverse
+transform and the room check), 13% of the 24-car step's samples, and
+the continuous pass's transforms phase (0.65 ms of the 1.1 ms step),
+mesh time of impact alone 0.25 ms.
