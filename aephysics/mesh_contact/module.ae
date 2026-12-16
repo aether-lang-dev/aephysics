@@ -53,7 +53,7 @@ exports (
     MAX_MESH_CONTACT_TRIANGLES, MAX_POINTS_PER_TRIANGLE, MAX_MANIFOLD_POINTS, MESH_REST_OFFSET, NULL_INDEX,
     mesh_contact_cache_create, mesh_contact_cache_destroy, refresh_cache, compute_mesh_manifolds,
     REFRESH_KEPT, REFRESH_WALKED, REFRESH_ROOM,
-    cull_points, reduce_cluster
+    cull_points, reduce_cluster, sdf_deepest, SdfDeepest
 )
 
 extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
@@ -630,6 +630,7 @@ flat_seam_contact(m: *LocalManifold) -> bool {
 // tunnel); enable_speculative keeps points ahead of contact.
 compute_mesh_manifolds(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Transform, convex: *Shape, xf_b: Transform,
                        bounds_b: AABB, is_fast: bool, enable_speculative: bool, fixed: bool, arena: *Arena) -> MeshManifolds {
+    if convex.kind == KIND_MESH { return compute_sdf_manifolds(cache, mesh_shape, xf_a, convex, xf_b, bounds_b, fixed, arena) }
     scratch_ready()
     result = MeshManifolds { clusters: null, cluster_count: 0, sat_calls: 0, sat_cache_hits: 0 }
     refresh_cache(cache, mesh_shape, xf_a, bounds_b, fixed)
@@ -883,6 +884,364 @@ compute_mesh_manifolds(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Trans
     }
     result.clusters = clusters_block
     result.cluster_count = cluster_count
+    return result
+}
+
+// --- a mesh with a signed distance field against a surface's triangles (#415) ----------------------
+//
+// PhysX 5.13's sdfMeshCollision (GuContactMeshMesh.cpp) with one field:
+// the surface's triangles under the field mesh's bounds (the cache, as
+// for a convex shape), moved into the field's own coordinates; each
+// culled by one sample at its centroid against its circumsphere
+// (sdfTriangleSphericalCull); one whose longest edge passes a sixteenth
+// of the field box's diagonal split in four, up to 8 levels; then the
+// deepest point of each by projected gradient descent over its
+// barycentric coordinates (sdfTriangleCollision: from the lowest of its
+// vertices and centroid, 32 steps, the step 0.25 shrinking by 0.8). A
+// point closer than the speculative distance is a contact: its normal the
+// field's gradient, or a split triangle's own normal turned away from
+// the field's centre; its separation the field's value. The contacts are
+// grouped by normal within 5 degrees (PhysX's patches) and each group
+// reduced to four points as PhysX reduces a patch (reduce_sdf_cluster).
+
+const SDF_MAX_LEVEL = 8
+const SDF_DESCENT_STEPS = 32
+const SDF_MAX_CLUSTERS = 32
+const SDF_CLUSTER_POINTS = 64
+const SDF_CLUSTER_COS = 0.996
+
+struct SdfTriangle {
+    v1: Vec3
+    v2: Vec3
+    v3: Vec3
+    level: int
+    path: int        // a 1 then two bits for each split's child
+}
+
+// The deepest point of a triangle in a field (the mesh's own coordinates)
+// and the field there.
+struct SdfDeepest {
+    point: Vec3
+    distance: float
+    gradient: Vec3
+}
+
+// Barycentric coordinates projected onto the triangle: the nearest point
+// of the simplex x + y + z = 1, x, y, z >= 0 (sorting the three).
+project_barycentric(c: Vec3) -> Vec3 {
+    a = c.x
+    b = c.y
+    d = c.z
+    // Sorted descending into u1 >= u2 >= u3.
+    u1 = math.max_float(a, math.max_float(b, d))
+    u3 = math.min_float(a, math.min_float(b, d))
+    u2 = a + b + d - u1 - u3
+    theta = u1 - 1.0
+    if u2 - (u1 + u2 - 1.0) / 2.0 > 0.0 { theta = (u1 + u2 - 1.0) / 2.0 }
+    if u3 - (u1 + u2 + u3 - 1.0) / 3.0 > 0.0 { theta = (u1 + u2 + u3 - 1.0) / 3.0 }
+    return math.vec3(math.max_float(a - theta, 0.0), math.max_float(b - theta, 0.0), math.max_float(d - theta, 0.0))
+}
+
+sdf_deepest(data: *MeshData, v1: Vec3, v2: Vec3, v3: Vec3) -> SdfDeepest {
+    third = 1.0 / 3.0
+    centroid = math.mul_sv(third, math.add(v1, math.add(v2, v3)))
+    d1 = mesh.sample_mesh_sdf(data, v1).distance
+    d2 = mesh.sample_mesh_sdf(data, v2).distance
+    d3 = mesh.sample_mesh_sdf(data, v3).distance
+    dc = mesh.sample_mesh_sdf(data, centroid).distance
+    c = math.vec3(third, third, third)
+    lowest = dc
+    if d1 < lowest {
+        lowest = d1
+        c = math.vec3(1.0, 0.0, 0.0)
+    }
+    if d2 < lowest {
+        lowest = d2
+        c = math.vec3(0.0, 1.0, 0.0)
+    }
+    if d3 < lowest { c = math.vec3(0.0, 0.0, 1.0) }
+    step = 0.25
+    i = 0
+    while i < SDF_DESCENT_STEPS {
+        p = math.add(math.mul_sv(c.x, v1), math.add(math.mul_sv(c.y, v2), math.mul_sv(c.z, v3)))
+        g = mesh.sample_mesh_sdf(data, p).gradient
+        length_sq = math.length_squared(g)
+        // At a critical point, a small step any way (PhysX's direction).
+        if length_sq == 0.0 { g = math.vec3(0.5718465865353257, 0.7055450997557186, 0.41856611625714474) }
+        else { g = math.mul_sv(1.0 / math.sqrt_float(length_sq), g) }
+        dc_dir = math.vec3(math.dot(g, math.sub(v1, p)), math.dot(g, math.sub(v2, p)), math.dot(g, math.sub(v3, p)))
+        old = c
+        c = project_barycentric(math.sub(c, math.mul_sv(step, dc_dir)))
+        if math.distance_squared(c, old) < 0.0000000001 { break }
+        step = step * 0.8
+        i = i + 1
+    }
+    p = math.add(math.mul_sv(c.x, v1), math.add(math.mul_sv(c.y, v2), math.mul_sv(c.z, v3)))
+    s = mesh.sample_mesh_sdf(data, p)
+    return SdfDeepest { point: p, distance: s.distance, gradient: s.gradient }
+}
+
+// Whether a triangle's circumsphere about its centroid can come within
+// `cutoff` of the field's surface.
+sdf_may_touch(data: *MeshData, box: AABB, v1: Vec3, v2: Vec3, v3: Vec3, cutoff: float) -> bool {
+    centroid = math.mul_sv(1.0 / 3.0, math.add(v1, math.add(v2, v3)))
+    radius = math.sqrt_float(math.max_float(math.distance_squared(v1, centroid), math.max_float(math.distance_squared(v2, centroid), math.distance_squared(v3, centroid))))
+    to_box = math.distance(centroid, math.clamp_vec3(centroid, box.lower, box.upper))
+    if to_box > radius + cutoff { return false }
+    return mesh.sample_mesh_sdf(data, centroid).distance < radius + cutoff
+}
+
+// A group's contacts down to four, PhysX's BufferedPatch::reduce: four
+// anchors (the point farthest across the normal from the origin, the
+// farthest from it, and the farthest either side of the line through
+// them), each contact given to its nearest anchor, and each anchor's
+// region kept by its deepest contact. On a curved surface the depth
+// varies across a patch: the widest points alone would hold the shape up
+// by its shallow edges while its deep middle sank.
+reduce_sdf_cluster(points: LocalManifoldPoint[], count: int, normal: Vec3) -> int {
+    if count <= MAX_MANIFOLD_POINTS { return count }
+    p0 = 0
+    best = 0.0 - 1.0
+    i = 0
+    while i < count {
+        d = math.length_squared(points[i].point) - math.dot(points[i].point, normal) * math.dot(points[i].point, normal)
+        if d > best {
+            best = d
+            p0 = i
+        }
+        i = i + 1
+    }
+    p1 = 0
+    best = 0.0 - 1.0
+    i = 0
+    while i < count {
+        v = math.sub(points[i].point, points[p0].point)
+        d = math.length_squared(v) - math.dot(v, normal) * math.dot(v, normal)
+        if d > best {
+            best = d
+            p1 = i
+        }
+        i = i + 1
+    }
+    if p0 == p1 {
+        points[0] = points[p0]
+        return 1
+    }
+    across = math.cross(math.sub(points[p0].point, points[p1].point), normal)
+    p2 = NULL_INDEX
+    p3 = NULL_INDEX
+    most = 0.0 - math.MAX_FLOAT
+    least = math.MAX_FLOAT
+    i = 0
+    while i < count {
+        if i != p0 && i != p1 {
+            d = math.dot(math.sub(points[i].point, points[p0].point), across)
+            if d > most {
+                most = d
+                p2 = i
+            }
+            if d <= least {
+                least = d
+                p3 = i
+            }
+        }
+        i = i + 1
+    }
+    // Three anchors when the rest lie on one line's side alike.
+    anchor_count = 4
+    if p3 == p2 { anchor_count = 3 }
+    anchors = [p0, p1, p2, p3]
+    deepest = [p0, p1, p2, p3]
+    // PhysX's PXS_SEPARATION_TOLERANCE: an anchor yields only to a deeper point.
+    depth = [points[p0].separation - 0.000001, points[p1].separation - 0.000001, points[p2].separation - 0.000001, points[p3].separation - 0.000001]
+    i = 0
+    while i < count {
+        nearest = 0
+        nearest_sq = math.MAX_FLOAT
+        k = 0
+        while k < anchor_count {
+            d = math.distance_squared(points[anchors[k]].point, points[i].point)
+            if d < nearest_sq {
+                nearest_sq = d
+                nearest = k
+            }
+            k = k + 1
+        }
+        if points[i].separation < depth[nearest] {
+            depth[nearest] = points[i].separation
+            deepest[nearest] = i
+        }
+        i = i + 1
+    }
+    kept0 = points[deepest[0]]
+    kept1 = points[deepest[1]]
+    kept2 = points[deepest[2]]
+    kept3 = points[deepest[3]]
+    points[0] = kept0
+    points[1] = kept1
+    points[2] = kept2
+    points[3] = kept3
+    return anchor_count
+}
+
+// A contact into the group of its normal, a new group, or (past
+// SDF_MAX_CLUSTERS) the nearest by normal; a full group culled to four.
+add_sdf_contact(clusters: Cluster[], count: int[], normal: Vec3, point: LocalManifoldPoint, arena: *Arena) {
+    index = NULL_INDEX
+    best = SDF_CLUSTER_COS
+    nearest = 0
+    nearest_dot = 0.0 - 2.0
+    i = 0
+    while i < count[0] {
+        d = math.dot(clusters[i].manifold_normal, normal)
+        if d > best {
+            best = d
+            index = i
+        }
+        if d > nearest_dot {
+            nearest_dot = d
+            nearest = i
+        }
+        i = i + 1
+    }
+    if index == NULL_INDEX {
+        if count[0] < SDF_MAX_CLUSTERS {
+            index = count[0]
+            clusters[index] = Cluster { manifold_normal: normal, triangle_normal: normal,
+                                        points: basics.arena_bump(arena, SDF_CLUSTER_POINTS * sizeof(LocalManifoldPoint)),
+                                        point_capacity: SDF_CLUSTER_POINTS, point_count: 0 }
+            count[0] = count[0] + 1
+        } else {
+            index = nearest
+        }
+    }
+    if clusters[index].point_count == SDF_CLUSTER_POINTS {
+        clusters[index].point_count = reduce_sdf_cluster(clusters[index].points as LocalManifoldPoint[], SDF_CLUSTER_POINTS, clusters[index].manifold_normal)
+    }
+    target = clusters[index].points as LocalManifoldPoint[]
+    target[clusters[index].point_count] = point
+    clusters[index].point_count = clusters[index].point_count + 1
+}
+
+// The clusters of a field mesh B (with its transform) against a mesh or
+// height field A's triangles, in B's frame, the normals from A to B, as
+// compute_mesh_manifolds leaves a convex shape's.
+compute_sdf_manifolds(cache: *MeshContactCache, surface: *Shape, xf_a: Transform, field: *Shape, xf_b: Transform,
+                      bounds_b: AABB, fixed: bool, arena: *Arena) -> MeshManifolds {
+    result = MeshManifolds { clusters: null, cluster_count: 0, sat_calls: 0, sat_cache_hits: 0 }
+    refresh_cache(cache, surface, xf_a, bounds_b, fixed)
+    triangle_count = cache.count
+    if triangle_count == 0 { return result }
+    data = field.mesh.data
+    // Only a field mesh is B (dynamics pairs two surfaces through one).
+    if mesh.has_mesh_sdf(data) == false { return result }
+    scale = field.mesh.scale
+    inverse = math.vec3(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z)
+    least = math.min_float(math.abs_float(scale.x), math.min_float(math.abs_float(scale.y), math.abs_float(scale.z)))
+    h = data.sdf_spacing
+    box = AABB { lower: data.sdf_lower,
+                 upper: math.add(data.sdf_lower, math.vec3(h * ((data.sdf_x - 1) as float), h * ((data.sdf_y - 1) as float), h * ((data.sdf_z - 1) as float))) }
+    centre = math.aabb_center(box)
+    threshold = math.length_squared(math.sub(box.upper, box.lower)) / 256.0
+    // The contact distance in the field's units.
+    cutoff = manifold.speculative_distance() / least
+
+    transform_a_to_b = math.inv_mul_transforms(xf_b, xf_a)
+    relative = math.make_matrix_from_quat(transform_a_to_b.q)
+    clusters_block = basics.arena_bump(arena, SDF_MAX_CLUSTERS * sizeof(Cluster))
+    clusters = clusters_block as Cluster[]
+    count_block = basics.arena_bump(arena, 8)
+    cluster_count = count_block as int[]
+    cluster_count[0] = 0
+    stack_block = basics.arena_bump(arena, (3 * SDF_MAX_LEVEL + 1) * sizeof(SdfTriangle))
+    stack = stack_block as SdfTriangle[]
+
+    index = 0
+    while index < triangle_count {
+        tc = (cache.triangles + index * sizeof(TriangleCache)) as *TriangleCache
+        triangle_index = tc.triangle_index
+        triangle = Triangle { v1: math.vec3_zero(), v2: math.vec3_zero(), v3: math.vec3_zero(), i1: 0, i2: 0, i3: 0, flags: 0 }
+        if surface.kind == KIND_MESH {
+            triangle = mesh.get_mesh_triangle(surface.mesh, triangle_index)
+        } else {
+            triangle = height_field.get_height_field_triangle(surface.height_field, triangle_index)
+        }
+        // Into B's frame, then the field's own coordinates.
+        w1 = math.mul(inverse, math.add(math.mul_mv(relative, triangle.v1), transform_a_to_b.p))
+        w2 = math.mul(inverse, math.add(math.mul_mv(relative, triangle.v2), transform_a_to_b.p))
+        w3 = math.mul(inverse, math.add(math.mul_mv(relative, triangle.v3), transform_a_to_b.p))
+        if sdf_may_touch(data, box, w1, w2, w3, cutoff) {
+            stack[0] = SdfTriangle { v1: w1, v2: w2, v3: w3, level: 0, path: 1 }
+            top = 1
+            while top > 0 {
+                top = top - 1
+                t = stack[top]
+                longest = math.max_float(math.distance_squared(t.v1, t.v2), math.max_float(math.distance_squared(t.v2, t.v3), math.distance_squared(t.v3, t.v1)))
+                if longest > threshold && t.level < SDF_MAX_LEVEL {
+                    m12 = math.mul_sv(0.5, math.add(t.v1, t.v2))
+                    m23 = math.mul_sv(0.5, math.add(t.v2, t.v3))
+                    m31 = math.mul_sv(0.5, math.add(t.v3, t.v1))
+                    child = 0
+                    while child < 4 {
+                        a = m12
+                        b = m23
+                        c = m31
+                        if child == 0 {
+                            a = t.v1
+                            b = m12
+                            c = m31
+                        } else if child == 1 {
+                            a = m12
+                            b = t.v2
+                            c = m23
+                        } else if child == 2 {
+                            a = m31
+                            b = m23
+                            c = t.v3
+                        }
+                        if sdf_may_touch(data, box, a, b, c, cutoff) {
+                            stack[top] = SdfTriangle { v1: a, v2: b, v3: c, level: t.level + 1, path: (t.path << 2) | child }
+                            top = top + 1
+                        }
+                        child = child + 1
+                    }
+                    continue
+                }
+                deepest = sdf_deepest(data, t.v1, t.v2, t.v3)
+                if deepest.distance < cutoff {
+                    // The way out of the field, in B's frame (a normal
+                    // moves through the inverse scale).
+                    out = deepest.gradient
+                    if t.level > 0 {
+                        n = math.cross(math.sub(t.v2, t.v1), math.sub(t.v3, t.v1))
+                        if math.dot(math.sub(centre, t.v1), n) > 0.0 { n = math.neg(n) }
+                        out = n
+                    }
+                    out = math.mul(inverse, out)
+                    length = math.length(out)
+                    if length > 0.000001 {
+                        out = math.mul_sv(1.0 / length, out)
+                        separation = deepest.distance * least
+                        normal = math.neg(out)
+                        on_triangle = math.mul(scale, deepest.point)
+                        point = LocalManifoldPoint { point: math.mul_add(on_triangle, 0.5 * separation, normal), separation: separation,
+                                                     pair: FeaturePair { owner1: 0x5D, index1: (t.path >> 16) & 0xFF, owner2: (t.path >> 8) & 0xFF, index2: t.path & 0xFF },
+                                                     triangle_index: triangle_index }
+                        add_sdf_contact(clusters, cluster_count, normal, point, arena)
+                    }
+                }
+            }
+        }
+        index = index + 1
+    }
+    i = 0
+    while i < cluster_count[0] {
+        clusters[i].point_count = reduce_sdf_cluster(clusters[i].points as LocalManifoldPoint[], clusters[i].point_count, clusters[i].manifold_normal)
+        i = i + 1
+    }
+    if cluster_count[0] == 0 { return result }
+    result.clusters = clusters_block
+    result.cluster_count = cluster_count[0]
     return result
 }
 

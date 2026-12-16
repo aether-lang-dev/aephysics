@@ -36,7 +36,7 @@ exports (
     create_mesh, destroy_mesh, is_valid_mesh, mesh_bytes_valid, get_height,
     create_grid_mesh, create_wave_mesh, create_torus_mesh, create_box_mesh, create_hollow_box_mesh,
     create_platform_mesh,
-    is_mesh_closed, compute_mesh_mass,
+    is_mesh_closed, compute_mesh_mass, has_mesh_sdf, add_mesh_sdf, sample_mesh_sdf, mesh_sdf_values, nearest_triangle, SDF_PADDING, MAX_SDF_POINTS,
     overlap_mesh, compute_mesh_aabb, ray_cast_mesh, shape_cast_mesh, get_mesh_triangle,
     collide_mover_and_mesh, collide_mover_and_hull, query_mesh, query_mesh_room, room_holds, separating_reach,
     test_bounds_triangle_overlap, intersect_ray_triangle, ray_frame, intersect_ray_frame_triangle, make_local_proxy, compute_proxy_aabb
@@ -45,10 +45,11 @@ exports (
 extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 extern memset(block: ptr, value: int, size: int) -> ptr
 extern floor(x: float) -> float
+extern ceil(x: float) -> float
 extern fma(x: float, y: float, z: float) -> float
 
 const NULL_INDEX = 0 - 1
-const MESH_VERSION = 0x2AAB9A01
+const MESH_VERSION = 0x2AAB9A02
 const BIN_COUNT = 8
 const BINS_BYTES = 3 * BIN_COUNT * 52    // the bins of three axes: a box (48 bytes) and a count each
 const DESIRED_TRIANGLES_PER_LEAF = 4
@@ -72,6 +73,7 @@ struct MeshDef {
     use_median_split: bool // faster to build; good for grids
     identify_edges: bool   // compute the adjacency flags
     clockwise_winding: bool
+    sdf_spacing: float     // a closed mesh's signed distance field, its cell's side; 0 for none (#415)
 }
 
 struct MeshTriangle {
@@ -123,6 +125,15 @@ struct MeshData {
     material_offset: int
     material_count: int
     flags_offset: int
+    // The signed distance field (#415): sdf_x by sdf_y by sdf_z f32
+    // distances at the points sdf_lower + sdf_spacing (i, j, k), x
+    // fastest, negative inside; sdf_offset 0 when the mesh has none.
+    sdf_offset: int
+    sdf_x: int
+    sdf_y: int
+    sdf_z: int
+    sdf_lower: Vec3
+    sdf_spacing: float
 }
 
 // Mesh data reused at a scale, which may be non-uniform and mirrored.
@@ -172,7 +183,7 @@ struct PlaneResult {
 mesh_def() -> MeshDef {
     return MeshDef { vertices: null, stride: 0, indices: null, material_indices: null, weld_tolerance: 0.0,
                      vertex_count: 0, triangle_count: 0, weld_vertices: false, use_median_split: false,
-                     identify_edges: true, clockwise_winding: false }
+                     identify_edges: true, clockwise_winding: false, sdf_spacing: 0.0 }
 }
 
 mesh(data: *MeshData, scale: Vec3) -> Mesh { return Mesh { data: data, scale: scale } }
@@ -322,6 +333,19 @@ mesh_bytes_valid(m: *MeshData, available: int) -> bool {
     if basics.section_fits(m.triangle_offset, m.triangle_count, sizeof(MeshTriangle), n) == false { return false }
     if basics.section_fits(m.material_offset, m.triangle_count, 4, n) == false { return false }
     if basics.section_fits(m.flags_offset, m.triangle_count, 4, n) == false { return false }
+    if m.sdf_offset != 0 {
+        if m.sdf_x < 2 || m.sdf_y < 2 || m.sdf_z < 2 { return false }
+        if (m.sdf_x as long) * (m.sdf_y as long) * (m.sdf_z as long) > (MAX_SDF_POINTS as long) { return false }
+        if math.is_valid_float(m.sdf_spacing) == false || m.sdf_spacing <= 0.0 || math.is_valid_vec3(m.sdf_lower) == false { return false }
+        if basics.section_fits(m.sdf_offset, m.sdf_x * m.sdf_y * m.sdf_z, 4, n) == false { return false }
+        // Finite, or a contact would carry a NaN.
+        values = mesh_sdf_values(m)
+        i = 0
+        while i < m.sdf_x * m.sdf_y * m.sdf_z {
+            if math.is_valid_float(values[i] as float) == false { return false }
+            i = i + 1
+        }
+    }
     nodes = mesh_nodes(m)
     i = 0
     while i < m.node_count {
@@ -926,6 +950,7 @@ create_mesh(def: *MeshDef, degenerate_indices: ptr, degenerate_capacity: int) ->
     if def.stride != 0 && (def.stride < sizeof(Vec3) || 4096 < def.stride) { return null }
     if (def.stride & 3) != 0 { return null }
     if def.vertex_count < 3 || def.vertices == null || def.triangle_count <= 0 || def.indices == null { return null }
+    if math.is_valid_float(def.sdf_spacing) == false || def.sdf_spacing < 0.0 { return null }
     triangle_count = def.triangle_count
     vertex_count = def.vertex_count
     stride = def.stride
@@ -1108,6 +1133,12 @@ create_mesh(def: *MeshDef, degenerate_indices: ptr, degenerate_capacity: int) ->
         return null
     }
     if def.identify_edges { identify_edges(m) }
+    if def.sdf_spacing > 0.0 {
+        with_field = attach_sdf(m, def.sdf_spacing)
+        basics.free_bytes(m as ptr, m.byte_count)
+        if with_field == null { return null }
+        m = with_field
+    }
     m.hash = 0 as long
     m.hash = basics.hash_bytes(m as ptr, m.byte_count)
     return m
@@ -1641,6 +1672,293 @@ compute_mesh_mass(m: Mesh, density: float) -> MassData {
     unit_mass = volume / 6.0
     central = math.sub_mm(math.mul_sm(1.0 / 120.0, inertia), math.steiner(unit_mass, local_center))
     return MassData { mass: density * unit_mass, center: math.add(local_center, origin), inertia: math.mul_sm(density, central) }
+}
+
+// --- the signed distance field (#415) -------------------------------------------------------------
+//
+// PhysX 5.13 cooks a dynamic triangle mesh's signed distance field
+// (GuSDF.cpp) and collides another mesh's triangles against it
+// (GuContactMeshMesh.cpp). Here it is a dense grid of f32 distances over
+// the mesh's bounds and SDF_PADDING cells more, kept in the mesh's block
+// so a snapshot, a recording or a compound carries it. Each point holds
+// its distance to the nearest triangle, through the mesh's tree, signed
+// by the angle-weighted pseudo-normal of the nearest feature (face, edge
+// or vertex; Baerentzen and Aanaes, "Signed Distance Computation Using
+// the Angle Weighted Pseudonormal", 2005): exact for a closed mesh wound
+// one way, which a field is built for only. PhysX signs by winding
+// numbers, which also takes open meshes.
+
+const SDF_PADDING = 2
+// 64 MB of distances.
+const MAX_SDF_POINTS = 16777216
+
+// The nearest point of a mesh's surface to a point, in its own
+// coordinates: the triangle (in tree order), the feature of it
+// (triangle_manifold's FEATURE_*) and the squared distance.
+struct SdfNearest {
+    point: Vec3
+    distance_sq: float
+    triangle: int
+    feature: int
+}
+
+aabb_distance_sq(box: AABB, q: Vec3) -> float {
+    return math.distance_squared(q, math.clamp_vec3(q, box.lower, box.upper))
+}
+
+// The tree walked nearer child first, a subtree skipped once its box is
+// no nearer than the best so far. `stack` holds node_count ints.
+nearest_triangle(m: *MeshData, q: Vec3, stack: int[]) -> SdfNearest {
+    nodes = mesh_nodes(m)
+    triangles = mesh_triangles(m)
+    vertices = mesh_vertices(m)
+    best = SdfNearest { point: math.vec3_zero(), distance_sq: math.MAX_FLOAT, triangle: NULL_INDEX, feature: 0 }
+    count = 0
+    index = 0
+    while true {
+        n = nodes[index]
+        if aabb_distance_sq(node_aabb(n), q) < best.distance_sq {
+            if is_leaf(n) {
+                i = 0
+                while i < node_count(n) {
+                    triangle_index = n.triangle_offset + i
+                    t = triangles[triangle_index]
+                    found = triangle_manifold.closest_point_on_triangle(math.widen3(vertices[t.index1]), math.widen3(vertices[t.index2]),
+                                                                       math.widen3(vertices[t.index3]), q)
+                    d = math.distance_squared(found.point, q)
+                    if d < best.distance_sq {
+                        best = SdfNearest { point: found.point, distance_sq: d, triangle: triangle_index, feature: found.feature }
+                    }
+                    i = i + 1
+                }
+            } else {
+                near = index + 1
+                far = index + node_count(n)
+                if aabb_distance_sq(node_aabb(nodes[far]), q) < aabb_distance_sq(node_aabb(nodes[near]), q) {
+                    swap = near
+                    near = far
+                    far = swap
+                }
+                stack[count] = far
+                count = count + 1
+                index = near
+                continue
+            }
+        }
+        if count == 0 { break }
+        count = count - 1
+        index = stack[count]
+    }
+    return best
+}
+
+// The interior angle of a triangle at `at`, between its edges to b and c.
+corner_angle(at: Vec3, b: Vec3, c: Vec3) -> float {
+    u = math.normalize(math.sub(b, at))
+    v = math.normalize(math.sub(c, at))
+    // The hand-coded arctangent, the same on every platform (libm's is not).
+    return math.atan2_approx(math.length(math.cross(u, v)), math.dot(u, v))
+}
+
+edge_slot_key(i: int, j: int, vertex_count: long) -> long {
+    return (math.min_int(i, j) as long) * vertex_count + (math.max_int(i, j) as long)
+}
+
+// The field for a built mesh, in a new block: the mesh's bytes and the
+// distances after them. Null when the mesh is not closed or the grid
+// would pass MAX_SDF_POINTS.
+attach_sdf(m: *MeshData, spacing: float) -> *MeshData {
+    if is_mesh_closed(m) == false { return null }
+    pad = (SDF_PADDING as float) * spacing
+    lower = math.sub(m.bounds.lower, math.vec3(pad, pad, pad))
+    extent = math.sub(math.add(m.bounds.upper, math.vec3(pad, pad, pad)), lower)
+    // Whole cells over the padded bounds; a quotient a rounding past a
+    // whole number (1.2 / 0.05) adds none.
+    nx = (ceil(extent.x / spacing - 0.000001) as int) + 1
+    ny = (ceil(extent.y / spacing - 0.000001) as int) + 1
+    nz = (ceil(extent.z / spacing - 0.000001) as int) + 1
+    if nx < 2 || ny < 2 || nz < 2 || (nx as long) * (ny as long) * (nz as long) > (MAX_SDF_POINTS as long) { return null }
+    point_count = nx * ny * nz
+
+    // The pseudo-normals: the faces', each edge's two faces' summed, each
+    // vertex's faces' weighted by their angles at it.
+    triangles = mesh_triangles(m)
+    vertices = mesh_vertices(m)
+    triangle_count = m.triangle_count
+    vertex_count = m.vertex_count as long
+    face_block = basics.alloc(triangle_count * sizeof(Vec3))
+    faces = face_block as Vec3[]
+    vertex_block = basics.alloc(m.vertex_count * sizeof(Vec3))
+    vertex_normals = vertex_block as Vec3[]
+    edge_block = basics.alloc(3 * triangle_count * sizeof(Vec3))
+    edge_normals = edge_block as Vec3[]
+    edges = basics.map_create(3 * triangle_count)
+    edge_count = 0
+    volume = 0.0
+    i = 0
+    while i < triangle_count {
+        t = triangles[i]
+        v1 = math.widen3(vertices[t.index1])
+        v2 = math.widen3(vertices[t.index2])
+        v3 = math.widen3(vertices[t.index3])
+        volume = volume + math.scalar_triple_product(v1, v2, v3)
+        n = math.normalize(math.cross(math.sub(v2, v1), math.sub(v3, v1)))
+        faces[i] = n
+        vertex_normals[t.index1] = math.mul_add(vertex_normals[t.index1], corner_angle(v1, v2, v3), n)
+        vertex_normals[t.index2] = math.mul_add(vertex_normals[t.index2], corner_angle(v2, v3, v1), n)
+        vertex_normals[t.index3] = math.mul_add(vertex_normals[t.index3], corner_angle(v3, v1, v2), n)
+        k = 0
+        while k < 3 {
+            a = t.index1
+            b = t.index2
+            if k == 1 {
+                a = t.index2
+                b = t.index3
+            } else if k == 2 {
+                a = t.index3
+                b = t.index1
+            }
+            key = edge_slot_key(a, b, vertex_count)
+            slot = basics.map_get(&edges, key, NULL_INDEX)
+            if slot == NULL_INDEX {
+                slot = edge_count
+                edge_count = edge_count + 1
+                basics.map_set(&edges, key, slot)
+            }
+            edge_normals[slot] = math.add(edge_normals[slot], n)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    // A mesh wound inside out is the same solid: its normals point in.
+    outward = 1.0
+    if volume < 0.0 { outward = 0.0 - 1.0 }
+
+    // The block: the mesh's bytes, then the distances.
+    sdf_offset = align8(m.byte_count)
+    byte_count = sdf_offset + align8(point_count * 4)
+    f = basics.alloc(byte_count) as *MeshData
+    memcpy(f as ptr, m as ptr, m.byte_count)
+    f.byte_count = byte_count
+    f.sdf_offset = sdf_offset
+    f.sdf_x = nx
+    f.sdf_y = ny
+    f.sdf_z = nz
+    f.sdf_lower = lower
+    f.sdf_spacing = spacing
+    values = mesh_sdf_values(f)
+    stack_block = basics.alloc(m.node_count * 4)
+    stack = stack_block as int[]
+    z = 0
+    while z < nz {
+        y = 0
+        while y < ny {
+            x = 0
+            while x < nx {
+                q = math.add(lower, math.vec3(spacing * (x as float), spacing * (y as float), spacing * (z as float)))
+                near = nearest_triangle(m, q, stack)
+                t = triangles[near.triangle]
+                normal = faces[near.triangle]
+                feature = near.feature
+                if feature == triangle_manifold.FEATURE_VERTEX1 { normal = vertex_normals[t.index1] }
+                else if feature == triangle_manifold.FEATURE_VERTEX2 { normal = vertex_normals[t.index2] }
+                else if feature == triangle_manifold.FEATURE_VERTEX3 { normal = vertex_normals[t.index3] }
+                else if feature == triangle_manifold.FEATURE_EDGE1 { normal = edge_normals[basics.map_get(&edges, edge_slot_key(t.index1, t.index2, vertex_count), 0)] }
+                else if feature == triangle_manifold.FEATURE_EDGE2 { normal = edge_normals[basics.map_get(&edges, edge_slot_key(t.index2, t.index3, vertex_count), 0)] }
+                else if feature == triangle_manifold.FEATURE_EDGE3 { normal = edge_normals[basics.map_get(&edges, edge_slot_key(t.index3, t.index1, vertex_count), 0)] }
+                distance = math.sqrt_float(near.distance_sq)
+                if outward * math.dot(math.sub(q, near.point), normal) < 0.0 { distance = 0.0 - distance }
+                values[(z * ny + y) * nx + x] = distance as f32
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    basics.free_bytes(stack_block, m.node_count * 4)
+    basics.map_destroy(&edges)
+    basics.free_bytes(edge_block, 3 * triangle_count * sizeof(Vec3))
+    basics.free_bytes(vertex_block, m.vertex_count * sizeof(Vec3))
+    basics.free_bytes(face_block, triangle_count * sizeof(Vec3))
+    return f
+}
+
+// A copy of a mesh with a field of `spacing` (a built-in mesh's, which
+// takes no def), its own to destroy; the mesh given is left as it was.
+// Null when the mesh is not closed, the spacing not positive or the grid
+// too large.
+add_mesh_sdf(m: *MeshData, spacing: float) -> *MeshData {
+    if m == null || math.is_valid_float(spacing) == false || spacing <= 0.0 { return null }
+    base = m
+    stripped = null as *MeshData
+    if m.sdf_offset != 0 {
+        // Its own field dropped first.
+        stripped = basics.alloc(m.sdf_offset) as *MeshData
+        memcpy(stripped as ptr, m as ptr, m.sdf_offset)
+        stripped.byte_count = m.sdf_offset
+        stripped.sdf_offset = 0
+        base = stripped
+    }
+    f = attach_sdf(base, spacing)
+    if stripped != null { basics.free_bytes(stripped as ptr, stripped.byte_count) }
+    if f == null { return null }
+    f.hash = 0 as long
+    f.hash = basics.hash_bytes(f as ptr, f.byte_count)
+    return f
+}
+
+mesh_sdf_values(m: *MeshData) -> f32[] { return ((m as ptr) + m.sdf_offset) as f32[] }
+
+has_mesh_sdf(m: *MeshData) -> bool { return m.sdf_offset != 0 }
+
+// A point's distance to the mesh's surface from its field and the
+// gradient there, in the mesh's own coordinates (unscaled): trilinear in
+// the cell holding it. Outside the field's box, the box's nearest point's
+// value plus the distance to it, pointing away from the box, as PhysX's
+// CollisionSDF::dist does.
+struct SdfSample {
+    distance: float
+    gradient: Vec3
+}
+
+sample_mesh_sdf(m: *MeshData, p: Vec3) -> SdfSample {
+    h = m.sdf_spacing
+    upper = math.add(m.sdf_lower, math.vec3(h * ((m.sdf_x - 1) as float), h * ((m.sdf_y - 1) as float), h * ((m.sdf_z - 1) as float)))
+    q = math.clamp_vec3(p, m.sdf_lower, upper)
+    outside = math.distance(p, q)
+    g = math.mul_sv(1.0 / h, math.sub(q, m.sdf_lower))
+    x0 = math.clamp_int(floor(g.x) as int, 0, m.sdf_x - 2)
+    y0 = math.clamp_int(floor(g.y) as int, 0, m.sdf_y - 2)
+    z0 = math.clamp_int(floor(g.z) as int, 0, m.sdf_z - 2)
+    fx = g.x - (x0 as float)
+    fy = g.y - (y0 as float)
+    fz = g.z - (z0 as float)
+    values = mesh_sdf_values(m)
+    row = m.sdf_x
+    slab = m.sdf_x * m.sdf_y
+    base = z0 * slab + y0 * row + x0
+    c000 = values[base] as float
+    c100 = values[base + 1] as float
+    c010 = values[base + row] as float
+    c110 = values[base + row + 1] as float
+    c001 = values[base + slab] as float
+    c101 = values[base + slab + 1] as float
+    c011 = values[base + slab + row] as float
+    c111 = values[base + slab + row + 1] as float
+    c00 = c000 + fx * (c100 - c000)
+    c10 = c010 + fx * (c110 - c010)
+    c01 = c001 + fx * (c101 - c001)
+    c11 = c011 + fx * (c111 - c011)
+    c0 = c00 + fy * (c10 - c00)
+    c1 = c01 + fy * (c11 - c01)
+    distance = c0 + fz * (c1 - c0)
+    // The trilinear form's derivatives along each axis.
+    dx = (1.0 - fy) * (1.0 - fz) * (c100 - c000) + fy * (1.0 - fz) * (c110 - c010) + (1.0 - fy) * fz * (c101 - c001) + fy * fz * (c111 - c011)
+    dy = (1.0 - fx) * (1.0 - fz) * (c010 - c000) + fx * (1.0 - fz) * (c110 - c100) + (1.0 - fx) * fz * (c011 - c001) + fx * fz * (c111 - c101)
+    dz = (1.0 - fx) * (1.0 - fy) * (c001 - c000) + fx * (1.0 - fy) * (c101 - c100) + (1.0 - fx) * fy * (c011 - c010) + fx * fy * (c111 - c110)
+    gradient = math.mul_sv(1.0 / h, math.vec3(dx, dy, dz))
+    if outside > 0.0 { gradient = math.mul_sv(1.0 / outside, math.sub(p, q)) }
+    return SdfSample { distance: distance + outside, gradient: gradient }
 }
 
 overlap_mesh_on(stack_block: ptr, sh: Mesh, shape_transform: Transform, proxy: ShapeProxy) -> bool {

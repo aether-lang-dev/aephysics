@@ -3676,3 +3676,62 @@ ring lay flat.
 
 The determinism trace is unchanged (1341 lines): none of its scenes has
 a mesh with more than 256 triangles under a shape.
+
+## Mesh against mesh through a signed distance field (2026-12-16, #415)
+
+PhysX 5.13 collides a triangle mesh with another mesh only when one
+carries a signed distance field (`contactMeshMesh`; mesh against height
+field is GPU only). Here a closed mesh cooks a dense field
+(`MeshDef.sdf_spacing`, `mesh.add_mesh_sdf`) in its block, and the other
+surface's triangles (a static or moving mesh, or a height field) are
+searched for their deepest point in it, as `sdfMeshCollision` does with
+one field. Before, two surfaces never collided: a dynamic mesh fell
+through a track mesh or terrain.
+
+The field (tests/test_mesh_sdf.ae): a box mesh's is the box's own signed
+distance at every grid point within 1e-5 (its float vertices); a torus
+mesh's (96 by 48) the torus's within its tessellation (0.00283 against
+the polygons' 0.00281), signed right at every point off the surface,
+and between grid points within that and a twentieth of a cell. Cooking
+the 2,304-triangle ring of the bench (unoptimised build):
+
+| cell | grid | bytes | time |
+|---|---|---|---|
+| 4 cm | 36 x 36 x 10 | 50 KB | 63 ms |
+| 2 cm | 66 x 66 x 15 | 255 KB | 314 ms |
+| 1 cm | 126 x 126 x 25 | 1,550 KB | 1,750 ms |
+
+The contact (tests/test_sdf_contact.ae): a box mesh with a field rests on
+a grid mesh of 10 cm cells where a box hull does, level, and dropped on
+an edge settles flat; a ring with a 2 cm field rests flat on the grid
+and on a height field at 0.105 (its tube's radius and the 5 mm rest
+offset); two field boxes stack. Reducing each patch by its widest points
+alone (as a convex shape's clusters are) let the ring sink to 0.067: on a
+curved surface the widest contacts are the shallow ones at the tube's
+sides. PhysX keeps the deepest of each quarter of a patch, and so does
+this.
+
+Cost (bench/mesh_body.ae, the same 64 rings, one run, the machine
+busier than for the table above, so read the rows against each other):
+
+| ring | ground | flat ms a step | manifolds, points a ring | tumbling ms a step |
+|---|---|---|---|---|
+| 16 capsules | box hull | 0.289 | 16, 32 | 0.331 |
+| mesh 48 x 24 | box hull | 4.856 | 65, 261 | 3.716 |
+| 16 capsules | grid mesh | 1.455 | 16, 64 | 1.387 |
+| mesh 48 x 24, 2 cm field | grid mesh | 0.161 | 1, 4 | 0.457 |
+
+On the grid the field ring is the cheapest: its contacts with the
+ground's triangles fold into one patch of four points lying flat, where
+each capsule against the grid is a mesh contact of its own. Tumbling, a
+ring touching on its side spreads over several patches (10 manifolds).
+
+Fail checks: 13 mutants of the field, the contact and the pairing, each
+caught by the two tests (a face normal for every feature, inside out not
+turned, no rounding tolerance, a NaN let through, no inverse scale, the
+distance not scaled, no splitting, the split normal not turned, no field
+pairs, a gradient ignoring y, the widest-points cull, no descent, fields
+pairing any two surfaces).
+
+The determinism trace is unchanged (1341 lines): no scene of it has two
+surfaces meeting.

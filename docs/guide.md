@@ -260,15 +260,39 @@ centre and inertia from its triangles at the shape's density, as a hull
 does; one wound inside out is the same solid. An open mesh bounds nothing
 and gives no mass. A ring, a chair or a crate's shell can then fall, roll
 and rest as one concave shape: a ring dropped around a pole falls past
-it, where a convex hull of it would sit on the pole's top. It still
-touches only the convex kinds above, never another mesh or height field,
-and the continuous pass never sweeps it (PhysX gives a mesh no thickness
-for its sweep either), so a fast one can pass through a thin wall. Each
-triangle near what it touches is a contact to solve, so a ring of 2,304
-triangles lying flat costs several convex bodies; see
+it, where a convex hull of it would sit on the pole's top. It touches
+the convex kinds above, and another mesh or a height field only through
+a signed distance field (below). The continuous pass never sweeps it
+(PhysX gives a mesh no thickness for its sweep either), so a fast one can
+pass through a thin wall. Each triangle near what it touches is a contact
+to solve, so a ring of 2,304 triangles lying flat costs several convex
+bodies; see
 [bench/RESULTS.md](../bench/RESULTS.md#dynamic-meshes-2026-12-16-415).
 Edges pair by vertex index, so a mesh whose triangles carry their own
 copies of a vertex wants `weld_vertices` to be closed.
+
+**A mesh's signed distance field (#415).** Debris resting on a track
+mesh, a prop on terrain: two surfaces collide when one is a mesh with a
+signed distance field, as PhysX 5.13 collides a mesh only with an SDF
+mesh (it has no other CPU path for a mesh pair). `MeshDef.sdf_spacing`
+(0 by default) cooks the field with the mesh, or
+`mesh.add_mesh_sdf(data, spacing)` gives a built mesh (the built-in
+torus, box and wave) a copy with one. The field is a dense grid of
+distances over the mesh's bounds and two cells more, kept in the mesh's
+block (so snapshots, recordings and compounds carry it), each point's
+distance signed by the nearest feature's pseudo-normal: only a closed
+mesh takes one, and `add_mesh_sdf` answers null otherwise. The cell's
+side sets what the field resolves: a fifth of the thinnest part is a
+good start (2 cm for a ring with a 10 cm tube). The other surface's
+triangles under the field mesh's bounds are searched for their deepest
+point in the field (large ones split, up to 8 levels), the contacts
+grouped by normal and each group kept to four points, the deepest of
+each quarter of the patch. Two fields meeting (debris on debris) take
+the lower shape id's triangles against the other's field, one way; PhysX
+samples both ways. A field mesh at a non-uniform scale reads its field
+through the inverse scale with distances at the smallest factor, as
+PhysX does, which is approximate. `mesh.sample_mesh_sdf(data, point)`
+reads a field's distance and gradient in the mesh's own coordinates.
 
 **A mesh's edges (#380).** `mesh_def()` identifies a mesh's edges by
 default (`identify_edges`), as PhysX's cooking computes a mesh's active
@@ -2633,6 +2657,14 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   strip at its edge, and fell through to 41 m below; a ring lying flat
   (about a thousand triangles under the ground's bounds) sank. Both now
   rest, the box level. See [Shapes](#shapes).
+- **Mesh against mesh through a signed distance field** (#415). Box3D
+  collides no mesh with another mesh or height field. As PhysX 5.13
+  does, a closed mesh can cook a signed distance field, and another
+  surface's triangles are searched for their deepest point in it, so a
+  dynamic mesh rests on a static mesh or a height field and field meshes
+  stack. The field is signed by pseudo-normals where PhysX uses winding
+  numbers (ours are closed already), and a patch keeps the deepest point
+  of each quarter as PhysX's does. See [Shapes](#shapes).
 - **Mesh contacts skip proven empty rooms** (#388). A mesh contact keeps
   the triangles near its shape and walks the mesh's tree again when the
   shape leaves that box, as Box3D's does, which a fast shape does every
