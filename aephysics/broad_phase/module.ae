@@ -47,7 +47,7 @@ exports (
     BroadPhase, PairVisitors, Capacity,
     BODY_STATIC, BODY_KINEMATIC, BODY_DYNAMIC, BODY_TYPE_COUNT, TREE_MEMBER, TREE_COUNT, NULL_INDEX,
     proxy_type, proxy_id, proxy_key,
-    create_broad_phase, destroy_broad_phase, broad_phase_tree,
+    create_broad_phase, destroy_broad_phase, broad_phase_tree, save_aggregates, load_aggregates,
     broad_phase_create_proxy, broad_phase_destroy_proxy, broad_phase_move_proxy,
     broad_phase_mark_proxy_moved, broad_phase_mark_proxy_moved_serial, broad_phase_get_shape_index,
     broad_phase_test_overlap, broad_phase_get_aabb,
@@ -252,7 +252,26 @@ destroy_broad_phase(bp: *BroadPhase) {
         i = i + 1
     }
     basics.free_bytes(bp.trees, TREE_COUNT * sizeof(DynamicTree))
+    free_aggregates(bp)
     dynamic_tree.tree_destroy(&bp.aggregate_tree)
+    basics.map_destroy(&bp.record_map)
+    basics.free_bytes(bp.found, bp.found_capacity * 4)
+    basics.set_destroy(&bp.pair_set)
+    basics.free_bytes(bp.moved_siblings, bp.moved_capacity * 4)
+    basics.free_bytes(bp.pair_keys, bp.pair_key_capacity * 8)
+    basics.free_bytes(bp.stack, STACK_SIZE * 4)
+    basics.free_bytes(bp.pair_stack, 2 * STACK_SIZE * 4)
+    basics.free_bytes(bp.seeds, 2 * CROSS_PASS_COUNT * CROSS_SEED_COUNT * 4)
+    basics.free_bytes(bp.queue, 4 * CROSS_SEED_COUNT * 4)
+    basics.free_bytes(bp.candidates, 2 * CANDIDATE_BATCH * 4)
+    basics.free_bytes(bp.candidate_keys, CANDIDATE_BATCH * 8)
+    basics.free_bytes(bp.candidate_hashes, CANDIDATE_BATCH * 4)
+    memset(bp as ptr, 0, sizeof(BroadPhase))
+}
+
+// Every aggregate's slot, its members' maps and the records freed (the
+// aggregate tree and the record map stay, emptied by the caller).
+free_aggregates(bp: *BroadPhase) {
     aggregates = bp.aggregates as Aggregate[]
     i = 0
     while i < bp.aggregate_count {
@@ -273,19 +292,133 @@ destroy_broad_phase(bp: *BroadPhase) {
         i = i + 1
     }
     basics.free_bytes(bp.records, bp.record_capacity * sizeof(AggregatePair))
-    basics.map_destroy(&bp.record_map)
-    basics.free_bytes(bp.found, bp.found_capacity * 4)
-    basics.set_destroy(&bp.pair_set)
-    basics.free_bytes(bp.moved_siblings, bp.moved_capacity * 4)
-    basics.free_bytes(bp.pair_keys, bp.pair_key_capacity * 8)
-    basics.free_bytes(bp.stack, STACK_SIZE * 4)
-    basics.free_bytes(bp.pair_stack, 2 * STACK_SIZE * 4)
-    basics.free_bytes(bp.seeds, 2 * CROSS_PASS_COUNT * CROSS_SEED_COUNT * 4)
-    basics.free_bytes(bp.queue, 4 * CROSS_SEED_COUNT * 4)
-    basics.free_bytes(bp.candidates, 2 * CANDIDATE_BATCH * 4)
-    basics.free_bytes(bp.candidate_keys, CANDIDATE_BATCH * 8)
-    basics.free_bytes(bp.candidate_hashes, CANDIDATE_BATCH * 4)
-    memset(bp as ptr, 0, sizeof(BroadPhase))
+    bp.aggregates = null
+    bp.aggregate_count = 0
+    bp.aggregate_capacity = 0
+    bp.aggregate_free = NULL_INDEX
+    bp.member_owner = null
+    bp.member_slot = null
+    bp.member_fresh = null
+    bp.member_capacity = 0
+    bp.records = null
+    bp.record_count = 0
+    bp.record_capacity = 0
+    bp.record_free = NULL_INDEX
+}
+
+// The aggregates as a snapshot keeps them: the slots (free ones chained as
+// they are, so ids made after a load match the saved world's) and each
+// one's members in order. Its records and the aggregate tree are not
+// kept: a load starts them over, which finds the same pairs (see
+// load_aggregates).
+save_aggregates(bp: *BroadPhase) -> (ptr, int) {
+    ints = 2
+    i = 0
+    while i < bp.aggregate_count {
+        ints = ints + 3 + math.max_int(aggregate_at(bp, i).member_count, 0)
+        i = i + 1
+    }
+    byte_count = ints * 4
+    block = basics.alloc(byte_count)
+    out = block as int[]
+    out[0] = bp.aggregate_count
+    out[1] = bp.aggregate_free
+    at = 2
+    i = 0
+    while i < bp.aggregate_count {
+        a = aggregate_at(bp, i)
+        out[at] = a.member_count
+        out[at + 1] = 0
+        if a.self_collision { out[at + 1] = 1 }
+        out[at + 2] = a.next_free
+        at = at + 3
+        members = a.members as int[]
+        k = 0
+        while k < a.member_count {
+            out[at] = members[k]
+            at = at + 1
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return block, byte_count
+}
+
+// Saved aggregates put in place of the broad phase's own, after the
+// members' tree they name was loaded. With no records, a member pair is a
+// candidate the first time one side moves and the two overlap, which is
+// what a proxy outside any aggregate gives (the pair set screens the
+// pairs that have a contact), so no member needs to be fresh; each
+// aggregate is reset, which places its box at the next update. False for
+// bytes that do not hold aggregates of this tree (the broad phase is then
+// left with none).
+load_aggregates(bp: *BroadPhase, block: ptr, byte_count: int) -> bool {
+    free_aggregates(bp)
+    dynamic_tree.tree_destroy(&bp.aggregate_tree)
+    made = dynamic_tree.tree_create(16)
+    copy_tree(&bp.aggregate_tree, made)
+    basics.map_clear(&bp.record_map)
+    bp.pending_reset = false
+    if byte_count < 8 || byte_count % 4 != 0 { return false }
+    ints = byte_count / 4
+    data = block as int[]
+    count = data[0]
+    if count < 0 || count > ints { return false }
+    member_tree = broad_phase_tree(bp, TREE_MEMBER)
+    ensure_member_maps(bp, math.max_int(member_tree.proxy_capacity - 1, 0))
+    owners = bp.member_owner as int[]
+    k = 0
+    while k < bp.member_capacity {
+        owners[k] = NULL_INDEX
+        k = k + 1
+    }
+    at = 2
+    i = 0
+    while i < count {
+        if at + 3 > ints { return false }
+        member_count = data[at]
+        index = create_aggregate(bp, data[at + 1] != 0)
+        if index != i { return false }
+        a = aggregate_at(bp, i)
+        if member_count < 0 {
+            a.member_count = 0 - 1
+            a.next_free = data[at + 2]
+            if a.next_free < NULL_INDEX || a.next_free >= count { return false }
+            at = at + 3
+        } else {
+            at = at + 3
+            if member_count > ints - at { return false }
+            a.members = basics.alloc(math.max_int(member_count, 1) * 4)
+            a.member_capacity = math.max_int(member_count, 1)
+            members = a.members as int[]
+            slots = bp.member_slot as int[]
+            fresh_flags = bp.member_fresh as int[]
+            k = 0
+            while k < member_count {
+                id = data[at + k]
+                if dynamic_tree.tree_proxy_in_use(member_tree, id) == false || owners[id] != NULL_INDEX { return false }
+                members[k] = id
+                owners[id] = i
+                slots[id] = k
+                fresh_flags[id] = 0
+                k = k + 1
+            }
+            a.member_count = member_count
+            a.reset = member_count > 0
+            if a.reset { bp.pending_reset = true }
+            at = at + member_count
+        }
+        i = i + 1
+    }
+    bp.aggregate_free = data[1]
+    if bp.aggregate_free < NULL_INDEX || bp.aggregate_free >= count || at != ints { return false }
+    // Every live member proxy belongs to one of them.
+    k = 0
+    while k < member_tree.proxy_capacity {
+        if dynamic_tree.tree_proxy_in_use(member_tree, k) && owners[k] == NULL_INDEX { return false }
+        k = k + 1
+    }
+    return true
 }
 
 // A shape's proxy in the tree of its body's type, at its fat box (single
@@ -1314,7 +1447,34 @@ update_broad_phase_pairs(bp: *BroadPhase, visitors: PairVisitors, has_compounds:
 
 validate_broad_phase(bp: *BroadPhase) -> bool {
     return dynamic_tree.tree_validate(broad_phase_tree(bp, BODY_DYNAMIC)) && dynamic_tree.tree_validate(broad_phase_tree(bp, BODY_KINEMATIC)) &&
-           dynamic_tree.tree_validate(broad_phase_tree(bp, TREE_MEMBER))
+           dynamic_tree.tree_validate(broad_phase_tree(bp, TREE_MEMBER)) && dynamic_tree.tree_validate(&bp.aggregate_tree) && validate_aggregates(bp)
+}
+
+// Each member's maps name its aggregate and its place there, and an
+// aggregate with members has its box in the aggregate tree unless a reset
+// waits for the next update to place it.
+validate_aggregates(bp: *BroadPhase) -> bool {
+    member_tree = broad_phase_tree(bp, TREE_MEMBER)
+    owners = bp.member_owner as int[]
+    slots = bp.member_slot as int[]
+    members_seen = 0
+    i = 0
+    while i < bp.aggregate_count {
+        a = aggregate_at(bp, i)
+        if a.member_count > 0 {
+            if a.proxy == NULL_INDEX && a.reset == false { return false }
+            members = a.members as int[]
+            k = 0
+            while k < a.member_count {
+                id = members[k]
+                if dynamic_tree.tree_proxy_in_use(member_tree, id) == false || owners[id] != i || slots[id] != k { return false }
+                k = k + 1
+            }
+            members_seen = members_seen + a.member_count
+        }
+        i = i + 1
+    }
+    return members_seen == dynamic_tree.tree_get_proxy_count(member_tree)
 }
 
 validate_no_moved(bp: *BroadPhase) -> bool {
