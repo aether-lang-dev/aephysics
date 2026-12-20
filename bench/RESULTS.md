@@ -3888,3 +3888,38 @@ pair (2 fail), one way (2), the gradient everywhere (2), the reduction's
 tolerance at 1e-6 (1), no compound against mesh pairing (4). The
 determinism trace is unchanged (1346 lines): no scene of it has a field
 pair.
+
+## Static-only queries among moving bodies (2026-12-20, #423)
+
+ae3d's feet cast ground, ceiling and inside probes in a world of animated
+and falling bodies. A visitor could reject the moving hits, but the query
+had walked every broad-phase tree and tested their shapes first. PhysX
+gives a query `PxQueryFlag::eSTATIC` and `eDYNAMIC` to pick its pruners;
+here a `QueryFilter` carries `body_kinds`, and a world query walks only
+the trees of the kinds it asks for (the aggregates' members' tree, which
+holds both moving kinds, when either is asked for, its shapes then
+checked by kind). 0 is every kind, the default, so every existing caller
+walks what it walked.
+
+bench/static_rays.ae: 2,000 boxes on a 60 m slab with a wave mesh and 400
+static kerbs; each frame 200 rays 1.5 m long down from 0.5 m, the
+closest static hit, 300 frames:
+
+| | ms a frame | tree nodes a ray |
+|---|---|---|
+| every tree walked, moving bodies rejected in the visitor | 0.099 | 21.8 |
+| `body_kinds = QUERY_STATIC` | 0.037 | 7.0 |
+
+The two agree on all 60,000 rays. With only the slab and the wave mesh
+static (no kerbs) the rays cost 0.019 ms against 0.075. ae3d measured the
+same kind of change through a copied static scene (#197): its feet went
+from 1.451 to 0.314 ms a frame; this gives that without the copy, on the
+live world.
+
+Tests (tests/test_background.ae, 51 checks): static, kinematic, dynamic
+and both moving kinds against the visitor's rejection, bit for bit, over
+a dense dynamic tree and aggregate members, before and after a static
+ground is added, moved and removed. Fail checks: every tree walked (7
+fail, the node counts), every shape of the members' tree visited (1
+fail, the kinematic rays: 380 of 400). Recordings write the filter's
+kinds (major version 13).
