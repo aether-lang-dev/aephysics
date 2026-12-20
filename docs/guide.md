@@ -330,9 +330,10 @@ and gives no mass. A ring, a chair or a crate's shell can then fall, roll
 and rest as one concave shape: a ring dropped around a pole falls past
 it, where a convex hull of it would sit on the pole's top. It touches
 the convex kinds above, and another mesh or a height field only through
-a signed distance field (below). The continuous pass never sweeps it
-(PhysX gives a mesh no thickness for its sweep either), so a fast one can
-pass through a thin wall. Each triangle near what it touches is a contact
+a signed distance field (below). A fast one is swept by its own
+triangles (see [Where aephysics goes past
+Box3D](#where-aephysics-goes-past-box3d)), so it does not pass through a
+thin wall or a floor. Each triangle near what it touches is a contact
 to solve, so a ring of 2,304 triangles lying flat costs several convex
 bodies; see
 [bench/RESULTS.md](../bench/RESULTS.md#dynamic-meshes-2026-12-16-415).
@@ -2743,6 +2744,26 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   the ones with no triangle in it for all its shapes. The result is the
   same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
   meshes: the sweep's 0.43 ms a step fell to 0.08.
+- **Fast dynamic meshes are swept** (#415). Box3D has no dynamic mesh, and
+  PhysX sweeps a convex shape against a mesh triangle by triangle but
+  leaves a mesh against a mesh unswept. Here a fast mesh sweeps its own
+  triangles, only those that can reach what it would hit: against a convex
+  shape directly, against a mesh, a height field or a compound triangle by
+  triangle (a mesh without a field only against convex shapes, since it
+  meets surfaces only through a field). If a triangle already touches the
+  target at the start of the step, the mesh is in contact and the solver
+  holds it; then only the mesh's core is swept, a sphere around its
+  centroid of half its least extent (Box2D v3.1's fallback), so the far
+  side of the mesh never stops it buried. A mesh counts as fast as a hull
+  does, by half its least thickness (the chord inwards from each
+  triangle along its normal, through its field; without a field, its
+  centroid's distance to its surface; a flat mesh is always swept). A
+  0.5 m box mesh at 10 m/s fell through a 5 cm slab and at 320 m/s through
+  every floor; now it stops on each at up to 640 m/s. 64 rings of 2,304
+  triangles rolling on a grid mesh spend 3.2 ms a step in the sweep; see
+  [bench/RESULTS.md](../bench/RESULTS.md#fast-dynamic-meshes-2026-12-20-415).
+  A corner-first landing still sinks into a mesh or a height field before
+  the contact holds it (#431).
 - **Dynamic meshes, and no triangle cap** (#415). Box3D's meshes are
   static, and a mesh contact takes at most 256 triangles under the
   other shape's bounds. Here a closed mesh can be a dynamic body's shape,

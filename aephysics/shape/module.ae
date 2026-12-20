@@ -42,7 +42,7 @@ exports (
     compute_shape_aabb, compute_fat_shape_aabb, compute_swept_shape_aabb, get_shape_centroid,
     get_shape_area, get_shape_projected_area, compute_shape_mass, mass_data_combine, mass_data_remove, compute_shape_extent,
     ray_cast_shape, shape_cast_shape, overlap_shape, collide_mover, make_shape_proxy,
-    farthest_point_on_aabb, shape_time_of_impact, shape_surface_time_of_impact, shape_has_triangle_in
+    farthest_point_on_aabb, shape_time_of_impact, shape_surface_time_of_impact, shape_moving_mesh_time_of_impact, shape_has_triangle_in
 )
 
 const SHAPE_SPHERE = 0
@@ -321,6 +321,8 @@ compute_swept_shape_aabb(shape: *Shape, sweep: Sweep, time: float) -> AABB {
     if kind == SHAPE_ROUNDED_BOX { return rounded_box.compute_swept_box_aabb(shape.box, shape.rounding, xf1, xf2) }
     if kind == SHAPE_HULL { return hull.compute_swept_hull_aabb(shape.hull, xf1, xf2) }
     if kind == SHAPE_SPHERE { return sphere.compute_swept_sphere_aabb(shape.sphere, xf1, xf2) }
+    // A moving mesh's bounds at both ends (#415).
+    if kind == SHAPE_MESH { return math.aabb_union(compute_shape_aabb(shape, xf1), compute_shape_aabb(shape, xf2)) }
     return AABB { lower: xf1.p, upper: xf1.p }
 }
 
@@ -447,11 +449,11 @@ compute_shape_extent(shape: *Shape, local_center: Vec3) -> ShapeExtent {
     if kind == SHAPE_CONE { return cone.compute_cone_extent(shape.capsule, shape.rounding, local_center) }
     if kind == SHAPE_ROUNDED_BOX { return rounded_box.compute_box_extent(shape.box, shape.rounding, local_center) }
     if kind == SHAPE_MESH {
-        // Needed for a kinematic mesh to sleep. On a dynamic body it only
-        // decides whether the body's other shapes are swept: the
-        // continuous pass never sweeps a mesh (PhysX's CCD threshold for
-        // one is 0, its triangles having no thickness).
-        return aabb_extent(mesh.compute_mesh_aabb(shape.mesh.data, math.transform_identity(), shape.mesh.scale), local_center)
+        // Half its least thickness, as a hull's inner radius (#415): how
+        // far a dynamic mesh moves in a step before it is swept.
+        extent = aabb_extent(mesh.compute_mesh_aabb(shape.mesh.data, math.transform_identity(), shape.mesh.scale), local_center)
+        extent.min_extent = mesh.compute_mesh_least_extent(shape.mesh)
+        return extent
     }
     if kind == SHAPE_HEIGHT_FIELD {
         return aabb_extent(height_field.compute_height_field_aabb(shape.height_field, math.transform_identity()), local_center)
@@ -605,6 +607,12 @@ struct ImpactContext {
     is_sensor: bool
     compound_transform: Transform
     local_sweep_bounds_b: AABB     // B's swept bounds in the compound's frame
+    // A moving mesh's triangle as B (#415): a hit at the start only noted
+    // in `started` (the mesh's core is swept after), and mesh children
+    // skipped for a mesh without a field (no contact with them).
+    defer_start: bool
+    started: bool
+    skip_meshes: bool
 }
 
 var g_toi_points_b: ptr = null   // Vec3[2]: B's sphere or capsule points, safe from the children's
@@ -613,12 +621,18 @@ var g_toi_points_a: ptr = null   // Vec3[2]: a child's
 toi_points_a() -> ptr { return native.scratch(g_toi_points_a, 2 * sizeof(Vec3)) }
 var g_toi_triangle: ptr = null   // Vec3[3]: the triangle tried
 toi_triangle() -> ptr { return native.scratch(g_toi_triangle, 3 * sizeof(Vec3)) }
+var g_toi_moving_triangle: ptr = null   // Vec3[3]: a moving mesh's triangle, B (#415)
+toi_moving_triangle() -> ptr { return native.scratch(g_toi_moving_triangle, 3 * sizeof(Vec3)) }
+var g_toi_core: ptr = null       // Vec3[1]: a moving mesh's centroid, its core sphere's centre
+toi_core() -> ptr { return native.scratch(g_toi_core, sizeof(Vec3)) }
 
 toi_buffers_ready() {
     if g_toi_points_b == null {
         g_toi_points_b = basics.alloc(native.MAX_WORKERS * (2 * sizeof(Vec3)))
         g_toi_points_a = basics.alloc(native.MAX_WORKERS * (2 * sizeof(Vec3)))
         g_toi_triangle = basics.alloc(native.MAX_WORKERS * (3 * sizeof(Vec3)))
+        g_toi_moving_triangle = basics.alloc(native.MAX_WORKERS * (3 * sizeof(Vec3)))
+        g_toi_core = basics.alloc(native.MAX_WORKERS * sizeof(Vec3))
     }
 }
 
@@ -670,6 +684,8 @@ better_hit(ctx: *ImpactContext, output: TOIOutput) {
     if 0.0 < output.fraction && output.fraction < ctx.input.max_fraction {
         ctx.output = output
         ctx.input.max_fraction = output.fraction
+    } else if output.fraction == 0.0 && (output.state == distance.TOI_STATE_HIT || output.state == distance.TOI_STATE_OVERLAPPED) {
+        ctx.started = true
     }
 }
 
@@ -691,6 +707,8 @@ mesh_time_of_impact_visitor(a: Vec3, b: Vec3, c: Vec3, triangle_index: int, cont
     if 0.0 < output.fraction && output.fraction < ctx.input.max_fraction {
         ctx.output = output
         ctx.input.max_fraction = output.fraction
+    } else if output.fraction == 0.0 && ctx.defer_start {
+        ctx.started = true
     } else if output.fraction == 0.0 {
         // A hit at the start: the small sphere around B's centroid instead.
         fallback = ctx.input
@@ -740,11 +758,11 @@ compound_time_of_impact_visitor(c: *CompoundData, child_index: int, context: ptr
         // The sharp outer box, as a lone rounded box's (#353).
         ctx.input.proxy_a = rounded_box.proxy(child.box, 0.0, false)
         better_hit(ctx, distance.time_of_impact(&ctx.input))
-    } else if kind == SHAPE_MESH {
+    } else if kind == SHAPE_MESH && ctx.skip_meshes == false {
         mesh_ctx = ImpactContext { input: ctx.input, output: ctx.output, local_centroid_b: ctx.local_centroid_b,
                                    mesh_local_centroid_b1: math.vec3_zero(), mesh_local_centroid_b2: math.vec3_zero(),
                                    fallback_radius: ctx.fallback_radius, is_sensor: false, compound_transform: ctx.compound_transform,
-                                   local_sweep_bounds_b: ctx.local_sweep_bounds_b }
+                                   local_sweep_bounds_b: ctx.local_sweep_bounds_b, defer_start: ctx.defer_start, started: false, skip_meshes: false }
         mesh_world = math.mul_transforms(ctx.compound_transform, child.transform)
         xf_b1 = sweep_transform_start(ctx.input.sweep_b)
         xf_b2 = sweep_transform_end(ctx.input.sweep_b)
@@ -756,6 +774,7 @@ compound_time_of_impact_visitor(c: *CompoundData, child_index: int, context: ptr
             ctx.output = mesh_ctx.output
             ctx.input.max_fraction = mesh_ctx.input.max_fraction
         }
+        if mesh_ctx.started { ctx.started = true }
     }
     ctx.input.proxy_a = distance.shape_proxy(null, 0, 0.0)
     return true
@@ -815,8 +834,226 @@ shape_time_of_impact(shape_a: *Shape, shape_b: *Shape, sweep_a: Sweep, sweep_b: 
 shape_surface_time_of_impact(shape_a: *Shape, shape_b: *Shape, sweep_a: Sweep, sweep_b: Sweep, max_fraction: float, is_sensor_a: bool,
                              local_centroid_b: Vec3, min_extent_b: float, bounds: AABB) -> TOIOutput {
     toi_buffers_ready()
+    return surface_impact(shape_a, own_proxy(shape_b, toi_points_b()), sweep_a, sweep_b, max_fraction, is_sensor_a,
+                          local_centroid_b, min_extent_b, bounds, false, false).output
+}
+
+struct SurfaceImpact {
+    output: TOIOutput
+    started: bool
+}
+
+// --- a moving mesh swept (#415) ---------------------------------------------------------------------------------
+//
+// A dynamic mesh B moving fast against A. PhysX sweeps a convex shape
+// against a mesh triangle by triangle (GuCCDSweepConvexMesh.cpp,
+// SweepAnyShapeMesh, a moving mesh paired the other way round) and leaves
+// a mesh against a mesh or a height field unswept (UnimplementedSweep).
+// Here the moving mesh's own triangles are swept, those that can meet A:
+// A's bounds within the mesh's swept bounds (a convex A's swept bounds,
+// the bounds of a surface's triangles there), brought into the mesh's
+// frame at both ends of the sweep and grown by the turn between (a point
+// r from the centre turning by theta stays within 2 r theta of the box
+// over both end poses, as the solver's cull_meshes), cut to the mesh's
+// own bounds. Each triangle is swept as a convex B: against a convex A
+// directly, against a surface triangle by triangle, with the mesh's
+// centroid and least extent for B's culls. A triangle touching A at the
+// start means the mesh and A are in contact already, which the solver
+// keeps apart: then only the mesh's core is swept, a sphere around its
+// centroid of the surfaces' fallback radius (half its least extent),
+// as Box2D v3.1 sweeps a small circle around a convex shape's centroid
+// when its sweep starts in contact, so the mesh's far side never stops
+// it buried. A mesh without a field meets no mesh or height field (two
+// surfaces collide only through a field): those, and a compound's mesh
+// children, are passed over. No hit: SEPARATED at max_fraction.
+struct MovingMeshContext {
+    target: *Shape
+    proxy_a: ShapeProxy
+    convex: bool
+    sweep_a: Sweep
+    sweep_b: Sweep
+    xf_b1: Transform
+    xf_b2: Transform
+    max_fraction: float
+    is_sensor_a: bool
+    skip_meshes: bool
+    local_centroid_b: Vec3
+    min_extent_b: float
+    region: AABB                   // where A can be met, relative to the base
+    turn: float                    // the mesh's turn over the sweep
+    output: TOIOutput
+    hit: bool
+    started: bool
+}
+
+triangle_box(xf: Transform, a: Vec3, b: Vec3, c: Vec3) -> AABB {
+    p1 = math.transform_point(xf, a)
+    p2 = math.transform_point(xf, b)
+    p3 = math.transform_point(xf, c)
+    return AABB { lower: math.min_vec3(p1, math.min_vec3(p2, p3)), upper: math.max_vec3(p1, math.max_vec3(p2, p3)) }
+}
+
+moving_triangle_visitor(a: Vec3, b: Vec3, c: Vec3, triangle_index: int, context: ptr) -> bool {
+    ctx = context as *MovingMeshContext
+    // The triangle's own swept bounds, grown by its turn, against the
+    // region: the query's box is the region's over the whole mesh, most of
+    // whose triangles never come near it (a rolling ring's top). A surface
+    // takes the bounds over both end poses, as every shape's sweep against
+    // one does (compute_swept_shape_aabb).
+    centre = ctx.sweep_b.local_center
+    r = math.max_float(math.length(math.sub(a, centre)), math.max_float(math.length(math.sub(b, centre)), math.length(math.sub(c, centre))))
+    pad = 2.0 * r * ctx.turn
+    swept = math.aabb_union(triangle_box(ctx.xf_b1, a, b, c), triangle_box(ctx.xf_b2, a, b, c))
+    bounds = AABB { lower: math.sub(swept.lower, math.vec3(pad, pad, pad)), upper: math.add(swept.upper, math.vec3(pad, pad, pad)) }
+    if math.aabb_overlaps(bounds, ctx.region) == false { return true }
+    triangle = toi_moving_triangle() as Vec3[]
+    triangle[0] = a
+    triangle[1] = b
+    triangle[2] = c
+    proxy_b = distance.shape_proxy(toi_moving_triangle(), 3, 0.0)
+    output = ctx.output
+    if ctx.convex {
+        input = TOIInput { proxy_a: ctx.proxy_a, proxy_b: proxy_b, sweep_a: ctx.sweep_a, sweep_b: ctx.sweep_b, max_fraction: ctx.max_fraction }
+        output = distance.time_of_impact(&input)
+        if output.fraction == 0.0 && (output.state == distance.TOI_STATE_HIT || output.state == distance.TOI_STATE_OVERLAPPED) { ctx.started = true }
+    } else {
+        impact = surface_impact(ctx.target, proxy_b, ctx.sweep_a, ctx.sweep_b, ctx.max_fraction, ctx.is_sensor_a,
+                                ctx.local_centroid_b, ctx.min_extent_b, swept, true, ctx.skip_meshes)
+        if impact.started { ctx.started = true }
+        output = impact.output
+    }
+    if 0.0 < output.fraction && output.fraction < ctx.max_fraction {
+        ctx.output = output
+        ctx.max_fraction = output.fraction
+        ctx.hit = true
+    }
+    // In contact: the rest of the triangles can change nothing, the core's
+    // sweep is the answer.
+    return ctx.started == false
+}
+
+// The bounds of a surface's triangles a query visits, in the surface's
+// frame; `found` false when it visits none.
+struct ReachBounds {
+    box: AABB
+    found: bool
+}
+
+reach_bounds_visitor(a: Vec3, b: Vec3, c: Vec3, triangle_index: int, context: ptr) -> bool {
+    reach = context as *ReachBounds
+    box = AABB { lower: math.min_vec3(a, math.min_vec3(b, c)), upper: math.max_vec3(a, math.max_vec3(b, c)) }
+    if reach.found { reach.box = math.aabb_union(reach.box, box) } else { reach.box = box }
+    reach.found = true
+    return true
+}
+
+// A convex A's proxy for a sweep, as shape_time_of_impact makes it.
+sweep_proxy_a(shape_a: *Shape) -> ShapeProxy {
     kind_a = shape_a.kind
-    proxy_b = own_proxy(shape_b, toi_points_b())
+    if kind_a == SHAPE_CYLINDER { return cylinder.proxy(shape_a.capsule, 0.0, false) }
+    if kind_a == SHAPE_CONE { return cone.proxy(shape_a.capsule, 0.0, false) }
+    if kind_a == SHAPE_ROUNDED_BOX { return rounded_box.proxy(shape_a.box, 0.0, false) }
+    return make_shape_proxy(shape_a)
+}
+
+// The farthest any corner of `box` lies from c1 or c2.
+farthest_corner(box: AABB, c1: Vec3, c2: Vec3) -> float {
+    p1 = farthest_point_on_aabb(box, c1)
+    p2 = farthest_point_on_aabb(box, c2)
+    return math.max_float(math.length(math.sub(p1, c1)), math.length(math.sub(p2, c2)))
+}
+
+shape_moving_mesh_time_of_impact(shape_a: *Shape, mesh_b: *Shape, sweep_a: Sweep, sweep_b: Sweep, max_fraction: float, is_sensor_a: bool,
+                                 local_centroid_b: Vec3, min_extent_b: float) -> TOIOutput {
+    toi_buffers_ready()
+    no_hit = TOIOutput { state: distance.TOI_STATE_SEPARATED, point: math.vec3_zero(), point_b: math.vec3_zero(), normal: math.vec3_zero(), fraction: max_fraction,
+                         distance: 0.0, distance_iterations: 0, push_back_iterations: 0, root_iterations: 0 }
+    kind_a = shape_a.kind
+    has_field = mesh.has_mesh_sdf(mesh_b.mesh.data)
+    if (kind_a == SHAPE_MESH || kind_a == SHAPE_HEIGHT_FIELD) && has_field == false { return no_hit }
+    convex = kind_a != SHAPE_COMPOUND && kind_a != SHAPE_MESH && kind_a != SHAPE_HEIGHT_FIELD
+    xf_b1 = sweep_transform_start(sweep_b)
+    xf_b2 = distance.get_sweep_transform(sweep_b, max_fraction)
+    own = mesh.compute_mesh_aabb(mesh_b.mesh.data, math.transform_identity(), mesh_b.mesh.scale)
+    // The turn between the ends, which bounds how far a point strays from
+    // the box over both end poses (cull_meshes): the angle itself, through
+    // the hand-coded arctangent (the same on every platform; within 4e-5
+    // of it, and taken 1e-4 over).
+    d = math.abs_float(math.dot_quat(sweep_b.q1, sweep_b.q2))
+    turn = 2.0 * (math.atan2_approx(math.sqrt_float(math.max_float(0.0, 1.0 - d * d)), d) + 0.0001)
+    c1 = sweep_b.c1
+    c2 = math.lerp(sweep_b.c1, sweep_b.c2, max_fraction)
+    swept = math.aabb_union(math.aabb_transform(xf_b1, own), math.aabb_transform(xf_b2, own))
+    pad = 2.0 * math.length(math.sub(farthest_point_on_aabb(own, sweep_b.local_center), sweep_b.local_center)) * turn + math.LINEAR_SLOP
+    swept = AABB { lower: math.sub(swept.lower, math.vec3(pad, pad, pad)), upper: math.add(swept.upper, math.vec3(pad, pad, pad)) }
+    // A's part of it.
+    xf_a = sweep_transform_start(sweep_a)
+    target = swept
+    if convex {
+        target = compute_swept_shape_aabb(shape_a, sweep_a, max_fraction)
+    } else if kind_a == SHAPE_COMPOUND {
+        target = compound.compute_compound_aabb(shape_a.compound, xf_a)
+    } else {
+        reach = ReachBounds { box: swept, found: false }
+        local = math.aabb_transform(math.invert_transform(xf_a), swept)
+        if kind_a == SHAPE_MESH { mesh.query_mesh(shape_a.mesh, local, reach_bounds_visitor, (&reach) as ptr) }
+        else { height_field.query_height_field(shape_a.height_field, local, reach_bounds_visitor, (&reach) as ptr) }
+        if reach.found == false { return no_hit }
+        target = math.aabb_transform(xf_a, reach.box)
+    }
+    // Within the speculative distance of A: past the sweep's target
+    // distance and its tolerance, so a triangle resting on A is met and
+    // the mesh known to start in contact.
+    margin = 4.0 * math.LINEAR_SLOP
+    slop = math.vec3(margin, margin, margin)
+    region = AABB { lower: math.max_vec3(swept.lower, math.sub(target.lower, slop)), upper: math.min_vec3(swept.upper, math.add(target.upper, slop)) }
+    if region.lower.x > region.upper.x || region.lower.y > region.upper.y || region.lower.z > region.upper.z { return no_hit }
+    // The region in the mesh's frame over the sweep, cut to the mesh.
+    local = math.aabb_union(math.aabb_transform(math.invert_transform(xf_b1), region), math.aabb_transform(math.invert_transform(xf_b2), region))
+    grow = 2.0 * farthest_corner(region, c1, c2) * turn
+    local = AABB { lower: math.max_vec3(math.sub(local.lower, math.vec3(grow, grow, grow)), math.sub(own.lower, slop)),
+                   upper: math.min_vec3(math.add(local.upper, math.vec3(grow, grow, grow)), math.add(own.upper, slop)) }
+    if local.lower.x > local.upper.x || local.lower.y > local.upper.y || local.lower.z > local.upper.z { return no_hit }
+    proxy_a = distance.shape_proxy(null, 0, 0.0)
+    if convex { proxy_a = sweep_proxy_a(shape_a) }
+    ctx = MovingMeshContext { target: shape_a, proxy_a: proxy_a, convex: convex, sweep_a: sweep_a, sweep_b: sweep_b, xf_b1: xf_b1, xf_b2: xf_b2,
+                              max_fraction: max_fraction, is_sensor_a: is_sensor_a, skip_meshes: has_field == false,
+                              local_centroid_b: local_centroid_b, min_extent_b: min_extent_b, region: region, turn: turn,
+                              output: no_hit, hit: false, started: false }
+    mesh.query_mesh(mesh_b.mesh, local, moving_triangle_visitor, (&ctx) as ptr)
+    if ctx.started == false {
+        if ctx.hit { return ctx.output }
+        return no_hit
+    }
+    // In contact at the start: a sensor is reached at once; otherwise the core.
+    if is_sensor_a {
+        reached = no_hit
+        reached.state = distance.TOI_STATE_OVERLAPPED
+        reached.fraction = 0.0
+        return reached
+    }
+    core = toi_core() as Vec3[]
+    core[0] = local_centroid_b
+    proxy_b = distance.shape_proxy(toi_core(), 1, math.max_float(0.5 * min_extent_b, math.LINEAR_SLOP))
+    output = no_hit
+    if convex {
+        input = TOIInput { proxy_a: proxy_a, proxy_b: proxy_b, sweep_a: sweep_a, sweep_b: sweep_b, max_fraction: max_fraction }
+        output = distance.time_of_impact(&input)
+    } else {
+        core_bounds = AABB { lower: math.sub(math.min_vec3(math.transform_point(xf_b1, local_centroid_b), math.transform_point(xf_b2, local_centroid_b)), math.vec3(proxy_b.radius, proxy_b.radius, proxy_b.radius)),
+                             upper: math.add(math.max_vec3(math.transform_point(xf_b1, local_centroid_b), math.transform_point(xf_b2, local_centroid_b)), math.vec3(proxy_b.radius, proxy_b.radius, proxy_b.radius)) }
+        output = surface_impact(shape_a, proxy_b, sweep_a, sweep_b, max_fraction, false, local_centroid_b, min_extent_b, core_bounds, false, has_field == false).output
+    }
+    if 0.0 < output.fraction && output.fraction < max_fraction { return output }
+    return no_hit
+}
+
+// shape_surface_time_of_impact for a proxy B; with defer_start a hit at
+// the start sets `started` in place of the fallback sphere's sweep, and
+// with skip_meshes a compound's mesh children are passed over.
+surface_impact(shape_a: *Shape, proxy_b: ShapeProxy, sweep_a: Sweep, sweep_b: Sweep, max_fraction: float, is_sensor_a: bool,
+               local_centroid_b: Vec3, min_extent_b: float, bounds: AABB, defer_start: bool, skip_meshes: bool) -> SurfaceImpact {
+    kind_a = shape_a.kind
     no_hit = TOIOutput { state: 0, point: math.vec3_zero(), point_b: math.vec3_zero(), normal: math.vec3_zero(), fraction: 0.0, distance: 0.0,
                          distance_iterations: 0, push_back_iterations: 0, root_iterations: 0 }
     if kind_a == SHAPE_COMPOUND {
@@ -825,9 +1062,10 @@ shape_surface_time_of_impact(shape_a: *Shape, shape_b: *Shape, sweep_a: Sweep, s
                               output: no_hit, local_centroid_b: local_centroid_b, mesh_local_centroid_b1: math.vec3_zero(), mesh_local_centroid_b2: math.vec3_zero(),
                               fallback_radius: math.max_float(0.75 * min_extent_b, 4.0 * math.LINEAR_SLOP), is_sensor: is_sensor_a,
                               compound_transform: compound_transform,
-                              local_sweep_bounds_b: math.aabb_transform(math.invert_transform(compound_transform), bounds) }
+                              local_sweep_bounds_b: math.aabb_transform(math.invert_transform(compound_transform), bounds),
+                              defer_start: defer_start, started: false, skip_meshes: skip_meshes }
         compound.query_compound(shape_a.compound, ctx.local_sweep_bounds_b, compound_time_of_impact_visitor, (&ctx) as ptr)
-        return ctx.output
+        return SurfaceImpact { output: ctx.output, started: ctx.started }
     }
     xf_a = sweep_transform_start(sweep_a)
     xf_b1 = sweep_transform_start(sweep_b)
@@ -838,12 +1076,13 @@ shape_surface_time_of_impact(shape_a: *Shape, shape_b: *Shape, sweep_a: Sweep, s
                           mesh_local_centroid_b1: math.inv_transform_point(xf_a, math.transform_point(xf_b1, local_centroid_b)),
                           mesh_local_centroid_b2: math.inv_transform_point(xf_a, math.transform_point(xf_b2, local_centroid_b)),
                           fallback_radius: math.max_float(0.5 * min_extent_b, math.LINEAR_SLOP), is_sensor: is_sensor_a,
-                          compound_transform: math.transform_identity(), local_sweep_bounds_b: local_bounds }
+                          compound_transform: math.transform_identity(), local_sweep_bounds_b: local_bounds,
+                          defer_start: defer_start, started: false, skip_meshes: skip_meshes }
     if kind_a == SHAPE_MESH {
         mesh.query_mesh(shape_a.mesh, local_bounds, mesh_time_of_impact_visitor, (&ctx) as ptr)
     } else {
         height_field.query_height_field(shape_a.height_field, local_bounds, mesh_time_of_impact_visitor, (&ctx) as ptr)
     }
-    return ctx.output
+    return SurfaceImpact { output: ctx.output, started: ctx.started }
 }
 
