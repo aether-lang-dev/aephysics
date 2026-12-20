@@ -3923,3 +3923,73 @@ ground is added, moved and removed. Fail checks: every tree walked (7
 fail, the node counts), every shape of the members' tree visited (1
 fail, the kinematic rays: 380 of 400). Recordings write the filter's
 kinds (major version 13).
+
+## Retiring a sleeping island (2026-12-20, #424, #428, #429)
+
+ae3d turned resting debris into static colliders by hand: it installed a
+static hull where a piece rested and disabled the piece, and the disable
+woke what the piece touched (#424). `dynamics.retire_island` does it in
+the engine, for a complete sleeping island only: one static body with a
+compound of every piece's shapes where they rest, the pieces destroyed
+without waking anything, refused when the island cannot be kept exactly
+(awake, past the caller's budget, a joint, a kinematic support, a
+sensor, a shape a compound cannot hold, filters that differ). Neither
+Box3D nor PhysX has it.
+
+bench/retire_island.ae, the shape of the scene in the issue's report:
+288 bricks in four walls, two volleys of four heavy balls, 120 Hz, 2,380
+steps. The retiring run retires the islands of the bodies whose move
+events say they fell asleep, at most 32 pieces a step:
+
+| | dynamic only | retiring |
+|---|---|---|
+| bricks still dynamic at the end | 288 | 40 (islands of more than 32) |
+| bodies awake at the end | 1 | 1 |
+| transforms written | 125,912 | 121,409 |
+| of them after the second volley | 32,517 | 28,014 |
+| step time, whole run | 114 to 118 ms | 109 to 112 ms |
+| retiring (152 islands, 256 pieces) | | 1.0 to 1.2 ms |
+| static tree rebuilds | | 0.34 ms |
+| reading the sleep events | | 0.16 ms |
+
+Most transforms are written while the walls fall, which retiring cannot
+change; after the second volley it writes 14% fewer, as the retired
+walls take the balls as static geometry. That is the trade: a retired
+piece no longer moves.
+
+Retiring first cost 32 to 50 ms over the run, 0.23 ms an island, all of
+it in `compound.create_compound` (#429). Every `dynamic_tree.tree_create`
+allocated the queries' per-worker stacks, 786,688 bytes plus 262,144 of
+distances, zeroed, and a compound's tree is built, rebuilt and baked
+without a query; its baked tree queries on the compound module's shared
+stacks. The rebuild took its item stack from the caller's query slot,
+which is why every tree needed the whole block. A rebuild now uses a
+16 KB stack of the tree's own (a tree is rebuilt on one thread at a
+time), and `tree_create_unqueried` makes a tree without the query stacks
+(a query on it takes stacks for its length, as a nested query does).
+The tree's layout is unchanged, so compound bytes, snapshots, recordings
+and the determinism golden trace are the same. bench/compound.ae:
+
+| | origin/main 2bd0a80 | this change |
+|---|---|---|
+| 1,000 one-hull compounds built and freed | 261 to 273 ms | 1.6 to 1.7 ms |
+| ten builds of the 2,000-child compound | 15.1 to 17.1 ms | 11.8 to 14.0 ms |
+
+Testing the snapshot of a retired world found #428: a world where a
+sleeping island had been destroyed (its solver set freed) loaded fine,
+then crashed on the step a body fell asleep in it. `create_solver_set`
+reused a free slot without making its buffers, relying on the element
+sizes a destroyed buffer keeps; a loaded world's free slots are zeroed.
+It crashed on origin/main too, without any retiring.
+
+Tests: tests/test_retire_island.ae (70 checks), the new checks in
+tests/test_snapshot.ae (472) and tests/test_dynamic_tree.ae (14,816).
+Fail checks: each refusal removed (the awake one with both its guards,
+the budget, the joint, the kinematic support, the sensor, the filter)
+fails its check; children numbered without the kinds before them fail
+2, hulls or rounded boxes left unturned fail the rays (5 and 1), the
+default material fails 7, the compound without its pieces' contact
+events fails 1, the replay without the retirement diverges; the solver
+set slot reused without new buffers crashes the snapshot test, and a
+rebuild on the query stacks or a query without its own stacks crashes
+the tree test.

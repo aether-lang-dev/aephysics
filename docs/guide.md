@@ -177,7 +177,7 @@ The calls on a body, all in `dynamics`:
 | pushing it | `body_apply_force(body, force, point, wake)`, `body_apply_force_to_center`, `body_apply_torque`, `body_apply_linear_impulse`, `body_apply_linear_impulse_to_center`, `body_apply_angular_impulse` |
 | its mass | `body_get_mass`, `body_get_mass_data`, `body_set_mass_data`, `body_apply_mass_from_shapes`, `body_get_local_rotational_inertia` |
 | its behaviour | `body_set_linear_damping`, `body_set_angular_damping`, `body_set_gravity_scale`, `body_set_motion_locks`, `body_set_bullet`, `body_set_type`, `body_disable`, `body_enable` |
-| sleep | `body_is_awake`, `body_set_awake`, `body_enable_sleep`, `body_set_sleep_threshold` |
+| sleep | `body_is_awake`, `body_set_awake`, `body_enable_sleep`, `body_set_sleep_threshold`, `body_get_island`, `body_get_island_bodies`, `retire_island` |
 | what it holds | `body_get_shapes`, `body_get_joints`, `body_get_contact_data`, `body_set_user_data`, `body_set_name` |
 
 Forces last one step; apply them every step they act. A force or impulse
@@ -206,6 +206,70 @@ body keeps Box3D's handling, as that body is another worker's to move. The
 body's `max_contact_impulse` caps the impulse. The impact raises its hit
 event in the step it happens, at its approach speed, with a null contact
 id, as it has no contact yet (`tests/test_impact_response.ae`).
+
+### Retiring a sleeping island
+
+Debris that has come to rest still costs a body each: a sleeping island
+wakes as a whole when anything touches it, and a renderer copies every
+piece's transform when it does. `dynamics.retire_island(body, max_pieces,
+bodies, children, capacity)` makes the complete sleeping island `body` is
+in one static body: a compound (see Shapes) of every piece's shapes
+where they rest, the pieces destroyed without waking anything, as the
+static body stands exactly where they were (#424). It returns the new
+body, or a null id and changes nothing when it refuses an island that
+
+- is awake, or holds more than `max_pieces` bodies;
+- has a joint on any of its bodies, even one between two of them;
+- touches a kinematic body;
+- has a shape a compound cannot hold: a height field, a compound, a
+  sensor, or an ellipsoid turned off the axes by anything but quarter
+  turns (an ellipsoid child cannot turn);
+- has shapes with different filters or rest offsets (a compound has one).
+
+A touching contact with the ground or another static body ends with its
+end event, as a destroyed body's does; the static body's own contacts
+begin with the next step, and it asks for the events its pieces asked
+for. The static body stands at the first piece's origin, unturned, so its
+children sit near the compound's origin. Rebuild the static tree
+(`physics_world.rebuild_static_tree`) when it suits, as after any static
+change. The world keeps the compound and frees it with itself;
+`dynamics.shape_get_compound` reads it.
+
+For each of the pieces' shapes, in the island's order and then each
+body's shape order, up to `capacity`, `bodies[k]` is its body and
+`children[k]` its child in the compound, the `child_index` a ray hit on
+the static body reports: a game keeps its own handles through it.
+Children come in the compound's order by kind (capsules, hulls, meshes,
+spheres, cylinders, ellipsoids, cones, rounded boxes), so a body's
+shapes need not be neighbours.
+
+A caller plans with `dynamics.body_get_island(body)`, an `IslandInfo`
+(`awake`, `body_count`, `shape_count`, `joint_count`,
+`kinematic_touches`; empty for a static, kinematic or disabled body), and
+`dynamics.body_get_island_bodies(body, out, capacity)`, which lists the
+bodies in the order `retire_island` takes them. A body move event with
+`fell_asleep` set is the moment to try:
+
+```aether
+k = 0
+while k < physics_world.body_event_count(world_id) {
+    e = physics_world.body_event(world_id, k)
+    if e.fell_asleep && dynamics.body_is_valid(e.body_id) {
+        info = dynamics.body_get_island(e.body_id)
+        if info.awake == false && info.body_count <= budget {
+            made = dynamics.retire_island(e.body_id, budget, bodies, children, capacity)
+            if made.index1 != 0 { budget = budget - info.body_count }
+        }
+    }
+    k = k + 1
+}
+```
+
+Retired pieces no longer move: a later hit meets a static compound. That
+is the trade a game makes for debris it wants to keep cheap. Recordings
+replay a retirement at its step (minor version 4); a snapshot holds the
+result as an ordinary static body with a compound
+(`tests/test_retire_island.ae`, `bench/retire_island.ae`).
 
 ## Shapes
 
@@ -2937,3 +3001,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   field pair is recycled only within a linear slop, the overlap the solver
   allows. PhysX keeps no manifold for these: its persistent-manifold table
   sends mesh against mesh to the same contactMeshMesh, sampled every step.
+- **Retiring a sleeping island (#424).** Neither Box3D nor PhysX turns
+  resting bodies into static geometry. `retire_island` makes a complete
+  sleeping island one static compound of its pieces' shapes where they
+  rest, without waking anything, under a caller's piece budget, and
+  refuses an island it cannot keep exactly (a joint, a kinematic support,
+  a sensor). In a 288-brick scene with two volleys, 256 bricks retire for
+  1 ms over the whole run.

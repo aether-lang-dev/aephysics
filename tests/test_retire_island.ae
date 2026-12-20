@@ -1,0 +1,482 @@
+// Retiring a sleeping island (#424): a complete sleeping island becomes
+// one static body holding a compound of every piece's shapes where they
+// rest, without waking anything. Two 20 cm cubes stacked on a slab: the
+// island is both, so a budget of one piece is refused and leaves both
+// asleep; a budget of two makes one static body of two children, ending
+// the touching contacts with their end events, and rays hit the children
+// where they hit the pieces, with the same materials. A stack of a hull,
+// a rounded box and a cylinder gives each kind its compound child. An
+// awake island, a joint, a kinematic support, a sensor and differing
+// filters are refused. A snapshot saves and loads a retired island, and
+// a recording replays the retirement bit for bit.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.compound
+import aephysics.rounded_box
+import aephysics.material
+import aephysics.shape
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.recording
+import aephysics.snapshot
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcmp(a: ptr, b: ptr, n: int) -> int
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("retire_island: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const STEP = 1.0 / 60.0
+const SUB_STEPS = 4
+const HALF = 0.1
+
+var g_slab: ptr = null
+var g_cube: ptr = null
+
+make_world() -> WorldId {
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = 1
+    return dynamics.create_world(&wdef)
+}
+
+make_ground(world_id: WorldId) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.position = math.vec3(0.0, 0.0 - 0.1, 0.0)
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.enable_contact_events = true
+    sdef.base_material.user_material_id = 1 as long
+    dynamics.create_hull_shape(ground, &sdef, g_slab as *HullData)
+    return ground
+}
+
+// A dynamic body at (x, y, z), turned about y by `turn`.
+dynamic_body(world_id: WorldId, x: float, y: float, z: float, turn: float) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(x, y, z)
+    bdef.rotation = math.make_quat_from_axis_angle(math.vec3_axis_y(), turn)
+    return dynamics.create_body(world_id, &bdef)
+}
+
+cube_def(material_id: int) -> ShapeDef {
+    sdef = dynamics.default_shape_def()
+    sdef.enable_contact_events = true
+    sdef.base_material.user_material_id = material_id as long
+    return sdef
+}
+
+cube(world_id: WorldId, x: float, y: float, z: float, turn: float, material_id: int) -> BodyId {
+    body = dynamic_body(world_id, x, y, z, turn)
+    sdef = cube_def(material_id)
+    dynamics.create_hull_shape(body, &sdef, g_cube as *HullData)
+    return body
+}
+
+// Steps until every listed body sleeps, at most `limit` steps; how many it took.
+settle(world_id: WorldId, a: BodyId, b: BodyId, limit: int) -> int {
+    i = 0
+    while i < limit {
+        if dynamics.body_is_awake(a) == false && dynamics.body_is_awake(b) == false { return i }
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        i = i + 1
+    }
+    return limit
+}
+
+ray(world_id: WorldId, origin: Vec3, translation: Vec3) -> RayResult {
+    return physics_world.cast_ray_closest(world_id, origin, translation, shape.default_query_filter())
+}
+
+near(a: Vec3, b: Vec3, tolerance: float) -> bool {
+    return math.abs_float(a.x - b.x) <= tolerance && math.abs_float(a.y - b.y) <= tolerance && math.abs_float(a.z - b.z) <= tolerance
+}
+
+same_body(a: BodyId, b: BodyId) -> bool { return a.index1 == b.index1 && a.generation == b.generation && a.world0 == b.world0 }
+
+const RAY_COUNT = 6
+
+// Rays at the stack: down onto the top cube, sideways at each cube.
+ray_origin(k: int) -> Vec3 {
+    if k == 0 { return math.vec3(0.03, 1.0, 0.02) }
+    if k == 1 { return math.vec3(0.0 - 0.05, 1.0, 0.0 - 0.04) }
+    if k == 2 { return math.vec3(1.0, HALF * 0.5, 0.01) }
+    if k == 3 { return math.vec3(0.0 - 1.0, HALF * 0.5, 0.0 - 0.02) }
+    if k == 4 { return math.vec3(0.02, HALF * 3.0, 1.0) }
+    return math.vec3(0.01, HALF * 2.6, 0.0 - 1.0)
+}
+
+ray_translation(k: int) -> Vec3 {
+    if k < 2 { return math.vec3(0.0, 0.0 - 2.0, 0.0) }
+    if k == 2 { return math.vec3(0.0 - 2.0, 0.0, 0.0) }
+    if k == 3 { return math.vec3(2.0, 0.0, 0.0) }
+    if k == 4 { return math.vec3(0.0, 0.0, 0.0 - 2.0) }
+    return math.vec3(0.0, 0.0, 2.0)
+}
+
+// The two-cube stack of the issue.
+test_stack() {
+    world_id = make_world()
+    make_ground(world_id)
+    bottom = cube(world_id, 0.0, HALF, 0.0, 0.0, 7)
+    top = cube(world_id, 0.0, 3.0 * HALF + 0.002, 0.0, 0.2, 9)
+    // An island of its own, asleep nearby: nothing here may wake it.
+    other = cube(world_id, 1.5, HALF, 0.0, 0.0, 11)
+    took = settle(world_id, bottom, top, 600)
+    ensure("stack: both cubes sleep (${took} steps)", took < 600 && dynamics.body_is_awake(other) == false)
+
+    info = dynamics.body_get_island(bottom)
+    ensure("stack: the island is asleep, two bodies, two shapes", info.awake == false && info.body_count == 2 && info.shape_count == 2)
+    ensure("stack: no joint, no kinematic touch", info.joint_count == 0 && info.kinematic_touches == 0)
+    listed_block = calloc(4, sizeof(BodyId))
+    listed = listed_block as BodyId[]
+    n = dynamics.body_get_island_bodies(top, listed, 4)
+    ensure("stack: the island lists both cubes", n == 2 && ((same_body(listed[0], bottom) && same_body(listed[1], top)) || (same_body(listed[0], top) && same_body(listed[1], bottom))))
+    ground_info = dynamics.body_get_island(dynamics.null_body_id())
+    ensure("stack: a null body has an empty island", ground_info.body_count == 0)
+
+    // Rays before.
+    before_block = calloc(RAY_COUNT, sizeof(RayResult))
+    before = before_block as RayResult[]
+    pieces_block = calloc(RAY_COUNT, sizeof(BodyId))
+    pieces = pieces_block as BodyId[]
+    k = 0
+    while k < RAY_COUNT {
+        before[k] = ray(world_id, ray_origin(k), ray_translation(k))
+        pieces[k] = dynamics.shape_get_body(before[k].shape_id)
+        k = k + 1
+    }
+
+    out_bodies_block = calloc(4, sizeof(BodyId))
+    out_bodies = out_bodies_block as BodyId[]
+    out_children_block = calloc(4, 4)
+    out_children = out_children_block as int[]
+
+    // The bottom cube alone is not its island: refused, nothing changes.
+    partial = dynamics.retire_island(bottom, 1, out_bodies, out_children, 4)
+    ensure("stack: a budget of one piece is refused", partial.index1 == 0)
+    ensure("stack: refused, both cubes stay", dynamics.body_is_valid(bottom) && dynamics.body_is_valid(top))
+    k = 0
+    while k < 10 {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        k = k + 1
+    }
+    ensure("stack: refused, the upper cube never woke", dynamics.body_is_awake(top) == false && dynamics.body_is_awake(bottom) == false)
+
+    // The whole island.
+    retired = dynamics.retire_island(bottom, 2, out_bodies, out_children, 4)
+    ensure("stack: a budget of two retires the island", retired.index1 != 0 && dynamics.body_is_valid(retired))
+    ensure("stack: the pieces are gone", dynamics.body_is_valid(bottom) == false && dynamics.body_is_valid(top) == false)
+    ensure("stack: the new body is static", dynamics.body_get_type(retired) == dynamics.BODY_STATIC)
+    ends = physics_world.contact_end_event_count(world_id)
+    shapes_block = calloc(4, sizeof(ShapeId))
+    shapes = shapes_block as ShapeId[]
+    shape_count = dynamics.body_get_shapes(retired, shapes, 4)
+    ensure("stack: one compound shape", shape_count == 1 && dynamics.shape_get_type(shapes[0]) == shape.SHAPE_COMPOUND)
+    c = dynamics.shape_get_compound(shapes[0])
+    ensure("stack: two children", c != null && compound.child_count(c) == 2)
+    ensure("stack: the pieces' children, in the island's order", same_body(out_bodies[0], listed[0]) && same_body(out_bodies[1], listed[1]) && out_children[0] == 0 && out_children[1] == 1)
+
+    // Rays after: the same hits, on the compound's children.
+    k = 0
+    while k < RAY_COUNT {
+        after = ray(world_id, ray_origin(k), ray_translation(k))
+        b = before[k]
+        ensure("stack: ray ${k} hits as before", after.hit && b.hit && near(after.point, b.point, 0.00001) && near(after.normal, b.normal, 0.00001))
+        ensure("stack: ray ${k} the same material (${after.user_material_id} against ${b.user_material_id})", after.user_material_id == b.user_material_id)
+        ensure("stack: ray ${k} hits the retired body", same_body(dynamics.shape_get_body(after.shape_id), retired))
+        piece = pieces[k]
+        expected = 0 - 1
+        j = 0
+        while j < 2 {
+            if same_body(out_bodies[j], piece) { expected = out_children[j] }
+            j = j + 1
+        }
+        ensure("stack: ray ${k} child ${after.child_index}, its piece's ${expected}", after.child_index == expected)
+        k = k + 1
+    }
+
+    // The touching contacts end with their events, and nothing wakes.
+    awake_max = 0
+    k = 0
+    while k < 60 {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        if k == 0 { ends = ends + physics_world.contact_end_event_count(world_id) }
+        awake_max = math.max_int(awake_max, physics_world.get_awake_body_count(world_id))
+        k = k + 1
+    }
+    ensure("stack: two end events, cube on slab and cube on cube (${ends})", ends == 2)
+    ensure("stack: nothing woke after (${awake_max} awake)", awake_max == 0 && dynamics.body_is_awake(other) == false)
+    ensure("stack: the other island is untouched", dynamics.body_is_valid(other))
+
+    // A cube dropped on the retired stack lands on it. The cube asks for
+    // no contact events: the compound asks, as its pieces did.
+    dropped = dynamic_body(world_id, 0.0, 1.0, 0.0, 0.0)
+    quiet = dynamics.default_shape_def()
+    dynamics.create_hull_shape(dropped, &quiet, g_cube as *HullData)
+    begins = 0
+    k = 0
+    while k < 120 {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        begins = begins + physics_world.contact_begin_event_count(world_id)
+        k = k + 1
+    }
+    y = dynamics.body_get_position(dropped).y
+    ensure("stack: a dropped cube rests on the retired stack (y ${y})", math.abs_float(y - 5.0 * HALF) < 0.01)
+    ensure("stack: the compound keeps its pieces' contact events (${begins} begins)", begins >= 1)
+
+    free(listed_block)
+    free(before_block)
+    free(pieces_block)
+    free(out_bodies_block)
+    free(out_children_block)
+    free(shapes_block)
+    dynamics.destroy_world(world_id)
+}
+
+// A hull, a rounded box and an upright cylinder stacked: each kind its child.
+test_kinds() {
+    world_id = make_world()
+    make_ground(world_id)
+    bottom = cube(world_id, 0.0, HALF, 0.0, 0.3, 21)
+    middle = dynamic_body(world_id, 0.0, 3.0 * HALF + 0.002, 0.0, 0.7)
+    mdef = cube_def(22)
+    dynamics.create_rounded_box_shape(middle, &mdef, rounded_box.rounded_box(math.vec3_zero(), math.quat_identity(), math.vec3(HALF, HALF, HALF)), 0.01)
+    upper = dynamic_body(world_id, 0.0, 4.0 * HALF + 0.08 + 0.004, 0.0, 0.0)
+    udef = cube_def(23)
+    dynamics.create_cylinder_shape(upper, &udef, Capsule { center1: math.vec3(0.0, 0.0 - 0.08, 0.0), center2: math.vec3(0.0, 0.08, 0.0), radius: 0.06 })
+    took = settle(world_id, bottom, upper, 900)
+    ensure("kinds: the stack sleeps (${took} steps)", took < 900 && dynamics.body_is_awake(middle) == false)
+    info = dynamics.body_get_island(middle)
+    ensure("kinds: one island of three", info.body_count == 3 && info.shape_count == 3)
+
+    origins_block = calloc(3, sizeof(Vec3))
+    origins = origins_block as Vec3[]
+    origins[0] = math.vec3(1.0, HALF, 0.0)
+    origins[1] = math.vec3(1.0, 3.0 * HALF, 0.0)
+    origins[2] = math.vec3(0.01, 2.0, 0.0)
+    translations_block = calloc(3, sizeof(Vec3))
+    translations = translations_block as Vec3[]
+    translations[0] = math.vec3(0.0 - 2.0, 0.0, 0.0)
+    translations[1] = math.vec3(0.0 - 2.0, 0.0, 0.0)
+    translations[2] = math.vec3(0.0, 0.0 - 4.0, 0.0)
+    before_block = calloc(3, sizeof(RayResult))
+    before = before_block as RayResult[]
+    k = 0
+    while k < 3 {
+        before[k] = ray(world_id, origins[k], translations[k])
+        k = k + 1
+    }
+    out_bodies_block = calloc(3, sizeof(BodyId))
+    out_bodies = out_bodies_block as BodyId[]
+    out_children_block = calloc(3, 4)
+    out_children = out_children_block as int[]
+    retired = dynamics.retire_island(upper, 3, out_bodies, out_children, 3)
+    ensure("kinds: retired", retired.index1 != 0)
+    // Children by kind: hulls, then cylinders, then rounded boxes.
+    j = 0
+    while j < 3 {
+        expected = 0 - 1
+        if same_body(out_bodies[j], bottom) { expected = 0 }
+        if same_body(out_bodies[j], upper) { expected = 1 }
+        if same_body(out_bodies[j], middle) { expected = 2 }
+        ensure("kinds: piece ${j} child ${out_children[j]}, by kind ${expected}", out_children[j] == expected)
+        j = j + 1
+    }
+    k = 0
+    while k < 3 {
+        after = ray(world_id, origins[k], translations[k])
+        b = before[k]
+        ensure("kinds: ray ${k} hits as before", after.hit && b.hit && near(after.point, b.point, 0.00001) && near(after.normal, b.normal, 0.00001))
+        ensure("kinds: ray ${k} the same material (${after.user_material_id} against ${b.user_material_id})", after.user_material_id == b.user_material_id)
+        k = k + 1
+    }
+    free(origins_block)
+    free(translations_block)
+    free(before_block)
+    free(out_bodies_block)
+    free(out_children_block)
+    dynamics.destroy_world(world_id)
+}
+
+refused(world_id: WorldId, body: BodyId) -> bool {
+    out_bodies_block = calloc(4, sizeof(BodyId))
+    out_children_block = calloc(4, 4)
+    made = dynamics.retire_island(body, 8, out_bodies_block as BodyId[], out_children_block as int[], 4)
+    free(out_bodies_block)
+    free(out_children_block)
+    return made.index1 == 0 && dynamics.body_is_valid(body)
+}
+
+// What cannot be retired.
+test_refusals() {
+    // Awake.
+    world_id = make_world()
+    make_ground(world_id)
+    falling = cube(world_id, 0.0, 1.0, 0.0, 0.0, 7)
+    physics_world.step(world_id, STEP, SUB_STEPS)
+    ensure("refusals: an awake island", dynamics.body_get_island(falling).awake && refused(world_id, falling))
+    dynamics.destroy_world(world_id)
+
+    // A joint between two resting cubes.
+    world_id = make_world()
+    make_ground(world_id)
+    a = cube(world_id, 0.0 - 0.3, HALF, 0.0, 0.0, 7)
+    b = cube(world_id, 0.3, HALF, 0.0, 0.0, 7)
+    jdef = dynamics.default_distance_joint_def()
+    jdef.base.body_id_a = a
+    jdef.base.body_id_b = b
+    jdef.length = 0.6
+    dynamics.create_distance_joint(world_id, &jdef)
+    took = settle(world_id, a, b, 600)
+    info = dynamics.body_get_island(a)
+    ensure("refusals: the jointed pair sleeps as one island (${took} steps)", took < 600 && info.awake == false && info.body_count == 2 && info.joint_count == 1)
+    ensure("refusals: a joint", refused(world_id, a))
+    dynamics.destroy_world(world_id)
+
+    // A cube resting on a kinematic slab.
+    world_id = make_world()
+    kdef = dynamics.default_body_def()
+    kdef.kind = dynamics.BODY_KINEMATIC
+    kdef.position = math.vec3(0.0, 0.0 - 0.1, 0.0)
+    slab = dynamics.create_body(world_id, &kdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(slab, &sdef, g_slab as *HullData)
+    resting = cube(world_id, 0.0, HALF, 0.0, 0.0, 7)
+    took = settle(world_id, resting, resting, 600)
+    info = dynamics.body_get_island(resting)
+    ensure("refusals: the cube sleeps on the kinematic slab (${took} steps, ${info.kinematic_touches} touches)", took < 600 && info.kinematic_touches == 1)
+    ensure("refusals: a kinematic support", refused(world_id, resting))
+    dynamics.destroy_world(world_id)
+
+    // A sensor on a piece.
+    world_id = make_world()
+    make_ground(world_id)
+    sensed = cube(world_id, 0.0, HALF, 0.0, 0.0, 7)
+    sensor_def = dynamics.default_shape_def()
+    sensor_def.is_sensor = true
+    dynamics.create_sphere_shape(sensed, &sensor_def, Sphere { center: math.vec3_zero(), radius: 0.05 })
+    took = settle(world_id, sensed, sensed, 600)
+    ensure("refusals: a sensor (${took} steps)", took < 600 && refused(world_id, sensed))
+    dynamics.destroy_world(world_id)
+
+    // Differing filters.
+    world_id = make_world()
+    make_ground(world_id)
+    low = cube(world_id, 0.0, HALF, 0.0, 0.0, 7)
+    high = dynamic_body(world_id, 0.0, 3.0 * HALF + 0.002, 0.0, 0.0)
+    fdef = cube_def(9)
+    fdef.filter.category_bits = 4 as long
+    dynamics.create_hull_shape(high, &fdef, g_cube as *HullData)
+    took = settle(world_id, low, high, 600)
+    ensure("refusals: differing filters (${took} steps)", took < 600 && refused(world_id, low) && dynamics.body_is_valid(high))
+    dynamics.destroy_world(world_id)
+}
+
+// A world with a retired island saves and loads: the result is an
+// ordinary static body with a compound, the world's own after loading.
+test_snapshot() {
+    world_id = make_world()
+    make_ground(world_id)
+    bottom = cube(world_id, 0.0, HALF, 0.0, 0.0, 7)
+    top = cube(world_id, 0.0, 3.0 * HALF + 0.002, 0.0, 0.2, 9)
+    took = settle(world_id, bottom, top, 600)
+    out_bodies_block = calloc(2, sizeof(BodyId))
+    out_children_block = calloc(2, 4)
+    retired = dynamics.retire_island(bottom, 2, out_bodies_block as BodyId[], out_children_block as int[], 2)
+    free(out_bodies_block)
+    free(out_children_block)
+    dropped = cube(world_id, 0.03, 0.8, 0.0, 0.4, 13)
+    k = 0
+    while k < 10 {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        k = k + 1
+    }
+    block, byte_count = snapshot.save_world(world_id)
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = 1
+    loaded = snapshot.load_world(&wdef, block, byte_count)
+    again, again_count = snapshot.save_world(loaded)
+    ensure("snapshot: a retired island saves, loads and saves again to the same bytes (${took} steps, ${byte_count} bytes)",
+           retired.index1 != 0 && again_count == byte_count && memcmp(again, block, byte_count) == 0)
+    snapshot.free_snapshot(again, again_count)
+    snapshot.free_snapshot(block, byte_count)
+    loaded_body = BodyId { index1: dropped.index1, world0: loaded.index1 - 1, generation: dropped.generation }
+    k = 0
+    while k < 90 {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        physics_world.step(loaded, STEP, SUB_STEPS)
+        k = k + 1
+    }
+    a = dynamics.body_get_transform(dropped)
+    b = dynamics.body_get_transform(loaded_body)
+    ensure("snapshot: the loaded world steps on as the original (${a.p.y}, ${b.p.y})", a.p.x == b.p.x && a.p.y == b.p.y && a.p.z == b.p.z && a.q.w == b.q.w)
+    ensure("snapshot: the cube rests on the retired stack (y ${a.p.y})", math.abs_float(a.p.y - 5.0 * HALF) < 0.01)
+    dynamics.destroy_world(loaded)
+    dynamics.destroy_world(world_id)
+}
+
+// The retirement recorded and replayed: the same world, bit for bit.
+test_replay() {
+    world_id = make_world()
+    r = recording.create_recording()
+    ensure("replay: recording starts", recording.start_recording(world_id, r))
+    make_ground(world_id)
+    bottom = cube(world_id, 0.0, HALF, 0.0, 0.0, 7)
+    top = cube(world_id, 0.0, 3.0 * HALF + 0.002, 0.0, 0.2, 9)
+    took = settle(world_id, bottom, top, 600)
+    out_bodies_block = calloc(2, sizeof(BodyId))
+    out_children_block = calloc(2, 4)
+    retired = dynamics.retire_island(top, 2, out_bodies_block as BodyId[], out_children_block as int[], 2)
+    free(out_bodies_block)
+    free(out_children_block)
+    dropped = cube(world_id, 0.02, 1.0, 0.0, 0.1, 13)
+    k = 0
+    while k < 90 {
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        k = k + 1
+    }
+    recording.stop_recording(world_id)
+    ensure("replay: retired in the recorded session (${took} steps)", retired.index1 != 0 && dynamics.body_is_valid(dropped))
+    final_hash = dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1))
+    p = recording.create_player(recording.data(r), recording.size(r), 1)
+    ensure("replay: plays", p != null)
+    if p != null {
+        while recording.player_step_frame(p) {}
+        ensure("replay: no divergence", recording.player_has_diverged(p) == false)
+        played = recording.player_world(p)
+        ensure("replay: the same world at the end", dynamics.hash_world_state(dynamics.get_world(played.index1 - 1)) == final_hash)
+        recording.destroy_player(p)
+    }
+    recording.destroy_recording(r)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    g_slab = hull.make_box_hull(4.0, 0.1, 4.0) as ptr
+    g_cube = hull.make_box_hull(HALF, HALF, HALF) as ptr
+    test_stack()
+    test_kinds()
+    test_refusals()
+    test_snapshot()
+    test_replay()
+    hull.destroy_hull(g_slab as *HullData)
+    hull.destroy_hull(g_cube as *HullData)
+    if failures > 0 {
+        println("retire_island: ${failures} of ${checks} checks failed")
+        exit(1)
+    }
+    println("retire_island: ${checks} checks passed")
+}

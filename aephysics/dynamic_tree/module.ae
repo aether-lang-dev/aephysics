@@ -29,7 +29,7 @@ exports (
     NULL_INDEX, default_category_bits, default_mask_bits, TREE_STACK_SIZE, query_stack_bytes, query_dist_bytes, tree_stacks_bytes,
     LEAF_NODE, MOVED_NODE, NODE_INDEX_MASK, EMPTY_NODE, ROOT_NODE,
     is_leaf, is_node_moved, is_empty_node, left_child, proxy_id_of, node_height,
-    tree_create, tree_destroy, tree_create_proxy, tree_destroy_proxy, tree_move_proxy,
+    tree_create, tree_create_unqueried, tree_destroy, tree_create_proxy, tree_destroy_proxy, tree_move_proxy,
     tree_enlarge_proxy, tree_set_category_bits, tree_get_category_bits,
     tree_query, tree_query_closest, tree_ray_cast, tree_box_cast,
     tree_get_height, tree_get_area_ratio, tree_get_root_bounds, tree_get_proxy_count, tree_proxy_in_use,
@@ -64,6 +64,14 @@ const ROOT_NODE = 0
 const REBUILD_ITEM_INTS = 6
 // The copy stack: two ints per item.
 const COPY_ITEM_INTS = 2
+
+// A tree's own stacks, for what changes it (a rebuild and the subtree
+// copies inside it): one block, the rebuild's items then the copy's. A
+// tree is rebuilt on one thread at a time, so unlike the queries' stacks
+// it needs no slot per worker.
+own_stack_bytes() -> int { return TREE_STACK_SIZE * (REBUILD_ITEM_INTS + COPY_ITEM_INTS) * 4 }
+rebuild_stack(t: *DynamicTree) -> ptr { return t.copy_stack }
+copy_stack_of(t: *DynamicTree) -> ptr { return t.copy_stack + TREE_STACK_SIZE * REBUILD_ITEM_INTS * 4 }
 
 // A node. Siblings sit together at an even index. For a leaf, `height`
 // holds the shape index, truncated from the proxy's user data.
@@ -255,7 +263,15 @@ free_pair(t: *DynamicTree, pair: int) {
     t.pair_free_list = pair
 }
 
-tree_create(proxy_capacity: int) -> DynamicTree {
+tree_create(proxy_capacity: int) -> DynamicTree { return tree_create_with(proxy_capacity, true) }
+
+// A tree built and rebuilt but not queried from the workers (a compound's
+// before it is baked): without the queries' stacks, a slot for every
+// worker, about a megabyte zeroed for each tree. A query on it takes
+// stacks of its own for its length, as a nested query does.
+tree_create_unqueried(proxy_capacity: int) -> DynamicTree { return tree_create_with(proxy_capacity, false) }
+
+tree_create_with(proxy_capacity: int, queried: bool) -> DynamicTree {
     capacity = math.max_int(proxy_capacity, 16)
     t = DynamicTree {
         nodes: null, parents: null, proxies: null,
@@ -286,9 +302,11 @@ tree_create(proxy_capacity: int) -> DynamicTree {
     proxies[capacity - 1].node = NULL_INDEX
     proxies[capacity - 1].next = NULL_INDEX
 
-    t.stack = basics.alloc(tree_stacks_bytes())
-    t.stack_dist = basics.alloc(native.MAX_WORKERS * (TREE_STACK_SIZE * 8))
-    t.copy_stack = basics.alloc(TREE_STACK_SIZE * COPY_ITEM_INTS * 4)
+    if queried {
+        t.stack = basics.alloc(tree_stacks_bytes())
+        t.stack_dist = basics.alloc(native.MAX_WORKERS * (TREE_STACK_SIZE * 8))
+    }
+    t.copy_stack = basics.alloc(own_stack_bytes())
     return t
 }
 
@@ -317,7 +335,7 @@ tree_destroy(t: *DynamicTree) {
     basics.free_bytes(t.leaf_centers, t.rebuild_capacity * sizeof(Vec3))
     basics.free_bytes(t.stack, tree_stacks_bytes())
     basics.free_bytes(t.stack_dist, native.MAX_WORKERS * (TREE_STACK_SIZE * 8))
-    basics.free_bytes(t.copy_stack, TREE_STACK_SIZE * COPY_ITEM_INTS * 4)
+    basics.free_bytes(t.copy_stack, own_stack_bytes())
     memset(t as ptr, 0, sizeof(DynamicTree))
     t.pair_free_list = NULL_INDEX
     t.proxy_free_list = NULL_INDEX
@@ -944,7 +962,7 @@ tree_load_bytes(block: ptr, byte_count: int, scale: float) -> DynamicTree {
     memcpy(t.proxies, block + header_bytes + node_bytes + parent_bytes, proxy_bytes)
     t.stack = basics.alloc(tree_stacks_bytes())
     t.stack_dist = basics.alloc(native.MAX_WORKERS * (TREE_STACK_SIZE * 8))
-    t.copy_stack = basics.alloc(TREE_STACK_SIZE * COPY_ITEM_INTS * 4)
+    t.copy_stack = basics.alloc(own_stack_bytes())
     if tree_validate(&t) == false {
         tree_destroy(&t)
         return empty_tree()
@@ -978,6 +996,7 @@ struct TraversalStacks {
 }
 
 begin_traversal(t: *DynamicTree) -> TraversalStacks {
+    if t.stack == null { return TraversalStacks { stack: basics.alloc(TREE_STACK_SIZE * 4), dists: basics.alloc(TREE_STACK_SIZE * 8), depths: null, owned: true } }
     depths = stack_depths(t)
     if native.enter_traversal(depths) == 0 { return TraversalStacks { stack: query_stack(t), dists: query_dists(t), depths: depths, owned: false } }
     return TraversalStacks { stack: basics.alloc(TREE_STACK_SIZE * 4), dists: basics.alloc(TREE_STACK_SIZE * 8), depths: depths, owned: true }
@@ -988,7 +1007,7 @@ end_traversal(s: TraversalStacks) {
         basics.free_bytes(s.stack, TREE_STACK_SIZE * 4)
         basics.free_bytes(s.dists, TREE_STACK_SIZE * 8)
     }
-    native.leave_traversal(s.depths)
+    if s.depths != null { native.leave_traversal(s.depths) }
 }
 
 // Every proxy whose box overlaps the query box, through the visitor, which
@@ -1406,7 +1425,7 @@ copy_subtree(t: *DynamicTree, subtree: DynamicTreeNode, new_index: int) {
         return
     }
 
-    stack = t.copy_stack as int[]
+    stack = copy_stack_of(t) as int[]
     stack_count = 0
     old_pair = left_child(node.flag_index)
     new_pair = bump_pair(t, new_index)
@@ -1481,7 +1500,7 @@ build_tree(t: *DynamicTree, leaf_count: int) {
         return
     }
 
-    stack = query_stack(t) as int[]
+    stack = rebuild_stack(t) as int[]
     top = 0
     stack[0] = ROOT_NODE                   // node_index
     stack[1] = bump_pair(t, ROOT_NODE)     // pair
@@ -1556,7 +1575,7 @@ tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
     leaf_indices = t.leaf_indices as int[]
     leaves = t.leaf_nodes as DynamicTreeNode[]
     leaf_centers = t.leaf_centers as Vec3[]
-    stack = query_stack(t) as int[]
+    stack = rebuild_stack(t) as int[]
 
     // Gather the build leaves: a moved internal node is descended and left
     // behind, everything else is a build leaf, kept subtrees included.
