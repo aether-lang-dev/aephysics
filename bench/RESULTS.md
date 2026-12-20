@@ -4042,7 +4042,66 @@ cost 10.2 ms a step in the sweep.
 The box meshes that left the ground: landing on a corner, the field
 contact holds only the points near that corner, the box pivots and sinks
 (79 to 114 mm) and the contact throws it off sideways. A box hull on the
-same grounds stays. That is the manifold, not the sweep (#431).
+same grounds stays. That is the manifold, not the sweep: fixed in #431,
+see [Field landings](#field-landings-2026-12-20-431).
 
 Scenes without a dynamic mesh are bit-identical: the determinism trace
 matches its golden file.
+
+## Field landings (2026-12-20, #431)
+
+A field (SDF) manifold kept its points within the speculative distance
+(2 cm). A box mesh landing on a corner held only that corner's points,
+pivoted on them and slammed its far corners in, where a box hull's
+clipped face keeps its whole incident face. Now a field pair closing
+along its last normals faster than the speculative distance and a step
+of push-out recover (4.2 m/s at 60 Hz) keeps points out to its step's
+travel and spin, capped at the larger body's farthest extent. A pair
+touching for the first time collides again with that reach, and a point
+past the speculative distance holds only when its gap lies along the
+normal (see the guide's [Shapes](../docs/guide.md#shapes)).
+
+bench/mesh_continuous.ae, the scene of
+[Fast dynamic meshes](#fast-dynamic-meshes-2026-12-20-415). Optimized
+builds, the second of two runs, main 9a6eb38 against the branch:
+
+| ground, piece | main: step (collide), deepest, resting/left | branch: step (collide), deepest, resting/left |
+|---|---|---|
+| grid mesh, box mesh | 1.92 ms (1.81), 114 mm, 47/17 | 3.09 ms (2.98), 27 mm, 62/2 |
+| grid mesh, ring | 12.44 ms (8.76), 1 mm, 64/0 | 12.89 ms (10.01), 4 mm, 64/0 |
+| height field, box mesh | 1.95 ms (1.86), 79 mm, 46/18 | 3.41 ms (3.31), 18 mm, 64/0 |
+| height field, ring | 12.36 ms (8.69), 7 mm, 64/0 | 12.30 ms (8.75), 10 mm, 64/0 |
+| hull slab, ring | 18.16 ms (11.44), 40 mm, 64/0 | 18.81 ms (12.00), 40 mm, 63/1 |
+
+The box hull rows, and the box mesh on the hull slab, are unchanged.
+The box meshes cost more because they stay: on main 17 and 18 were
+thrown off the ground and their contacts ended. The first touch also
+collides twice. The rings cost the same within run-to-run noise
+(8.0 to 11.5 ms of collide on either build over three runs). One ring
+ending off the slab rolled there on its rim: thrown sideways by the pile on landing,
+as on main, it stayed up on its rim instead of falling flat.
+
+A single 0.5 m box mesh, turned 0.4 rad so it lands on a corner, thrown
+straight down. Deepest corner over 120 steps (the box hull's in
+brackets, unchanged):
+
+| target, speed | main | branch |
+|---|---|---|
+| grid mesh, 20 m/s | 88 mm | 16 mm (63) |
+| grid mesh, 160 m/s | 235 mm | 40 mm (100) |
+| grid mesh, 640 m/s | 230 mm | 81 mm (79) |
+| height field, 20 m/s | 83 mm | 55 mm (18) |
+| height field, 160 m/s | 234 mm | 44 mm (88) |
+| height field, 640 m/s | 230 mm | 44 mm (24) |
+
+Spinning at 20 rad/s as well, at 160 m/s: 205 to 28 mm on the grid,
+207 to 66 on the height field. Landing flat: at most 34 mm on main, 19 on
+the branch. Two variants failed on the way. Reaching out before
+the first touch held a box ending a step 8 cm above the grid at 160 m/s
+at that gap: it spun at 27 rad/s and later sank 67 mm, and the rings'
+collide rose about 60%. Without the facing rule, a flat landing at 40 m/s
+sank 157 mm, and 8 and 9 box meshes were thrown off. The same reach on
+box hulls against meshes was mixed (#433).
+
+Scenes without a field pair landing fast are bit-identical: the
+determinism trace matches its golden file.
