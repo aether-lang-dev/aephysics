@@ -71,6 +71,7 @@ unoptimized build.
 | `test_sensor_overlaps` | 80 sensors against 240 visitors of every kind, against brute force |
 | `test_world_queries` | 300 bodies of every kind; 3,000 rays, overlaps and casts against brute force |
 | `test_threads` | four threads querying meshes, height fields, compounds and hulls at once, every answer the serial one |
+| `test_background` | the background lane (#196) and the static scene (#197): long tasks beside a world's steps, the world stepping bit for bit as without them; a static scene's rays the world's own static hits, bit for bit, from the lane's threads; the static version moving for every static change and for none other; a query's body kinds (#423): 400 rays asking for static bodies alone, in a world of 600 more boxes in their way and moving boxes of both kinds in aggregates, hit what rays rejecting moving bodies in the visitor hit, bit for bit, before and after a static ground is added, moved and removed, walking fewer tree nodes; kinematic, dynamic and both moving kinds the same; every kind walks what 0 walks; a static scene asked for moving bodies hits nothing |
 | `test_mover_world` | the world parts of Box3D's test_mover.c |
 
 **Solving**

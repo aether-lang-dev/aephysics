@@ -1366,6 +1366,20 @@ The world answers queries between steps, from any thread. Every query takes
 a `QueryFilter` (`shape.default_query_filter()` sees everything; its
 `category_bits` and `mask_bits` work as a shape's filter does).
 
+A filter's `body_kinds` picks the kinds of body a world query visits, as
+PhysX's `PxQueryFlag::eSTATIC` and `eDYNAMIC` do (#423):
+`shape.QUERY_STATIC`, `QUERY_KINEMATIC` and `QUERY_DYNAMIC` or'd
+(`QUERY_MOVING` is both moving kinds), 0 for every kind, the default. The
+broad phase keeps a tree per kind, and a query walks only the trees it
+asked for, so a ground probe asking for static bodies alone in a crowd of
+moving ones skips their trees instead of rejecting each of their shapes in
+its visitor. The hits are the same, bit for bit; 200 short ground rays
+among 2,000 boxes on a level of 400 static props cost 0.037 ms a frame
+against 0.099 (bench/static_rays.ae). The static scene's queries
+(`build_static_scene`) answer nothing to a filter without static bodies;
+the one-body queries (`body_cast_ray` and the rest) name their body and
+ignore the kinds.
+
 | query | call |
 |---|---|
 | the closest hit along a ray | `cast_ray_closest(world, origin, translation, filter)` returns a `RayResult` (`hit`, `shape_id`, `point`, `normal`, `fraction`, `user_material_id`) |
