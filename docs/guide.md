@@ -372,8 +372,21 @@ tilted). A field pair is recycled only while its bodies move less than a
 linear slop (#425): its manifold holds each sampled triangle's deepest
 point, not every feature near the other surface, and recycled over the
 full distance a settling cube's corner the anchors never saw sank
-12.8 mm, a hull pair's 6.9. A field mesh at a non-uniform scale reads its field
-through the inverse scale with distances at the smallest factor, as
+12.8 mm, a hull pair's 6.9. A field pair landing fast reaches out
+(#431): the sampled points stop at the speculative distance, so a box
+mesh landing on a corner held only that corner's points, pivoted on them
+and slammed its far corners in, where a hull's clipped face holds its
+whole incident face. A field pair closing along its last normals faster
+than the speculative distance and a step of push-out recover (4.2 m/s at
+60 Hz) keeps points out to what it closes in the step and its spin
+sweeps, up to the larger body's farthest extent; a pair touching for the
+first time collides again so, with its new normals. A point past the
+speculative distance holds only when the field's way out there lies
+within 45 degrees of the normal: a gap along the normal, as a clipped
+face point's, where a point beside the field mesh has its gap sideways
+and would hold the box off and tip it. A pair resting, sliding or
+rolling keeps the speculative distance and costs no more. A field mesh
+at a non-uniform scale reads its field through the inverse scale with distances at the smallest factor, as
 PhysX does, which is approximate. `mesh.sample_mesh_sdf(data, point)`
 reads a field's distance and gradient in the mesh's own coordinates.
 
@@ -2762,8 +2775,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   every floor; now it stops on each at up to 640 m/s. 64 rings of 2,304
   triangles rolling on a grid mesh spend 3.2 ms a step in the sweep; see
   [bench/RESULTS.md](../bench/RESULTS.md#fast-dynamic-meshes-2026-12-20-415).
-  A corner-first landing still sinks into a mesh or a height field before
-  the contact holds it (#431).
+  A box mesh landing on a corner then keeps its far corners in the field
+  contact too (#431), so it stops as a box hull does: 64 box meshes at
+  40 m/s onto a height field all stay, 18 mm deep at most, where 18 were
+  thrown off after sinking 79 mm.
 - **Dynamic meshes, and no triangle cap** (#415). Box3D's meshes are
   static, and a mesh contact takes at most 256 triangles under the
   other shape's bounds. Here a closed mesh can be a dynamic body's shape,
