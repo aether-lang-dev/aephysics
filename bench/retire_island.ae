@@ -1,0 +1,199 @@
+// Retiring sleeping debris (#424), on the shape of the scene in the
+// issue's report: 288 bricks in four walls on a slab, two volleys of four
+// heavy balls (at steps 0 and 1200), a fixed 120 Hz step, 2,380 steps.
+// Run twice: the bricks left dynamic, then retiring the islands of the
+// bodies that fell asleep (their move events say so), at most 32 pieces a
+// step and an island at most 32 pieces (dynamics.retire_island); one that
+// does not fit this step's budget waits for the next. Printed for each
+// run: the bodies awake and the bricks still dynamic at the end, the
+// transforms written (the body move events, which a renderer copies),
+// the step time, and the time reading the sleep events, retiring and
+// rebuilding the static tree took.
+//
+//   bench/retire_island.ae
+import std.string
+import std.os
+import aephysics.math
+import aephysics.hull
+import aephysics.dynamics
+import aephysics.physics_world
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const STEP = 1.0 / 120.0
+const SUB_STEPS = 4
+const STEPS = 2380
+const SECOND_VOLLEY = 1200
+const BRICKS = 288
+const BUDGET = 32
+const PENDING = 1024
+
+struct Run {
+    awake_end: int
+    dynamic_end: int
+    writes: long
+    step_ns: long
+    retire_ns: long
+    rebuild_ns: long
+    scan_ns: long
+    late_writes: long
+    late_step_ns: long
+    total_ns: long
+    retired_islands: int
+    retired_pieces: int
+}
+
+volley(world_id: WorldId, ball_hull: *HullData, z: float) {
+    k = 0
+    while k < 4 {
+        bdef = dynamics.default_body_def()
+        bdef.kind = dynamics.BODY_DYNAMIC
+        bdef.position = math.vec3(6.0 * (k as float) - 9.0, 0.6, z)
+        bdef.linear_velocity = math.vec3(0.0, 1.0, 14.0)
+        bdef.is_bullet = true
+        ball = dynamics.create_body(world_id, &bdef)
+        sdef = dynamics.default_shape_def()
+        sdef.density = 4000.0
+        dynamics.create_hull_shape(ball, &sdef, ball_hull)
+        k = k + 1
+    }
+}
+
+run(retire: bool) -> Run {
+    result = Run { awake_end: 0, dynamic_end: 0, writes: 0 as long, step_ns: 0 as long, retire_ns: 0 as long, rebuild_ns: 0 as long, scan_ns: 0 as long, late_writes: 0 as long, late_step_ns: 0 as long, total_ns: 0 as long, retired_islands: 0, retired_pieces: 0 }
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = 1
+    world_id = dynamics.create_world(&wdef)
+    slab_hull = hull.make_box_hull(20.0, 0.5, 20.0)
+    brick_hull = hull.make_box_hull(0.2, 0.1, 0.1)
+    ball_hull = hull.make_box_hull(0.3, 0.3, 0.3)
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0, 0.0 - 0.5, 0.0)
+    ground = dynamics.create_body(world_id, &gdef)
+    gsdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(ground, &gsdef, slab_hull)
+    // Four walls of 72 bricks: 12 rows of 6, each row shifted half a brick.
+    bricks_block = calloc(BRICKS, sizeof(BodyId))
+    bricks = bricks_block as BodyId[]
+    n = 0
+    wall = 0
+    while wall < 4 {
+        row = 0
+        while row < 12 {
+            col = 0
+            while col < 6 {
+                bdef = dynamics.default_body_def()
+                bdef.kind = dynamics.BODY_DYNAMIC
+                shift = 0.0
+                if row % 2 == 1 { shift = 0.2 }
+                bdef.position = math.vec3(6.0 * (wall as float) - 9.0 - 1.0 + 0.4 * (col as float) + shift, 0.1 + 0.2 * (row as float), 4.0)
+                brick = dynamics.create_body(world_id, &bdef)
+                sdef = dynamics.default_shape_def()
+                dynamics.create_hull_shape(brick, &sdef, brick_hull)
+                bricks[n] = brick
+                n = n + 1
+                col = col + 1
+            }
+            row = row + 1
+        }
+        wall = wall + 1
+    }
+    out_bodies_block = calloc(BUDGET, sizeof(BodyId))
+    out_children_block = calloc(BUDGET, 4)
+    pending_block = calloc(PENDING, sizeof(BodyId))
+    pending = pending_block as BodyId[]
+    pending_count = 0
+    volley(world_id, ball_hull, 0.0)
+    run_started = os.now_monotonic_ns()
+    step = 0
+    while step < STEPS {
+        if step == SECOND_VOLLEY { volley(world_id, ball_hull, 0.0) }
+        started = os.now_monotonic_ns()
+        physics_world.step(world_id, STEP, SUB_STEPS)
+        spent = os.now_monotonic_ns() - started
+        result.step_ns = result.step_ns + spent
+        result.writes = result.writes + (physics_world.body_event_count(world_id) as long)
+        if step >= SECOND_VOLLEY {
+            result.late_step_ns = result.late_step_ns + spent
+            result.late_writes = result.late_writes + (physics_world.body_event_count(world_id) as long)
+        }
+        if retire {
+            started = os.now_monotonic_ns()
+            // The bodies that fell asleep this step join those waiting for
+            // room in the budget; each is tried once a step.
+            k = 0
+            while k < physics_world.body_event_count(world_id) {
+                e = physics_world.body_event(world_id, k)
+                if e.fell_asleep && pending_count < PENDING {
+                    pending[pending_count] = e.body_id
+                    pending_count = pending_count + 1
+                }
+                k = k + 1
+            }
+            result.scan_ns = result.scan_ns + (os.now_monotonic_ns() - started)
+            started = os.now_monotonic_ns()
+            left = BUDGET
+            kept = 0
+            i = 0
+            while i < pending_count {
+                b = pending[i]
+                if dynamics.body_is_valid(b) && dynamics.body_get_type(b) == dynamics.BODY_DYNAMIC && dynamics.body_is_awake(b) {
+                    // Woken again: it comes back when it falls asleep.
+                } else if dynamics.body_is_valid(b) && dynamics.body_get_type(b) == dynamics.BODY_DYNAMIC {
+                    info = dynamics.body_get_island(b)
+                    if info.body_count > BUDGET {
+                        // Never fits: left dynamic.
+                    } else if info.body_count > left {
+                        pending[kept] = b
+                        kept = kept + 1
+                    } else {
+                        made = dynamics.retire_island(b, left, out_bodies_block as BodyId[], out_children_block as int[], BUDGET)
+                        if made.index1 != 0 {
+                            left = left - info.body_count
+                            result.retired_islands = result.retired_islands + 1
+                            result.retired_pieces = result.retired_pieces + info.body_count
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            pending_count = kept
+            result.retire_ns = result.retire_ns + (os.now_monotonic_ns() - started)
+            if left < BUDGET {
+                started = os.now_monotonic_ns()
+                physics_world.rebuild_static_tree(world_id)
+                result.rebuild_ns = result.rebuild_ns + (os.now_monotonic_ns() - started)
+            }
+        }
+        step = step + 1
+    }
+    result.total_ns = os.now_monotonic_ns() - run_started
+    result.awake_end = physics_world.get_awake_body_count(world_id)
+    i = 0
+    while i < BRICKS {
+        if dynamics.body_is_valid(bricks[i]) { result.dynamic_end = result.dynamic_end + 1 }
+        i = i + 1
+    }
+    free(bricks_block)
+    free(pending_block)
+    free(out_bodies_block)
+    free(out_children_block)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(slab_hull)
+    hull.destroy_hull(brick_hull)
+    hull.destroy_hull(ball_hull)
+    return result
+}
+
+// Nanoseconds as milliseconds.
+ms(ns: long) -> float { return (ns as float) / 1000000.0 }
+
+report(name: string, r: Run) {
+    println("${name}: ${r.awake_end} awake at the end, ${r.dynamic_end} of ${BRICKS} bricks still dynamic, ${r.writes} transforms written (${r.late_writes} after the second volley), step ${ms(r.step_ns)} ms (${ms(r.late_step_ns)} after the second volley), reading the sleep events ${ms(r.scan_ns)} ms, retiring ${ms(r.retire_ns)} ms, static tree rebuilds ${ms(r.rebuild_ns)} ms (${r.retired_islands} islands, ${r.retired_pieces} pieces), the whole run ${ms(r.total_ns)} ms")
+}
+
+main() {
+    report("dynamic only", run(false))
+    report("retiring", run(true))
+}

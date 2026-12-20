@@ -73,6 +73,13 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   bit the same. For 24 cars of 36 parts, candidate pairs fall from 10,205
   a step to 15 and the step is 8% faster (#397). See
   [Aggregates](docs/guide.md#aggregates).
+- **Retiring a sleeping island** (`dynamics.retire_island`): a complete
+  sleeping island made one static compound of its pieces' shapes where
+  they rest, without waking anything, under a caller's piece budget. In a
+  288-brick scene with two volleys, 256 bricks retire for 1 ms over the
+  run, and a one-hull compound now builds in 1.7 microseconds instead of
+  270 (#424, #429). See
+  [Retiring a sleeping island](docs/guide.md#retiring-a-sleeping-island).
 - **Threads:** a step runs over any number of worker threads, or on a job
   system the host lends it. The result is the same at any worker count.
 - **Queries:** ray casts, shape casts, overlaps and the character mover,
