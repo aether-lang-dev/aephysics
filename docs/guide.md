@@ -249,10 +249,14 @@ The ten kinds:
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
 | compound | spheres, capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
-Meshes and height fields, and a compound's mesh children, collide only with
-spheres, capsules, hulls, cylinders, ellipsoids, cones and rounded boxes, never with each
-other. A compound's children are spheres, capsules, hulls, meshes,
-cylinders, ellipsoids, cones and rounded boxes.
+Meshes and height fields, and a compound's mesh children, collide with
+spheres, capsules, hulls, cylinders, ellipsoids, cones and rounded boxes,
+and with each other only through a signed distance field on one side
+(below). A compound's children are spheres, capsules, hulls, meshes,
+cylinders, ellipsoids, cones and rounded boxes. A compound is static, and
+a moving mesh meets each of its children as it meets that shape alone
+(#420): a box mesh rests on a hull or a ball child, a conveyor child
+carries it, and a mesh child meets it through a field.
 
 **A mesh on a dynamic body (#415).** A closed mesh (every edge used once
 each way, so it bounds a solid and is wound one way) takes its mass,
@@ -287,9 +291,23 @@ good start (2 cm for a ring with a 10 cm tube). The other surface's
 triangles under the field mesh's bounds are searched for their deepest
 point in the field (large ones split, up to 8 levels), the contacts
 grouped by normal and each group kept to four points, the deepest of
-each quarter of the patch. Two fields meeting (debris on debris) take
-the lower shape id's triangles against the other's field, one way; PhysX
-samples both ways. A field mesh at a non-uniform scale reads its field
+each quarter of the patch. Two fields meeting (debris on debris) are
+sampled both ways, as PhysX's contactMeshMesh does (#421): the lower
+shape id's triangles against the other's field, split, then the other's
+triangles whole against the first's field. One way, a corner of the
+second pressed into a face of the first read as the face's depth inside
+it, not the corner's: a cube's corner 10 mm into a slab read 0, and 30 mm
+read 7.4. A contact inside a triangle, or on a flat edge of it, takes the
+triangle's face normal; one at a feature edge or corner takes the
+field's gradient (#422), so a cube resting on a slab has one manifold,
+where its side faces made sideways ones. A patch keeps a contact within
+0.5 mm of the deepest as deep as it (at PhysX's 1e-6 a resting cube's
+corner lost to a centre point 0.05 mm deeper, and it rested 0.8 mm
+tilted). A field pair is recycled only while its bodies move less than a
+linear slop (#425): its manifold holds each sampled triangle's deepest
+point, not every feature near the other surface, and recycled over the
+full distance a settling cube's corner the anchors never saw sank
+12.8 mm, a hull pair's 6.9. A field mesh at a non-uniform scale reads its field
 through the inverse scale with distances at the smallest factor, as
 PhysX does, which is approximate. `mesh.sample_mesh_sdf(data, point)`
 reads a field's distance and gradient in the mesh's own coordinates.
@@ -2895,3 +2913,13 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   so is everything at a border, a ridge or a step. A box balanced on its
   edge over an inner edge of a flat mesh now rests on the floor's normal,
   where Box3D gives each face at the box's edge its own.
+- **Field contacts recycled within a slop (#425).** Box3D recycles a
+  contact while its bodies move less than the recycling distance (5 cm),
+  keeping the manifold's anchors. A field contact's manifold holds the
+  deepest point of each sampled triangle, not every feature near the
+  other surface, so a turn under that distance brought a corner the
+  anchors never saw into the floor: a field cube settling on a slab sank
+  12.8 mm (a hull pair 6.9), and a pile of field cubes rested 3 mm deep. A
+  field pair is recycled only within a linear slop, the overlap the solver
+  allows. PhysX keeps no manifold for these: its persistent-manifold table
+  sends mesh against mesh to the same contactMeshMesh, sampled every step.

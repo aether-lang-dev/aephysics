@@ -3796,3 +3796,95 @@ The determinism trace changes in one scene, the wave pile on a height
 field whose edges bend up to the 5 degrees: it sleeps at step 325 where
 it slept at 320 (converting every flat feature's contact, the 5 degrees
 included, made it 362). The other scenes are unchanged.
+
+## Two fields both ways, static compounds, field recycling (2026-12-20, #420, #421, #422, #425)
+
+**A moving mesh on a static compound (#420).** The pairing had no
+compound against mesh case, so a dynamic mesh fell through every static
+compound. A box mesh (0.25 m half) dropped on a compound's hull child,
+then on its grid mesh child, with the centre's height at rest:
+
+| child | box hull | plain box mesh | box mesh with a field |
+|---|---|---|---|
+| hull, top at 0 | 0.249898 | 0.254955 (main: fell to -19.04) | 0.254955 (main: -19.04) |
+| grid mesh at 0 | 0.254898 | passes through, no contact (as on a grid alone) | 0.254898 (main: -19.04) |
+
+A mesh meets each child as it meets that shape alone, the child's
+material, conveyor speed included, mixed as the child's own.
+
+**Two fields sampled both ways (#421).** A cube's corner held into a
+slab, gravity off, both with fields, and the deepest separation the
+pair reports (the depth and the 5 mm rest offset):
+
+| corner depth | one way, slab made first | one way, cube first | both ways, either order |
+|---|---|---|---|
+| 10 mm | -0.0050 | -0.0150 | -0.0150 |
+| 30 mm | -0.0124 | -0.0350 | -0.0350 |
+
+One way with the slab first, the slab's triangles were searched in the
+cube's field: the face's depth inside the cube, not the corner's, so a
+corner 10 mm in read as touching. PhysX's contactMeshMesh samples both
+ways; here the lower shape id's triangles split against the other's
+field, then the other's whole triangles against the first's field.
+
+**Normals and the patch (#422).** A contact inside a triangle (or on a
+flat edge of it) takes the triangle's face normal, one at a feature edge
+or corner the field's gradient. With the gradient everywhere, as PhysX
+does, a cube resting on a slab held eleven manifolds, its side faces'
+pushing sideways in opposed pairs. A patch keeps a contact within 0.5 mm
+of the deepest as deep as it: at PhysX's 1e-6 a resting cube lost a
+corner to a centre point 0.05 mm deeper and rested 0.8 mm tilted.
+
+**Field contacts recycled within a slop (#425).** A 0.5 m field cube
+dropped corner first on a 4 m field slab (bench/field_pairs.ae); the
+hull pair's corner sinks 6.9 mm:
+
+| | slab first | cube first | rest's bottom corners apart, the worse order |
+|---|---|---|---|
+| main | 22.9 mm | 6.9 mm | 0.8 mm |
+| both ways, recycled as a convex pair | 12.8 mm | 12.2 mm | 0.1 mm |
+| both ways, recycled within a slop | 6.9 mm | 6.9 mm | 0.14 mm |
+
+A field manifold holds each sampled triangle's deepest point, reduced
+to four, not every feature near the other surface. Box3D's recycling
+keeps the anchors while the bodies move less than 5 cm, and a dump at
+the deepest steps showed anchors where corners had been 15 to 30 steps
+earlier, none at the corner sinking. PhysX keeps no manifold for these
+contacts. The recycling tolerance for a field pair (the pile of 27
+cubes and of 27 rings on a grid, 300 steps, one layout):
+
+| tolerance | slab first | cube first | cubes | rings |
+|---|---|---|---|---|
+| 0 (never) | 6.9 mm | 6.9 mm | 1178 ms | 3710 ms |
+| 2 mm | 6.9 | 6.9 | 411 ms | 1021 ms |
+| 5 mm (the linear slop) | 6.9 | 6.9 | 394 ms | 932 ms |
+| 10 mm | 6.9 | 6.9, rests 1.5 mm tilted | 277 ms | 735 ms |
+| 50 mm (Box3D's) | 12.8 | 12.2 | 154 ms | 574 ms |
+
+27 rings in three layers over twelve starting layouts (900 steps): at
+the slop all twelve sleep, between steps 127 and 400, the lowest ring
+at 0.0639 to 0.0644 (0.065 is a ring's rest); on main eleven sleep
+(203 to 363), lowest 0.0631 to 0.0640, and in the twelfth a ring
+landing on its rim rolls off the 8 m grid. At 50 mm rings rested up to
+4.2 mm deep (0.0608).
+
+**Cost.** bench/field_pairs.ae, main against the branch (300 steps,
+best of three):
+
+| | main | branch |
+|---|---|---|
+| 27 field cubes | 109 ms, not all asleep by 300, lowest 0.2524 | 381 ms, asleep at 286, lowest 0.2548 |
+| 27 field rings | 332 ms, asleep at 243, lowest 0.0634 | 896 ms, lowest 0.0642 |
+
+The rings' cost splits between the two changes: without the reverse
+pass they take 510 ms, and recycled over Box3D's 50 mm 574. bench/mesh_body.ae (64 rings, sleep off; one field per
+pair, so only the recycling changes): a field ring lying flat on the
+grid 0.127 ms a step on main, 0.096 here; tumbling 0.361 against 0.417,
+12.4 manifolds a ring against 10.5. The other rows are unchanged within
+noise.
+
+Fail checks (tests/test_sdf_contact.ae, 26 checks): recycled as a convex
+pair (2 fail), one way (2), the gradient everywhere (2), the reduction's
+tolerance at 1e-6 (1), no compound against mesh pairing (4). The
+determinism trace is unchanged (1346 lines): no scene of it has a field
+pair.

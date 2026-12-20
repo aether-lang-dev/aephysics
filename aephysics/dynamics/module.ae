@@ -229,6 +229,7 @@ const CONTACT_ENABLE_CONTACT_EVENTS = 0x00000004
 const CONTACT_STATIC = 0x00000008
 const CONTACT_RECYCLE = 0x00000010
 const CONTACT_ROLLS = 0x00000020   // a side is curved: recycled by rolling its points (#346)
+const CONTACT_FIELD = 0x00000040   // sampled in a signed distance field: recycled within less (#425)
 const SIM_TOUCHING = 0x00010000
 const SIM_DISJOINT = 0x00020000
 const SIM_STARTED_TOUCHING = 0x00040000
@@ -7212,6 +7213,35 @@ field_pair_primary(shape_a: *WorldShape, shape_b: *WorldShape) -> bool {
     return has_field(shape_a) == false || shape_a.id < shape_b.id
 }
 
+// A static compound's child and a moving mesh (#420), the compound A: a
+// convex child always (the mesh contact turned round), a mesh child when
+// either carries a field.
+compound_meets_mesh(shape_a: *WorldShape, child_index: int, shape_b: *WorldShape) -> bool {
+    if child_index < 0 || child_index >= compound.child_count(shape_a.geometry.compound) { return false }
+    child = compound.get_compound_child(shape_a.geometry.compound, child_index)
+    if child.kind != KIND_MESH { return true }
+    return mesh.has_mesh_sdf(child.mesh.data) || has_field(shape_b)
+}
+
+// Whether the pair's contacts are sampled in a signed distance field
+// (mesh_contact.compute_sdf_manifolds). Those are recycled only while the
+// bodies move less than a linear slop (#425): a field manifold holds the
+// deepest point of each sampled triangle, not every feature near the
+// other surface, so a turn under the full recycling distance brought down
+// a corner its anchors never saw (a cube settling on a slab sank 12.8 mm,
+// the hull pair 6.9; a pile of them rested 3 mm deep). Within a slop a
+// feature it missed comes no closer than the overlap the solver allows.
+// PhysX keeps no manifold for them: its persistent-manifold table sends
+// mesh against mesh to the same contactMeshMesh, sampled every step.
+field_contact(shape_a: *WorldShape, shape_b: *WorldShape, child_index: int) -> bool {
+    kind_a = shape_a.geometry.kind
+    if shape_b.geometry.kind != KIND_MESH { return false }
+    if kind_a == KIND_MESH || kind_a == KIND_HEIGHT_FIELD { return has_field(shape_a) || has_field(shape_b) }
+    if kind_a != KIND_COMPOUND || child_index < 0 || child_index >= compound.child_count(shape_a.geometry.compound) { return false }
+    child = compound.get_compound_child(shape_a.geometry.compound, child_index)
+    return child.kind == KIND_MESH && (mesh.has_mesh_sdf(child.mesh.data) || has_field(shape_b))
+}
+
 // Whether the pair as given is the primary order, or must be flipped.
 contact_pair_primary(kind_a: int, kind_b: int) -> bool {
     if kind_a == kind_b { return true }
@@ -7224,7 +7254,13 @@ contact_pair_primary(kind_a: int, kind_b: int) -> bool {
 create_contact(w: *World, shape_a: *WorldShape, shape_b: *WorldShape, child_index: int) {
     kind_a = shape_a.geometry.kind
     kind_b = shape_b.geometry.kind
-    if is_surface_kind(kind_a) && is_surface_kind(kind_b) {
+    if kind_a == KIND_MESH && kind_b == KIND_COMPOUND {
+        create_contact(w, shape_b, shape_a, child_index)
+        return
+    }
+    if kind_a == KIND_COMPOUND && kind_b == KIND_MESH {
+        if compound_meets_mesh(shape_a, child_index, shape_b) == false { return }
+    } else if is_surface_kind(kind_a) && is_surface_kind(kind_b) {
         if field_pair_primary(shape_a, shape_b) == false {
             if field_pair_primary(shape_b, shape_a) { create_contact(w, shape_b, shape_a, child_index) }
             return
@@ -7266,10 +7302,11 @@ create_contact(w: *World, shape_a: *WorldShape, shape_b: *WorldShape, child_inde
     flags = 0
     if (body_a.flags & ENABLE_CONTACT_RECYCLING) != 0 && (body_b.flags & ENABLE_CONTACT_RECYCLING) != 0 { flags = flags | CONTACT_RECYCLE }
     if contact_rolls(shape_a, shape_b, child_index) { flags = flags | CONTACT_ROLLS }
+    if field_contact(shape_a, shape_b, child_index) { flags = flags | CONTACT_FIELD }
     if kind_a == KIND_MESH || kind_a == KIND_HEIGHT_FIELD { flags = flags | SIM_MESH_CONTACT }
     if kind_a == KIND_COMPOUND {
         child = compound.get_compound_child(shape_a.geometry.compound, child_index)
-        if child.kind == KIND_MESH { flags = flags | SIM_MESH_CONTACT }
+        if child.kind == KIND_MESH || kind_b == KIND_MESH { flags = flags | SIM_MESH_CONTACT }
     }
     if body_a.kind == BODY_STATIC || body_b.kind == BODY_STATIC { flags = flags | CONTACT_STATIC }
     if (shape_a.flags & SHAPE_ENABLE_CONTACT_EVENTS) != 0 || (shape_b.flags & SHAPE_ENABLE_CONTACT_EVENTS) != 0 { flags = flags | CONTACT_ENABLE_CONTACT_EVENTS }
@@ -8197,20 +8234,40 @@ update_convex_contact(w: *World, c: *Contact, geometry_a: *Shape, material_a: Su
     return true
 }
 
+// The other side of a mesh contact: a convex shape, a field mesh, or a
+// compound's child (its geometry, material and transform).
+struct MeshContactOther {
+    geometry: *Shape
+    material: SurfaceMaterial
+    xf: Transform
+    bounds: AABB                 // in the world
+}
+
+shape_as_other(s: *WorldShape, xf: Transform) -> MeshContactOther {
+    return MeshContactOther { geometry: &s.geometry, material: s.material, xf: xf, bounds: s.aabb }
+}
+
 // A mesh or height field shape (or a compound's mesh child) against the
-// convex shape B: the clusters from the mesh contact become manifolds
-// matched to the old ones by normal (their friction, rolling and twist
-// impulses kept) and by feature and triangle per point (the normal
-// impulse kept); the materials per triangle averaged.
-update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *WorldShape, material_map: ptr, material_map_count: int, xf_a: Transform,
-                    shape_b: *WorldShape, xf_b: Transform, is_fast: bool) -> bool {
+// other side, a convex shape or field mesh: the clusters from the mesh
+// contact become manifolds matched to the old ones by normal (their
+// friction, rolling and twist impulses kept) and by feature and triangle
+// per point (the normal impulse kept); the materials per triangle
+// averaged. The mesh is the contact's A, or with `reversed` its B
+// (#420): a static compound's child against a moving mesh, the contact's
+// normal and anchors turned round; its anchor_a is then from the other
+// side's origin, as a compound's child's is.
+update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *WorldShape, material_map: ptr, material_map_count: int, xf_mesh: Transform,
+                    other: MeshContactOther, reversed: bool, is_fast: bool) -> bool {
     contact_scratch_ready()
-    bounds_b = shape_b.aabb
     enable_speculative = (c.flags & ENABLE_SPECULATIVE_POINTS) != 0
     tc = task_context(w)
     mark = tc.arena.index
-    r = mesh_contact.compute_mesh_manifolds(mesh_cache_of(c), mesh_geometry, xf_a, &shape_b.geometry, xf_b, bounds_b, is_fast, enable_speculative,
-                                            is_static_sim_index(c.encoded_body_sim_a), &tc.arena)
+    fixed = is_static_sim_index(c.encoded_body_sim_a)
+    if reversed { fixed = is_static_sim_index(c.encoded_body_sim_b) }
+    other_geometry = other.geometry
+    xf_other = other.xf
+    r = mesh_contact.compute_mesh_manifolds(mesh_cache_of(c), mesh_geometry, xf_mesh, other_geometry, xf_other, other.bounds, is_fast, enable_speculative,
+                                            fixed, &tc.arena)
     tc.sat_call_count = tc.sat_call_count + r.sat_calls
     tc.sat_cache_hit_count = tc.sat_cache_hit_count + r.sat_cache_hits
     cluster_count = r.cluster_count
@@ -8242,8 +8299,8 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
         memset(consumed_block, 0, consumed_bytes)
         consumed = consumed_block as int[]
     }
-    matrix_b = math.make_matrix_from_quat(xf_b.q)
-    offset_a = math.sub(xf_b.p, xf_a.p)
+    matrix_other = math.make_matrix_from_quat(xf_other.q)
+    offset_mesh = math.sub(xf_other.p, xf_mesh.p)
     normal_match_tolerance = 0.995
     clusters = r.clusters as Cluster[]
     i = 0
@@ -8251,9 +8308,13 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
         cluster = clusters[i]
         m = manifold_at(c, i)
         m.point_count = cluster.point_count
-        m.normal = math.narrow3(math.mul_mv(matrix_b, cluster.manifold_normal))
-        // The triangle's side is flat; the convex shape's normal points into it.
+        // From the mesh to the other side, turned round when the mesh is B.
+        world_normal = math.mul_mv(matrix_other, cluster.manifold_normal)
+        if reversed { world_normal = math.neg(world_normal) }
+        m.normal = math.narrow3(world_normal)
+        // The triangle's side is flat; the other side's normal points into it.
         m.round_a = 0.0 as f32
+        m.round_b = 0.0 as f32
         points = cluster.points as LocalManifoldPoint[]
         centre = math.vec3_zero()
         j = 0
@@ -8262,11 +8323,21 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
             j = j + 1
         }
         centre = math.mul_sv(1.0 / (cluster.point_count as float), centre)
-        m.round_b = round_along(&shape_b.geometry, math.neg(cluster.manifold_normal), w.enable_round_contacts, centre) as f32
+        round_other = round_along(other_geometry, math.neg(cluster.manifold_normal), w.enable_round_contacts, centre) as f32
+        turns_other = core_turns(other_geometry, math.neg(cluster.manifold_normal), w.enable_round_contacts)
         m.turns = 0
-        if core_turns(&shape_b.geometry, math.neg(cluster.manifold_normal), w.enable_round_contacts) { m.turns = TURN_B }
-        if shape_b.geometry.kind == KIND_ELLIPSOID {
-            steer_rounds(w, c, m, mesh_geometry, xf_a.q, &shape_b.geometry, xf_b.q, empty_manifold_rounds())
+        if reversed {
+            m.round_a = round_other
+            if turns_other { m.turns = TURN_A }
+            if other_geometry.kind == KIND_ELLIPSOID {
+                steer_rounds(w, c, m, other_geometry, xf_other.q, mesh_geometry, xf_mesh.q, empty_manifold_rounds())
+            }
+        } else {
+            m.round_b = round_other
+            if turns_other { m.turns = TURN_B }
+            if other_geometry.kind == KIND_ELLIPSOID {
+                steer_rounds(w, c, m, mesh_geometry, xf_mesh.q, other_geometry, xf_other.q, empty_manifold_rounds())
+            }
         }
         best_dot = normal_match_tolerance
         best_index = NULL_INDEX
@@ -8294,10 +8365,15 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
         while j < cluster.point_count {
             source = points[j]
             p = manifold_point_at(m, j)
-            // The points were computed in B's frame.
-            anchor_b = math.mul_mv(matrix_b, source.point)
-            p.anchor_b = math.narrow3(anchor_b)
-            p.anchor_a = math.narrow3(math.add(anchor_b, offset_a))
+            // The points were computed in the other side's frame.
+            anchor_other = math.mul_mv(matrix_other, source.point)
+            if reversed {
+                p.anchor_a = math.narrow3(anchor_other)
+                p.anchor_b = math.narrow3(math.add(anchor_other, offset_mesh))
+            } else {
+                p.anchor_b = math.narrow3(anchor_other)
+                p.anchor_a = math.narrow3(math.add(anchor_other, offset_mesh))
+            }
             p.separation = source.separation - mesh_shape.rest_offset
             p.feature_id = manifold.make_feature_id(source.pair)
             p.triangle_index = source.triangle_index
@@ -8321,9 +8397,10 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
         }
         i = i + 1
     }
-    // The materials: per triangle when the mesh carries several.
-    material_b = shape_b.material
-    tangent_velocity_a = math.vec3_zero()
+    // The materials: per triangle when the mesh carries several, mixed
+    // in the contact's order (a world callback is handed A's first).
+    material_other = other.material
+    tangent_velocity_mesh = math.vec3_zero()
     if mesh_shape.material_count > 1 {
         friction = 0.0
         static_friction = 0.0
@@ -8331,10 +8408,10 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
         sample_count = 0.0
         // The contact spring: the softest of the touched triangles'; the
         // torsional radii the largest (#357).
-        spring = material.mix_contact_softness(material.default_surface_material(), material_b)
-        torsional = material_b.torsional_patch_radius
-        min_torsional = material_b.min_torsional_patch_radius
-        materials_a = mesh_shape.materials as SurfaceMaterial[]
+        spring = material.mix_contact_softness(material.default_surface_material(), material_other)
+        torsional = material_other.torsional_patch_radius
+        min_torsional = material_other.min_torsional_patch_radius
+        materials_mesh = mesh_shape.materials as SurfaceMaterial[]
         i = 0
         while i < cluster_count {
             m = manifold_at(c, i)
@@ -8354,15 +8431,21 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
                     material_index = cell_materials[triangle_index >> 1] as int
                 }
                 material_index = math.clamp_int(material_index, 0, mesh_shape.material_count - 1)
-                material_a = materials_a[material_index]
-                friction = friction + mixed_friction(w, material_a, material_b)
-                static_friction = static_friction + mixed_static_friction(w, material_a, material_b)
-                restitution = restitution + mixed_restitution(w, material_a, material_b)
-                tangent_velocity_a = math.add(tangent_velocity_a, material_a.tangent_velocity)
-                triangle_spring = material.mix_contact_softness(material_a, material_b)
+                material_mesh = materials_mesh[material_index]
+                first = material_mesh
+                second = material_other
+                if reversed {
+                    first = material_other
+                    second = material_mesh
+                }
+                friction = friction + mixed_friction(w, first, second)
+                static_friction = static_friction + mixed_static_friction(w, first, second)
+                restitution = restitution + mixed_restitution(w, first, second)
+                tangent_velocity_mesh = math.add(tangent_velocity_mesh, material_mesh.tangent_velocity)
+                triangle_spring = material.mix_contact_softness(first, second)
                 if triangle_spring.hertz > 0.0 && (spring.hertz <= 0.0 || triangle_spring.hertz < spring.hertz) { spring = triangle_spring }
-                torsional = math.max_float(torsional, material_a.torsional_patch_radius)
-                min_torsional = math.max_float(min_torsional, material_a.min_torsional_patch_radius)
+                torsional = math.max_float(torsional, material_mesh.torsional_patch_radius)
+                min_torsional = math.max_float(min_torsional, material_mesh.min_torsional_patch_radius)
                 sample_count = sample_count + 1.0
                 j = j + 1
             }
@@ -8373,25 +8456,28 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
             c.friction = inv * friction
             c.static_friction = inv * static_friction
             c.restitution = inv * restitution
-            tangent_velocity_a = math.mul_sv(inv, tangent_velocity_a)
+            tangent_velocity_mesh = math.mul_sv(inv, tangent_velocity_mesh)
         }
         c.contact_hertz = spring.hertz as f32
         c.contact_damping_ratio = spring.damping_ratio as f32
         c.torsional_radius = torsional as f32
         c.min_torsional_radius = min_torsional as f32
     } else {
-        mix_materials(w, c, mesh_shape.material, material_b)
-        tangent_velocity_a = mesh_shape.material.tangent_velocity
+        if reversed { mix_materials(w, c, material_other, mesh_shape.material) }
+        else { mix_materials(w, c, mesh_shape.material, material_other) }
+        tangent_velocity_mesh = mesh_shape.material.tangent_velocity
     }
-    tangent_velocity_a = math.rotate_vector(xf_a.q, tangent_velocity_a)
-    radius_b = 0.0
-    if shape_b.geometry.kind == KIND_SPHERE { radius_b = shape_b.geometry.sphere.radius }
-    else if shape_b.geometry.kind == KIND_CAPSULE || shape_b.geometry.kind == KIND_CYLINDER || shape_b.geometry.kind == KIND_CONE { radius_b = shape_b.geometry.capsule.radius }
-    else if shape_b.geometry.kind == KIND_HULL { radius_b = shape_b.geometry.hull.inner_radius }
-    else if shape_b.geometry.kind == KIND_ELLIPSOID { radius_b = ellipsoid_rolling_radius(shape_b.geometry.ellipsoid) }
-    else if shape_b.geometry.kind == KIND_ROUNDED_BOX { radius_b = box_rolling_radius(shape_b.geometry.box) }
-    c.rolling_resistance = material_b.rolling_resistance * radius_b
-    c.tangent_velocity = math.narrow3(math.sub(tangent_velocity_a, math.rotate_vector(xf_b.q, material_b.tangent_velocity)))
+    tangent_velocity_mesh = math.rotate_vector(xf_mesh.q, tangent_velocity_mesh)
+    tangent_velocity_other = math.rotate_vector(xf_other.q, material_other.tangent_velocity)
+    radius_other = 0.0
+    if other_geometry.kind == KIND_SPHERE { radius_other = other_geometry.sphere.radius }
+    else if other_geometry.kind == KIND_CAPSULE || other_geometry.kind == KIND_CYLINDER || other_geometry.kind == KIND_CONE { radius_other = other_geometry.capsule.radius }
+    else if other_geometry.kind == KIND_HULL { radius_other = other_geometry.hull.inner_radius }
+    else if other_geometry.kind == KIND_ELLIPSOID { radius_other = ellipsoid_rolling_radius(other_geometry.ellipsoid) }
+    else if other_geometry.kind == KIND_ROUNDED_BOX { radius_other = box_rolling_radius(other_geometry.box) }
+    c.rolling_resistance = material_other.rolling_resistance * radius_other
+    if reversed { c.tangent_velocity = math.narrow3(math.sub(tangent_velocity_other, tangent_velocity_mesh)) }
+    else { c.tangent_velocity = math.narrow3(math.sub(tangent_velocity_mesh, tangent_velocity_other)) }
     tc.arena.index = mark
     return true
 }
@@ -8421,7 +8507,23 @@ update_contact(w: *World, c: *Contact, shape_a: *WorldShape, local_center_a: Vec
         child_shape = child_geometry() as *Shape
         materials_a = shape_a.materials as SurfaceMaterial[]
         child_material = materials_a[math.clamp_int(child.material_index0, 0, shape_a.material_count - 1)]
-        if child.kind == KIND_CAPSULE {
+        if shape_b.geometry.kind == KIND_MESH {
+            // A moving mesh B (#420): a convex child is the other side of
+            // B's triangles, the contact turned round; a mesh child meets
+            // B through a field, its triangles in B's when B has one,
+            // else B's in its own.
+            copy_geometry(child_shape, compound_child_geometry(child, shape_a.material_count))
+            xf_child = xf_a
+            if child.kind == KIND_HULL || child.kind == KIND_MESH { xf_child = math.mul_transforms(xf_a, child.transform) }
+            if child.kind == KIND_MESH && has_field(shape_b) {
+                touching = update_mesh_contact(w, c, child_shape, shape_a, child.material_indices, child.material_count, xf_child, shape_as_other(shape_b, xf_b), false, is_fast)
+            } else {
+                other = MeshContactOther { geometry: child_shape, material: child_material, xf: xf_child, bounds: shape.compute_shape_aabb(child_shape, xf_child) }
+                touching = update_mesh_contact(w, c, &shape_b.geometry, shape_b, null, 0, xf_b, other, true, is_fast)
+            }
+            convex = false
+            set_hit_event_flag(c, touching, shape_a.flags, shape_b.flags)
+        } else if child.kind == KIND_CAPSULE {
             cg = shape.capsule_shape(child.capsule, 0.0)
             copy_geometry(child_shape, cg)
             if shape_b.geometry.kind == KIND_HULL || core_kind(shape_b.geometry.kind) {
@@ -8443,7 +8545,7 @@ update_contact(w: *World, c: *Contact, shape_a: *WorldShape, local_center_a: Vec
             copy_geometry(child_shape, cg)
             xf_child = math.mul_transforms(xf_a, child.transform)
             // The child's own run of indices into the compound's materials.
-            touching = update_mesh_contact(w, c, child_shape, shape_a, child.material_indices, child.material_count, xf_child, shape_b, xf_b, is_fast)
+            touching = update_mesh_contact(w, c, child_shape, shape_a, child.material_indices, child.material_count, xf_child, shape_as_other(shape_b, xf_b), false, is_fast)
             convex = false
             set_hit_event_flag(c, touching, shape_a.flags, shape_b.flags)
         } else if child.kind == KIND_CYLINDER {
@@ -8493,7 +8595,7 @@ update_contact(w: *World, c: *Contact, shape_a: *WorldShape, local_center_a: Vec
             i = i + 1
         }
     } else if kind_a == KIND_MESH || kind_a == KIND_HEIGHT_FIELD {
-        touching = update_mesh_contact(w, c, &shape_a.geometry, shape_a, null, 0, xf_a, shape_b, xf_b, is_fast)
+        touching = update_mesh_contact(w, c, &shape_a.geometry, shape_a, null, 0, xf_a, shape_as_other(shape_b, xf_b), false, is_fast)
         convex = false
         set_hit_event_flag(c, touching, shape_a.flags, shape_b.flags)
     } else {
@@ -8532,6 +8634,18 @@ update_contact(w: *World, c: *Contact, shape_a: *WorldShape, local_center_a: Vec
         c.flags = c.flags & (0 - 1 - SIM_TOUCHING)
     }
     return touching
+}
+
+// A compound's child as a shape of its kind, as update_contact builds each.
+compound_child_geometry(child: ChildShape, material_count: int) -> Shape {
+    if child.kind == KIND_CAPSULE { return shape.capsule_shape(child.capsule, 0.0) }
+    if child.kind == KIND_HULL { return shape.hull_shape(child.hull, 0.0) }
+    if child.kind == KIND_MESH { return shape.mesh_shape(child.mesh, material_count) }
+    if child.kind == KIND_CYLINDER { return shape.rounded_cylinder_shape(child.capsule, child.rounding, 0.0) }
+    if child.kind == KIND_ELLIPSOID { return shape.ellipsoid_shape(child.ellipsoid, 0.0) }
+    if child.kind == KIND_CONE { return shape.rounded_cone_shape(child.capsule, child.rounding, 0.0) }
+    if child.kind == KIND_ROUNDED_BOX { return shape.rounded_box_shape(child.box, child.rounding, 0.0) }
+    return shape.sphere_shape(child.sphere, 0.0)
 }
 
 copy_geometry(dst: *Shape, src: Shape) {
@@ -9014,6 +9128,11 @@ contact_kind_for(w: *World, shape_id_a: int, shape_id_b: int, child_index: int) 
     shape_b = world_shape_at(w, shape_id_b)
     kind_a = shape_a.geometry.kind
     kind_b = shape_b.geometry.kind
+    if kind_a == KIND_MESH && kind_b == KIND_COMPOUND { return 0 - 1 }
+    if kind_a == KIND_COMPOUND && kind_b == KIND_MESH {
+        if compound_meets_mesh(shape_a, child_index, shape_b) { return 1 }
+        return 0 - 1
+    }
     if is_surface_kind(kind_a) && is_surface_kind(kind_b) {
         if field_pair_primary(shape_a, shape_b) { return 1 }
         return 0 - 1
@@ -9624,6 +9743,7 @@ collide_contact(w: *World, contact_id: int) {
     recycle_distance = w.contact_recycle_distance
     tolerance = recycle_distance
     if was_touching == false { tolerance = math.min_float(recycle_distance, SPECULATIVE_DISTANCE) }
+    if (c.flags & CONTACT_FIELD) != 0 { tolerance = math.min_float(tolerance, math.LINEAR_SLOP) }
     if is_fast == false && recycle_distance > 0.0 && (c.flags & RELATIVE_TRANSFORM_VALID) != 0 && (c.flags & CONTACT_RECYCLE) != 0 {
         if try_recycle_contact(w, c, sim_a, sim_b, static_a, static_b, tolerance) { return }
     }
