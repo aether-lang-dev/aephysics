@@ -13,14 +13,38 @@
 // - Two box meshes with fields stack on the grid.
 // - A pair's order: the surface without a field is A, whichever shape the
 //   broad phase names first.
+// - Two fields sample both ways (#421): a cube's corner held 10 mm and
+//   30 mm into a slab reports its depth whichever shape was made first
+//   (one way, with the slab first, 0 and 7.4 mm: the slab's face inside
+//   the cube, not the corner's depth).
+// - A cube with a field dropped corner down on a slab with a field sinks
+//   no deeper than a box hull pair does (within 2.5 mm; 16 mm more one
+//   way), whichever shape was made first, and rests flat (its bottom
+//   corners within 0.25 mm of each other; 0.8 mm with the reduction's
+//   tolerance at PhysX's 1e-6).
+// - A field pair is recycled only within a linear slop (#425): recycled
+//   like a convex pair, the settling cube sank 12.8 mm.
+// - The vertex-face rule (#422): the resting cube has one manifold, the
+//   slab's normal (one way, its side faces made four sideways ones).
+// - A static compound meets a moving mesh (#420): a box mesh with or
+//   without a field rests on a compound's hull child and on its ball child,
+//   a field one on its grid mesh child (a plain one still passes through,
+//   no contact made); a conveyor child carries the mesh the way it carries
+//   a box hull; a world in mid contact saves and loads to the same steps.
 import std.string
 import aephysics.math
 import aephysics.hull
 import aephysics.mesh
 import aephysics.mesh_contact
 import aephysics.height_field
+import aephysics.material
+import aephysics.manifold
+import aephysics.compound
 import aephysics.dynamics
 import aephysics.physics_world
+import aephysics.snapshot
+
+extern memcmp(a: ptr, b: ptr, n: int) -> int
 
 var failures = 0
 var checks = 0
@@ -199,10 +223,318 @@ stack() {
     mesh.destroy_mesh(plain)
 }
 
+// The lowest and the highest bottom corner of a 0.5 m cube (the highest
+// below `under`), and the lowest corner seen while it fell.
+struct CubeCorners {
+    low: float
+    high: float
+}
+
+cube_corners(xf: Transform, under: float) -> CubeCorners {
+    r = CubeCorners { low: 10.0, high: 0.0 - 10.0 }
+    i = 0
+    while i < 8 {
+        c = math.vec3(0.25, 0.25, 0.25)
+        if (i & 1) != 0 { c.x = 0.0 - 0.25 }
+        if (i & 2) != 0 { c.y = 0.0 - 0.25 }
+        if (i & 4) != 0 { c.z = 0.0 - 0.25 }
+        y = math.transform_point(xf, c).y
+        if y < r.low { r.low = y }
+        if y < under && y > r.high { r.high = y }
+        i = i + 1
+    }
+    return r
+}
+
+// A 0.5 m cube dropped on a corner (turned off its diagonal so that it
+// tips) onto a 4 m slab whose top is at 0.5: the deepest corner seen, the
+// rest's bottom corners, and its manifolds then.
+struct CornerDrop {
+    sink: float          // the top less the lowest corner seen
+    low: float           // the rest's bottom corners
+    high: float
+    manifolds: int
+    level_normals: bool
+}
+
+corner_drop(as_hulls: bool, cube_first: bool) -> CornerDrop {
+    cube_plain = mesh.create_box_mesh(math.vec3_zero(), math.vec3(0.25, 0.25, 0.25), true)
+    cube = mesh.add_mesh_sdf(cube_plain, 0.025)
+    slab_plain = mesh.create_box_mesh(math.vec3_zero(), math.vec3(2.0, 0.5, 2.0), true)
+    slab = mesh.add_mesh_sdf(slab_plain, 0.1)
+    world_id = new_world()
+    sdef = dynamics.default_shape_def()
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    if cube_first == false {
+        if as_hulls { _gh = dynamics.create_hull_shape(ground, &sdef, hull.make_box_hull(2.0, 0.5, 2.0)) }
+        else { _gm = dynamics.create_mesh_shape(ground, &sdef, slab, math.vec3_one()) }
+    }
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.rotation = math.mul_quat(math.make_quat_from_axis_angle(math.vec3(0.0, 0.0, 1.0), 0.7354797), math.make_quat_from_axis_angle(math.vec3(1.0, 0.0, 0.0), 0.25 * math.PI))
+    bdef.position = math.vec3(0.1, 1.2, 0.05)
+    body = dynamics.create_body(world_id, &bdef)
+    if as_hulls { _ch = dynamics.create_hull_shape(body, &sdef, hull.make_box_hull(0.25, 0.25, 0.25)) }
+    else { _cm = dynamics.create_mesh_shape(body, &sdef, cube, math.vec3_one()) }
+    if cube_first { _gm2 = dynamics.create_mesh_shape(ground, &sdef, slab, math.vec3_one()) }
+    lowest = 10.0
+    k = 0
+    while k < 300 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        lowest = math.min_float(lowest, cube_corners(dynamics.body_get_transform(body), 10.0).low)
+        k = k + 1
+    }
+    rest = cube_corners(dynamics.body_get_transform(body), 0.6)
+    data = calloc(4, sizeof(ContactData)) as ContactData[]
+    n = dynamics.body_get_contact_data(body, data, 4)
+    manifolds = 0
+    level_normals = true
+    i = 0
+    while i < n {
+        ms = data[i].manifolds as Manifold[]
+        j = 0
+        while j < data[i].manifold_count {
+            if math.abs_float(ms[j].normal.y as float) < 0.999 { level_normals = false }
+            manifolds = manifolds + 1
+            j = j + 1
+        }
+        i = i + 1
+    }
+    free(data as ptr)
+    dynamics.destroy_world(world_id)
+    mesh.destroy_mesh(slab)
+    mesh.destroy_mesh(slab_plain)
+    mesh.destroy_mesh(cube)
+    mesh.destroy_mesh(cube_plain)
+    return CornerDrop { sink: 0.5 - lowest, low: rest.low, high: rest.high, manifolds: manifolds, level_normals: level_normals }
+}
+
+// A cube's corner held `sink` into the slab, no gravity: the deepest
+// separation the pair reports.
+corner_depth(cube_first: bool, sink: float) -> float {
+    cube_plain = mesh.create_box_mesh(math.vec3_zero(), math.vec3(0.25, 0.25, 0.25), true)
+    cube = mesh.add_mesh_sdf(cube_plain, 0.025)
+    slab_plain = mesh.create_box_mesh(math.vec3_zero(), math.vec3(2.0, 0.5, 2.0), true)
+    slab = mesh.add_mesh_sdf(slab_plain, 0.1)
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&wdef)
+    sdef = dynamics.default_shape_def()
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    if cube_first == false { _gm = dynamics.create_mesh_shape(ground, &sdef, slab, math.vec3_one()) }
+    // A corner straight down: the diagonal's half, 0.25 * sqrt(3), under the centre.
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.rotation = math.mul_quat(math.make_quat_from_axis_angle(math.vec3(0.0, 0.0, 1.0), 0.6154797087), math.make_quat_from_axis_angle(math.vec3(1.0, 0.0, 0.0), 0.25 * math.PI))
+    bdef.position = math.vec3(0.1, 0.5 + 0.25 * math.sqrt_float(3.0) - sink, 0.05)
+    body = dynamics.create_body(world_id, &bdef)
+    _cm = dynamics.create_mesh_shape(body, &sdef, cube, math.vec3_one())
+    if cube_first { _gm2 = dynamics.create_mesh_shape(ground, &sdef, slab, math.vec3_one()) }
+    physics_world.step(world_id, 0.000001, 1)
+    data = calloc(4, sizeof(ContactData)) as ContactData[]
+    n = dynamics.body_get_contact_data(body, data, 4)
+    deepest = 1.0
+    i = 0
+    while i < n {
+        ms = data[i].manifolds as Manifold[]
+        j = 0
+        while j < data[i].manifold_count {
+            points = (&ms[j].point0) as ManifoldPoint[]
+            k = 0
+            while k < ms[j].point_count {
+                deepest = math.min_float(deepest, points[k].separation as float)
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    free(data as ptr)
+    dynamics.destroy_world(world_id)
+    mesh.destroy_mesh(slab)
+    mesh.destroy_mesh(slab_plain)
+    mesh.destroy_mesh(cube)
+    mesh.destroy_mesh(cube_plain)
+    return deepest
+}
+
+two_fields() {
+    // The separation counts the rest offset.
+    shallow = 0.0 - 0.01 - mesh_contact.MESH_REST_OFFSET
+    deep = 0.0 - 0.03 - mesh_contact.MESH_REST_OFFSET
+    a = corner_depth(false, 0.01)
+    b = corner_depth(true, 0.01)
+    ensure("a corner 10 mm into a slab reports its depth, the slab made first (${a}, expected ${shallow}) or the cube (${b})",
+           near(a, shallow, 0.001) && near(b, shallow, 0.001))
+    a = corner_depth(false, 0.03)
+    b = corner_depth(true, 0.03)
+    ensure("and 30 mm (${a}, ${b}, expected ${deep})", near(a, deep, 0.001) && near(b, deep, 0.001))
+    hulls = corner_drop(true, false)
+    slab_first = corner_drop(false, false)
+    cube_first = corner_drop(false, true)
+    ensure("a field cube's corner sinks no deeper than a hull's, the slab made first (${slab_first.sink}, hulls ${hulls.sink})",
+           slab_first.sink < hulls.sink + 0.0025)
+    ensure("and the cube made first (${cube_first.sink})", cube_first.sink < hulls.sink + 0.0025)
+    rest_height = 0.5 + mesh_contact.MESH_REST_OFFSET
+    ensure("it rests flat on the slab, the slab made first (${slab_first.low} to ${slab_first.high})",
+           near(slab_first.low, rest_height, 0.0005) && near(slab_first.high, rest_height, 0.0005) && slab_first.high - slab_first.low < 0.00025)
+    ensure("and the cube made first (${cube_first.low} to ${cube_first.high})",
+           near(cube_first.low, rest_height, 0.0005) && near(cube_first.high, rest_height, 0.0005) && cube_first.high - cube_first.low < 0.00025)
+    // #422: no sideways manifold from the cube's side faces.
+    ensure("at rest one manifold, the slab's normal (${slab_first.manifolds}, ${cube_first.manifolds})",
+           slab_first.manifolds == 1 && slab_first.level_normals && cube_first.manifolds == 1 && cube_first.level_normals)
+}
+
+const CHILD_HULL = 0
+const CHILD_GRID = 1
+const CHILD_BALL = 2
+
+// A static compound of one child: a hull floor with its top at 0 (its
+// material a conveyor at `belt` m/s along x), a grid mesh at 0, or a ball
+// of radius 1 at the origin. The shape holds the compound: it is freed
+// after the world.
+compound_ground(world_id: WorldId, kind: int, belt: float) -> *CompoundData {
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    def = compound.compound_def()
+    hulls = calloc(1, sizeof(CompoundHullDef)) as CompoundHullDef[]
+    meshes = calloc(1, sizeof(CompoundMeshDef)) as CompoundMeshDef[]
+    spheres = calloc(1, sizeof(CompoundSphereDef)) as CompoundSphereDef[]
+    mats = calloc(1, sizeof(SurfaceMaterial)) as SurfaceMaterial[]
+    mats[0] = material.default_surface_material()
+    floor = hull.make_offset_box_hull(10.0, 0.5, 10.0, math.vec3(0.0, 0.0 - 0.5, 0.0))
+    if kind == CHILD_GRID {
+        if g_grid == null { g_grid = mesh.create_grid_mesh(80, 80, 0.1, 0, true) as ptr }
+        meshes[0] = compound.compound_mesh_def(g_grid as *MeshData, math.transform_identity(), math.vec3_one(), mats as ptr, 1)
+        def.meshes = meshes as ptr
+        def.mesh_count = 1
+    } else if kind == CHILD_BALL {
+        spheres[0] = compound.compound_sphere_def(Sphere { center: math.vec3_zero(), radius: 1.0 }, mats[0])
+        def.spheres = spheres as ptr
+        def.sphere_count = 1
+    } else {
+        belt_material = material.default_surface_material()
+        belt_material.tangent_velocity = math.vec3(belt, 0.0, 0.0)
+        hulls[0] = compound.compound_hull_def(floor, math.transform_identity(), belt_material)
+        def.hulls = hulls as ptr
+        def.hull_count = 1
+    }
+    c = compound.create_compound(&def)
+    sdef = dynamics.default_shape_def()
+    _c = dynamics.create_compound_shape(ground, &sdef, c)
+    // The compound holds copies of its parts.
+    hull.destroy_hull(floor)
+    free(mats as ptr)
+    free(spheres as ptr)
+    free(meshes as ptr)
+    free(hulls as ptr)
+    return c
+}
+
+// A box (0.5, 0.25, 0.5 half extents: a mesh, or a hull for null data)
+// dropped on a compound child; its transform and its speed along x.
+struct Landing {
+    xf: Transform
+    speed: float
+}
+
+compound_drop(kind: int, data: *MeshData, belt: float, height: float, steps: int) -> Landing {
+    world_id = new_world()
+    c = compound_ground(world_id, kind, belt)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, height, 0.0)
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    if data == null { _h = dynamics.create_hull_shape(body, &sdef, hull.make_box_hull(0.5, 0.25, 0.5)) }
+    else { _m = dynamics.create_mesh_shape(body, &sdef, data, math.vec3_one()) }
+    k = 0
+    while k < steps {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        k = k + 1
+    }
+    r = Landing { xf: dynamics.body_get_transform(body), speed: dynamics.body_get_linear_velocity(body).x }
+    dynamics.destroy_world(world_id)
+    compound.destroy_compound(c)
+    return r
+}
+
+compound_meshes() {
+    plain = mesh.create_box_mesh(math.vec3_zero(), math.vec3(0.5, 0.25, 0.5), true)
+    data = mesh.add_mesh_sdf(plain, 0.05)
+    rest = 0.25 + mesh_contact.MESH_REST_OFFSET
+    on_hull_plain = compound_drop(CHILD_HULL, plain, 0.0, 1.0, 120)
+    on_hull_field = compound_drop(CHILD_HULL, data, 0.0, 1.0, 120)
+    ensure("a box mesh rests on a compound's hull child (y ${on_hull_plain.xf.p.y}, with a field ${on_hull_field.xf.p.y})",
+           near(on_hull_plain.xf.p.y, rest, 0.002) && level(on_hull_plain.xf.q) && near(on_hull_field.xf.p.y, rest, 0.002) && level(on_hull_field.xf.q))
+    on_ball = compound_drop(CHILD_BALL, data, 0.0, 1.6, 120)
+    ensure("and on its ball child (y ${on_ball.xf.p.y})", near(on_ball.xf.p.y, 1.0 + rest, 0.003) && level(on_ball.xf.q))
+    as_hull = compound_drop(CHILD_GRID, null, 0.0, 1.0, 120)
+    on_grid = compound_drop(CHILD_GRID, data, 0.0, 1.0, 120)
+    ensure("a box mesh with a field rests on a compound's grid mesh child where a box hull does (${on_grid.xf.p.y}, ${as_hull.xf.p.y})",
+           near(on_grid.xf.p.y, as_hull.xf.p.y, 0.003) && level(on_grid.xf.q))
+    through = compound_drop(CHILD_GRID, plain, 0.0, 1.0, 60)
+    ensure("without a field it passes through the grid child (y ${through.xf.p.y})", through.xf.p.y < 0.0 - 1.0)
+    world_id = new_world()
+    grid_child = compound_ground(world_id, CHILD_GRID, 0.0)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 0.2, 0.0)
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    _p = dynamics.create_mesh_shape(body, &sdef, plain, math.vec3_one())
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    ensure("and makes no contact with it (${dynamics.body_get_contact_capacity(body)})", dynamics.body_get_contact_capacity(body) == 0)
+    dynamics.destroy_world(world_id)
+    compound.destroy_compound(grid_child)
+    // A conveyor child: the contact turned round keeps the belt's way.
+    belt_hull = compound_drop(CHILD_HULL, null, 1.0, 0.3, 120)
+    belt_mesh = compound_drop(CHILD_HULL, plain, 1.0, 0.3, 120)
+    ensure("a conveyor child carries a box mesh as it carries a box hull (${belt_mesh.speed}, ${belt_hull.speed} m/s)",
+           belt_hull.speed > 0.5 && near(belt_mesh.speed, belt_hull.speed, 0.05))
+    // A world with the contact in it saves and loads to the same steps.
+    world_id = new_world()
+    saved_child = compound_ground(world_id, CHILD_GRID, 0.0)
+    bdef.position = math.vec3(0.1, 0.6, 0.0)
+    bdef.rotation = math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 0.0, 1.0)), 0.3)
+    body = dynamics.create_body(world_id, &bdef)
+    _f = dynamics.create_mesh_shape(body, &sdef, data, math.vec3_one())
+    k = 0
+    while k < 30 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        k = k + 1
+    }
+    block, byte_count = snapshot.save_world(world_id)
+    wdef = dynamics.default_world_def()
+    loaded = snapshot.load_world(&wdef, block, byte_count)
+    again, again_count = snapshot.save_world(loaded)
+    ensure("a world with a compound's child on a mesh saves, loads and saves again to the same bytes (${byte_count}, ${again_count})",
+           again_count == byte_count && memcmp(again, block, byte_count) == 0)
+    snapshot.free_snapshot(again, again_count)
+    snapshot.free_snapshot(block, byte_count)
+    loaded_body = BodyId { index1: body.index1, world0: loaded.index1 - 1, generation: body.generation }
+    k = 0
+    while k < 60 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        physics_world.step(loaded, 1.0 / 60.0, 4)
+        k = k + 1
+    }
+    a = dynamics.body_get_transform(body)
+    b = dynamics.body_get_transform(loaded_body)
+    ensure("and steps on as the original does (${a.p.y}, ${b.p.y})", a.p.x == b.p.x && a.p.y == b.p.y && a.p.z == b.p.z && a.q.w == b.q.w)
+    dynamics.destroy_world(loaded)
+    dynamics.destroy_world(world_id)
+    compound.destroy_compound(saved_child)
+    mesh.destroy_mesh(data)
+    mesh.destroy_mesh(plain)
+}
+
 main() {
     boxes()
     rings()
     stack()
+    two_fields()
+    compound_meshes()
     if g_grid != null { mesh.destroy_mesh(g_grid as *MeshData) }
     if g_fine != null { mesh.destroy_mesh(g_fine as *MeshData) }
     if g_heights != null { height_field.destroy_height_field(g_heights as *HeightFieldData) }

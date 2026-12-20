@@ -34,7 +34,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   stops at), convex hulls (quickhull),
   triangle meshes (a closed one also as a dynamic body's concave shape, its
   mass from its triangles, and with a signed distance field resting on
-  other meshes and height fields as PhysX's SDF meshes do, #415; a hull
+  other meshes and height fields as PhysX's SDF meshes do, #415, two
+  fields sampled both ways, #421; a moving mesh rests on a static
+  compound's children, #420; a hull
   sliding over a flat inner edge or corner takes the triangle's normal
   there, as PhysX does, not a ghost one, #418), height fields and baked compounds of any of them but height fields. Materials carry friction, restitution,
   rolling resistance, conveyor speeds and their own contact spring, so a
@@ -157,7 +159,7 @@ Install Aether with the version-pinned installer (it puts `ae` and `aeb` in
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aether-lang-dev/aeb/main/get.sh \
-  | AE_PIN=0.992.0 AEB_REF=v0.353 sh
+  | AE_PIN=0.1007.0 AEB_REF=v0.353 sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
