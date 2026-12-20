@@ -3993,3 +3993,56 @@ events fails 1, the replay without the retirement diverges; the solver
 set slot reused without new buffers crashes the snapshot test, and a
 rebuild on the query stacks or a query without its own stacks crashes
 the tree test.
+
+## Fast dynamic meshes (2026-12-20, #415)
+
+A dynamic mesh was never swept by the continuous pass, and its least
+extent was its bounds' corners' distance from its centre: a 0.5 m box mesh
+counted as fast only past 0.22 m a step, and its one-sided faces let a
+thin slab through below that. Now a mesh's least extent is half its least
+thickness, as a hull's inner radius, and a fast mesh sweeps its own
+triangles against what they can reach (see the guide's
+[Where aephysics goes past Box3D](../docs/guide.md#where-aephysics-goes-past-box3d)).
+PhysX sweeps a convex shape against a mesh triangle by triangle
+(GuCCDSweepConvexMesh.cpp) and leaves a mesh against a mesh unswept.
+
+bench/mesh_continuous.ae: 64 pieces thrown down at 40 m/s onto a 40 m
+ground, 60 Hz, 4 substeps, 180 steps. Pieces: a 0.5 m box hull, the box
+as a mesh with a field (12 triangles), a ring with a field (2,304
+triangles). Grounds: a grid mesh of 0.5 m cells, a flat height field of
+1 m cells, a 5 cm hull slab. "Deepest" is the furthest any piece's centre
+went below its resting height while over the ground; "left" counts the
+pieces that ended off the ground sideways. Per step, over all 180 steps,
+optimized builds, the second of two runs:
+
+| ground, piece | main: step, deepest, resting/left | branch: step (finalize, which holds the sweep), deepest, resting/left |
+|---|---|---|
+| grid mesh, box hull | 0.10 ms, 0 mm, 64/0 | 0.12 ms (0.01), 0 mm, 64/0 |
+| grid mesh, box mesh | 3.09 ms, 162 m through, 57/4 | 1.93 ms (0.04), 114 mm, 47/17 |
+| grid mesh, ring | 5.29 ms, 655 mm, 62/2 | 11.82 ms (3.16), 1 mm, 64/0 |
+| height field, box hull | 0.07 ms, 4 mm, 64/0 | 0.07 ms (0.00), 4 mm, 64/0 |
+| height field, box mesh | 3.10 ms, 162 m through, 57/4 | 1.88 ms (0.02), 79 mm, 46/18 |
+| height field, ring | 4.51 ms, 636 mm, 63/1 | 11.87 ms (3.15), 7 mm, 64/0 |
+| hull slab, box hull | 0.03 ms, 6 mm, 64/0 | 0.03 ms (0.00), 6 mm, 64/0 |
+| hull slab, box mesh | 0.05 ms, 162 m through, 24/6 | 0.20 ms (0.01), 2 mm, 61/3 |
+| hull slab, ring | 12.59 ms, 85 m through, 45/2 | 16.60 ms (4.92), 40 mm, 64/0 |
+
+On main the meshes fall through and their pairs end: the cheaper steps
+are the ones with nothing left to touch. On the branch every ring stays
+on every ground. Rings roll and wobble at about 3 m/s and 6 rad/s for
+seconds after landing, faster than half their 0.1 m tube a step, so 22
+to 55 of the 64 are swept each step; the sweep costs them 3.2 ms a step on
+the grid (about 0.08 ms a ring). Two things keep it there: each triangle's
+own swept bounds, grown by its turn, are tested against where the target
+can be met before any time of impact (a rolling ring's top never comes
+near the ground), and once a triangle starts in contact the rest are not
+tried, since only the core is swept then. Before those two, the rings
+cost 10.2 ms a step in the sweep.
+
+The box meshes that left the ground: landing on a corner, the field
+contact holds only the points near that corner, the box pivots and sinks
+(79 to 114 mm) and the contact throws it off sideways. A box hull on the
+same grounds stays. That is the manifold, not the sweep (#431).
+
+Scenes without a dynamic mesh are bit-identical: the determinism trace
+matches its golden file.

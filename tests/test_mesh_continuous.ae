@@ -1,0 +1,302 @@
+// Continuous collision for a dynamic mesh (#415). PhysX sweeps a convex
+// shape against a mesh triangle by triangle and leaves a mesh against a
+// mesh unswept; here a fast mesh sweeps its own triangles, those that can
+// meet what it would hit, and its core when it starts in contact.
+// - A mesh's least extent is half its least thickness, as a hull's inner
+//   radius: a box mesh's half side with or without a field, a ring's tube
+//   radius and a thin panel's half thickness from the field, taken at the
+//   least scale factor.
+// - A 0.5 m box mesh thrown at 10 m/s onto a 5 cm hull slab lands on it
+//   (it fell through: its extent was its corners' distance, 0.43, so it
+//   moved under half that a step unswept, and its one-sided faces let the
+//   slab through).
+// - At 320 and 640 m/s, flat, turned and spinning, it stops on the slab
+//   (it went through: the continuous pass skipped meshes).
+// - With a field it stops on a grid mesh and on a height field at 320 and
+//   640 m/s, flat and turned, where it passed through.
+// - Landing turned at 320 m/s it is swept by its core once a triangle
+//   starts in contact (without that, it went through the grid).
+// - A box mesh without a field passes through a grid mesh untouched, as
+//   before: two surfaces meet only through a field, so its sweep does not
+//   stop there.
+// - A fast mesh through a sensor raises one begin event (it jumped it).
+// - A bullet mesh stops at a thin dynamic plank in its path.
+import aephysics.math
+import aephysics.hull
+import aephysics.mesh
+import aephysics.height_field
+import aephysics.dynamics
+import aephysics.physics_world
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+var failures = 0
+var checks = 0
+
+ensure(label: string, ok: bool) {
+    checks = checks + 1
+    if ok == false {
+        failures = failures + 1
+        println("mesh continuous: FAIL ${label}")
+    }
+}
+
+near(a: float, b: float, tolerance: float) -> bool { return math.abs_float(a - b) <= tolerance }
+
+const TARGET_SLAB = 0
+const TARGET_GRID = 1
+const TARGET_FIELD = 2
+const TARGET_NONE = 3
+
+var g_grid: ptr = null
+var g_heights: ptr = null
+
+// A 40 m target: a 5 cm hull slab with its top at 0, a grid mesh of 0.5 m
+// cells or a flat height field of 1 m cells.
+target(world_id: WorldId, kind: int) {
+    bdef = dynamics.default_body_def()
+    sdef = dynamics.default_shape_def()
+    if kind == TARGET_SLAB {
+        bdef.position = math.vec3(0.0, 0.0 - 0.025, 0.0)
+        b = dynamics.create_body(world_id, &bdef)
+        _s = dynamics.create_hull_shape(b, &sdef, hull.make_box_hull(20.0, 0.025, 20.0))
+    } else if kind == TARGET_GRID {
+        b = dynamics.create_body(world_id, &bdef)
+        if g_grid == null { g_grid = mesh.create_grid_mesh(80, 80, 0.5, 0, true) as ptr }
+        _g = dynamics.create_mesh_shape(b, &sdef, g_grid as *MeshData, math.vec3_one())
+    } else if kind == TARGET_FIELD {
+        bdef.position = math.vec3(0.0 - 20.0, 0.0, 0.0 - 20.0)
+        b = dynamics.create_body(world_id, &bdef)
+        if g_heights == null {
+            heights_block = calloc(41 * 41, 8)
+            hdef = height_field.height_field_def()
+            hdef.heights = heights_block
+            hdef.count_x = 41
+            hdef.count_z = 41
+            hdef.scale = math.vec3(1.0, 1.0, 1.0)
+            g_heights = height_field.create_height_field(&hdef) as ptr
+            free(heights_block)
+        }
+        _h = dynamics.create_height_field_shape(b, &sdef, g_heights as *HeightFieldData)
+    }
+}
+
+// The cube's lowest corner.
+lowest_corner(xf: Transform) -> float {
+    lowest = 100.0
+    i = 0
+    while i < 8 {
+        x = 0.25
+        if (i & 1) != 0 { x = 0.0 - 0.25 }
+        y = 0.25
+        if (i & 2) != 0 { y = 0.0 - 0.25 }
+        z = 0.25
+        if (i & 4) != 0 { z = 0.0 - 0.25 }
+        p = math.transform_point(xf, math.vec3(x, y, z)).y
+        if p < lowest { lowest = p }
+        i = i + 1
+    }
+    return lowest
+}
+
+struct Landing {
+    deepest: float     // the lowest a corner went while over the target
+    through: bool      // ended under the target's top while over it
+    final_y: float
+}
+
+// A 0.5 m cube (a box hull when data is null) thrown down from 3 m.
+throw(kind: int, data: *MeshData, speed: float, turned: bool, spin: float, steps: int) -> Landing {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    target(world_id, kind)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 3.0, 0.0)
+    if turned { bdef.rotation = math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 0.2, 0.3)), 0.4) }
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    if data == null { _h = dynamics.create_hull_shape(body, &sdef, hull.make_box_hull(0.25, 0.25, 0.25)) }
+    else { _m = dynamics.create_mesh_shape(body, &sdef, data, math.vec3_one()) }
+    dynamics.body_set_linear_velocity(body, math.vec3(0.0, 0.0 - speed, 0.0))
+    dynamics.body_set_angular_velocity(body, math.vec3(spin, 0.0, 0.0))
+    result = Landing { deepest: 0.0, through: false, final_y: 0.0 }
+    k = 0
+    while k < steps {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        xf = dynamics.body_get_transform(body)
+        if math.abs_float(xf.p.x) < 19.0 && math.abs_float(xf.p.z) < 19.0 {
+            low = lowest_corner(xf)
+            if low < result.deepest { result.deepest = low }
+            result.through = xf.p.y < 0.0
+        }
+        k = k + 1
+    }
+    result.final_y = dynamics.body_get_position(body).y
+    dynamics.destroy_world(world_id)
+    return result
+}
+
+// A body's least extent with one mesh shape at a scale.
+least_extent(data: *MeshData, scale: Vec3) -> float {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    _m = dynamics.create_mesh_shape(body, &sdef, data, scale)
+    extent = dynamics.body_get_min_extent(body)
+    dynamics.destroy_world(world_id)
+    return extent
+}
+
+extents(cube: *MeshData, cube_field: *MeshData) {
+    plain = least_extent(cube, math.vec3_one())
+    field = least_extent(cube_field, math.vec3_one())
+    ensure("a box mesh's least extent is its half side (${plain})", near(plain, 0.25, 0.000001))
+    ensure("with a field the same, within a half cell (${field})", near(field, 0.25, 0.0125))
+    doubled = least_extent(cube_field, math.vec3(2.0, 2.0, 2.0))
+    stretched = least_extent(cube_field, math.vec3(2.0, 1.0, 2.0))
+    ensure("at scale 2 it doubles (${doubled})", near(doubled, 2.0 * field, 0.000001))
+    ensure("at (2, 1, 2) it is the least factor's (${stretched})", near(stretched, field, 0.000001))
+    ring = mesh.create_torus_mesh(24, 48, 0.5, 0.1)
+    ring_field = mesh.add_mesh_sdf(ring, 0.02)
+    tube = least_extent(ring_field, math.vec3_one())
+    ensure("a ring's is its tube radius (${tube})", near(tube, 0.1, 0.01))
+    panel = mesh.create_box_mesh(math.vec3_zero(), math.vec3(0.5, 0.01, 0.5), true)
+    panel_field = mesh.add_mesh_sdf(panel, 0.005)
+    thin = least_extent(panel_field, math.vec3_one())
+    ensure("a 2 cm panel's is its half thickness (${thin})", near(thin, 0.01, 0.0025))
+    mesh.destroy_mesh(panel_field)
+    mesh.destroy_mesh(panel)
+    mesh.destroy_mesh(ring_field)
+    mesh.destroy_mesh(ring)
+}
+
+slab(cube: *MeshData, cube_field: *MeshData) {
+    slow = throw(TARGET_SLAB, cube, 10.0, false, 0.0, 120)
+    ensure("at 10 m/s a box mesh lands on a 5 cm slab (rests at ${slow.final_y}, deepest ${slow.deepest})",
+           slow.through == false && near(slow.final_y, 0.25, 0.01))
+    speeds = [320.0, 640.0]
+    i = 0
+    while i < 2 {
+        mode = 0
+        while mode < 3 {
+            turned = mode > 0
+            spin = 0.0
+            if mode == 2 { spin = 20.0 }
+            plain = throw(TARGET_SLAB, cube, speeds[i], turned, spin, 120)
+            field = throw(TARGET_SLAB, cube_field, speeds[i], turned, spin, 120)
+            ensure("at ${speeds[i]} m/s (mode ${mode}) a box mesh stops on the slab (deepest ${plain.deepest})", plain.through == false && plain.deepest > 0.0 - 0.05)
+            ensure("with a field the same (deepest ${field.deepest})", field.through == false && field.deepest > 0.0 - 0.05)
+            mode = mode + 1
+        }
+        i = i + 1
+    }
+}
+
+surfaces(cube: *MeshData, cube_field: *MeshData) {
+    names = ["", "grid mesh", "height field"]
+    speeds = [320.0, 640.0]
+    kind = TARGET_GRID
+    while kind <= TARGET_FIELD {
+        i = 0
+        while i < 2 {
+            flat = throw(kind, cube_field, speeds[i], false, 0.0, 120)
+            turned = throw(kind, cube_field, speeds[i], true, 0.0, 120)
+            ensure("at ${speeds[i]} m/s a box mesh with a field stops on a ${names[kind]} (deepest ${flat.deepest})", flat.through == false && flat.deepest > 0.0 - 0.05)
+            // Its core holds it; the field contact lets a corner landing sink (#431).
+            ensure("turned, its core holds it (deepest ${turned.deepest})", turned.through == false && turned.deepest > 0.0 - 0.3)
+            i = i + 1
+        }
+        kind = kind + 1
+    }
+    // Two surfaces meet only through a field: a plain mesh passes, unswept
+    // against it, the same as with nothing there.
+    plain = throw(TARGET_GRID, cube, 60.0, false, 0.0, 10)
+    free_fall = throw(TARGET_NONE, cube, 60.0, false, 0.0, 10)
+    ensure("a box mesh without a field passes a grid mesh untouched (${plain.final_y}, ${free_fall.final_y})", plain.final_y == free_fall.final_y)
+}
+
+// A fast box mesh through a sensor slab: one begin event.
+sensor(cube: *MeshData) {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    bdef = dynamics.default_body_def()
+    bdef.position = math.vec3(5.0, 0.0, 0.0)
+    sensor_body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.is_sensor = true
+    sdef.enable_sensor_events = true
+    _s = dynamics.create_hull_shape(sensor_body, &sdef, hull.make_box_hull(0.025, 2.0, 2.0))
+    mover = dynamics.default_body_def()
+    mover.kind = dynamics.BODY_DYNAMIC
+    mover.gravity_scale = 0.0
+    body = dynamics.create_body(world_id, &mover)
+    mdef = dynamics.default_shape_def()
+    mdef.enable_sensor_events = true
+    _m = dynamics.create_mesh_shape(body, &mdef, cube, math.vec3_one())
+    dynamics.body_set_linear_velocity(body, math.vec3(200.0, 0.0, 0.0))
+    w = dynamics.get_world(world_id.index1 - 1)
+    begins = 0
+    k = 0
+    while k < 10 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        begins = begins + dynamics.world_sensor_begin_event_count(w)
+        k = k + 1
+    }
+    ensure("a fast box mesh passed the sensor (${dynamics.body_get_position(body).x})", dynamics.body_get_position(body).x > 6.0)
+    ensure("and raised one begin event (${begins})", begins == 1)
+    dynamics.destroy_world(world_id)
+}
+
+// A bullet box mesh against a thin dynamic plank in its path.
+bullet(cube: *MeshData) {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&wdef)
+    pdef = dynamics.default_body_def()
+    pdef.kind = dynamics.BODY_DYNAMIC
+    pdef.position = math.vec3(5.0, 0.0, 0.0)
+    plank = dynamics.create_body(world_id, &pdef)
+    sdef = dynamics.default_shape_def()
+    _p = dynamics.create_hull_shape(plank, &sdef, hull.make_box_hull(0.025, 1.0, 1.0))
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.is_bullet = true
+    body = dynamics.create_body(world_id, &bdef)
+    _m = dynamics.create_mesh_shape(body, &sdef, cube, math.vec3_one())
+    dynamics.body_set_linear_velocity(body, math.vec3(300.0, 0.0, 0.0))
+    physics_world.step(world_id, 1.0 / 60.0, 4)
+    x = dynamics.body_get_position(body).x
+    ensure("a bullet box mesh stops at a thin dynamic plank (${x})", x < 5.0 - 0.025 - 0.25 + 0.01 && x > 4.0)
+    k = 0
+    while k < 10 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        k = k + 1
+    }
+    ensure("and pushes it (${dynamics.body_get_linear_velocity(plank).x})", dynamics.body_get_linear_velocity(plank).x > 1.0)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    cube = mesh.create_box_mesh(math.vec3_zero(), math.vec3(0.25, 0.25, 0.25), true)
+    cube_field = mesh.add_mesh_sdf(cube, 0.025)
+    extents(cube, cube_field)
+    slab(cube, cube_field)
+    surfaces(cube, cube_field)
+    sensor(cube)
+    bullet(cube)
+    mesh.destroy_mesh(cube_field)
+    mesh.destroy_mesh(cube)
+    if failures == 0 {
+        println("mesh continuous: ${checks} checks passed")
+    } else {
+        println("mesh continuous: ${failures} of ${checks} checks failed")
+        exit(1)
+    }
+}
+
+extern exit(code: int)
