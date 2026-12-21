@@ -159,7 +159,19 @@ checks the modules, part 2 runs the examples and the golden trace, and
 each builds every other test (and on Linux every other bench). The same
 variable splits a local run: `AE_TEST_SHARD=0/2 scripts/test.sh`.
 
-`scripts/test.sh` prints how long the module checks and each batch of
+`scripts/test.sh` builds the package once as one library (`ae build
+--emit=lib --package aephysics --shared-runtime`) and the tests and
+benches against it, so each compiles only its own code: about 2 s, where
+from source every program compiled the whole engine again at `-O3`. ae
+takes the project of the directory it runs in, so those builds run
+outside the tree. A program the library cannot serve is built from source
+and named in the output: `test_determinism` (its `@target("avx2")`
+import), and until aether#4158 a test calling a function that returns an
+array view (`hull.points`). The examples are built from source, as a
+project uses the package, and so are the golden trace and the AVX2 and
+`-O0` runs. `AE_TEST_FROM_SOURCE=1` builds everything from source.
+
+`scripts/test.sh` also prints how long the module checks and each batch of
 builds took, the builds' seconds added up and the three slowest:
 `built N test programs in T s, 4 at a time; S s of builds, the slowest:
 ...`. The builds are most of every leg, so a change to them is
