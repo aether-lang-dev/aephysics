@@ -3145,7 +3145,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   tries its whole sweep against each mesh and height field once, and skips
   the ones with no triangle in it for all its shapes. The result is the
   same bit for bit. Ten 37-shape cars at 70 m/s over nine circuit-wide
-  meshes: the sweep's 0.43 ms a step fell to 0.08.
+  meshes: the sweep's 0.43 ms a step fell to 0.08. The body's sweep is the
+  boxes its shapes have at the start and the end of the step, which the
+  sweep makes anyway (#463); a swept box is made only for a shape whose
+  own sweep meets a mesh. Box3D's trees100 (fifty 22-cylinder stacks
+  falling over a wave mesh): its first 100 steps 0.378 ms a step to 0.333.
 - **Fast dynamic meshes are swept** (#415). Box3D has no dynamic mesh, and
   PhysX sweeps a convex shape against a mesh triangle by triangle but
   leaves a mesh against a mesh unswept. Here a fast mesh sweeps its own
