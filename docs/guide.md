@@ -1305,6 +1305,35 @@ for bit. Swung by 0.3 rad from rest, a cube on axes of 2, 2 and 0.5 Hz
 comes back through zero in 0.127 s about x and y and 0.503 s about z (a
 quarter period: 0.125 and 0.5), turning nothing else.
 
+Each axis of the spring also has a drive (#401), set with
+`spherical_joint_set_axis_drives(joint, max_torque, drive_velocity)` or
+`axis_max_torque` and `axis_drive_velocity` on the definition, both `Vec3`
+in frame A's axes and kept in single precision:
+
+- **The torque limit** caps the spring's torque about that axis, so a weak
+  twist can sit beside a strong flexion. The default `MAX_FLOAT` is no limit.
+- **The drive velocity** is the angular velocity of B relative to A that
+  the axis drives toward. The default is zero. A pose spring fed only a
+  moving target trails it by about 2 ratio / (2 pi hertz) times the
+  target's speed. Fed the target's velocity as well, it follows.
+
+An axis of 0 hertz stays free, and its drive does nothing there. For a
+drive of velocity alone, use the joint's motor
+(`spherical_joint_set_motor_velocity`).
+
+Setting either one solves the spring per axis. With neither set, the
+spring is what it was, bit for bit. These are PhysX D6's drive
+`forceLimit` and `setDriveVelocity`.
+
+Measured, with a target turning at 1 rad/s on a 2 Hz spring at ratio 1:
+the lag falls from 0.157 rad (0.159 in theory) to 0.006 rad. A 2 N m
+limit about x holds that axis's spring torque at 2 N m, where it peaks at
+18.2 N m unlimited. It leaves the swing about y at a quarter period of
+0.127 s, against 0.125 in theory.
+
+PhysX's acceleration drive is not needed here: a spring set in hertz and
+damping ratio already behaves the same whatever the bodies' inertia.
+
 ### Gears and racks
 
 A gear joint (#335) couples the motion of two other joints. Here, a joint's
@@ -2900,6 +2929,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   (`spherical_joint_set_spring_axes`): the swings and the twist sprung
   apart, as PhysX D6's swing and twist drives. Equal axes stay Box3D's one
   spring, bit for bit.
+- **Drives per axis** on spherical joints
+  (`spherical_joint_set_axis_drives`): each axis has a torque limit and a
+  target velocity, as PhysX D6's drive force limit and drive velocity. A
+  pose spring given the target's velocity follows a moving target instead
+  of trailing it.
 - **A locked minor on a cone** (`spherical_joint_lock_cone_minor`): the
   joint swings only along one arc and still twists, as an elbow does.
 - **Twist read from a cone's centre.** Box3D reads a spherical joint's
