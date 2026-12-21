@@ -341,6 +341,9 @@ reduce_polygon(p: *Poly, normal: Vec3, keep_first: bool) -> Picks {
 struct Face {
     normal: Vec3
     points: Poly
+    // A two-point face's radius across its line (#449): a cylinder's side
+    // its radius, a capsule's or a rounded edge its margin; 0 when sharp.
+    round: float
 }
 
 // The points turned about `normal` through `center` until the first lies
@@ -366,6 +369,7 @@ rotate_points(f: *Face, center: Vec3, ref: Vec3, normal: Vec3) {
 contact_face_local(s: *ConvexShape, dir: Vec3, ref: Vec3, f: *Face) {
     f.points.n = 0
     f.normal = math.vec3_zero()
+    f.round = 0.0
     d = math.normalize(dir)
     if s.kind == CORE_SEGMENT {
         if math.abs_float(d.x) < LINE_COS {
@@ -389,6 +393,7 @@ contact_face_local(s: *ConvexShape, dir: Vec3, ref: Vec3, f: *Face) {
         } else if math.abs_float(d.x) < LINE_COS && h > 0.0 {
             dr = math.normalize(math.vec3(0.0, d.y, d.z))
             f.normal = dr
+            f.round = r
             poly_push(&f.points, math.add(math.vec3(h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
             poly_push(&f.points, math.add(math.vec3(0.0 - h, 0.0, 0.0), math.mul_sv(r, dr)), 0.0)
         }
@@ -676,6 +681,7 @@ contact_face(s: *ConvexShape, dir: Vec3, point: Vec3, f: *Face) {
         poly_put(&f.points, i, math.add(math.transform_point(s.pose, poly_at(&f.points, i)), math.mul_sv(s.margin, f.normal)), 0.0)
         i = i + 1
     }
+    if f.points.n == 2 { f.round = f.round + s.margin } else { f.round = 0.0 }
 }
 
 // --- GJK and EPA on the cores (PhysX's RefGjkEpa) --------------------------------------------------
@@ -1422,6 +1428,7 @@ clip_2x2(f0: *Face, f1: *Face, point0: Vec3, point1: Vec3, axis: Vec3, out: *Con
     d = poly_at(&f1.points, 1)
     eps = 0.00001
     if math.abs_float(math.dot(math.cross(math.sub(b, a), math.sub(d, c)), axis)) > eps {
+        if (f0.round > 0.0 || f1.round > 0.0) && clip_crossing(f0, f1, axis, out) { return }
         clip_none(point0, point1, axis, out)
         return
     }
@@ -1460,6 +1467,134 @@ clip_2x2(f0: *Face, f1: *Face, point0: Vec3, point1: Vec3, axis: Vec3, out: *Con
         i = i - 1
     }
     out.points = pts
+}
+
+// The line of a two-point face's centres of curvature: the face's line
+// moved in by its round, square to the line.
+centre_line(f: *Face, from: *Vec3, to: *Vec3) -> bool {
+    a = poly_at(&f.points, 0)
+    b = poly_at(&f.points, 1)
+    line = math.sub(b, a)
+    len2 = math.length_squared(line)
+    if len2 == 0.0 { return false }
+    across = math.mul_sub(f.normal, math.dot(f.normal, line) / len2, line)
+    if math.length_squared(across) == 0.0 { return false }
+    inward = math.mul_sv(0.0 - f.round, math.normalize(across))
+    from[0] = math.add(a, inward)
+    to[0] = math.add(b, inward)
+    return true
+}
+
+// The parameters on p0 p1 and q0 q1 of their closest points, each in
+// [0, 1] (Ericson's ClosestPtSegmentSegment); false when either is a point.
+closest_on_segments(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3, st: *Vec3) -> bool {
+    d1 = math.sub(p1, p0)
+    d2 = math.sub(q1, q0)
+    r = math.sub(p0, q0)
+    a = math.dot(d1, d1)
+    e = math.dot(d2, d2)
+    if a == 0.0 || e == 0.0 { return false }
+    f = math.dot(d2, r)
+    c = math.dot(d1, r)
+    b = math.dot(d1, d2)
+    denom = a * e - b * b
+    s = 0.0
+    if denom > 0.0 { s = math.clamp_float((b * f - c * e) / denom, 0.0, 1.0) }
+    t = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = math.clamp_float(0.0 - c / a, 0.0, 1.0)
+    } else if t > 1.0 {
+        t = 1.0
+        s = math.clamp_float((b - c) / a, 0.0, 1.0)
+    }
+    st[0] = math.vec3(s, t, 0.0)
+    return true
+}
+
+// Two lines not parallel, with a round across either (#449), as two
+// crossing cylinders about their lines of centres (a sharp line's round
+// 0). EPA's points measure the depth along one axis, along which a
+// straight side's deepest point is always one of its ends; and PhysX's
+// clip2x2 keeps two points only for lines parallel within 1e-5. A cone
+// lying along a drum's side, its line a few degrees off the drum's axis,
+// was held at its apex or its rim in turn and sank 2 cm rocking. The
+// patch is the less round line's ends, and its point nearest the other's
+// line of centres when that falls between them 0.1 mm deeper than both
+// ends (a line across a round side), each at its own distance
+// from that line less both rounds: exact for a straight side on a
+// cylinder's, along it or across it. The normal is the one where the two
+// lines of centres pass closest, the pair's tangent plane there (an end's,
+// swapping as the line rocks, pumped energy into a rolling cone). A
+// point whose nearest place on the rounder line is past its end lies past
+// its side (a rim or a cap takes over there): left out, and when every
+// point is, or the normal turns from the axis, EPA's point stands.
+clip_crossing(f0: *Face, f1: *Face, axis: Vec3, out: *ContactPatch) -> bool {
+    a0 = math.vec3_zero()
+    a1 = math.vec3_zero()
+    b0 = math.vec3_zero()
+    b1 = math.vec3_zero()
+    if centre_line(f0, &a0, &a1) == false || centre_line(f1, &b0, &b1) == false { return false }
+    // The line, the less round; the cylinder, the other.
+    line_is_a = f0.round <= f1.round
+    l0 = a0
+    l1 = a1
+    rl = f0.round
+    c0 = b0
+    c1 = b1
+    rc = f1.round
+    if line_is_a == false {
+        l0 = b0
+        l1 = b1
+        rl = f1.round
+        c0 = a0
+        c1 = a1
+        rc = f0.round
+    }
+    st = math.vec3_zero()
+    if closest_on_segments(l0, l1, c0, c1, &st) == false { return false }
+    along = math.sub(l1, l0)
+    cd = math.sub(c1, c0)
+    cd2 = math.length_squared(cd)
+    ts = [0.0, 1.0, st.x]
+    count = 2
+    middle = math.mul_sv(st.x, along)
+    if st.x > 0.0 && st.x < 1.0 && math.length_squared(middle) > 0.000001 && math.length_squared(math.sub(along, middle)) > 0.000001 { count = 3 }
+    // The normal where the lines of centres pass closest, from the
+    // cylinder's to the line's.
+    nearest = math.sub(math.add(l0, math.mul_sv(st.x, along)), math.add(c0, math.mul_sv(st.y, cd)))
+    if math.length_squared(nearest) == 0.0 { return false }
+    normal = math.normalize(nearest)
+    pts = new_poly()
+    deepest = 0 - 1
+    i = 0
+    while i < count {
+        t = ts[i]
+        i = i + 1
+        p = math.add(l0, math.mul_sv(t, along))
+        s = math.dot(math.sub(p, c0), cd) / cd2
+        if rc > 0.0 && (s <= 0.0 || s >= 1.0) { continue }
+        s = math.clamp_float(s, 0.0, 1.0)
+        q = math.add(c0, math.mul_sv(s, cd))
+        between = math.sub(p, q)
+        gap = math.length(between)
+        if gap == 0.0 { continue }
+        n = math.mul_sv(1.0 / gap, between)
+        on_line = math.sub(p, math.mul_sv(rl, n))
+        on_cylinder = math.add(q, math.mul_sv(rc, n))
+        // The middle only where it stands out of both ends.
+        if i == 3 && pts.n == 2 && gap - rl - rc > math.min_float(pts.w[0], pts.w[1]) - 0.0001 { continue }
+        poly_push(&pts, math.mul_sv(0.5, math.add(on_line, on_cylinder)), gap - rl - rc)
+        if deepest < 0 || pts.w[pts.n - 1] < pts.w[deepest] { deepest = pts.n - 1 }
+    }
+    if deepest < 0 { return false }
+    // From A to B.
+    if line_is_a { normal = math.neg(normal) }
+    if math.dot(normal, axis) < 0.9 { return false }
+    poly_swap(&pts, 0, deepest)
+    out.normal = normal
+    out.points = pts
+    return true
 }
 
 clip_none(point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
@@ -1571,8 +1706,8 @@ clip_nxn(f0: *Face, f1: *Face, point0: Vec3, point1: Vec3, axis: Vec3, out: *Con
 // face (a round part, or between faces).
 contact_patch(a: *ConvexShape, b: *ConvexShape, point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
     out.normal = axis
-    f0 = Face { normal: math.vec3_zero(), points: new_poly() }
-    f1 = Face { normal: math.vec3_zero(), points: new_poly() }
+    f0 = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
+    f1 = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
     contact_face(a, axis, point0, &f0)
     contact_face(b, math.neg(axis), point1, &f1)
     if f0.points.n < 2 || f1.points.n < 2 {
@@ -1676,9 +1811,9 @@ certified_distance(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint: 
         // takes the lower bound down by that times its reach (a wheel on
         // its side or cap on a ground box: never proven). Every axis gives
         // a lower bound, so the faces' own normals are tried.
-        fa = Face { normal: math.vec3_zero(), points: new_poly() }
+        fa = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
         contact_face_local(a, math.inv_rotate_vector(a.pose.q, n), math.vec3_zero(), &fa)
-        fb = Face { normal: math.vec3_zero(), points: new_poly() }
+        fb = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
         contact_face_local(b, math.inv_rotate_vector(b.pose.q, math.neg(n)), math.vec3_zero(), &fb)
         axis = n
         if fa.points.n >= 2 {
@@ -1822,7 +1957,7 @@ generate_plane_contacts(n: Vec3, d: float, b: *ConvexShape, contact_distance: fl
     p1 = convex_support(b, math.neg(n))
     dist = math.dot(n, p1) - d
     if dist >= contact_distance { return }
-    f = Face { normal: math.vec3_zero(), points: new_poly() }
+    f = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
     contact_face(b, math.neg(n), p1, &f)
     if f.points.n == 0 {
         poly_push(&out.points, math.sub(p1, math.mul_sv(0.5 * dist, n)), dist)

@@ -492,6 +492,21 @@ same size strikes the ground with its corners instead. A torn wheel
 | height field | 0 m/s | 10.0 m/s |
 | any, tumbling | 0.58 m/s at most | 4.84 m/s |
 
+Two straight sides not parallel, either of them round across its line
+(a cylinder's or a cone's side on a cylinder's, a log across a log),
+touch as two crossing cylinders, each about its line of centres (#449).
+PhysX keeps two points only for lines parallel within 1e-5 and otherwise
+EPA's one point, which while they overlap is always an end of the side:
+a cone lying along a drum of radius 40 m, its side a few degrees off the
+drum's axis, was held at its apex or its rim in turn and sank 2 cm. Now
+the patch is the straighter side's ends, and its point nearest the other
+side's line of centres when that is 0.1 mm deeper than both, each at its
+own distance less both radii, on the normal where the two lines pass
+closest. A wheel lying 5 degrees off a drum's axis rests level on two
+points at its radius; across a log it rests at the sum of the radii; and
+a point past the round side's end is left out, so a wheel hanging past a
+drum's end tips off it.
+
 It is a solid cylinder for its mass (m = ρπr²L, I = mr²/2 about its axis
 and m(3r² + L²)/12 across), its bounds are exact, rays and shape casts
 meet the exact cylinder (the cast by conservative advancement on the

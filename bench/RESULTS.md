@@ -4206,3 +4206,32 @@ its trackside objects, which each shape's query walked. What is left per
 shape is its bounds at both ends of the step, which every sweep needs.
 The list holds 256 proxies; a body whose sweep meets more queries the
 tree a shape, as before.
+
+## Crossing round sides (2026-12-21, #449)
+
+The cone of `tests/test_cone.ae` (height 0.4 m, radius 0.2 m, 500 kg/m^3)
+lying on its side and spun at 6 rad/s about the line it touches, rolled
+2 s at 60 Hz in 4 sub-steps, on a static cylinder of radius 40 m whose top
+runs under its apex; and the wheel of `tests/test_cylinder.ae` (radius
+0.33 m, 0.24 m wide) lying 5 degrees off that drum's axis:
+
+| case | main | branch |
+|---|---|---|
+| cone on the drum: deepest into it | 32 mm | 2.8 mm |
+| cone on the drum: energy, 4.525 J at the start, at 2 s | 4.696 J | 4.251 J (on a box 4.130) |
+| cone on the drum: energy at its peak | 5.258 J | 4.621 J |
+| wheel on the drum: height (0.33 exact) | 0.342 m, rocking at 0.69 rad/s, tilted 0.12 | 0.33 within the slop, level, still, two points |
+| wheel on a drum rounded 3 cm | 0.347 m, tilted 0.21 | 0.33, level |
+| wheel across a log of radius 0.5 m | rolled 6.8 cm along it | stays within 1 mm, at 0.83 |
+
+The drum falls 2.5 mm from its top under the cone's rim, which a cone
+settling into its curve turns into about 0.2 J of speed: the branch's
+peak. The probe is `tests/test_cone.ae`'s roll with a per-step depth
+sampled over the cone's side; main here is this branch with the crossing
+path off.
+
+On main the two sides were lines crossing a few degrees apart, so the
+patch was EPA's one point, always an end of the straight side while they
+overlapped (an overlap's depth along one axis is deepest at an end). The
+cone was held at its apex or its rim in turn and rocked into the drum.
+The golden trace is bit for bit: no scene in it crosses two such sides.
