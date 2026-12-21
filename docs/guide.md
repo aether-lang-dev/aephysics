@@ -2806,9 +2806,11 @@ and released when the shape, its geometry or the world goes.
   axis test eight lanes at a time, on AVX2 where the CPU has it.
   `basics.set_simd_width(4)` before a world is made forces the four-lane
   path, and `physics_world.enable_sse2_fallback` switches an existing
-  world. Both give the same bits. On AVX2 a colour's motor and revolute
-  joints are also solved four at a time, in double precision (#409), as
-  PhysX batches its joint rows; without it they are
+  world. Both give the same bits. On AVX2 a colour's motor, revolute and
+  spherical joints are also solved four at a time, in double precision
+  (#409), as PhysX batches its joint rows (a spherical joint's limit rows
+  are rebuilt from the pose joint by joint first; plain ball joints and
+  springs per axis stay one at a time); without AVX2 they are
   solved one at a time, since two SSE2 halves bought nothing over the
   scalar solve. The lanes give the scalar solve's bits:
   `solver.set_wide_joints(false)` turns them off to compare.
