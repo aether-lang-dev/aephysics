@@ -4355,10 +4355,9 @@ box as yardsticks. The table counts the throws that end past the wall:
 Spheres and hull boxes pass none either way. Before the change, at 12 m/s
 alone, half the 0.1 m rounded boxes went through the hull wall.
 
-The cones that still pass do so at 30 to 60 m/s. Each touches at one point
-of its tip or rim and pivots its far side in within the step: 8 of 5376
-throws, left open on #457. `tests/test_thin_walls.ae` holds none of the
-others passing, at 216 throws a shape. With the change off it fails four
+The cones that still passed did so at 30 to 60 m/s, 8 of 5376 throws, and
+are fixed in "Cones through thin walls" below. `tests/test_thin_walls.ae`
+holds none of the others passing, at 216 throws a shape. With the change off it fails four
 checks: 61 rounded boxes, 34 rounded cylinders, 26 ellipsoids and 2
 cylinders through.
 
@@ -4379,3 +4378,57 @@ Giving a round shape's bounds the spin as well as the travel was measured
 first, and dropped. A wheel spinning at 200 rad/s reached 1.3 m and paired
 with its neighbours: 0.47 to 0.79 ms in "spinning against the road". The
 contact's reach takes the spin instead.
+
+## Cones through thin walls (2026-12-21, #457)
+
+The 8 cone throws the round reach left passing had two causes, each
+traced on one throw:
+
+- A 0.1 m cone at 30 m/s into the 2 cm hull wall (seed 8) touched at one
+  point of its rim and turned about it, its far side through the wall
+  within the step. Its parts nearest the face, the supports tilted 45 and
+  75 degrees off the normal three ways, are now speculative points too,
+  for a pair closing fast whose bodies turn under a quarter radian a
+  sub-step.
+- A 1 m cone spinning at 20 rad/s, at 12 m/s into the mesh sheet (seed 8):
+  its base lay 1 to 4 degrees off the sheet, and each triangle's contact,
+  along the base's normal, was taken for the triangle's first edge. In a
+  flat area every edge is flat, so all were held back as ghosts: no
+  contact from step 13. Such contacts are now what a hull's would be.
+
+| wall, throw (1344 each) | before | after |
+|---|---|---|
+| hull 2 cm, flat | 3 | 0 |
+| hull 2 cm, tumbling at 20 rad/s | 3 | 0 |
+| mesh sheet, flat | 0 | 0 |
+| mesh sheet, tumbling | 2 | 0 |
+
+Without the turning gate, the pivot points held two torn wheels spinning
+at 148 rad/s (0.62 rad a sub-step) over the ground: the solver carries a
+rim point along a line, and the spin looked like closing in. Dropping the
+points reached over a smooth part instead kept the wheels down and let 7
+cones back through.
+
+The golden trace is bit for bit. Step cost, ms a step, the median of 3
+runs alternating the branch before (#446 and #452) and after:
+
+| bench | before | after |
+|---|---|---|
+| cylinder, rolling | 0.630 | 0.607 |
+| cylinder, spinning against the road | 0.572 | 0.694 |
+| cone, rolling | 0.293 | 0.324 |
+| cone, pile of 1024 | 1.805 | 1.866 |
+| ellipsoid, pile of 1024 | 2.170 | 2.249 |
+| rounded box, step | 0.375 | 0.387 |
+| custom cylinder, rolling | 0.898 | 0.875 |
+| circuit_cars, 10 cars on 37500 triangles | 0.0081 | 0.0080, same hash |
+
+This machine varied by up to 40% between runs, and the code each hull
+case runs is unchanged, yet the sharp and hull boxes read 28 to 38%
+slower: noise. Run again 5 times with the branch second and then 4 with
+it first, "cylinder, spinning against the road" read -3% and -10%, its
+"after" faster both times. The one steady gap is `bench/mesh_contact.ae`'s
+sphere, 61.2 to 64.6 ms over 100000 steps at best, +5 to +10% in either
+order, about 30 ns a step. A sphere's path through the mesh pass is the
+same code; the pass's body grew by the five calls, which is the likely
+cause. Its box and capsule cases are even.
