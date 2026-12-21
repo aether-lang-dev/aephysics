@@ -50,6 +50,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
+| `aephysics.custom_core` | custom convex shapes: a type's support function registered under its id, a shape's block made from it (`custom_core.register_custom_type`, `custom_core.create_custom_data`) |
 | `aephysics.mesh`, `aephysics.height_field`, `aephysics.compound` | triangle meshes, height fields and baked compounds |
 | `aephysics.decompose` | a concave mesh as a few convex hulls (V-HACD), at load time |
 | `aephysics.shape` | collision and query filters (`shape.default_filter`, `shape.default_query_filter`) |
@@ -297,7 +298,7 @@ dynamics.create_hull_shape(body, &shape_def, box)
 hull.destroy_hull(box)                          // the world kept its own copy
 ```
 
-The ten kinds:
+The eleven kinds:
 
 | kind | geometry | made with |
 |---|---|---|
@@ -308,6 +309,7 @@ The ten kinds:
 | ellipsoid | a centre and three radii along the body's axes | `ellipsoid.ellipsoid(center, radii)` to `create_ellipsoid_shape` |
 | cone | its base's centre, its apex and its base's radius, sharp or with its edges rounded | `manifold.capsule(base, apex, radius)` and a rounding to `create_cone_shape` |
 | rounded box | a centre, a rotation and half extents, its edges and corners rounded (0 for sharp) | `rounded_box.rounded_box(center, rotation, half_extents)` and a rounding to `create_rounded_box_shape` |
+| custom convex | a support function the host registers under a type id, and its parameters' bytes | `custom_core.register_custom_type(type_id, support)`, then `custom_core.create_custom_data(type_id, params, size)` to `create_custom_shape` |
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
@@ -679,6 +681,69 @@ one, so a fast box stops no later than it would: thrown at a 2 cm wall at
 120 m/s it stops where it touches. `shape_get_rounded_box` and
 `shape_get_box_rounding` read it back and `shape_set_rounded_box` changes
 it (`tests/test_rounded_box.ae`).
+
+**Custom convex shapes (#445).** A shape the engine knows only by a
+support function, as PhysX 5.13's `PxCustomGeometry` with
+`PxCustomGeometryExt::BaseConvexCallbacks`: the host registers a function
+under a type id (0 to 255), `custom_core.register_custom_type(type_id,
+support)`, where `support(dir, params) -> Vec3` gives the farthest point of
+the solid along `dir` (any length) in the shape's frame from the bytes of
+its parameters. `custom_core.create_custom_data(type_id, params, size)`
+copies the parameters into a block and makes, once, from the support:
+
+- the bounds, exact (the support along the six axes, and under any
+  rotation the support along the world's axes);
+- the mass at unit density, from the surface the support draws over a
+  grid of 48 by 48 directions on each of a cube's faces, two triangles a
+  cell, extrapolated from that grid and the one half as fine: a polytope's
+  exact (a box's to the bit of its hull's), a smooth shape's within a few
+  parts in 10⁶ (a ball's 1.5e-6 of 4/3πr³, a cylinder's 1e-6 of the
+  built-in's), and the area likewise (a cell folded back over a flat face
+  counts against the area it covers twice);
+- a hull of at most 42 of those points, inside the solid, and how far
+  the solid reaches past any of its faces (a ball's 9% of its radius, a
+  box's nothing);
+- which of the hull's faces lie on the solid: the support along a face's
+  normal no farther than its plane. Those are the shape's flat faces.
+
+`create_custom_shape(body, &def, data)` makes the shape. Its contacts are
+the convex core's on the support, as the cylinder's are: GJK and EPA find
+the closest points or the depth, and the two shapes' contact faces
+clipped along the normal make the patch. A custom shape's faces are its
+hull's flat faces, so a custom box rests and stacks on four points as a
+box does, and a custom cylinder stands on four points of its cap. Off its
+flat faces the support itself tells what lies around the point where a
+normal meets it (`custom_core.local_surface`): the support along the
+normal tilted a little either way, at two tilts, parts a smooth surface's
+radius-of-curvature tensor from a jump, and a jump is a ruled line, a
+cylinder's or a cone's side, whose two ends make the face, as the
+built-in cylinder's side does (within about 8 degrees of square). The
+radii give the solver its lever about the centre of curvature as the
+shape rolls, along the way it rolls (#346), and roll a recycled contact's
+point over the surface: a custom wheel rolled at 5 m/s rides the ground
+as deep as the built-in cylinder to the last printed digit, and stays up
+on its rim. PhysX gives its custom geometry one point a step and, for its
+cylinder and cone, swaps in a box or a capsule on a cap or the side
+(`useSubstituteGeometry`); here the faces, lines and radii come from the
+support, with nothing per shape. A contact costs more than the built-in
+cylinder's (EPA at rest, #448). Rays, shape casts, overlaps, the closest
+point and the mover's planes run GJK on the support (a ray to a
+millionth of the shape's size: 0.9 µm on a ball of 25 cm against its
+closed form). The continuous sweep takes the hull grown by its gap, which
+holds the solid, so a fast one stops no later than it would: thrown at a
+2 cm wall at 120 m/s a custom box stops where it touches, and a custom
+ball as deep as a built-in sphere (#446). A custom shape is a convex
+shape everywhere else: against every kind, on meshes and height fields,
+in sensors and queries. It cannot be a compound's child.
+
+The support is called from the step's workers at once: it must read its
+parameters and nothing that changes. The block holds no pointer, so a
+snapshot or a recording keeps its bytes and finds the function again by
+its type id: register every type before loading one, or the load is
+refused. The block is the host's, as a mesh is: destroy it
+(`custom_core.destroy_custom_data`) after the shapes. `shape_get_custom`
+reads it back and `shape_set_custom` changes it
+(`tests/test_custom_convex.ae`, bench/custom_convex.ae).
 
 A round surface's contact points are predicted through the sub-steps from
 the shape's core (its axle), which turns with the body, not from the
@@ -2888,6 +2953,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Cones** (`create_cone_shape`), PhysX's cone core, sharp or rounded: a
   cone that lies along its side and rolls round its apex, where a hull
   cone bumps over its base's edges and stops. See [Shapes](#shapes).
+- **Custom convex shapes** (`create_custom_shape`), PhysX's custom
+  geometry: a shape the engine knows only by a support function the host
+  registers, its mass, bounds, flat faces, ruled lines and radii of
+  curvature taken from the support, so a custom wheel rolls as the
+  built-in cylinder does. See [Shapes](#shapes).
 - **Round contacts** (`enable_round_contacts`, `WorldDef.enable_round_contacts`):
   a sphere's or capsule's contact predicted through the sub-steps from its
   core, as a cylinder's always is. Box3D predicts it from the contact point,

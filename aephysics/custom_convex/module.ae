@@ -1,0 +1,356 @@
+// aephysics.custom_convex -- the custom convex shape (#445, PhysX 5.13's
+// PxCustomGeometry with BaseConvexCallbacks, ExtCustomGeometryExt.cpp,
+// NVIDIA, BSD-3-Clause): a solid the host gives as a support function,
+// registered under a type id, on parameters it reads (its block,
+// aephysics.custom_core). Its mass, its exact bounds, the ray, the shape
+// cast and the overlap, the character mover's plane, a proxy for the time
+// of impact, and the contacts against the convex shapes and a mesh's or
+// height field's triangle.
+//
+// The contacts are the convex core's (aephysics.convex_core) on the
+// support: GJK and EPA find the closest points or the depth, and the two
+// shapes' faces clipped along the normal make the patch. The custom
+// shape's faces are its hull's faces that lie on it, so its flat parts
+// rest on up to four points and its round parts touch at one, as the
+// ellipsoid's. PhysX's BaseConvexCallbacks gives one point a step and
+// leaves the rest to its persistent manifold.
+//
+// Differences: no margin; the time of impact sweeps the shape's hull grown
+// by how far the shape reaches past its faces (a ball's 42-cornered hull
+// by 9% of its radius), a conservative bound, the contacts that follow the
+// exact shape's. The contact's anchors are points of the body, as a
+// hull's: no rolling radius for round contacts.
+
+import aephysics.math
+import aephysics.native
+import aephysics.basics
+import aephysics.distance
+import aephysics.manifold
+import aephysics.hull
+import aephysics.sphere
+import aephysics.convex_core
+import aephysics.custom_core
+import aephysics.triangle_manifold
+
+exports (
+    FEATURE_OWNER,
+    core_of,
+    compute_custom_mass, compute_custom_aabb, compute_swept_custom_aabb, compute_custom_extent,
+    get_custom_area, get_custom_projected_area, rolling_radius, bounding_radius,
+    ray_cast_custom, shape_cast_custom, overlap_custom, collide_mover_and_custom,
+    proxy,
+    collide_custom_and_core, collide_custom_and_core_seeded, collide_triangle_and_custom, reserve_scratch
+)
+
+// The manifold's feature id owner: a point on the custom shape.
+const FEATURE_OWNER = 11
+
+// The convex core under the shape's transform `t`.
+core_of(d: @keep *CustomData, t: Transform) -> ConvexShape { return convex_core.custom_core_of(d, 0.0, t) }
+
+// --- mass and bounds --------------------------------------------------------------------------------
+
+compute_custom_mass(d: *CustomData, density: float) -> MassData {
+    return MassData { mass: density * d.volume, center: d.center, inertia: math.mul_sm(density, d.central_inertia) }
+}
+
+// Exact: the support along each world axis, turned into the shape's frame.
+compute_custom_aabb(d: *CustomData, t: Transform) -> AABB {
+    lower = math.vec3(world_support(d, t, math.vec3(0.0 - 1.0, 0.0, 0.0)).x,
+                      world_support(d, t, math.vec3(0.0, 0.0 - 1.0, 0.0)).y,
+                      world_support(d, t, math.vec3(0.0, 0.0, 0.0 - 1.0)).z)
+    upper = math.vec3(world_support(d, t, math.vec3_axis_x()).x, world_support(d, t, math.vec3_axis_y()).y, world_support(d, t, math.vec3_axis_z()).z)
+    return AABB { lower: lower, upper: upper }
+}
+
+world_support(d: *CustomData, t: Transform, dir: Vec3) -> Vec3 {
+    return math.transform_point(t, custom_core.custom_support(d, math.inv_rotate_vector(t.q, dir)))
+}
+
+compute_swept_custom_aabb(d: *CustomData, xf1: Transform, xf2: Transform) -> AABB {
+    return math.aabb_union(compute_custom_aabb(d, xf1), compute_custom_aabb(d, xf2))
+}
+
+// The reach from a local centre: the least reach from the shape's centre
+// to a supporting plane, less how far that centre is off, and the bounds'
+// farthest corner.
+compute_custom_extent(d: *CustomData, local_center: Vec3) -> ShapeExtent {
+    box = d.aabb
+    p = math.vec3(math.max_float(math.abs_float(box.lower.x - local_center.x), math.abs_float(box.upper.x - local_center.x)),
+                  math.max_float(math.abs_float(box.lower.y - local_center.y), math.abs_float(box.upper.y - local_center.y)),
+                  math.max_float(math.abs_float(box.lower.z - local_center.z), math.abs_float(box.upper.z - local_center.z)))
+    least = math.max_float(0.0, d.inner_radius - math.distance(d.center, local_center))
+    return ShapeExtent { min_extent: least, max_extent: p }
+}
+
+get_custom_area(d: *CustomData) -> float { return d.area }
+
+// Its shadow on the plane of the unit normal n: its hull's, the shape's
+// own for a polytope, a little less for a round one (its outline within
+// the gap of the shape's).
+get_custom_projected_area(d: *CustomData, plane_normal: Vec3) -> float {
+    return hull.compute_hull_projected_area(custom_core.custom_hull(d), plane_normal)
+}
+
+// A rolling resistance's lever: the least reach from the centre.
+rolling_radius(d: *CustomData) -> float { return d.inner_radius }
+
+// The farthest the shape reaches from the frame's origin: its bounds'
+// farthest corner.
+bounding_radius(d: *CustomData) -> float {
+    b = d.aabb
+    far = math.vec3(math.max_float(math.abs_float(b.lower.x), math.abs_float(b.upper.x)),
+                    math.max_float(math.abs_float(b.lower.y), math.abs_float(b.upper.y)),
+                    math.max_float(math.abs_float(b.lower.z), math.abs_float(b.upper.z)))
+    return math.length(far)
+}
+
+// --- queries ----------------------------------------------------------------------------------------
+
+// The ray (in the shape's frame) against the shape: conservative
+// advancement of the ray's point on GJK's distance to the support, to a
+// millionth of the shape's size. An origin inside is a hit at the origin,
+// as a sphere's.
+ray_cast_custom(d: *CustomData, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
+    output = distance.empty_cast_output()
+    a = core_of(d, math.transform_identity())
+    tolerance = 0.000001 * math.length(math.sub(d.aabb.upper, d.aabb.lower))
+    alpha = 0.0
+    axis = math.vec3_zero()
+    iteration = 0
+    while iteration < 50 {
+        output.iterations = output.iterations + 1
+        at = math.mul_add(origin, alpha, translation)
+        b = convex_core.point_core(0.0, Transform { p: at, q: math.quat_identity() })
+        r = convex_core.gjk_distance(&a, &b, 1.0e30)
+        if r.distance <= tolerance {
+            if iteration == 0 {
+                output.point = origin
+                output.hit = true
+                return output
+            }
+            if r.distance > 0.0 { axis = r.axis }
+            output.fraction = alpha
+            output.point = at
+            output.normal = axis
+            output.hit = true
+            return output
+        }
+        axis = r.axis
+        denominator = math.dot(translation, axis)
+        if denominator >= 0.0 { return output }
+        alpha = alpha - r.distance / denominator
+        if alpha > max_fraction { return output }
+        iteration = iteration + 1
+    }
+    return output
+}
+
+// A proxy's points and radius as a convex core.
+proxy_core(proxy: @keep ShapeProxy, t: Transform) -> ConvexShape {
+    return convex_core.points_core(proxy.points, proxy.count, proxy.radius, t)
+}
+
+// The proxy (in the shape's frame) swept along `translation` against the
+// shape: conservative advancement on GJK's distance, as the ellipsoid's.
+shape_cast_custom(d: @keep *CustomData, proxy: @keep ShapeProxy, translation: Vec3, max_fraction: float, can_encroach: bool) -> CastOutput {
+    linear_slop = math.LINEAR_SLOP
+    target = math.max_float(linear_slop, proxy.radius - linear_slop)
+    tolerance = 0.25 * linear_slop
+    a = core_of(d, math.transform_identity())
+    b = proxy_core(proxy, math.transform_identity())
+    b.margin = 0.0
+    output = distance.empty_cast_output()
+    alpha = 0.0
+    iteration = 0
+    while iteration < 20 {
+        output.iterations = output.iterations + 1
+        b.pose = Transform { p: math.mul_sv(alpha, translation), q: math.quat_identity() }
+        r = convex_core.gjk_distance(&a, &b, 1.0e30)
+        if r.distance < target + tolerance {
+            if iteration == 0 {
+                if can_encroach && r.distance > 2.0 * linear_slop {
+                    target = r.distance - linear_slop
+                } else {
+                    output.hit = true
+                    output.point = math.lerp(r.point_a, math.mul_add(r.point_b, 0.0 - proxy.radius, r.axis), 0.5)
+                    return output
+                }
+            } else {
+                output.fraction = alpha
+                output.point = r.point_a
+                output.normal = r.axis
+                output.hit = true
+                return output
+            }
+        }
+        denominator = math.dot(translation, r.axis)
+        if denominator >= 0.0 { return output }
+        alpha = alpha + (target - r.distance) / denominator
+        if alpha >= max_fraction { return output }
+        iteration = iteration + 1
+    }
+    return output
+}
+
+// The proxy (in world space) against the shape under its transform.
+overlap_custom(d: @keep *CustomData, shape_transform: Transform, proxy: @keep ShapeProxy) -> bool {
+    a = core_of(d, shape_transform)
+    b = proxy_core(proxy, math.transform_identity())
+    r = convex_core.signed_distance(&a, &b)
+    return r.distance - proxy.radius < sphere.OVERLAP_SLOP
+}
+
+var g_mover: ptr = null     // Vec3[2] per worker: the mover's ends
+
+// Every scratch block of the module allocated now, on the calling thread.
+reserve_scratch() {
+    if g_mover != null { return }
+    g_mover = basics.alloc(native.MAX_WORKERS * (2 * sizeof(Vec3)))
+}
+
+// The mover's plane against the shape: the normal between the closest
+// points of the shape and the mover's axis (EPA's when the axis is
+// inside), offset by how far the mover's radius reaches past it.
+collide_mover_and_custom(planes: PlaneResult[], d: @keep *CustomData, mover: Capsule) -> int {
+    reserve_scratch()
+    a = core_of(d, math.transform_identity())
+    ends = native.scratch(g_mover, 2 * sizeof(Vec3))
+    points = ends as Vec3[]
+    points[0] = mover.center1
+    points[1] = mover.center2
+    b = convex_core.points_core(ends, 2, 0.0, math.transform_identity())
+    r = convex_core.signed_distance(&a, &b)
+    if r.distance > mover.radius { return 0 }
+    planes[0] = PlaneResult { plane: Plane { normal: r.axis, offset: mover.radius - r.distance }, point: r.point_a,
+                              triangle_index: 0, child_index: 0, material_index: 0 }
+    return 1
+}
+
+// The time of impact's proxy: the hull's corners, its radius the gap, so
+// it holds the shape. Its points are the block's own.
+proxy(d: @keep *CustomData) -> ShapeProxy {
+    h = custom_core.custom_hull(d)
+    return distance.shape_proxy((h as ptr) + h.point_offset, h.vertex_count, d.gap)
+}
+
+// --- contacts --------------------------------------------------------------------------------------
+
+// A place on the shape as a feature id, so a point keeps its warm start
+// while it stays there: its hull's corner nearest the point (in the
+// shape's frame under `pose`).
+place_id(d: *CustomData, point: Vec3, pose: Transform) -> int {
+    local = math.inv_transform_point(pose, point)
+    h = custom_core.custom_hull(d)
+    points = hull.points(h)
+    best = 0
+    nearest = math.MAX_FLOAT
+    i = 0
+    while i < h.vertex_count {
+        dd = math.distance_squared(points[i], local)
+        if dd < nearest {
+            nearest = dd
+            best = i
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// Which end of a two-point patch a point is (in the shape's frame under
+// `pose`): the side of the centre along the shape's axis the patch runs
+// most along, and that axis. A rolling wheel's line keeps its ends' ids
+// as it turns, as a cylinder's thirds do.
+end_id(d: *CustomData, point: Vec3, other: Vec3, pose: Transform) -> int {
+    local = math.sub(math.inv_transform_point(pose, point), d.center)
+    e = math.inv_rotate_vector(pose.q, math.sub(other, point))
+    axis = 0
+    value = local.x
+    if math.abs_float(e.y) > math.abs_float(e.x) && math.abs_float(e.y) >= math.abs_float(e.z) {
+        axis = 1
+        value = local.y
+    } else if math.abs_float(e.z) > math.abs_float(e.x) && math.abs_float(e.z) > math.abs_float(e.y) {
+        axis = 2
+        value = local.z
+    }
+    side = 0
+    if value > 0.0 { side = 1 }
+    return 2 * axis + side
+}
+
+// The contact patch as a manifold: the points and their separations, the
+// normal, the feature ids made distinct. A round part's one point keeps
+// one id, as an ellipsoid's; a line's or an edge's two their ends
+// (end_id); a face's their hull corners (place_id), which stay put on it.
+patch_to_manifold(m: *LocalManifold, capacity: int, d: *CustomData, patch: *ContactPatch, pose: Transform, flip: bool) {
+    m.point_count = 0
+    count = math.min_int(patch.points.n, capacity)
+    if count == 0 { return }
+    normal = patch.normal
+    if flip { normal = math.neg(normal) }
+    m.normal = normal
+    i = 0
+    while i < count {
+        p = convex_core.patch_point(patch, i)
+        id = 0
+        if count == 2 { id = end_id(d, p, convex_core.patch_point(patch, 1 - i), pose) }
+        else if count > 2 { id = place_id(d, p, pose) }
+        j = 0
+        while j < i {
+            if manifold.point(m, j).pair.index1 == id {
+                id = id + 128
+                j = 0 - 1
+            }
+            j = j + 1
+        }
+        pair = FeaturePair { owner1: FEATURE_OWNER, index1: id, owner2: FEATURE_OWNER, index2: 0 }
+        manifold.set_manifold_point(m, i, LocalManifoldPoint { point: p, separation: convex_core.patch_depth(patch, i), pair: pair, triangle_index: manifold.NULL_INDEX })
+        m.point_count = i + 1
+        i = i + 1
+    }
+}
+
+// The shape (A, in its shape's frame) against another convex shape's core
+// given in the same frame: the patch within the speculative distance, as
+// a manifold in A's frame with the normal from A to B. GJK searches first
+// along `hint` (the pair's last normal in this frame, or zero).
+collide_custom_and_core(m: *LocalManifold, capacity: int, d: @keep *CustomData, other: *ConvexShape, hint: Vec3) {
+    seed = convex_core.empty_seed()
+    collide_custom_and_core_seeded(m, capacity, d, other, hint, &seed)
+}
+
+// The same, GJK starting where the pair's last one ended (`seed`).
+collide_custom_and_core_seeded(m: *LocalManifold, capacity: int, d: @keep *CustomData, other: *ConvexShape, hint: Vec3, seed: *GjkSeed) {
+    m.point_count = 0
+    a = core_of(d, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts_seeded(&a, other, manifold.speculative_distance(), math.vec3_zero(), hint, seed, &patch)
+    patch_to_manifold(m, capacity, d, &patch, a.pose, false)
+}
+
+// A mesh's or height field's triangle (A, its three corners in `triangle`,
+// Vec3[3] in the shape's frame) against the shape (B), as the rounded
+// box's: the triangle's back side culled, a face contact along the
+// triangle's normal, an edge or corner otherwise.
+collide_triangle_and_custom(m: *LocalManifold, capacity: int, triangle: @keep ptr, d: @keep *CustomData) {
+    m.point_count = 0
+    corners = triangle as Vec3[]
+    n = math.normalize(math.cross(math.sub(corners[1], corners[0]), math.sub(corners[2], corners[0])))
+    core = core_of(d, math.transform_identity())
+    // Behind the triangle: its other side's business.
+    if math.dot(n, math.sub(d.center, corners[0])) < 0.0 { return }
+    a = convex_core.points_core(triangle, 3, 0.0, math.transform_identity())
+    patch = ContactPatch { normal: math.vec3_zero() }
+    convex_core.generate_contacts(&a, &core, manifold.speculative_distance(), n, &patch)
+    patch_to_manifold(m, capacity, d, &patch, core.pose, false)
+    if m.point_count == 0 { return }
+    deepest = manifold.point(m, 0).separation
+    i = 1
+    while i < m.point_count {
+        deepest = math.min_float(deepest, manifold.point(m, i).separation)
+        i = i + 1
+    }
+    m.squared_distance = math.max_float(deepest, 0.0) * math.max_float(deepest, 0.0)
+    if math.dot(m.normal, n) > 0.999 { m.feature = triangle_manifold.FEATURE_TRIANGLE_FACE }
+    else { m.feature = triangle_manifold.FEATURE_EDGE1 }
+}

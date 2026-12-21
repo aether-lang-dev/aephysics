@@ -4116,3 +4116,61 @@ box hulls against meshes was mixed (#433).
 
 Scenes without a field pair landing fast are bit-identical: the
 determinism trace matches its golden file.
+
+## Custom convex shapes (2026-12-21, #445)
+
+A custom convex shape is given by a support function registered under a
+type id, and a small block of parameters (PhysX's PxCustomGeometry with a
+convex core, Box3D has none). `bench/custom_convex.ae` builds a wheel
+(radius 0.33 m, 0.24 m wide) from a support function on its radius and
+half width and runs 256 of them against the same 256 built-in cylinders:
+rolling at 10 m/s on a box, lying on their sides, standing on their caps,
+600 steps of 1/60 s in 4 sub-steps, sleep off. Making one wheel takes
+2.1 to 2.2 ms (mass from a 48-cell cube-sphere grid, a 42-corner hull);
+its block is 7376 bytes. Two runs agreed to every digit on the distances;
+times are the second run's, AVX2 build:
+
+| wheels | ms per step | off the ground, mean / worst | other |
+|---|---|---|---|
+| custom, rolling | 0.79 | 0.0510001 / 0.0510002 mm | up at 5.2e-9 m/s at most |
+| built-in, rolling | 0.48 | 0.0510001 / 0.0510001 mm | up at 1.5e-9 m/s at most |
+| custom, on its side | 1.13 | 0.0542 / 0.0553 mm | tilted 0.0021 degrees at most |
+| built-in, on its side | 0.47 | 0.0510 / 0.0510 mm | tilted 2.9e-6 degrees at most |
+| custom, on its cap | 0.18 | 0.1327 / 0.1447 mm | tilted 0.0096 degrees at most |
+| built-in, on its cap | 0.23 | 0.0775 / 0.0782 mm | tilted 0.00014 degrees at most |
+
+Before the local surface model and the line face of this PR, the custom
+wheel rolled 12.3 mm into the ground on average (14.3 mm at worst): with
+no rolling round the predicted separation rose within a step, so the
+contact pushed nothing. One wheel on its side, held by a single contact
+point, tipped 90 degrees. Now a rolling custom wheel rides as the
+built-in one does to six digits, and a wheel tilted 2 degrees into the
+ground gets the same two separations as the built-in cylinder within
+1e-6 (tests/test_custom_convex.ae).
+
+PhysX 5.13's twin (`bench/custom_convex_physx.cpp`, PxCustomGeometryExt's
+CylinderCallbacks, the same scenes), at its default TGS with 1 sub-step
+and 4/1 iterations, and at aephysics' budget (4 sub-steps, 1/1):
+
+| wheels | PhysX default: ms, off the ground, tilt | PhysX 4 sub-steps: ms, off the ground, tilt |
+|---|---|---|
+| custom, rolling | 0.28, 0.001 / 0.003 mm | 1.01, 0.009 / 0.009 mm |
+| custom, on its side | 0.26, 0.002 mm, 0.010 deg | 0.97, 0.009 mm, 0.0066 deg |
+| custom, on its cap | 0.28, 0.032 / 0.133 mm, 0.020 deg | 0.93, 0.033 / 0.134 mm, 0.020 deg |
+
+At the same budget aephysics' custom wheel is faster rolling (0.79
+against 1.01 ms) and on its cap (0.18 against 0.93), and slower on its
+side (1.13 against 0.97), where each wheel keeps a two-point line patch.
+PhysX's own convex core cylinder (PxConvexCoreGeometry) falls through
+the box in all three scenes, so its built-in rows are not comparable.
+
+The contact for one wheel against a box (microbench): the support
+function 1.7 to 3 ns, finding a line 49 to 59 ns, a contact at rest
+2760 ns and 1 mm apart 1174 ns, against about 530 ns for the built-in
+cylinder; the cost at rest is EPA (#448). Found on the way and filed: a
+thrown body sinks about 2 cm after its sweep, the built-in sphere too
+(#446), and a cone rolling on a large cylinder gains 7% of its energy
+(#449).
+
+Scenes without a custom shape are bit-identical: the determinism trace
+matches its golden file.
