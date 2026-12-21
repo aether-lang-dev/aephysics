@@ -1262,6 +1262,30 @@ so on. The calls common to every joint are in `dynamics`:
 wake_attached)`. `joint_solver.joint_get_constraint_force` and
 `joint_get_constraint_torque` give what the joint applied in the last step.
 
+A joint can see either body as heavier or lighter than it is (#436):
+`joint_set_inv_mass_scales(joint, mass_a, inertia_a, mass_b, inertia_b)`,
+or `inv_mass_scale_a`, `inv_inertia_scale_a`, `inv_mass_scale_b` and
+`inv_inertia_scale_b` on the joint's definition. Each scales that side's
+inverse mass or inverse inertia for this joint only.
+
+- 1, the default, is the body as it is.
+- 0 holds that side as if it were infinitely heavy: the joint never moves
+  it.
+- 0.5 makes that side act twice as heavy.
+
+A ragdoll's parent bone at 0 is not jerked by its child's drive, which is
+UE5's "parent dominates". Raising a light hand's scale settles a chain of
+uneven masses sooner. Momentum is not kept between the two sides when a
+scale is not 1: the joint trades realism for control. These are PhysX's
+`PxJoint::setInvMassScale0/1` and `setInvInertiaScale0/1`, and Unity's
+`massScale` and `connectedMassScale`.
+
+Measured on two 1 kg bodies joined rigidly, with B thrown at 2 m/s:
+unscaled, both end at 1 m/s. With A at 0.5 both end at 2/3 m/s. With A
+at 0, A never moves and B stops. A turn through a weld goes the same way,
+1.5 and then 1 rad/s from 3. With neither scale set, results are bit for
+bit what they were.
+
 Limits and springs are soft constraints, as in Box3D. A joint driven past
 its limit by a motor, or loaded steadily, settles slightly past it, by the
 torque over its stiffness. The stiffness is `constraint_hertz` (60 by
@@ -2934,6 +2958,10 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   target velocity, as PhysX D6's drive force limit and drive velocity. A
   pose spring given the target's velocity follows a moving target instead
   of trailing it.
+- **Mass scales per joint side** (`joint_set_inv_mass_scales`): a joint
+  sees either body as heavier or lighter, as PhysX's
+  `PxJoint::setInvMassScale0/1`. At 0 a ragdoll's parent bone is not moved
+  by its child's joint (UE5's parent dominates).
 - **A locked minor on a cone** (`spherical_joint_lock_cone_minor`): the
   joint swings only along one arc and still twists, as an elbow does.
 - **Twist read from a cone's centre.** Box3D reads a spherical joint's
