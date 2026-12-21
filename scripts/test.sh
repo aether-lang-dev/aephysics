@@ -5,9 +5,10 @@
 #   scripts/test.sh
 #
 # AE_TEST_SHARD=k/n runs part k of n (from 0): the module checks in part
-# 0, the tests whose place in tests/ is k modulo n, and the examples and
-# the golden trace in part n - 1. CI runs the Windows leg as two parts at
-# once: built one after another its tests took 38 of its 45 minutes.
+# 0, the tests and benches whose place in tests/ or bench/ is k modulo n,
+# and the examples and the golden trace in part n - 1. CI runs the Linux
+# and Windows legs as two parts each, at once: built one after another,
+# Windows's tests took 38 of its 45 minutes and Linux's 30 of its 33.
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -66,9 +67,15 @@ done
 # one behind unseen (bench/broad_phase.ae was, past AABBf).
 # AE_TEST_SKIP_BENCH=1 skips them: one leg that builds them is enough to
 # catch that, and the Windows leg, where each build takes a minute, sets
-# it (#377).
+# it (#377). A part builds every n-th from the k-th, as for the tests.
 benches=""
-[ "${AE_TEST_SKIP_BENCH:-0}" = 1 ] || [ "$part" -ne 0 ] || benches="$(ls bench/*.ae)"
+if [ "${AE_TEST_SKIP_BENCH:-0}" != 1 ]; then
+    index=0
+    for bench in bench/*.ae; do
+        [ $((index % parts)) -ne "$part" ] || benches="$benches $bench"
+        index=$((index + 1))
+    done
+fi
 [ -z "$benches" ] || build_all bench_ $benches
 for bench in $benches; do
     name="$(basename "$bench" .ae)"
