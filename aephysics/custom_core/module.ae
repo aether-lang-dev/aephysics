@@ -1,0 +1,501 @@
+// aephysics.custom_core -- the custom convex shape's block (#445, PhysX
+// 5.13's PxCustomGeometry with its support callbacks, as
+// ExtCustomGeometryExt's BaseConvexCallbacks give one): a shape the
+// engine knows only by a support function the host registers under a type
+// id, and the bytes of parameters that function reads.
+//
+// The block holds no pointer, so it moves as a mesh's does: a snapshot or
+// a recording keeps its bytes, and the function is found again by its type
+// id, which the host registers before loading. Made once from the support:
+//
+// - the bounds, exact: the support along the six axes;
+// - the mass at unit density, from the surface the support draws over a
+//   grid of directions (GRID per side of a cube's six faces, each cell two
+//   triangles), extrapolated from that grid and one half as fine: exact
+//   for a polytope, within a part in ten thousand for a smooth shape;
+// - a hull of at most HULL_VERTICES of those points, inside the shape,
+//   and how far the shape reaches past any of its faces (`gap`): the time
+//   of impact's proxy is the hull grown by the gap;
+// - which of the hull's faces lie on the shape (the support along a face's
+//   normal no farther than its plane): a flat face of the shape, so a
+//   custom box rests on four points and a custom cylinder on its cap's,
+//   where a round part touches at one.
+//
+// The support function is called from the step's workers at once: it must
+// read its parameters and nothing that changes.
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+
+exports (
+    CustomData, CustomType, MAX_CUSTOM_TYPES, CUSTOM_VERSION, GRID, HULL_VERTICES,
+    register_custom_type, unregister_custom_type, is_custom_type_registered,
+    create_custom_data, destroy_custom_data, custom_bytes_valid, clone_custom_data,
+    custom_params, custom_hull, custom_is_flat, custom_support, custom_face_index, grid_direction,
+    LocalSurface, LINE_SIN, local_surface, line_of, tilted, rolling_round, roll_of
+)
+
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+extern memset(block: ptr, value: int, size: int) -> ptr
+
+const MAX_CUSTOM_TYPES = 256
+const CUSTOM_VERSION = 1
+// Cells per side of each of the cube's faces the directions are drawn on.
+const GRID = 48
+// The hull's corners: a triangulated hull of 42 has 120 edges and 80
+// faces, inside the hull's limits of 128 each.
+const HULL_VERTICES = 42
+
+// A registered type: its support, the farthest point of the shape along
+// a direction (not unit), in the shape's frame, from its parameters.
+struct CustomType {
+    support: fn(Vec3, ptr) -> Vec3
+    registered: bool
+}
+
+struct CustomData {
+    version: int
+    type_id: int
+    params_size: int
+    params_offset: int
+    hull_offset: int
+    flat_offset: int           // a byte per hull face: 1 when it lies on the shape
+    volume: float              // at unit density, the mass
+    center: Vec3
+    central_inertia: Matrix3   // about the centre, at unit density
+    area: float
+    aabb: AABB                 // exact, in the shape's frame
+    inner_radius: float        // the least reach from the centre to a supporting plane
+    gap: float                 // how far the shape reaches past the hull's faces
+    byte_count: int
+}
+
+var g_types: ptr = null
+
+types() -> ptr {
+    if g_types == null {
+        g_types = basics.alloc(MAX_CUSTOM_TYPES * sizeof(CustomType))
+        memset(g_types, 0, MAX_CUSTOM_TYPES * sizeof(CustomType))
+    }
+    return g_types
+}
+
+type_at(type_id: int) -> *CustomType { return (types() + type_id * sizeof(CustomType)) as *CustomType }
+
+// The support for `type_id` (0 to MAX_CUSTOM_TYPES - 1), replacing any
+// before. Register every type before making its shapes or loading a
+// snapshot or recording that holds them; false for an id out of range.
+register_custom_type(type_id: int, support: fn(Vec3, ptr) -> Vec3) -> bool {
+    if type_id < 0 || type_id >= MAX_CUSTOM_TYPES { return false }
+    t = type_at(type_id)
+    t.support = support
+    t.registered = true
+    return true
+}
+
+unregister_custom_type(type_id: int) {
+    if type_id < 0 || type_id >= MAX_CUSTOM_TYPES { return }
+    type_at(type_id).registered = false
+}
+
+is_custom_type_registered(type_id: int) -> bool {
+    if type_id < 0 || type_id >= MAX_CUSTOM_TYPES { return false }
+    return type_at(type_id).registered
+}
+
+custom_params(d: *CustomData) -> ptr { return (d as ptr) + d.params_offset }
+custom_hull(d: *CustomData) -> *HullData { return ((d as ptr) + d.hull_offset) as *HullData }
+custom_is_flat(d: *CustomData, face: int) -> bool { return (((d as ptr) + d.flat_offset) as byte[])[face] != (0 as byte) }
+
+// The farthest point along `dir` (in the shape's frame), from the type's
+// support.
+custom_support(d: *CustomData, dir: Vec3) -> Vec3 {
+    f = type_at(d.type_id).support
+    return f(dir, custom_params(d))
+}
+
+// The hull's face meeting the unit `dir` when it lies on the shape and its
+// normal is within `cosine` of `dir`, else -1: no face, a round part.
+custom_face_index(d: *CustomData, dir: Vec3, cosine: float) -> int {
+    h = custom_hull(d)
+    face = hull.find_hull_support_face(h, dir)
+    if face < 0 { return 0 - 1 }
+    if custom_is_flat(d, face) == false { return 0 - 1 }
+    if math.dot(hull.planes(h)[face].normal, dir) <= cosine { return 0 - 1 }
+    return face
+}
+
+// --- the surface where a normal meets it ----------------------------------------------------------
+//
+// What the support tells of the shape around the point where its unit
+// normal (in its frame) is n, from the support along n tilted a little
+// each way along a tangent t, by the sine s: v(s) = s(c n + s t) - s(c n -
+// s t), c = sqrt(1 - s^2), on the tangent plane. On a smooth surface v(s)
+// = 2 s M t to third order, M the radius-of-curvature tensor (how far the
+// point runs per radian the normal turns; a ball's is r, its centre
+// anywhere); where the support jumps (a ruled line's two ends, a face's
+// corners) v carries the jump J whatever s is. So two tilts, s and h,
+// part them: M t = (v(s) - v(h)) / (2 (s - h)), J = (k v(h) - v(s)) /
+// (k - 1), k = s / h, both exact on a ball. A ruled line (a cylinder's or
+// a cone's side) is found at the contact face's own reach, LINE_SIN
+// (convex_core's LINE_COS: a side within ~8 degrees of the normal gives
+// its two ends, as a cylinder's does), the curvature at CURVE_SIN, on the
+// line's frame so the jump never enters it.
+struct LocalSurface {
+    t1: Vec3                       // unit tangents, t2 = n x t1; t2 along the line when there is one
+    t2: Vec3
+    m11: float                     // the radius-of-curvature tensor on (t1, t2): 0 along a line,
+    m12: float                     // and every way on a face or a corner
+    m22: float
+    line: Vec3                     // a ruled line's unit direction, zero where there is none
+}
+
+const LINE_SIN = 0.14
+const CURVE_SIN = 0.02
+// A jump is a line when it is a hundredth of the shape's size, a kink at
+// the curvature's tilt when a ten-thousandth.
+const LINE_JUMP = 0.01
+const KINK_JUMP = 0.0001
+
+// The unit n tilted toward the unit tangent t by the sine `sine`.
+tilted(n: Vec3, t: Vec3, sine: float) -> Vec3 { return math.add(math.mul_sv(math.sqrt_float(1.0 - sine * sine), n), math.mul_sv(sine, t)) }
+
+// v(sine) on the tangent plane of n.
+spread(d: *CustomData, n: Vec3, t: Vec3, sine: float) -> Vec3 {
+    v = math.sub(custom_support(d, tilted(n, t, sine)), custom_support(d, tilted(n, t, 0.0 - sine)))
+    return math.mul_sub(v, math.dot(v, n), n)
+}
+
+// J from v at the sine and at half of it (k = 2).
+jump_of(full: Vec3, half: Vec3) -> Vec3 { return math.sub(math.mul_sv(2.0, half), full) }
+
+size_of(d: *CustomData) -> float { return math.length(math.sub(d.aabb.upper, d.aabb.lower)) }
+
+// A ruled line's unit direction where the unit normal is n, zero where
+// the support does not jump along n's tangents at LINE_ANGLE.
+line_of(d: *CustomData, n: Vec3) -> Vec3 {
+    t1 = math.perp(n)
+    t2 = math.cross(n, t1)
+    j1 = jump_of(spread(d, n, t1, LINE_SIN), spread(d, n, t1, 0.5 * LINE_SIN))
+    j2 = jump_of(spread(d, n, t2, LINE_SIN), spread(d, n, t2, 0.5 * LINE_SIN))
+    j = j1
+    if math.dot(j2, j2) > math.dot(j1, j1) { j = j2 }
+    if math.length(j) <= LINE_JUMP * size_of(d) { return math.vec3_zero() }
+    return math.normalize(j)
+}
+
+// M t at CURVE_SIN, zero where the support kinks along t.
+curve_column(d: *CustomData, n: Vec3, t: Vec3) -> Vec3 {
+    full = spread(d, n, t, CURVE_SIN)
+    half = spread(d, n, t, 0.5 * CURVE_SIN)
+    if math.length(jump_of(full, half)) > KINK_JUMP * size_of(d) { return math.vec3_zero() }
+    return math.mul_sv(1.0 / CURVE_SIN, math.sub(full, half))
+}
+
+local_surface(d: *CustomData, n: Vec3) -> LocalSurface {
+    line = line_of(d, n)
+    t1 = math.perp(n)
+    if math.dot(line, line) > 0.0 { t1 = math.normalize(math.cross(line, n)) }
+    t2 = math.cross(n, t1)
+    c1 = curve_column(d, n, t1)
+    m11 = math.max_float(0.0, math.dot(c1, t1))
+    m12 = 0.0
+    m22 = 0.0
+    if math.dot(line, line) == 0.0 {
+        c2 = curve_column(d, n, t2)
+        m22 = math.max_float(0.0, math.dot(c2, t2))
+        m12 = 0.5 * (math.dot(c1, t2) + math.dot(c2, t1))
+        // Convex: the tensor is never indefinite.
+        bound = math.sqrt_float(m11 * m22)
+        m12 = math.max_float(0.0 - bound, math.min_float(bound, m12))
+    }
+    return LocalSurface { t1: t1, t2: t2, m11: m11, m12: m12, m22: m22, line: line }
+}
+
+// The radius of curvature along the unit tangent t, the way the normal
+// turns as the shape rolls: t M t. The solver's lever about the centre at
+// that depth keeps the separation to second order as it turns (#346).
+rolling_round(d: *CustomData, n: Vec3, t: Vec3) -> float {
+    ls = local_surface(d, n)
+    a = math.dot(t, ls.t1)
+    b = math.dot(t, ls.t2)
+    return ls.m11 * a * a + 2.0 * ls.m12 * a * b + ls.m22 * b * b
+}
+
+// How far a recycled contact's point runs over the surface (#346): w is
+// what turning did to the unit outward normal m (m - R m), both in the
+// shape's frame; the point moves by M w on the tangent plane, and along
+// m by the part the ellipsoid's plan_roll gives (dynamics), nothing along a
+// line or on a face, where the points stay the shape's own.
+roll_of(d: *CustomData, m: Vec3, w: Vec3) -> Vec3 {
+    ls = local_surface(d, m)
+    w1 = math.dot(w, ls.t1)
+    w2 = math.dot(w, ls.t2)
+    d1 = ls.m11 * w1 + ls.m12 * w2
+    d2 = ls.m12 * w1 + ls.m22 * w2
+    moved = math.add(math.mul_sv(d1, ls.t1), math.mul_sv(d2, ls.t2))
+    tangent = w1 * w1 + w2 * w2
+    if tangent > 0.0 { moved = math.mul_add(moved, math.dot(w, m) * (d1 * w1 + d2 * w2) / tangent, m) }
+    return moved
+}
+
+// The direction through the grid point (i, j) of the cube's face `face`
+// (axis face / 2, side + for even), not unit: integer components, so
+// a direction on an edge two faces share is the same bits from both.
+grid_direction(face: int, i: int, j: int) -> Vec3 {
+    half = GRID / 2
+    axis = face / 2
+    side = 1
+    if (face & 1) == 1 { side = 0 - 1 }
+    a = (side * half) as float
+    u = (i - half) as float
+    v = (j - half) as float
+    if axis == 0 { return math.vec3(a, u, v) }
+    if axis == 1 { return math.vec3(v, a, u) }
+    return math.vec3(u, v, a)
+}
+
+align16(n: int) -> int { return (n + 15) & (0 - 16) }
+
+// The block for a registered type and its parameters (copied), or null
+// for a type not registered, parameters that do not draw a solid (no
+// volume, a point off to infinity), or a hull that cannot be made.
+// Destroy it with destroy_custom_data once no shape holds it.
+create_custom_data(type_id: int, params: ptr, params_size: int) -> *CustomData {
+    if is_custom_type_registered(type_id) == false || params_size < 0 { return null }
+    if params_size > 0 && params == null { return null }
+    side = GRID + 1
+    count = 6 * side * side
+    samples_block = basics.alloc(count * sizeof(Vec3))
+    samples = samples_block as Vec3[]
+    t = type_at(type_id)
+    support = t.support
+    face = 0
+    while face < 6 {
+        i = 0
+        while i < side {
+            j = 0
+            while j < side {
+                samples[(face * side + i) * side + j] = support(math.normalize(grid_direction(face, i, j)), params)
+                j = j + 1
+            }
+            i = i + 1
+        }
+        face = face + 1
+    }
+    // The hull, from every sample, at most HULL_VERTICES corners: none
+    // for a sample off the numbers (create_hull refuses it) or a flat set.
+    h = hull.create_hull(samples, count, HULL_VERTICES)
+    if h == null {
+        basics.free_bytes(samples_block, count * sizeof(Vec3))
+        return null
+    }
+
+    params_offset = align16(sizeof(CustomData))
+    hull_offset = align16(params_offset + params_size)
+    flat_offset = align16(hull_offset + h.byte_count)
+    byte_count = align16(flat_offset + h.face_count)
+    block = basics.alloc(byte_count)
+    memset(block, 0, byte_count)
+    d = block as *CustomData
+    d.version = CUSTOM_VERSION
+    d.type_id = type_id
+    d.params_size = params_size
+    d.params_offset = params_offset
+    d.hull_offset = hull_offset
+    d.flat_offset = flat_offset
+    d.byte_count = byte_count
+    if params_size > 0 { memcpy(block + params_offset, params, params_size) }
+    memcpy(block + hull_offset, h as ptr, h.byte_count)
+    hull.destroy_hull(h)
+    bulk(d, samples)
+    basics.free_bytes(samples_block, count * sizeof(Vec3))
+    if d.volume <= 0.0 {
+        basics.free_bytes(block, byte_count)
+        return null
+    }
+    bounds(d)
+    faces(d)
+    return d
+}
+
+destroy_custom_data(d: *CustomData) {
+    if d == null { return }
+    basics.free_bytes(d as ptr, d.byte_count)
+}
+
+clone_custom_data(d: *CustomData) -> *CustomData {
+    block = basics.alloc(d.byte_count)
+    memcpy(block, d as ptr, d.byte_count)
+    return block as *CustomData
+}
+
+// The sums over the surface the grid's samples draw, every `step`-th of
+// them, about `origin`: the hull's bulk properties' (twice the area, six
+// times the volume, its first and second moments), over two triangles a
+// cell, each face's turned outward. The support keeps a smooth shape's
+// orientation, and a polytope's samples fall on its corners, the cells
+// between them its faces or nothing.
+struct Sums {
+    area: float
+    volume: float
+    first: Vec3
+    xx: float
+    yy: float
+    zz: float
+    xy: float
+    xz: float
+    yz: float
+}
+
+sums(samples: Vec3[], step: int, origin: Vec3) -> Sums {
+    side = GRID + 1
+    r = Sums { area: 0.0, volume: 0.0, first: math.vec3_zero(), xx: 0.0, yy: 0.0, zz: 0.0, xy: 0.0, xz: 0.0, yz: 0.0 }
+    face = 0
+    while face < 6 {
+        base = face * side
+        i = 0
+        while i < GRID {
+            j = 0
+            while j < GRID {
+                p00 = math.sub(samples[(base + i) * side + j], origin)
+                p10 = math.sub(samples[(base + i + step) * side + j], origin)
+                p11 = math.sub(samples[(base + i + step) * side + j + step], origin)
+                p01 = math.sub(samples[(base + i) * side + j + step], origin)
+                // The cell's direction: a triangle turned against it is a
+                // fold (the samples over a flat face wrap back), counted
+                // against the area it covers twice.
+                along = math.add(grid_direction(face, i, j), grid_direction(face, i + step, j + step))
+                tri = 0
+                while tri < 2 {
+                    v1 = p00
+                    v2 = p10
+                    v3 = p11
+                    if tri == 1 {
+                        v2 = p11
+                        v3 = p01
+                    }
+                    if (face & 1) == 1 {
+                        swap = v2
+                        v2 = v3
+                        v3 = swap
+                    }
+                    normal = math.cross(math.sub(v2, v1), math.sub(v3, v1))
+                    if math.dot(normal, along) >= 0.0 { r.area = r.area + math.length(normal) }
+                    else { r.area = r.area - math.length(normal) }
+                    det = math.scalar_triple_product(v1, v2, v3)
+                    r.volume = r.volume + det
+                    v4 = math.add(v1, math.add(v2, v3))
+                    r.first = math.add(r.first, math.mul_sv(det, v4))
+                    r.xx = r.xx + det * (v1.x * v1.x + v2.x * v2.x + v3.x * v3.x + v4.x * v4.x)
+                    r.yy = r.yy + det * (v1.y * v1.y + v2.y * v2.y + v3.y * v3.y + v4.y * v4.y)
+                    r.zz = r.zz + det * (v1.z * v1.z + v2.z * v2.z + v3.z * v3.z + v4.z * v4.z)
+                    r.xy = r.xy + det * (v1.x * v1.y + v2.x * v2.y + v3.x * v3.y + v4.x * v4.y)
+                    r.xz = r.xz + det * (v1.x * v1.z + v2.x * v2.z + v3.x * v3.z + v4.x * v4.z)
+                    r.yz = r.yz + det * (v1.y * v1.z + v2.y * v2.z + v3.y * v3.z + v4.y * v4.z)
+                    tri = tri + 1
+                }
+                j = j + step
+            }
+            i = i + step
+        }
+        face = face + 1
+    }
+    return r
+}
+
+// (4 fine - coarse) / 3: the grid's error goes as the square of its
+// spacing on a smooth shape, so the two grids' sums extrapolated lose it;
+// a polytope's are exact on both and stay so.
+extrapolate(fine: float, coarse: float) -> float { return (4.0 * fine - coarse) / 3.0 }
+
+// The mass, centre, inertia and area at unit density, from the sums on
+// the whole grid and on every other sample.
+bulk(d: *CustomData, samples: Vec3[]) {
+    origin = samples[0]
+    f = sums(samples, 1, origin)
+    c = sums(samples, 2, origin)
+    volume = extrapolate(f.volume, c.volume)
+    first = math.vec3(extrapolate(f.first.x, c.first.x), extrapolate(f.first.y, c.first.y), extrapolate(f.first.z, c.first.z))
+    xx = extrapolate(f.xx, c.xx)
+    yy = extrapolate(f.yy, c.yy)
+    zz = extrapolate(f.zz, c.zz)
+    xy = extrapolate(f.xy, c.xy)
+    xz = extrapolate(f.xz, c.xz)
+    yz = extrapolate(f.yz, c.yz)
+    local_center = math.vec3_zero()
+    if volume > 0.0 { local_center = math.mul_sv(0.25 / volume, first) }
+    inertia = Matrix3 {
+        cx: math.vec3(yy + zz, 0.0 - xy, 0.0 - xz),
+        cy: math.vec3(0.0 - xy, xx + zz, 0.0 - yz),
+        cz: math.vec3(0.0 - xz, 0.0 - yz, xx + yy)
+    }
+    mass = volume / 6.0
+    d.volume = mass
+    d.center = math.add(local_center, origin)
+    d.central_inertia = math.sub_mm(math.mul_sm(1.0 / 120.0, inertia), math.steiner(mass, local_center))
+    d.area = 0.5 * extrapolate(f.area, c.area)
+}
+
+// The exact bounds, from the support along the six axes, and the least
+// reach from the centre to a supporting plane over the grid's directions.
+bounds(d: *CustomData) {
+    lower = math.vec3(custom_support(d, math.vec3(0.0 - 1.0, 0.0, 0.0)).x, custom_support(d, math.vec3(0.0, 0.0 - 1.0, 0.0)).y, custom_support(d, math.vec3(0.0, 0.0, 0.0 - 1.0)).z)
+    upper = math.vec3(custom_support(d, math.vec3_axis_x()).x, custom_support(d, math.vec3_axis_y()).y, custom_support(d, math.vec3_axis_z()).z)
+    d.aabb = AABB { lower: lower, upper: upper }
+    least = math.MAX_FLOAT
+    side = GRID + 1
+    face = 0
+    while face < 6 {
+        i = 0
+        while i < side {
+            j = 0
+            while j < side {
+                u = math.normalize(grid_direction(face, i, j))
+                least = math.min_float(least, math.dot(u, math.sub(custom_support(d, u), d.center)))
+                j = j + 1
+            }
+            i = i + 1
+        }
+        face = face + 1
+    }
+    d.inner_radius = math.max_float(least, 0.0)
+}
+
+// Each hull face's reach past it (the support along its normal against
+// its plane): flat within FLAT_TOLERANCE of the shape's size, and the
+// largest reach is the gap.
+faces(d: *CustomData) {
+    h = custom_hull(d)
+    planes = hull.planes(h)
+    size = math.length(math.sub(d.aabb.upper, d.aabb.lower))
+    tolerance = 0.000001 * size
+    flat = ((d as ptr) + d.flat_offset) as byte[]
+    gap = 0.0
+    face = 0
+    while face < h.face_count {
+        n = planes[face].normal
+        reach = math.dot(n, custom_support(d, n)) - planes[face].offset
+        if reach <= tolerance { flat[face] = 1 as byte } else { flat[face] = 0 as byte }
+        gap = math.max_float(gap, reach)
+        face = face + 1
+    }
+    d.gap = gap
+}
+
+// A block from outside (a snapshot's, a recording's): its offsets inside
+// it, its hull whole, its type registered. The flags and the bulk are the
+// bytes' own: the same bits the block was saved with.
+custom_bytes_valid(d: *CustomData, available: int) -> bool {
+    if available < sizeof(CustomData) { return false }
+    if d.version != CUSTOM_VERSION || d.byte_count != available { return false }
+    if is_custom_type_registered(d.type_id) == false { return false }
+    if d.params_size < 0 || d.params_offset < sizeof(CustomData) || d.params_offset + d.params_size > d.hull_offset { return false }
+    if d.hull_offset < 0 || d.hull_offset >= available || (d.hull_offset & 15) != 0 { return false }
+    if d.flat_offset <= d.hull_offset || d.flat_offset > available { return false }
+    h = custom_hull(d)
+    if hull.bytes_valid(h, d.flat_offset - d.hull_offset) == false { return false }
+    if d.flat_offset + h.face_count > available { return false }
+    return d.volume > 0.0
+}

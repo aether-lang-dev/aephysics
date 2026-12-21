@@ -31,7 +31,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   or rounded (PhysX's core: a cone lies along its side and rolls round
   its apex), rounded boxes (PhysX's box core with a margin: flat faces
   that rest and stack, round edges that slide over a step a sharp box
-  stops at), convex hulls (quickhull),
+  stops at), custom convex shapes (PhysX's custom geometry: a support
+  function the host registers, its faces, lines and radii found from it,
+  so a custom wheel rolls as the built-in one), convex hulls (quickhull),
   triangle meshes (a closed one also as a dynamic body's concave shape, its
   mass from its triangles, and with a signed distance field resting on
   other meshes and height fields as PhysX's SDF meshes do, #415, two

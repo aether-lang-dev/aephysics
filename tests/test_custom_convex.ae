@@ -1,0 +1,870 @@
+// Custom convex shapes (#445, PhysX 5.13's PxCustomGeometry with
+// BaseConvexCallbacks): a box, a ball and a cylinder the test registers
+// as support functions on their parameters.
+// - Their mass, centre and moments are the solids': the box's and the
+//   cylinder's to a part in 10^12 and 10^5 of the built-in shapes', the
+//   ball's of the closed form; their bounds turned are exact; the box's
+//   six faces and the cylinder's two caps are found flat, the ball has
+//   none.
+// - Rays hit them where the analytic ball and the hull box are; a ball
+//   cast onto the box stops where it touches; overlaps.
+// - The box rests on four points at its half height on a box and on a
+//   mesh, a stack of three sleeps, the cylinder stands on its cap on four
+//   points, the ball rests at its radius; the box rests on a ball, a
+//   capsule, a cylinder, an ellipsoid, a rounded box, a hull and another
+//   custom box, and a hull box rests on it.
+// - A custom ball rolls down a slope as fast as a built-in ball.
+// - Thrown at 120 m/s at a 2 cm wall, the sweep stops the box where it
+//   touches.
+// - The same steps with 1 and 4 workers; a snapshot steps on as the world
+//   it was saved from, and loads only while its type is registered; a
+//   recording replays every frame.
+// - A type out of range, one not registered and parameters with no solid
+//   are refused; a shape reads its block back and takes another.
+
+extern exit(code: int)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.mesh
+import aephysics.distance
+import aephysics.manifold
+import aephysics.cylinder
+import aephysics.ellipsoid
+import aephysics.rounded_box
+import aephysics.custom_core
+import aephysics.custom_convex
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+import aephysics.recording
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("custom_convex: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+const STEP = 0.016666666666666666
+const HX = 0.3
+const HY = 0.2
+const HZ = 0.15
+const R = 0.25
+const CYL_H = 0.3
+const CYL_R = 0.2
+
+const TYPE_BOX = 3
+const TYPE_BALL = 4
+const TYPE_CYLINDER = 5
+const TYPE_EGG = 6
+
+struct BoxParams {
+    e: Vec3
+}
+
+struct BallParams {
+    r: float
+}
+
+// Along x, its caps at -h and h.
+struct CylinderParams {
+    h: float
+    r: float
+}
+
+sign1(x: float) -> float {
+    if x >= 0.0 { return 1.0 }
+    return 0.0 - 1.0
+}
+
+box_support(d: Vec3, params: ptr) -> Vec3 {
+    b = params as *BoxParams
+    return math.vec3(sign1(d.x) * b.e.x, sign1(d.y) * b.e.y, sign1(d.z) * b.e.z)
+}
+
+ball_support(d: Vec3, params: ptr) -> Vec3 {
+    b = params as *BallParams
+    return math.mul_sv(b.r / math.length(d), d)
+}
+
+// An ellipsoid of radii e: its point whose normal is d, R^2 d / |R d|.
+egg_support(d: Vec3, params: ptr) -> Vec3 {
+    b = params as *BoxParams
+    r2 = math.vec3(b.e.x * b.e.x * d.x, b.e.y * b.e.y * d.y, b.e.z * b.e.z * d.z)
+    return math.mul_sv(1.0 / math.sqrt_float(math.dot(d, r2)), r2)
+}
+
+cylinder_support(d: Vec3, params: ptr) -> Vec3 {
+    c = params as *CylinderParams
+    across = d.y * d.y + d.z * d.z
+    if across == 0.0 { return math.vec3(sign1(d.x) * c.h, c.r, 0.0) }
+    k = c.r / math.sqrt_float(across)
+    return math.vec3(sign1(d.x) * c.h, k * d.y, k * d.z)
+}
+
+register_types() {
+    custom_core.register_custom_type(TYPE_BOX, box_support)
+    custom_core.register_custom_type(TYPE_BALL, ball_support)
+    custom_core.register_custom_type(TYPE_CYLINDER, cylinder_support)
+    custom_core.register_custom_type(TYPE_EGG, egg_support)
+}
+
+var g_box: ptr = null
+var g_ball: ptr = null
+var g_cylinder: ptr = null
+
+box_data() -> *CustomData { return g_box as *CustomData }
+ball_data() -> *CustomData { return g_ball as *CustomData }
+cylinder_data() -> *CustomData { return g_cylinder as *CustomData }
+
+make_blocks() {
+    bp = BoxParams { e: math.vec3(HX, HY, HZ) }
+    g_box = custom_core.create_custom_data(TYPE_BOX, (&bp) as ptr, sizeof(BoxParams)) as ptr
+    sp = BallParams { r: R }
+    g_ball = custom_core.create_custom_data(TYPE_BALL, (&sp) as ptr, sizeof(BallParams)) as ptr
+    cp = CylinderParams { h: CYL_H, r: CYL_R }
+    g_cylinder = custom_core.create_custom_data(TYPE_CYLINDER, (&cp) as ptr, sizeof(CylinderParams)) as ptr
+}
+
+flat_count(d: *CustomData) -> int {
+    h = custom_core.custom_hull(d)
+    n = 0
+    i = 0
+    while i < h.face_count {
+        if custom_core.custom_is_flat(d, i) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// 30 degrees about (1, 1, 0) and moved.
+turned() -> Transform {
+    q = Quat { x: 0.18301270189221933, y: 0.18301270189221933, z: 0.0, w: 0.9659258262890683 }
+    return Transform { p: math.vec3(0.1, 0.0 - 0.05, 0.2), q: q }
+}
+
+mass_and_bounds() {
+    ensure("blocks made", g_box != null && g_ball != null && g_cylinder != null)
+    density = 500.0
+    box_hull = hull.make_box_hull(HX, HY, HZ)
+    expected = hull.compute_hull_mass(box_hull, density)
+    md = custom_convex.compute_custom_mass(box_data(), density)
+    println("custom_convex: box mass ${md.mass} (hull ${expected.mass}), moments ${md.inertia.cx.x} ${md.inertia.cy.y} ${md.inertia.cz.z}")
+    close("box: mass, the hull's", md.mass / expected.mass, 1.0, 1.0e-12)
+    close("box: about x, the hull's", md.inertia.cx.x / expected.inertia.cx.x, 1.0, 1.0e-12)
+    close("box: about y, the hull's", md.inertia.cy.y / expected.inertia.cy.y, 1.0, 1.0e-12)
+    close("box: about z, the hull's", md.inertia.cz.z / expected.inertia.cz.z, 1.0, 1.0e-12)
+    close("box: no product of inertia", md.inertia.cx.y, 0.0, 1.0e-12)
+    close("box: area", custom_convex.get_custom_area(box_data()), 8.0 * (HX * HY + HY * HZ + HX * HZ), 1.0e-12)
+    t = turned()
+    a = custom_convex.compute_custom_aabb(box_data(), t)
+    b = hull.compute_hull_aabb(box_hull, t)
+    worst = math.max_float(math.length(math.sub(a.lower, b.lower)), math.length(math.sub(a.upper, b.upper)))
+    close("box: turned bounds exact", worst, 0.0, 1.0e-12)
+    ensure("box: its six faces flat (${flat_count(box_data())})", flat_count(box_data()) == 6 && custom_core.custom_hull(box_data()).face_count == 6)
+    // A face meets a direction within ~8 degrees of its normal, and none
+    // meets one between two faces.
+    ensure("box: the top meets a direction 3 degrees off it", custom_core.custom_face_index(box_data(), math.normalize(math.vec3(0.05, 1.0, 0.0)), 0.99) >= 0)
+    ensure("box: no face meets a direction between two", custom_core.custom_face_index(box_data(), math.normalize(math.vec3(1.0, 1.0, 0.0)), 0.99) < 0)
+    close("box: no gap past its hull", box_data().gap, 0.0, 1.0e-12)
+    hull.destroy_hull(box_hull)
+
+    ball = custom_convex.compute_custom_mass(ball_data(), density)
+    mass = density * 4.0 / 3.0 * math.PI * R * R * R
+    println("custom_convex: ball mass ${ball.mass} (exact ${mass}), moment ${ball.inertia.cx.x} (exact ${0.4 * mass * R * R}), area ${custom_convex.get_custom_area(ball_data())}, gap ${ball_data().gap}")
+    close("ball: mass, 4/3 pi r^3", ball.mass / mass, 1.0, 1.0e-5)
+    close("ball: moment, 2/5 m r^2", ball.inertia.cx.x / (0.4 * mass * R * R), 1.0, 1.0e-5)
+    close("ball: moment about z", ball.inertia.cz.z / (0.4 * mass * R * R), 1.0, 1.0e-5)
+    close("ball: area, 4 pi r^2", custom_convex.get_custom_area(ball_data()) / (4.0 * math.PI * R * R), 1.0, 1.0e-5)
+    close("ball: centred", math.length(ball_data().center), 0.0, 1.0e-12)
+    ensure("ball: no flat face", flat_count(ball_data()) == 0)
+    close("ball: bounds", custom_convex.compute_custom_aabb(ball_data(), t).upper.y - t.p.y, R, 1.0e-12)
+    // The hull's 42 corners on the ball: its faces at most ~9% in.
+    ensure("ball: the gap past its hull under a tenth of its radius (${ball_data().gap})", ball_data().gap > 0.0 && ball_data().gap < 0.1 * R)
+
+    caps = Capsule { center1: math.vec3(0.0 - CYL_H, 0.0, 0.0), center2: math.vec3(CYL_H, 0.0, 0.0), radius: CYL_R }
+    cyl = custom_convex.compute_custom_mass(cylinder_data(), density)
+    exact = cylinder.compute_cylinder_mass(caps, 0.0, density)
+    println("custom_convex: cylinder mass ${cyl.mass} (built-in ${exact.mass}), moments ${cyl.inertia.cx.x} ${cyl.inertia.cy.y} (${exact.inertia.cx.x} ${exact.inertia.cy.y})")
+    close("cylinder: mass, the built-in's", cyl.mass / exact.mass, 1.0, 1.0e-5)
+    close("cylinder: about its axis", cyl.inertia.cx.x / exact.inertia.cx.x, 1.0, 1.0e-5)
+    close("cylinder: across it", cyl.inertia.cy.y / exact.inertia.cy.y, 1.0, 1.0e-5)
+    close("cylinder: area", custom_convex.get_custom_area(cylinder_data()) / cylinder.get_cylinder_area(caps, 0.0), 1.0, 1.0e-4)
+    ensure("cylinder: its two caps flat (${flat_count(cylinder_data())})", flat_count(cylinder_data()) == 2)
+    ac = custom_convex.compute_custom_aabb(cylinder_data(), t)
+    bc = cylinder.compute_cylinder_aabb(caps, 0.0, t)
+    close("cylinder: turned bounds, the built-in's", math.max_float(math.length(math.sub(ac.lower, bc.lower)), math.length(math.sub(ac.upper, bc.upper))), 0.0, 1.0e-9)
+}
+
+var g_seed = 12345
+
+next_random() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) & 0x7fffffff
+    return (g_seed as float) / 2147483648.0
+}
+
+// The analytic ball's first hit along origin + f translation, or 2.
+ball_fraction(origin: Vec3, translation: Vec3) -> float {
+    dd = math.dot(translation, translation)
+    t0 = 0.0 - math.dot(origin, translation) / dd
+    q = math.mul_add(origin, t0, translation)
+    qq = math.dot(q, q)
+    if qq > R * R { return 2.0 }
+    return t0 - math.sqrt_float((R * R - qq) / dd)
+}
+
+ball(center: Vec3, radius: float) -> ShapeProxy {
+    block = basics.alloc(sizeof(Vec3))
+    (block as Vec3[])[0] = center
+    return distance.shape_proxy(block, 1, radius)
+}
+
+rays() {
+    box_hull = hull.make_box_hull(HX, HY, HZ)
+    worst_ball = 0.0
+    worst_box = 0.0
+    misses = 0
+    normals = 0.0
+    count = 200
+    i = 0
+    while i < count {
+        u = 2.0 * next_random() - 1.0
+        angle = 2.0 * math.PI * next_random()
+        s = math.sqrt_float(1.0 - u * u)
+        origin = math.vec3(s * cos(angle), u, s * sin(angle))
+        target = math.vec3(0.1 * (2.0 * next_random() - 1.0), 0.1 * (2.0 * next_random() - 1.0), 0.1 * (2.0 * next_random() - 1.0))
+        translation = math.mul_sv(2.0, math.sub(target, origin))
+        hit = custom_convex.ray_cast_custom(ball_data(), origin, translation, 1.0)
+        expected = ball_fraction(origin, translation)
+        if hit.hit == false { misses = misses + 1 }
+        else {
+            worst_ball = math.max_float(worst_ball, math.abs_float(hit.fraction - expected) * math.length(translation))
+            normals = math.max_float(normals, math.length(math.sub(hit.normal, math.normalize(hit.point))))
+        }
+        box_hit = custom_convex.ray_cast_custom(box_data(), origin, translation, 1.0)
+        box_expected = hull.ray_cast_hull(box_hull, origin, translation, 1.0)
+        if box_hit.hit == false || box_expected.hit == false { misses = misses + 1 }
+        else { worst_box = math.max_float(worst_box, math.abs_float(box_hit.fraction - box_expected.fraction) * math.length(translation)) }
+        i = i + 1
+    }
+    println("custom_convex: ${count} rays each: ${misses} missed, worst ${worst_ball} m on the ball (normal ${normals}), ${worst_box} m on the box")
+    ensure("every ray at a solid hits", misses == 0)
+    ensure("rays hit the ball where it is (${worst_ball} m)", worst_ball < 2.0e-6)
+    ensure("the ball's normal is its radius's (${normals})", normals < 1.0e-3)
+    ensure("rays hit the box where the hull is (${worst_box} m)", worst_box < 2.0e-6)
+    miss = custom_convex.ray_cast_custom(box_data(), math.vec3(HX + 0.01, 1.0, 0.0), math.vec3(0.0, 0.0 - 2.0, 0.0), 1.0)
+    ensure("a ray beside the box misses", miss.hit == false)
+    inside = custom_convex.ray_cast_custom(box_data(), math.vec3(0.0, 0.0, 0.0), math.vec3(0.0, 1.0, 0.0), 1.0)
+    ensure("a ray from inside hits at its origin", inside.hit && inside.fraction == 0.0)
+    cast = custom_convex.shape_cast_custom(box_data(), ball(math.vec3(0.1, 1.0, 0.0), 0.05), math.vec3(0.0, 0.0 - 1.0, 0.0), 1.0, false)
+    ensure("a ball cast at the top: hit", cast.hit)
+    close("a ball cast at the top: where it touches", cast.fraction, 1.0 - HY - 0.05, 0.006)
+    close("a ball cast at the top: the top's normal", cast.normal.y, 1.0, 1.0e-6)
+    ensure("overlap: a ball into the corner", custom_convex.overlap_custom(box_data(), math.transform_identity(), ball(math.vec3(HX + 0.04, HY, HZ), 0.05)))
+    ensure("overlap: a ball clear of it", custom_convex.overlap_custom(box_data(), math.transform_identity(), ball(math.vec3(HX + 0.06, HY, HZ), 0.05)) == false)
+    hull.destroy_hull(box_hull)
+}
+
+new_world() -> WorldId {
+    wdef = dynamics.default_world_def()
+    return dynamics.create_world(&wdef)
+}
+
+add_ground_box(world_id: WorldId, friction: float) {
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = friction
+    slab = hull.make_offset_box_hull(200.0, 1.0, 200.0, math.vec3(0.0, 0.0 - 1.0, 0.0))
+    dynamics.create_hull_shape(ground, &sdef, slab)
+    hull.destroy_hull(slab)
+}
+
+add_custom(world_id: WorldId, d: *CustomData, p: Vec3, q: Quat) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = p
+    bdef.rotation = q
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 500.0
+    sdef.base_material.friction = 0.6
+    made = dynamics.create_custom_shape(body, &sdef, d)
+    ensure("custom shape made", dynamics.shape_is_valid(made))
+    return body
+}
+
+run(world_id: WorldId, seconds: float) {
+    steps = (seconds / STEP + 0.5) as int
+    i = 0
+    while i < steps {
+        physics_world.step(world_id, STEP, 4)
+        i = i + 1
+    }
+}
+
+up_of(body: BodyId) -> float { return math.rotate_vector(dynamics.body_get_rotation(body), math.vec3(0.0, 1.0, 0.0)).y }
+
+// The points of the body's one contact's one manifold, or -1.
+contact_points(body: BodyId) -> int {
+    data_block = basics.alloc(4 * sizeof(ContactData))
+    data = data_block as ContactData[]
+    n = dynamics.body_get_contact_data(body, data, 4)
+    points = 0 - 1
+    if n == 1 && data[0].manifold_count == 1 { points = (data[0].manifolds as *Manifold).point_count }
+    basics.free_bytes(data_block, 4 * sizeof(ContactData))
+    return points
+}
+
+resting() {
+    world_id = new_world()
+    add_ground_box(world_id, 0.6)
+    box = add_custom(world_id, box_data(), math.vec3(0.0, HY + 0.01, 0.0), math.quat_identity())
+    stack0 = add_custom(world_id, box_data(), math.vec3(3.0, HY + 0.01, 0.0), math.quat_identity())
+    stack1 = add_custom(world_id, box_data(), math.vec3(3.0, 3.0 * HY + 0.02, 0.0), math.quat_identity())
+    stack2 = add_custom(world_id, box_data(), math.vec3(3.0, 5.0 * HY + 0.03, 0.0), math.quat_identity())
+    // The cylinder's axis (x) turned up: on its cap.
+    upright = math.compute_quat_between_unit_vectors(math.vec3_axis_x(), math.vec3_axis_y())
+    standing = add_custom(world_id, cylinder_data(), math.vec3(6.0, CYL_H + 0.01, 0.0), upright)
+    rolling_ball = add_custom(world_id, ball_data(), math.vec3(9.0, R + 0.01, 0.0), math.quat_identity())
+    run(world_id, 3.0)
+    close("box: it rests flat at its half height", dynamics.body_get_position(box).y, HY, 0.006)
+    close("box: level", up_of(box), 1.0, 1.0e-5)
+    close("box: it stays where it was put", dynamics.body_get_position(box).x, 0.0, 0.001)
+    ensure("box: on four points (${contact_points(box)})", contact_points(box) == 4)
+    close("stack: the top at five half heights", dynamics.body_get_position(stack2).y, 5.0 * HY, 0.015)
+    close("stack: the middle", dynamics.body_get_position(stack1).y, 3.0 * HY, 0.012)
+    close("stack: the top over the bottom", dynamics.body_get_position(stack2).x, dynamics.body_get_position(stack0).x, 0.002)
+    close("stack: the top level", up_of(stack2), 1.0, 1.0e-4)
+    ensure("stack: asleep", dynamics.body_is_awake(stack2) == false)
+    close("cylinder: on its cap at its half length", dynamics.body_get_position(standing).y, CYL_H, 0.006)
+    close("cylinder: upright", math.rotate_vector(dynamics.body_get_rotation(standing), math.vec3_axis_x()).y, 1.0, 1.0e-4)
+    ensure("cylinder: on four points of its cap (${contact_points(standing)})", contact_points(standing) == 4)
+    close("ball: at its radius", dynamics.body_get_position(rolling_ball).y, R, 0.006)
+    close("ball: stays put", dynamics.body_get_position(rolling_ball).x, 9.0, 0.001)
+    dynamics.destroy_world(world_id)
+    // On a grid mesh in the plane y = 0, across its triangles' edges.
+    world_id = new_world()
+    grid = mesh.create_grid_mesh(8, 8, 1.0, 1, true)
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+    on_mesh = add_custom(world_id, box_data(), math.vec3(0.0, HY + 0.01, 0.0), math.quat_identity())
+    off_grid = add_custom(world_id, box_data(), math.vec3(1.5, HY + 0.01, 0.0 - 1.5), math.quat_identity())
+    ball_on_mesh = add_custom(world_id, ball_data(), math.vec3(0.0 - 2.0, R + 0.01, 2.0), math.quat_identity())
+    run(world_id, 2.0)
+    close("on a mesh: flat", dynamics.body_get_position(on_mesh).y, HY, 0.006)
+    close("on a mesh: across its edges, flat", dynamics.body_get_position(off_grid).y, HY, 0.006)
+    close("on a mesh: level", up_of(off_grid), 1.0, 1.0e-4)
+    close("on a mesh: the ball at its radius", dynamics.body_get_position(ball_on_mesh).y, R, 0.006)
+    dynamics.destroy_world(world_id)
+    mesh.destroy_mesh(grid)
+}
+
+// Resting flat on a static ball of radius 1, a capsule of radius 0.5
+// along z, an upright cylinder (top at 0.3), a pad ellipsoid (top at
+// 0.1), a rounded box (top at 0.2), a hull box (top at 0.25) and a custom
+// box (top at HY); a hull box resting on a static custom box.
+rests_on() {
+    world_id = new_world()
+    bdef = dynamics.default_body_def()
+    fixed = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_sphere_shape(fixed, &sdef, manifold.sphere(math.vec3(0.0, 0.0, 0.0), 1.0))
+    dynamics.create_capsule_shape(fixed, &sdef, Capsule { center1: math.vec3(3.0, 0.0, 0.0 - 1.0), center2: math.vec3(3.0, 0.0, 1.0), radius: 0.5 })
+    dynamics.create_cylinder_shape(fixed, &sdef, Capsule { center1: math.vec3(6.0, 0.0, 0.0), center2: math.vec3(6.0, 0.3, 0.0), radius: 0.3 })
+    dynamics.create_ellipsoid_shape(fixed, &sdef, ellipsoid.ellipsoid(math.vec3(9.0, 0.0, 0.0), math.vec3(0.4, 0.1, 0.4)))
+    dynamics.create_rounded_box_shape(fixed, &sdef, rounded_box.rounded_box(math.vec3(12.0, 0.0, 0.0), math.quat_identity(), math.vec3(0.5, 0.2, 0.5)), 0.05)
+    slab = hull.make_offset_box_hull(0.5, 0.25, 0.5, math.vec3(15.0, 0.0, 0.0))
+    dynamics.create_hull_shape(fixed, &sdef, slab)
+    hull.destroy_hull(slab)
+    bdef_custom = dynamics.default_body_def()
+    bdef_custom.position = math.vec3(18.0, 0.0, 0.0)
+    fixed_custom = dynamics.create_body(world_id, &bdef_custom)
+    dynamics.create_custom_shape(fixed_custom, &sdef, box_data())
+    bdef_custom.position = math.vec3(21.0, 0.0, 0.0)
+    fixed_custom2 = dynamics.create_body(world_id, &bdef_custom)
+    dynamics.create_custom_shape(fixed_custom2, &sdef, box_data())
+    on_ball = add_custom(world_id, box_data(), math.vec3(0.0, 1.0 + HY + 0.01, 0.0), math.quat_identity())
+    on_capsule = add_custom(world_id, box_data(), math.vec3(3.0, 0.5 + HY + 0.01, 0.0), math.quat_identity())
+    on_cylinder = add_custom(world_id, box_data(), math.vec3(6.0, 0.3 + HY + 0.01, 0.0), math.quat_identity())
+    on_pad = add_custom(world_id, box_data(), math.vec3(9.0, 0.1 + HY + 0.01, 0.0), math.quat_identity())
+    on_rounded = add_custom(world_id, box_data(), math.vec3(12.0, 0.2 + HY + 0.01, 0.0), math.quat_identity())
+    on_hull = add_custom(world_id, box_data(), math.vec3(15.0, 0.25 + HY + 0.01, 0.0), math.quat_identity())
+    on_custom = add_custom(world_id, box_data(), math.vec3(18.0, 2.0 * HY + 0.01, 0.0), math.quat_identity())
+    bdef_hull = dynamics.default_body_def()
+    bdef_hull.kind = dynamics.BODY_DYNAMIC
+    bdef_hull.position = math.vec3(21.0, HY + 0.1 + 0.01, 0.0)
+    hull_box = dynamics.create_body(world_id, &bdef_hull)
+    cube = hull.make_box_hull(0.1, 0.1, 0.1)
+    dynamics.create_hull_shape(hull_box, &sdef, cube)
+    hull.destroy_hull(cube)
+    run(world_id, 3.0)
+    close("on a ball", dynamics.body_get_position(on_ball).y, 1.0 + HY, 0.006)
+    close("on a ball: on its top", dynamics.body_get_position(on_ball).x, 0.0, 0.001)
+    close("on a ball: level", up_of(on_ball), 1.0, 1.0e-4)
+    close("on a capsule", dynamics.body_get_position(on_capsule).y, 0.5 + HY, 0.006)
+    close("on a cylinder", dynamics.body_get_position(on_cylinder).y, 0.3 + HY, 0.006)
+    close("on a pad", dynamics.body_get_position(on_pad).y, 0.1 + HY, 0.006)
+    close("on a rounded box", dynamics.body_get_position(on_rounded).y, 0.2 + HY, 0.006)
+    close("on a hull box", dynamics.body_get_position(on_hull).y, 0.25 + HY, 0.006)
+    close("on a hull box: level", up_of(on_hull), 1.0, 1.0e-4)
+    close("on another custom box", dynamics.body_get_position(on_custom).y, 2.0 * HY, 0.006)
+    close("on another custom box: level", up_of(on_custom), 1.0, 1.0e-4)
+    ensure("on another custom box: four points (${contact_points(on_custom)})", contact_points(on_custom) == 4)
+    close("a hull box on a custom box", dynamics.body_get_position(hull_box).y, HY + 0.1, 0.006)
+    close("a hull box on a custom box: level", up_of(hull_box), 1.0, 1.0e-4)
+    dynamics.destroy_world(world_id)
+}
+
+// A ball of radius R let go on a 20 degree slope, custom or built-in:
+// its speed after 1 s.
+slope_speed(custom: bool) -> float {
+    world_id = new_world()
+    bdef = dynamics.default_body_def()
+    angle = 20.0 * math.PI / 180.0
+    bdef.rotation = Quat { x: 0.0, y: 0.0, z: sin(0.0 - 0.5 * angle), w: cos(0.5 * angle) }
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = 0.9
+    slab = hull.make_offset_box_hull(50.0, 0.5, 5.0, math.vec3(0.0, 0.0 - 0.5, 0.0))
+    dynamics.create_hull_shape(ground, &sdef, slab)
+    hull.destroy_hull(slab)
+    normal = math.vec3(sin(angle), cos(angle), 0.0)
+    body_def = dynamics.default_body_def()
+    body_def.kind = dynamics.BODY_DYNAMIC
+    body_def.position = math.mul_sv(R, normal)
+    body = dynamics.create_body(world_id, &body_def)
+    ball_def = dynamics.default_shape_def()
+    ball_def.density = 500.0
+    ball_def.base_material.friction = 0.9
+    if custom { dynamics.create_custom_shape(body, &ball_def, ball_data()) }
+    else { dynamics.create_sphere_shape(body, &ball_def, manifold.sphere(math.vec3_zero(), R)) }
+    run(world_id, 1.0)
+    speed = math.length(dynamics.body_get_linear_velocity(body))
+    dynamics.destroy_world(world_id)
+    return speed
+}
+
+rolling() {
+    custom = slope_speed(true)
+    builtin = slope_speed(false)
+    rolled = 5.0 / 7.0 * 10.0 * sin(20.0 * math.PI / 180.0)
+    println("custom_convex: down a 20 degree slope after 1 s: custom ball ${custom} m/s, built-in ${builtin}, rolling without slip ${rolled}")
+    close("rolling: the custom ball as fast as the built-in one", custom / builtin, 1.0, 0.02)
+    close("rolling: it rolls without slipping", custom / rolled, 1.0, 0.03)
+}
+
+// The cylinder's lowest point from the ground (along x, its caps at
+// -CYL_H and CYL_H).
+wheel_bottom(body: BodyId) -> float {
+    a = math.rotate_vector(dynamics.body_get_rotation(body), math.vec3_axis_x())
+    return dynamics.body_get_position(body).y - CYL_H * math.abs_float(a.y) - CYL_R * math.sqrt_float(math.max_float(0.0, 1.0 - a.y * a.y))
+}
+
+// A wheel on the ground, rolled along z at 5 m/s, or at rest on its rim.
+struct Wheeled {
+    lowest: float
+    highest: float
+    speed: float
+    tilt: float
+    points: int
+}
+
+wheel_run(custom: bool, rolled: bool) -> Wheeled {
+    world_id = new_world()
+    add_ground_box(world_id, 0.6)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, CYL_R, 0.0)
+    if rolled {
+        bdef.linear_velocity = math.vec3(0.0, 0.0, 5.0)
+        bdef.angular_velocity = math.vec3(5.0 / CYL_R, 0.0, 0.0)
+    }
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 500.0
+    sdef.base_material.friction = 0.6
+    if custom { dynamics.create_custom_shape(body, &sdef, cylinder_data()) }
+    else { dynamics.create_cylinder_shape(body, &sdef, Capsule { center1: math.vec3(0.0 - CYL_H, 0.0, 0.0), center2: math.vec3(CYL_H, 0.0, 0.0), radius: CYL_R }) }
+    out = Wheeled { lowest: 1.0, highest: 0.0 - 1.0, speed: 0.0, tilt: 0.0, points: 0 }
+    i = 0
+    while i < 120 {
+        physics_world.step(world_id, STEP, 4)
+        if i >= 12 {
+            b = wheel_bottom(body)
+            out.lowest = math.min_float(out.lowest, b)
+            out.highest = math.max_float(out.highest, b)
+            a = math.rotate_vector(dynamics.body_get_rotation(body), math.vec3_axis_x())
+            out.tilt = math.max_float(out.tilt, math.abs_float(a.y))
+        }
+        i = i + 1
+    }
+    out.speed = math.length(dynamics.body_get_linear_velocity(body))
+    cd = ContactData { manifolds: null, manifold_count: 0 }
+    data = [cd, cd]
+    if dynamics.body_get_contact_data(body, data, 2) > 0 && data[0].manifold_count > 0 {
+        out.points = (data[0].manifolds as Manifold[])[0].point_count
+    }
+    dynamics.destroy_world(world_id)
+    return out
+}
+
+// A wheel on its side tilted 2 degrees about z, its low end 1 mm into the
+// ground, with no gravity: its contact's two separations after one step
+// (the contact is found where the step began), lower first.
+tilted_ends(custom: bool) -> Vec2 {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&wdef)
+    add_ground_box(world_id, 0.6)
+    tilt = 2.0 * math.PI / 180.0
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.rotation = Quat { x: 0.0, y: 0.0, z: sin(0.5 * tilt), w: cos(0.5 * tilt) }
+    bdef.position = math.vec3(0.0, CYL_R * cos(tilt) + CYL_H * sin(tilt) - 0.001, 0.0)
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    if custom { dynamics.create_custom_shape(body, &sdef, cylinder_data()) }
+    else { dynamics.create_cylinder_shape(body, &sdef, Capsule { center1: math.vec3(0.0 - CYL_H, 0.0, 0.0), center2: math.vec3(CYL_H, 0.0, 0.0), radius: CYL_R }) }
+    physics_world.step(world_id, STEP, 4)
+    out = Vec2 { x: 1.0, y: 0.0 - 1.0 }
+    cd = ContactData { manifolds: null, manifold_count: 0 }
+    data = [cd, cd]
+    if dynamics.body_get_contact_data(body, data, 2) > 0 && data[0].manifold_count > 0 {
+        m = (data[0].manifolds as Manifold[])[0]
+        if m.point_count == 2 {
+            a = m.point0.separation as float
+            b = m.point1.separation as float
+            out = Vec2 { x: math.min_float(a, b), y: math.max_float(a, b) }
+        }
+    }
+    dynamics.destroy_world(world_id)
+    return out
+}
+
+// What the support tells of the surface (custom_core.local_surface), and
+// the wheels that need it: a rolling wheel's lever about its axle, its
+// side's two ends on the ground.
+wheels() {
+    down = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    slanted = math.normalize(math.vec3(0.3, 0.0 - 1.0, 0.2))
+    close("surface: a ball's round is its radius", custom_core.rolling_round(ball_data(), slanted, math.perp(slanted)), R, 0.000001)
+    close("surface: none on a cylinder's cap", custom_core.rolling_round(cylinder_data(), math.vec3_axis_x(), math.vec3_axis_y()), 0.0, 0.000001)
+    close("surface: none on a box's face", custom_core.rolling_round(box_data(), down, math.vec3_axis_x()), 0.0, 0.000001)
+    // 0.015 rad off the face: one of the probe's two tilts crosses to the
+    // edge, the other does not, a jump the curvature must not take for one.
+    off_face = math.normalize(math.vec3(0.015, 0.0 - 1.0, 0.015))
+    close("surface: none just off a box's face", custom_core.rolling_round(box_data(), off_face, math.vec3_axis_x()) + custom_core.rolling_round(box_data(), off_face, math.vec3_axis_z()), 0.0, 0.000001)
+    line = custom_core.line_of(cylinder_data(), down)
+    close("surface: the side's line along the axis", math.abs_float(line.x), 1.0, 0.000001)
+    tilted_side = math.normalize(math.vec3(0.1, 0.0 - 1.0, 0.0))
+    close("surface: the side tilted 6 degrees still a line", math.abs_float(custom_core.line_of(cylinder_data(), tilted_side).x), 1.0, 0.01)
+    ensure("surface: no line on a ball", math.length(custom_core.line_of(ball_data(), down)) == 0.0)
+    close("surface: rolling across the side, its radius", custom_core.rolling_round(cylinder_data(), down, math.vec3_axis_z()), CYL_R, 0.000001)
+    close("surface: along the side, none", custom_core.rolling_round(cylinder_data(), down, math.vec3_axis_x()), 0.0, 0.000001)
+    tilted_custom = tilted_ends(true)
+    tilted_builtin = tilted_ends(false)
+    println("custom_convex: a wheel tilted 2 degrees into the ground, its ends' separations ${tilted_custom.x} and ${tilted_custom.y} (built-in ${tilted_builtin.x} and ${tilted_builtin.y})")
+    ensure("wheels: tilted, each end at its own depth, the built-in's",
+           math.abs_float(tilted_custom.x - tilted_builtin.x) < 0.000001 && math.abs_float(tilted_custom.y - tilted_builtin.y) < 0.000001 && tilted_custom.y - tilted_custom.x > 0.01)
+    custom = wheel_run(true, true)
+    builtin = wheel_run(false, true)
+    println("custom_convex: a wheel rolled at 5 m/s, its lowest point ${1000.0 * custom.lowest} to ${1000.0 * custom.highest} mm (built-in ${1000.0 * builtin.lowest} to ${1000.0 * builtin.highest}), at ${custom.speed} m/s after 2 s (built-in ${builtin.speed})")
+    ensure("wheels: rolling, it rides the ground within 0.5 mm", custom.lowest > 0.0 - 0.0005 && custom.highest < 0.0005)
+    ensure("wheels: rolling, as deep as the built-in cylinder within 0.01 mm",
+           math.abs_float(custom.lowest - builtin.lowest) < 0.00001 && math.abs_float(custom.highest - builtin.highest) < 0.00001)
+    close("wheels: rolling, as fast as the built-in cylinder", custom.speed / builtin.speed, 1.0, 0.01)
+    rest = wheel_run(true, false)
+    println("custom_convex: a wheel at rest on its rim: ${rest.points} points, its axle tilted at most ${rest.tilt}, its lowest point ${1000.0 * rest.lowest} to ${1000.0 * rest.highest} mm")
+    ensure("wheels: on its rim, the side's two ends", rest.points == 2)
+    ensure("wheels: on its rim, it stays up", rest.tilt < 0.001)
+    ensure("wheels: on its rim, it rests on the ground", rest.lowest > 0.0 - 0.0005 && rest.highest < 0.0005)
+}
+
+// The lying egg of tests/test_rolling_contact.ae (radii 0.3, 0.2, 0.2 on
+// its side), settled for a second, tipped 3 degrees about z and let go at
+// 60 Hz: the peak of the last of 10 s and how many of its steps recycled
+// the contact. A rocking body's point runs over its surface; with its
+// lever left on the body it gained energy (#346).
+struct Rocked {
+    peak: float
+    recycled: int
+}
+
+rock_egg(custom: bool, egg_data: *CustomData) -> Rocked {
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    world_id = dynamics.create_world(&wdef)
+    add_ground_box(world_id, 0.6)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 0.2, 0.0)
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = 0.6
+    if custom { dynamics.create_custom_shape(body, &sdef, egg_data) }
+    else { dynamics.create_ellipsoid_shape(body, &sdef, ellipsoid.ellipsoid(math.vec3_zero(), math.vec3(0.3, 0.2, 0.2))) }
+    run(world_id, 1.0)
+    tilt = 3.0 * math.PI / 180.0
+    dynamics.body_set_transform(body, dynamics.body_get_position(body), Quat { x: 0.0, y: 0.0, z: sin(0.5 * tilt), w: cos(0.5 * tilt) })
+    dynamics.body_set_linear_velocity(body, math.vec3_zero())
+    dynamics.body_set_angular_velocity(body, math.vec3_zero())
+    out = Rocked { peak: 0.0, recycled: 0 }
+    w = dynamics.get_world(world_id.index1 - 1)
+    i = 0
+    while i < 600 {
+        physics_world.step(world_id, STEP, 4)
+        q = dynamics.body_get_rotation(body)
+        if i >= 540 { out.peak = math.max_float(out.peak, math.abs_float(2.0 * atan2(q.z, q.w))) }
+        out.recycled = out.recycled + w.recycled_contact_count
+        i = i + 1
+    }
+    dynamics.destroy_world(world_id)
+    return out
+}
+
+rocking() {
+    params = BoxParams { e: math.vec3(0.3, 0.2, 0.2) }
+    egg_data = custom_core.create_custom_data(TYPE_EGG, (&params) as ptr, sizeof(BoxParams))
+    start = 3.0 * math.PI / 180.0
+    custom = rock_egg(true, egg_data)
+    builtin = rock_egg(false, egg_data)
+    println("custom_convex: an egg on its side tipped 3 degrees, in the 10th second: custom ${custom.peak} rad (${custom.recycled} contacts recycled), built-in ellipsoid ${builtin.peak} (${builtin.recycled}), from ${start}")
+    ensure("rocking: the custom egg never swings past its start", custom.peak < start)
+    ensure("rocking: its contact recycled, rolled over its surface", custom.recycled > 100)
+    custom_core.destroy_custom_data(egg_data)
+}
+
+// The rotation taking the normal of the hull's face the shape reaches
+// farthest past onto x.
+widest_face_to_x(d: *CustomData) -> Quat {
+    h = custom_core.custom_hull(d)
+    planes = hull.planes(h)
+    best = 0
+    reach = 0.0 - 1.0
+    i = 0
+    while i < h.face_count {
+        n = planes[i].normal
+        past = math.dot(n, custom_core.custom_support(d, n)) - planes[i].offset
+        if past > reach {
+            reach = past
+            best = i
+        }
+        i = i + 1
+    }
+    return math.compute_quat_between_unit_vectors(planes[best].normal, math.vec3_axis_x())
+}
+
+// Thrown at 120 m/s along x with no gravity at a static wall 2 cm thick
+// whose near face is at x = 3: its face touches at x = 3, its centre HX
+// before it.
+thrown() {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&wdef)
+    bdef = dynamics.default_body_def()
+    wall_body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    wall = hull.make_offset_box_hull(0.01, 2.0, 2.0, math.vec3(3.01, 0.0, 0.0))
+    dynamics.create_hull_shape(wall_body, &sdef, wall)
+    hull.destroy_hull(wall)
+    body = add_custom(world_id, box_data(), math.vec3_zero(), math.quat_identity())
+    // The ball turned so its hull's face it reaches farthest past meets
+    // the wall: a sweep of the hull alone would let it in by the gap.
+    ball_body = add_custom(world_id, ball_data(), math.vec3(0.0, 0.0, 1.0), widest_face_to_x(ball_data()))
+    // A built-in sphere of the same radius beside it: the yardstick.
+    bd = dynamics.default_body_def()
+    bd.kind = dynamics.BODY_DYNAMIC
+    bd.position = math.vec3(0.0, 0.0, 0.0 - 1.0)
+    sphere_body = dynamics.create_body(world_id, &bd)
+    dynamics.create_sphere_shape(sphere_body, &sdef, Sphere { center: math.vec3_zero(), radius: R })
+    dynamics.body_set_linear_velocity(body, math.vec3(120.0, 0.0, 0.0))
+    dynamics.body_set_linear_velocity(ball_body, math.vec3(120.0, 0.0, 0.0))
+    dynamics.body_set_linear_velocity(sphere_body, math.vec3(120.0, 0.0, 0.0))
+    deepest = 0.0 - 10.0
+    deepest_ball = 0.0 - 10.0
+    deepest_sphere = 0.0 - 10.0
+    i = 0
+    while i < 15 {
+        physics_world.step(world_id, STEP, 4)
+        deepest = math.max_float(deepest, dynamics.body_get_position(body).x)
+        deepest_ball = math.max_float(deepest_ball, dynamics.body_get_position(ball_body).x)
+        deepest_sphere = math.max_float(deepest_sphere, dynamics.body_get_position(sphere_body).x)
+        i = i + 1
+    }
+    println("custom_convex: thrown at a 2 cm wall at 120 m/s: the box at most x ${deepest}, the ball ${deepest_ball}, a built-in sphere ${deepest_sphere}")
+    ensure("thrown: the box does not pass through", dynamics.body_get_position(body).x < 3.0)
+    ensure("thrown: the sweep stops the box where it touches", deepest < 3.0 - HX + math.LINEAR_SLOP)
+    ensure("thrown: the ball does not pass through", dynamics.body_get_position(ball_body).x < 3.0)
+    // The sweep ends a slop deep and the soft contact of the next step lets
+    // a 120 m/s body sink further, the sphere's way too: no deeper than it.
+    ensure("thrown: the sweep stops the ball as deep as a built-in sphere", deepest_ball < deepest_sphere + 0.001)
+    dynamics.destroy_world(world_id)
+}
+
+state_hash(world_id: WorldId) -> long { return dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1)) }
+
+// A heap of the three kinds over a box and a mesh, tumbling.
+build_heap(world_id: WorldId) {
+    add_ground_box(world_id, 0.6)
+    i = 0
+    while i < 18 {
+        x = ((i % 3) as float) * 0.7 - 0.7
+        z = (((i / 3) % 2) as float) * 0.7 - 0.35
+        y = 0.5 + ((i / 6) as float) * 0.8
+        q = math.normalize_quat(Quat { x: 0.1 * (i as float), y: 0.3, z: 0.05 * (i as float), w: 1.0 })
+        d = box_data()
+        if i % 3 == 1 { d = ball_data() }
+        if i % 3 == 2 { d = cylinder_data() }
+        add_custom(world_id, d, math.vec3(x, y, z), q)
+        i = i + 1
+    }
+}
+
+heap_hash(workers: int, steps: int) -> long {
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = workers
+    world_id = dynamics.create_world(&wdef)
+    build_heap(world_id)
+    i = 0
+    while i < steps {
+        physics_world.step(world_id, STEP, 4)
+        i = i + 1
+    }
+    h = state_hash(world_id)
+    dynamics.destroy_world(world_id)
+    return h
+}
+
+workers_and_snapshot() {
+    one = heap_hash(1, 120)
+    four = heap_hash(4, 120)
+    ensure("the heap the same with 1 and 4 workers", one == four)
+    world_id = new_world()
+    build_heap(world_id)
+    run(world_id, 1.0)
+    block, byte_count = snapshot.save_world(world_id)
+    wdef = dynamics.default_world_def()
+    loaded = snapshot.load_world(&wdef, block, byte_count)
+    ensure("snapshot: loaded", dynamics.world_is_valid(loaded))
+    if dynamics.world_is_valid(loaded) {
+        ensure("snapshot: the same state", state_hash(loaded) == state_hash(world_id))
+        same = 0
+        i = 0
+        while i < 60 {
+            physics_world.step(world_id, STEP, 4)
+            physics_world.step(loaded, STEP, 4)
+            if state_hash(loaded) == state_hash(world_id) { same = same + 1 }
+            i = i + 1
+        }
+        ensure("snapshot: steps on as the world it was saved from (${same} of 60)", same == 60)
+        dynamics.destroy_world(loaded)
+    }
+    custom_core.unregister_custom_type(TYPE_BALL)
+    refused = snapshot.load_world(&wdef, block, byte_count)
+    ensure("snapshot: refused while a type is not registered", dynamics.world_is_valid(refused) == false)
+    register_types()
+    again = snapshot.load_world(&wdef, block, byte_count)
+    ensure("snapshot: loads once it is registered again", dynamics.world_is_valid(again))
+    if dynamics.world_is_valid(again) { dynamics.destroy_world(again) }
+    snapshot.free_snapshot(block, byte_count)
+    dynamics.destroy_world(world_id)
+}
+
+recorded() {
+    world_id = new_world()
+    r = recording.create_recording()
+    frames = 90
+    hashes_block = basics.alloc((frames + 1) * 8)
+    each = hashes_block as long[]
+    ensure("recording: started", recording.start_recording(world_id, r))
+    each[0] = state_hash(world_id)
+    build_heap(world_id)
+    frame = 0
+    while frame < frames {
+        physics_world.step(world_id, STEP, 4)
+        frame = frame + 1
+        each[frame] = state_hash(world_id)
+    }
+    recording.stop_recording(world_id)
+    workers = 1
+    while workers <= 4 {
+        p = recording.create_player(recording.recording_data(r), recording.recording_size(r), workers)
+        ensure("recording: the player loads", p != null)
+        if p != null {
+            matched = 0
+            while recording.player_step_frame(p) {
+                if state_hash(recording.player_world(p)) == each[recording.player_frame(p)] { matched = matched + 1 }
+            }
+            ensure("recording, ${workers} workers: every frame as recorded (${matched} of ${frames})", matched == frames)
+            ensure("recording, ${workers} workers: no divergence", recording.player_has_diverged(p) == false)
+            recording.destroy_player(p)
+        }
+        workers = workers + 3
+    }
+    recording.destroy_recording(r)
+    basics.free_bytes(hashes_block, (frames + 1) * 8)
+    dynamics.destroy_world(world_id)
+}
+
+api() {
+    ensure("a type past the last refused", custom_core.register_custom_type(custom_core.MAX_CUSTOM_TYPES, box_support) == false)
+    ensure("a negative type refused", custom_core.register_custom_type(0 - 1, box_support) == false)
+    bp = BoxParams { e: math.vec3(HX, HY, HZ) }
+    ensure("a type not registered makes no block", custom_core.create_custom_data(77, (&bp) as ptr, sizeof(BoxParams)) == null)
+    flat = BoxParams { e: math.vec3(HX, 0.0, HZ) }
+    ensure("a box of no height makes no block", custom_core.create_custom_data(TYPE_BOX, (&flat) as ptr, sizeof(BoxParams)) == null)
+    nan = BallParams { r: 0.0 / 0.0 }
+    ensure("a ball of no radius makes no block", custom_core.create_custom_data(TYPE_BALL, (&nan) as ptr, sizeof(BallParams)) == null)
+    world_id = new_world()
+    bdef = dynamics.default_body_def()
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    ensure("a null block refused", dynamics.shape_is_valid(dynamics.create_custom_shape(body, &sdef, null)) == false)
+    made = dynamics.create_custom_shape(body, &sdef, box_data())
+    ensure("a custom shape made", dynamics.shape_is_valid(made))
+    ensure("its block reads back", dynamics.shape_get_custom(made) == box_data())
+    dynamics.shape_set_custom(made, ball_data())
+    ensure("set: the ball's block", dynamics.shape_get_custom(made) == ball_data())
+    dynamics.shape_set_custom(made, null)
+    ensure("a null set refused", dynamics.shape_get_custom(made) == ball_data())
+    ball_shape = dynamics.create_sphere_shape(body, &sdef, manifold.sphere(math.vec3_zero(), 0.1))
+    ensure("a sphere has no block", dynamics.shape_get_custom(ball_shape) == null)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    register_types()
+    make_blocks()
+    mass_and_bounds()
+    rays()
+    resting()
+    rests_on()
+    rolling()
+    wheels()
+    rocking()
+    thrown()
+    workers_and_snapshot()
+    recorded()
+    api()
+    custom_core.destroy_custom_data(box_data())
+    custom_core.destroy_custom_data(ball_data())
+    custom_core.destroy_custom_data(cylinder_data())
+    println("custom_convex: ${checks - failures}/${checks} checks passed")
+    if failures > 0 { exit(1) }
+}
