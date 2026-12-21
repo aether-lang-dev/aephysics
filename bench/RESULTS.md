@@ -20,7 +20,7 @@ the same machine, aephysics' time per step over Box3D's (`e77352c`):
 | joint grid: 10,000 spheres on 19,800 joints | 0.84x | [2026-11-20](#hot-and-cold-paths-and-the-layout-2026-11-20) |
 | junkyard, washer, spinner, sleep, trees, large world | 1.04x to 1.21x | [the suite](#suite-the-references-benchmark-suite) |
 | convex pile: 5,120 hulls | 1.21x, then 1.19x with the wide separating axis test | [the suite](#suite-the-references-benchmark-suite), [2026-10-20](#the-references-wide-sat-the-lanes-transposed-the-width-at-run-time-2026-10-20-150-121-156) |
-| rain: 300 ragdolls on meshes | 1.05x | [human](#human) |
+| rain: 300 ragdolls on meshes | 0.89x (was 1.05x before the joint and body lanes) | [human](#human) |
 
 Vehicles have no Box3D counterpart; against Jolt's VehicleConstraint at
 its recommended one collision step (the like-for-like setting: ours casts
@@ -1705,8 +1705,19 @@ of 1/60 with four sub-steps, one thread.
 | | aephysics | Box3D |
 |---|---|---|
 | 400 steps, 3,700 bodies and 4,200 joints at the end | 4.61 ms per step | **4.40** |
+| 2026-12-21, with #409's joint lanes (56f4964) | 4.26 | 4.60 |
+| 2026-12-21, and #443's body lanes | **4.07** | 4.60 |
 
-1.05x, the closest pair yet: the step is joints and capsule contacts,
+On 2026-12-21 the rain was measured again, pinned to one core at high
+priority, best of five rounds, interleaved with the same Box3D binary
+(built 2026-10-05). The machine was slower that day, so Box3D's own time
+is 4.60 there against 4.40 above; the ratios are what compare. A
+graph colour's motor, revolute and spherical joints solved four at a
+time in double lanes (#409) brought aephysics to 0.93x, and the awake
+bodies integrated eight at a time in float lanes (#443) to 0.89x. Both
+are bit for bit with the scalar paths. Medians: 4.47, 4.42 and 4.67.
+
+At first it was 1.05x, the closest pair yet: the step is joints and capsule contacts,
 which the flags of PR #24 and the lanes of PR #25 brought to parity,
 and the meshes' contacts, the bookkeeping of 300 figures created and
 destroyed in turn. Both build the same 3,700 bodies and 4,200 joints

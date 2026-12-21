@@ -1,0 +1,464 @@
+// aephysics.integrate_wide -- the awake bodies integrated eight at a time
+// (#443): eight bodies' states laid side by side, one lane each, every
+// float of the integration eight floats (`f32x8`, std.lanes), so the same
+// instruction moves eight bodies at once.
+//
+// Bit for bit. Each lane computes what aephysics.solver's scalar loop
+// computes, in its order: the same single-precision operations, each
+// rounded on its own (nothing fused), a branch computed on every lane and
+// its result selected where the lane takes it. The square roots and the
+// divides are IEEE's, the same in a lane as alone. A body's state is two
+// rows of eight floats, [v, pad, w, pad] and [dp, flags, dq], so eight
+// bodies come in as sixteen loads and two transposes and go back the
+// same way; the pads and the flags ride along untouched.
+//
+// The solver runs the AVX2 copy of this module (`@target("avx2")`) where
+// the world's simd_width is 8; elsewhere the bodies stay one at a time.
+
+import std.lanes
+import aephysics.math
+import aephysics.dynamics
+import aephysics.contact_solver
+
+exports (
+    WIDTH, integrate_positions8, integrate_velocities8
+)
+
+const WIDTH = 8
+
+// --- lanes -----------------------------------------------------------------------------------------------------
+
+struct Rows8 {
+    r0: f32x8
+    r1: f32x8
+    r2: f32x8
+    r3: f32x8
+    r4: f32x8
+    r5: f32x8
+    r6: f32x8
+    r7: f32x8
+}
+
+// Row k of the result is lane k of every input (b3TransposeW8), as
+// contact_solver_wide's: a copy, since an eight-lane value cannot cross
+// between this module's AVX2 copy and another module.
+transpose8(a0: f32x8, a1: f32x8, a2: f32x8, a3: f32x8, a4: f32x8, a5: f32x8, a6: f32x8, a7: f32x8) -> Rows8 {
+    t0 = lanes.unpacklo8(a0, a1)
+    t1 = lanes.unpackhi8(a0, a1)
+    t2 = lanes.unpacklo8(a2, a3)
+    t3 = lanes.unpackhi8(a2, a3)
+    t4 = lanes.unpacklo8(a4, a5)
+    t5 = lanes.unpackhi8(a4, a5)
+    t6 = lanes.unpacklo8(a6, a7)
+    t7 = lanes.unpackhi8(a6, a7)
+    u0 = lanes.pairs_lo8(t0, t2)
+    u1 = lanes.pairs_hi8(t0, t2)
+    u2 = lanes.pairs_lo8(t1, t3)
+    u3 = lanes.pairs_hi8(t1, t3)
+    u4 = lanes.pairs_lo8(t4, t6)
+    u5 = lanes.pairs_hi8(t4, t6)
+    u6 = lanes.pairs_lo8(t5, t7)
+    u7 = lanes.pairs_hi8(t5, t7)
+    return Rows8 { r0: lanes.halves_lo8(u0, u4), r1: lanes.halves_lo8(u1, u5), r2: lanes.halves_lo8(u2, u6), r3: lanes.halves_lo8(u3, u7),
+                   r4: lanes.halves_hi8(u0, u4), r5: lanes.halves_hi8(u1, u5), r6: lanes.halves_hi8(u2, u6), r7: lanes.halves_hi8(u3, u7) }
+}
+
+// All ones in a lane whose flags have the bit.
+has(f0: int, f1: int, f2: int, f3: int, f4: int, f5: int, f6: int, f7: int, bit: int) -> i32x8 {
+    return lanes.i32x8(on(f0, bit), on(f1, bit), on(f2, bit), on(f3, bit), on(f4, bit), on(f5, bit), on(f6, bit), on(f7, bit))
+}
+on(flags: int, bit: int) -> int {
+    if (flags & bit) != 0 { return 0 - 1 }
+    return 0
+}
+
+// The bodies of positions k to k + 7 of the step's body order (or of the
+// states themselves where there is none).
+struct Eight {
+    i0: int
+    i1: int
+    i2: int
+    i3: int
+    i4: int
+    i5: int
+    i6: int
+    i7: int
+}
+
+eight(order: ptr, k: int) -> Eight {
+    if order == null { return Eight { i0: k, i1: k + 1, i2: k + 2, i3: k + 3, i4: k + 4, i5: k + 5, i6: k + 6, i7: k + 7 } }
+    o = order as int[]
+    return Eight { i0: o[k], i1: o[k + 1], i2: o[k + 2], i3: o[k + 3], i4: o[k + 4], i5: o[k + 5], i6: o[k + 6], i7: o[k + 7] }
+}
+
+// The lanes where x > 1000 * math.TINY_F32, the scalar code's test of a
+// length or a determinant too small to divide by. The scalar compares the
+// float with that double; here it is compared with the float nearest it,
+// r, which gives the same answer: no float lies strictly between the
+// double and r, so x > the double is x >= r where r is above it and
+// x > r where r is not.
+above_tiny(x: f32x8) -> i32x8 {
+    tiny = 1000.0 * math.TINY_F32
+    r = tiny as f32
+    if (r as float) > tiny { return lanes.ge8(x, lanes.splat8(r)) }
+    return lanes.gt8(x, lanes.splat8(r))
+}
+
+// math.abs_f32: max(a, 0 - a), as `a > b ? a : b`.
+abs_w(a: f32x8) -> f32x8 {
+    n = lanes.splat8(0.0) - a
+    return lanes.select8(lanes.gt8(a, n), a, n)
+}
+
+// --- positions -------------------------------------------------------------------------------------------------
+
+// solver.integrate_positions_span over the eight bodies at positions k to
+// k + 7 of the body order (`order`, or the states' own where null): the motion locks, the world's speed caps, then
+// the sub-step's change of position and rotation. A body with caps of its
+// own (HAS_SPEED_LIMITS) reads its sim; the lanes leave such a group to
+// the scalar loop and return false, having written nothing.
+integrate_positions8(states: ptr, order: ptr, k: int, h: f32, max_linear_speed: f32, max_angular_speed: f32) -> bool {
+    e = eight(order, k)
+    p0 = states + e.i0 * sizeof(BodyState)
+    p1 = states + e.i1 * sizeof(BodyState)
+    p2 = states + e.i2 * sizeof(BodyState)
+    p3 = states + e.i3 * sizeof(BodyState)
+    p4 = states + e.i4 * sizeof(BodyState)
+    p5 = states + e.i5 * sizeof(BodyState)
+    p6 = states + e.i6 * sizeof(BodyState)
+    p7 = states + e.i7 * sizeof(BodyState)
+    f0 = (p0 as *BodyState).flags
+    f1 = (p1 as *BodyState).flags
+    f2 = (p2 as *BodyState).flags
+    f3 = (p3 as *BodyState).flags
+    f4 = (p4 as *BodyState).flags
+    f5 = (p5 as *BodyState).flags
+    f6 = (p6 as *BodyState).flags
+    f7 = (p7 as *BodyState).flags
+    all = f0 | f1 | f2 | f3 | f4 | f5 | f6 | f7
+    if (all & dynamics.HAS_SPEED_LIMITS) != 0 { return false }
+
+    a = transpose8(lanes.load8(p0, 0), lanes.load8(p1, 0), lanes.load8(p2, 0), lanes.load8(p3, 0),
+                   lanes.load8(p4, 0), lanes.load8(p5, 0), lanes.load8(p6, 0), lanes.load8(p7, 0))
+    b = transpose8(lanes.load8(p0, 8), lanes.load8(p1, 8), lanes.load8(p2, 8), lanes.load8(p3, 8),
+                   lanes.load8(p4, 8), lanes.load8(p5, 8), lanes.load8(p6, 8), lanes.load8(p7, 8))
+    vx = a.r0
+    vy = a.r1
+    vz = a.r2
+    wx = a.r4
+    wy = a.r5
+    wz = a.r6
+    zero = lanes.splat8(0.0)
+
+    locks = dynamics.LOCK_LINEAR_X | dynamics.LOCK_LINEAR_Y | dynamics.LOCK_LINEAR_Z | dynamics.LOCK_ANGULAR_X | dynamics.LOCK_ANGULAR_Y | dynamics.LOCK_ANGULAR_Z
+    if (all & locks) != 0 {
+        vx = lanes.select8(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.LOCK_LINEAR_X), zero, vx)
+        vy = lanes.select8(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.LOCK_LINEAR_Y), zero, vy)
+        vz = lanes.select8(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.LOCK_LINEAR_Z), zero, vz)
+        wx = lanes.select8(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.LOCK_ANGULAR_X), zero, wx)
+        wy = lanes.select8(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.LOCK_ANGULAR_Y), zero, wy)
+        wz = lanes.select8(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.LOCK_ANGULAR_Z), zero, wz)
+    }
+
+    // The caps: math.dotf(v, v) against the square of the cap, and
+    // math.mul_svf(cap / math.lengthf(v), v) where it binds.
+    linear_squared = vx * vx + vy * vy + vz * vz
+    linear_capped = lanes.gt8(linear_squared, lanes.splat8(max_linear_speed * max_linear_speed))
+    if lanes.any8(linear_capped) {
+        s = lanes.splat8(max_linear_speed) / lanes.sqrt8(linear_squared)
+        vx = lanes.select8(linear_capped, s * vx, vx)
+        vy = lanes.select8(linear_capped, s * vy, vy)
+        vz = lanes.select8(linear_capped, s * vz, vz)
+    }
+    angular_squared = wx * wx + wy * wy + wz * wz
+    angular_capped = lanes.mask8_and(lanes.gt8(angular_squared, lanes.splat8(max_angular_speed * max_angular_speed)),
+                                     lanes.mask8_not(has(f0, f1, f2, f3, f4, f5, f6, f7, dynamics.ALLOW_FAST_ROTATION)))
+    if lanes.any8(angular_capped) {
+        s = lanes.splat8(max_angular_speed) / lanes.sqrt8(angular_squared)
+        wx = lanes.select8(angular_capped, s * wx, wx)
+        wy = lanes.select8(angular_capped, s * wy, wy)
+        wz = lanes.select8(angular_capped, s * wz, wz)
+    }
+
+    // state.dp = math.mul_addf(state.dp, h, v)
+    hw = lanes.splat8(h)
+    dpx = b.r0 + hw * vx
+    dpy = b.r1 + hw * vy
+    dpz = b.r2 + hw * vz
+
+    // solver.integrate_rotationf(dq, math.mul_svf(h, w)): half the turn,
+    // the derivative (half, 0) * q added to q, renormalised.
+    qx = b.r4
+    qy = b.r5
+    qz = b.r6
+    qw = b.r7
+    half = lanes.splat8(0.5)
+    hx = half * (hw * wx)
+    hy = half * (hw * wy)
+    hz = half * (hw * wz)
+    // math.mul_addf(math.mul_addf(math.crossf(half, qv), 0.0, qv), q.w, half)
+    tx = ((hy * qz - hz * qy) + zero * qx) + qw * hx
+    ty = ((hz * qx - hx * qz) + zero * qy) + qw * hy
+    tz = ((hx * qy - hy * qx) + zero * qz) + qw * hz
+    // 0.0 * q.w - math.dotf(half, qv)
+    tw = zero * qw - (hx * qx + hy * qy + hz * qz)
+    nx = qx + tx
+    ny = qy + ty
+    nz = qz + tz
+    nw = tw + qw
+    // math.normalize_quatf
+    ls = nx * nx + ny * ny + nz * nz + nw * nw
+    norm = above_tiny(ls)
+    inv = lanes.splat8(1.0) / lanes.sqrt8(ls)
+    nx = lanes.select8(norm, inv * nx, zero)
+    ny = lanes.select8(norm, inv * ny, zero)
+    nz = lanes.select8(norm, inv * nz, zero)
+    nw = lanes.select8(norm, inv * nw, lanes.splat8(1.0))
+
+    // Back as rows: the pads and the flags as they came.
+    r = transpose8(vx, vy, vz, a.r3, wx, wy, wz, a.r7)
+    lanes.store8(p0, 0, r.r0)
+    lanes.store8(p1, 0, r.r1)
+    lanes.store8(p2, 0, r.r2)
+    lanes.store8(p3, 0, r.r3)
+    lanes.store8(p4, 0, r.r4)
+    lanes.store8(p5, 0, r.r5)
+    lanes.store8(p6, 0, r.r6)
+    lanes.store8(p7, 0, r.r7)
+    r = transpose8(dpx, dpy, dpz, b.r3, nx, ny, nz, nw)
+    lanes.store8(p0, 8, r.r0)
+    lanes.store8(p1, 8, r.r1)
+    lanes.store8(p2, 8, r.r2)
+    lanes.store8(p3, 8, r.r3)
+    lanes.store8(p4, 8, r.r4)
+    lanes.store8(p5, 8, r.r5)
+    lanes.store8(p6, 8, r.r6)
+    lanes.store8(p7, 8, r.r7)
+
+    // The capped flag where a cap bound.
+    capped = lanes.mask8_or(linear_capped, angular_capped)
+    if lanes.any8(capped) {
+        mark(p0, lanes.mask8_lane(capped, 0))
+        mark(p1, lanes.mask8_lane(capped, 1))
+        mark(p2, lanes.mask8_lane(capped, 2))
+        mark(p3, lanes.mask8_lane(capped, 3))
+        mark(p4, lanes.mask8_lane(capped, 4))
+        mark(p5, lanes.mask8_lane(capped, 5))
+        mark(p6, lanes.mask8_lane(capped, 6))
+        mark(p7, lanes.mask8_lane(capped, 7))
+    }
+    return true
+}
+
+mark(p: ptr, lane: int) {
+    if lane != 0 {
+        state = p as *BodyState
+        state.flags = state.flags | dynamics.IS_SPEED_CAPPED
+    }
+}
+
+// --- velocities ------------------------------------------------------------------------------------------------
+
+struct V3 {
+    x: f32x8
+    y: f32x8
+    z: f32x8
+}
+
+struct Q8 {
+    x: f32x8
+    y: f32x8
+    z: f32x8
+    w: f32x8
+}
+
+// aephysics.math's single-precision twins, the same operations in the
+// same order.
+add(a: V3, b: V3) -> V3 { return V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+sub3(a: V3, b: V3) -> V3 { return V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+mul_sv(s: f32x8, a: V3) -> V3 { return V3 { x: s * a.x, y: s * a.y, z: s * a.z } }
+// a + s * b
+mul_add(a: V3, s: f32x8, b: V3) -> V3 { return V3 { x: a.x + s * b.x, y: a.y + s * b.y, z: a.z + s * b.z } }
+dot(a: V3, b: V3) -> f32x8 { return a.x * b.x + a.y * b.y + a.z * b.z }
+cross(a: V3, b: V3) -> V3 {
+    return V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+// math.rotate_vectorf: v + w t + qv x t, t = 2 (qv x v).
+rotate(q: Q8, v: V3) -> V3 {
+    qv = V3 { x: q.x, y: q.y, z: q.z }
+    t = mul_sv(lanes.splat8(2.0), cross(qv, v))
+    return add(add(v, mul_sv(q.w, t)), cross(qv, t))
+}
+// math.inv_rotate_vectorf: the conjugate's rotation, its vector part 0 - q.
+inv_rotate(q: Q8, v: V3) -> V3 {
+    zero = lanes.splat8(0.0)
+    return rotate(Q8 { x: zero - q.x, y: zero - q.y, z: zero - q.z, w: q.w }, v)
+}
+// math.mul_quatf
+mul_quat(a: Q8, b: Q8) -> Q8 {
+    return Q8 { x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z }
+}
+// math.solve3f on the columns cx, cy, cz: zero where the determinant is
+// too small.
+solve3(cx: V3, cy: V3, cz: V3, a: V3) -> V3 {
+    d = dot(cx, cross(cy, cz))
+    ok = above_tiny(abs_w(d))
+    inv = lanes.splat8(1.0) / d
+    sx = cross(cy, cz)
+    sy = cross(cz, cx)
+    sz = cross(cx, cy)
+    zero = lanes.splat8(0.0)
+    return V3 { x: lanes.select8(ok, inv * dot(sx, a), zero), y: lanes.select8(ok, inv * dot(sy, a), zero), z: lanes.select8(ok, inv * dot(sz, a), zero) }
+}
+
+v3f8(a: Vec3f, b: Vec3f, c: Vec3f, d: Vec3f, e: Vec3f, f: Vec3f, g: Vec3f, h: Vec3f) -> V3 {
+    return V3 { x: lanes.f32x8(a.x, b.x, c.x, d.x, e.x, f.x, g.x, h.x), y: lanes.f32x8(a.y, b.y, c.y, d.y, e.y, f.y, g.y, h.y), z: lanes.f32x8(a.z, b.z, c.z, d.z, e.z, f.z, g.z, h.z) }
+}
+
+// A body's local inertia as the scalar loop takes it: kept from the first
+// sub-step, or inverted now (and kept, where the step keeps them).
+struct Inertia6 {
+    i00: f32
+    i01: f32
+    i02: f32
+    i11: f32
+    i12: f32
+    i22: f32
+}
+
+local_inertia(ctx: *StepContext, sim: *BodySim, i: int, sub: int) -> Inertia6 {
+    kept = ctx.body_inertias as float[]
+    if ctx.body_inertias != null && sub > 0 {
+        return Inertia6 { i00: kept[i * 6] as f32, i01: kept[i * 6 + 1] as f32, i02: kept[i * 6 + 2] as f32,
+                          i11: kept[i * 6 + 3] as f32, i12: kept[i * 6 + 4] as f32, i22: kept[i * 6 + 5] as f32 }
+    }
+    inertia = math.invert_matrixf(sim.inv_inertia_local)
+    out = Inertia6 { i00: inertia.cx.x, i01: inertia.cy.x, i02: inertia.cz.x, i11: inertia.cy.y, i12: inertia.cz.y, i22: inertia.cz.z }
+    if ctx.body_inertias != null {
+        kept[i * 6] = out.i00 as float
+        kept[i * 6 + 1] = out.i01 as float
+        kept[i * 6 + 2] = out.i02 as float
+        kept[i * 6 + 3] = out.i11 as float
+        kept[i * 6 + 4] = out.i12 as float
+        kept[i * 6 + 5] = out.i22 as float
+    }
+    return out
+}
+
+// The damping factor 1 / (1 + h c), or 1 where c is 0 (or -0).
+damping(h: f32x8, c: f32x8) -> f32x8 {
+    one = lanes.splat8(1.0)
+    return lanes.select8(lanes.eq8(c, lanes.splat8(0.0)), one, one / (one + h * c))
+}
+
+// solver.integrate_velocities_span over the eight bodies at positions k to
+// k + 7 of the step's body order (or of the states and sims themselves
+// where there is none), on sub-step `sub`: forces and gravity,
+// the damping, and the gyroscopic torque by Newton steps in the body's
+// frame. Writes the velocities; the rest of the state rides along.
+integrate_velocities8(ctx: *StepContext, k: int, sub: int, iterations: int) {
+    e = eight(ctx.body_order, k)
+    p0 = ctx.states + e.i0 * sizeof(BodyState)
+    p1 = ctx.states + e.i1 * sizeof(BodyState)
+    p2 = ctx.states + e.i2 * sizeof(BodyState)
+    p3 = ctx.states + e.i3 * sizeof(BodyState)
+    p4 = ctx.states + e.i4 * sizeof(BodyState)
+    p5 = ctx.states + e.i5 * sizeof(BodyState)
+    p6 = ctx.states + e.i6 * sizeof(BodyState)
+    p7 = ctx.states + e.i7 * sizeof(BodyState)
+    s0 = (ctx.sims + e.i0 * sizeof(BodySim)) as *BodySim
+    s1 = (ctx.sims + e.i1 * sizeof(BodySim)) as *BodySim
+    s2 = (ctx.sims + e.i2 * sizeof(BodySim)) as *BodySim
+    s3 = (ctx.sims + e.i3 * sizeof(BodySim)) as *BodySim
+    s4 = (ctx.sims + e.i4 * sizeof(BodySim)) as *BodySim
+    s5 = (ctx.sims + e.i5 * sizeof(BodySim)) as *BodySim
+    s6 = (ctx.sims + e.i6 * sizeof(BodySim)) as *BodySim
+    s7 = (ctx.sims + e.i7 * sizeof(BodySim)) as *BodySim
+    a = transpose8(lanes.load8(p0, 0), lanes.load8(p1, 0), lanes.load8(p2, 0), lanes.load8(p3, 0),
+                   lanes.load8(p4, 0), lanes.load8(p5, 0), lanes.load8(p6, 0), lanes.load8(p7, 0))
+    b = transpose8(lanes.load8(p0, 8), lanes.load8(p1, 8), lanes.load8(p2, 8), lanes.load8(p3, 8),
+                   lanes.load8(p4, 8), lanes.load8(p5, 8), lanes.load8(p6, 8), lanes.load8(p7, 8))
+    v = V3 { x: a.r0, y: a.r1, z: a.r2 }
+    wv = V3 { x: a.r4, y: a.r5, z: a.r6 }
+    dq = Q8 { x: b.r4, y: b.r5, z: b.r6, w: b.r7 }
+    zero = lanes.splat8(0.0)
+    h = lanes.splat8(ctx.h as f32)
+    gravity = math.narrow3(ctx.world.gravity)
+
+    linear_damping = damping(h, lanes.f32x8(s0.linear_damping, s1.linear_damping, s2.linear_damping, s3.linear_damping, s4.linear_damping, s5.linear_damping, s6.linear_damping, s7.linear_damping))
+    angular_damping = damping(h, lanes.f32x8(s0.angular_damping, s1.angular_damping, s2.angular_damping, s3.angular_damping, s4.angular_damping, s5.angular_damping, s6.angular_damping, s7.angular_damping))
+    inv_mass = lanes.f32x8(s0.inv_mass, s1.inv_mass, s2.inv_mass, s3.inv_mass, s4.inv_mass, s5.inv_mass, s6.inv_mass, s7.inv_mass)
+    gravity_scale = lanes.select8(lanes.gt8(inv_mass, zero),
+                                  lanes.f32x8(s0.gravity_scale, s1.gravity_scale, s2.gravity_scale, s3.gravity_scale, s4.gravity_scale, s5.gravity_scale, s6.gravity_scale, s7.gravity_scale), zero)
+    // math.blend2f(h * inv_mass, force, h * gravity_scale, gravity)
+    force = v3f8(s0.force, s1.force, s2.force, s3.force, s4.force, s5.force, s6.force, s7.force)
+    hm = h * inv_mass
+    hg = h * gravity_scale
+    linear_delta = V3 { x: hm * force.x + hg * lanes.splat8(gravity.x), y: hm * force.y + hg * lanes.splat8(gravity.y), z: hm * force.z + hg * lanes.splat8(gravity.z) }
+    v = mul_add(linear_delta, linear_damping, v)
+    // math.mul_svf(h, math.mul_mvf(inv_inertia_world, torque))
+    torque = v3f8(s0.torque, s1.torque, s2.torque, s3.torque, s4.torque, s5.torque, s6.torque, s7.torque)
+    ix = v3f8(s0.inv_inertia_world.cx, s1.inv_inertia_world.cx, s2.inv_inertia_world.cx, s3.inv_inertia_world.cx, s4.inv_inertia_world.cx, s5.inv_inertia_world.cx, s6.inv_inertia_world.cx, s7.inv_inertia_world.cx)
+    iy = v3f8(s0.inv_inertia_world.cy, s1.inv_inertia_world.cy, s2.inv_inertia_world.cy, s3.inv_inertia_world.cy, s4.inv_inertia_world.cy, s5.inv_inertia_world.cy, s6.inv_inertia_world.cy, s7.inv_inertia_world.cy)
+    iz = v3f8(s0.inv_inertia_world.cz, s1.inv_inertia_world.cz, s2.inv_inertia_world.cz, s3.inv_inertia_world.cz, s4.inv_inertia_world.cz, s5.inv_inertia_world.cz, s6.inv_inertia_world.cz, s7.inv_inertia_world.cz)
+    angular_delta = mul_sv(h, V3 { x: ix.x * torque.x + iy.x * torque.y + iz.x * torque.z,
+                                   y: ix.y * torque.x + iy.y * torque.y + iz.y * torque.z,
+                                   z: ix.z * torque.x + iy.z * torque.y + iz.z * torque.z })
+    wv = mul_add(angular_delta, angular_damping, wv)
+
+    // Gyroscopic: I (w2 - w1) + h w2 x (I w2) = 0, solved for w2 in the
+    // body's frame, as the scalar loop does.
+    rotation = Q8 { x: lanes.f32x8(s0.transform.q.x as f32, s1.transform.q.x as f32, s2.transform.q.x as f32, s3.transform.q.x as f32, s4.transform.q.x as f32, s5.transform.q.x as f32, s6.transform.q.x as f32, s7.transform.q.x as f32),
+                    y: lanes.f32x8(s0.transform.q.y as f32, s1.transform.q.y as f32, s2.transform.q.y as f32, s3.transform.q.y as f32, s4.transform.q.y as f32, s5.transform.q.y as f32, s6.transform.q.y as f32, s7.transform.q.y as f32),
+                    z: lanes.f32x8(s0.transform.q.z as f32, s1.transform.q.z as f32, s2.transform.q.z as f32, s3.transform.q.z as f32, s4.transform.q.z as f32, s5.transform.q.z as f32, s6.transform.q.z as f32, s7.transform.q.z as f32),
+                    w: lanes.f32x8(s0.transform.q.w as f32, s1.transform.q.w as f32, s2.transform.q.w as f32, s3.transform.q.w as f32, s4.transform.q.w as f32, s5.transform.q.w as f32, s6.transform.q.w as f32, s7.transform.q.w as f32) }
+    q = mul_quat(dq, rotation)
+    omega1 = inv_rotate(q, wv)
+    omega2 = omega1
+    l0 = local_inertia(ctx, s0, e.i0, sub)
+    l1 = local_inertia(ctx, s1, e.i1, sub)
+    l2 = local_inertia(ctx, s2, e.i2, sub)
+    l3 = local_inertia(ctx, s3, e.i3, sub)
+    l4 = local_inertia(ctx, s4, e.i4, sub)
+    l5 = local_inertia(ctx, s5, e.i5, sub)
+    l6 = local_inertia(ctx, s6, e.i6, sub)
+    l7 = local_inertia(ctx, s7, e.i7, sub)
+    i00 = lanes.f32x8(l0.i00, l1.i00, l2.i00, l3.i00, l4.i00, l5.i00, l6.i00, l7.i00)
+    i01 = lanes.f32x8(l0.i01, l1.i01, l2.i01, l3.i01, l4.i01, l5.i01, l6.i01, l7.i01)
+    i02 = lanes.f32x8(l0.i02, l1.i02, l2.i02, l3.i02, l4.i02, l5.i02, l6.i02, l7.i02)
+    i11 = lanes.f32x8(l0.i11, l1.i11, l2.i11, l3.i11, l4.i11, l5.i11, l6.i11, l7.i11)
+    i12 = lanes.f32x8(l0.i12, l1.i12, l2.i12, l3.i12, l4.i12, l5.i12, l6.i12, l7.i12)
+    i22 = lanes.f32x8(l0.i22, l1.i22, l2.i22, l3.i22, l4.i22, l5.i22, l6.i22, l7.i22)
+    iteration = 0
+    while iteration < iterations {
+        w1 = omega2.x
+        w2 = omega2.y
+        w3 = omega2.z
+        iw1 = i00 * w1 + i01 * w2 + i02 * w3
+        iw2 = i01 * w1 + i11 * w2 + i12 * w3
+        iw3 = i02 * w1 + i12 * w2 + i22 * w3
+        dw = sub3(omega2, omega1)
+        rhs = V3 { x: i00 * dw.x + i01 * dw.y + i02 * dw.z + h * (w2 * iw3 - w3 * iw2),
+                   y: i01 * dw.x + i11 * dw.y + i12 * dw.z + h * (w3 * iw1 - w1 * iw3),
+                   z: i02 * dw.x + i12 * dw.y + i22 * dw.z + h * (w1 * iw2 - w2 * iw1) }
+        jx = V3 { x: i00 + h * (w2 * i02 - w3 * i01), y: i01 + h * (w3 * i00 - w1 * i02 - iw3), z: i02 + h * (w1 * i01 - w2 * i00 + iw2) }
+        jy = V3 { x: i01 + h * (w2 * i12 - w3 * i11 + iw3), y: i11 + h * (w3 * i01 - w1 * i12), z: i12 + h * (w1 * i11 - w2 * i01 - iw1) }
+        jz = V3 { x: i02 + h * (w2 * i22 - w3 * i12 - iw2), y: i12 + h * (w3 * i02 - w1 * i22 + iw1), z: i22 + h * (w1 * i12 - w2 * i02) }
+        omega2 = sub3(omega2, solve3(jx, jy, jz, rhs))
+        iteration = iteration + 1
+    }
+    wv = rotate(q, omega2)
+
+    r = transpose8(v.x, v.y, v.z, a.r3, wv.x, wv.y, wv.z, a.r7)
+    lanes.store8(p0, 0, r.r0)
+    lanes.store8(p1, 0, r.r1)
+    lanes.store8(p2, 0, r.r2)
+    lanes.store8(p3, 0, r.r3)
+    lanes.store8(p4, 0, r.r4)
+    lanes.store8(p5, 0, r.r5)
+    lanes.store8(p6, 0, r.r6)
+    lanes.store8(p7, 0, r.r7)
+}
