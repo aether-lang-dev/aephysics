@@ -1,0 +1,833 @@
+// aephysics.joint_solver_wide -- the joints of a graph colour solved four
+// at a time (#409): four joints of one kind laid side by side, one lane
+// each, every scalar of the solve four doubles (`f64x4`, std.lanes,
+// Aether 0.1008), so the same instruction runs four joints at once. This
+// is PhysX 5.13's batched joint rows (SolverConstraint1D4,
+// DySolverConstraintsBlock), here over the joint's own solve rather than
+// rows prepared once: a joint's solve rebuilds its rows from the current
+// pose every pass, as Box3D's does, and that is part of its results.
+//
+// Bit for bit. Each lane computes what the scalar solve computes, in its
+// order: every helper below is its scalar twin in aephysics.math or
+// aephysics.joint_solver with the same operations in the same order,
+// each rounded (the lanes never fuse a multiply and an add, #4092), and
+// a branch of the scalar solve is computed on every lane and its result
+// selected where the lane takes the branch, so a lane that does not take
+// it keeps its bits. A colour's joints share no dynamic body, so the
+// four lanes never write the same state, and their order within the
+// colour changes nothing. A static or kinematic body is read only; two
+// lanes may read the same one.
+//
+// The lanes are one 256-bit register where the build has AVX2 and two
+// SSE2 halves elsewhere, with the same bits either way.
+import std.lanes
+import aephysics.math
+import aephysics.dynamics
+import aephysics.contact_solver
+import aephysics.joint_solver
+
+exports (
+    WIDTH, solve_motor_joints4, solve_revolute_joints4, solve_spherical_joints4, spherical_in_lanes
+)
+
+const WIDTH = 4
+
+// --- lanes -----------------------------------------------------------------------------------------------------
+
+struct V3 {
+    x: f64x4
+    y: f64x4
+    z: f64x4
+}
+
+struct Q4 {
+    x: f64x4
+    y: f64x4
+    z: f64x4
+    w: f64x4
+}
+
+struct M3 {
+    cx: V3
+    cy: V3
+    cz: V3
+}
+
+v3(x: f64x4, y: f64x4, z: f64x4) -> V3 { return V3 { x: x, y: y, z: z } }
+
+gather3(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> V3 {
+    return V3 { x: f64x4(a.x, b.x, c.x, d.x), y: f64x4(a.y, b.y, c.y, d.y), z: f64x4(a.z, b.z, c.z, d.z) }
+}
+gather3f(a: Vec3f, b: Vec3f, c: Vec3f, d: Vec3f) -> V3 {
+    return V3 { x: f64x4(a.x as float, b.x as float, c.x as float, d.x as float),
+                y: f64x4(a.y as float, b.y as float, c.y as float, d.y as float),
+                z: f64x4(a.z as float, b.z as float, c.z as float, d.z as float) }
+}
+gather_quat(a: Quat, b: Quat, c: Quat, d: Quat) -> Q4 {
+    return Q4 { x: f64x4(a.x, b.x, c.x, d.x), y: f64x4(a.y, b.y, c.y, d.y), z: f64x4(a.z, b.z, c.z, d.z), w: f64x4(a.w, b.w, c.w, d.w) }
+}
+gather_quatf(a: Quatf, b: Quatf, c: Quatf, d: Quatf) -> Q4 {
+    return Q4 { x: f64x4(a.x as float, b.x as float, c.x as float, d.x as float),
+                y: f64x4(a.y as float, b.y as float, c.y as float, d.y as float),
+                z: f64x4(a.z as float, b.z as float, c.z as float, d.z as float),
+                w: f64x4(a.w as float, b.w as float, c.w as float, d.w as float) }
+}
+gather_mat3f(a: Matrix3f, b: Matrix3f, c: Matrix3f, d: Matrix3f) -> M3 {
+    return M3 { cx: gather3f(a.cx, b.cx, c.cx, d.cx), cy: gather3f(a.cy, b.cy, c.cy, d.cy), cz: gather3f(a.cz, b.cz, c.cz, d.cz) }
+}
+gather_mat3(a: Matrix3, b: Matrix3, c: Matrix3, d: Matrix3) -> M3 {
+    return M3 { cx: gather3(a.cx, b.cx, c.cx, d.cx), cy: gather3(a.cy, b.cy, c.cy, d.cy), cz: gather3(a.cz, b.cz, c.cz, d.cz) }
+}
+lane3(v: V3, i: int) -> Vec3 { return math.vec3(f64lane4(v.x, i), f64lane4(v.y, i), f64lane4(v.z, i)) }
+
+select3(mask: i64x4, a: V3, b: V3) -> V3 {
+    return V3 { x: f64select4(mask, a.x, b.x), y: f64select4(mask, a.y, b.y), z: f64select4(mask, a.z, b.z) }
+}
+select_quat(mask: i64x4, a: Q4, b: Q4) -> Q4 {
+    return Q4 { x: f64select4(mask, a.x, b.x), y: f64select4(mask, a.y, b.y), z: f64select4(mask, a.z, b.z), w: f64select4(mask, a.w, b.w) }
+}
+
+// --- aephysics.math's twins ----------------------------------------------------------------------------------------
+
+add(a: V3, b: V3) -> V3 { return V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+sub(a: V3, b: V3) -> V3 { return V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+neg(a: V3) -> V3 { return V3 { x: 0.0 - a.x, y: 0.0 - a.y, z: 0.0 - a.z } }
+dot(a: V3, b: V3) -> f64x4 { return a.x * b.x + a.y * b.y + a.z * b.z }
+length_squared(a: V3) -> f64x4 { return a.x * a.x + a.y * a.y + a.z * a.z }
+// a + s * b
+mul_add(a: V3, s: f64x4, b: V3) -> V3 { return V3 { x: a.x + s * b.x, y: a.y + s * b.y, z: a.z + s * b.z } }
+// a - s * b
+mul_sub(a: V3, s: f64x4, b: V3) -> V3 { return V3 { x: a.x - s * b.x, y: a.y - s * b.y, z: a.z - s * b.z } }
+mul_sv(s: f64x4, a: V3) -> V3 { return V3 { x: s * a.x, y: s * a.y, z: s * a.z } }
+cross(a: V3, b: V3) -> V3 {
+    return V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+mul_mv(m: M3, a: V3) -> V3 {
+    return V3 { x: m.cx.x * a.x + m.cy.x * a.y + m.cz.x * a.z,
+                y: m.cx.y * a.x + m.cy.y * a.y + m.cz.y * a.z,
+                z: m.cx.z * a.x + m.cy.z * a.y + m.cz.z * a.z }
+}
+add_mm(a: M3, b: M3) -> M3 { return M3 { cx: add(a.cx, b.cx), cy: add(a.cy, b.cy), cz: add(a.cz, b.cz) } }
+negate_mat3(a: M3) -> M3 { return M3 { cx: neg(a.cx), cy: neg(a.cy), cz: neg(a.cz) } }
+
+normalize(a: V3) -> V3 {
+    ls = a.x * a.x + a.y * a.y + a.z * a.z
+    s = 1.0 / f64sqrt4(ls)
+    zero = f64splat4(0.0)
+    return select3(ls > 1000.0 * math.TINY, V3 { x: s * a.x, y: s * a.y, z: s * a.z }, v3(zero, zero, zero))
+}
+
+solve3(m: M3, a: V3) -> V3 {
+    d = dot(m.cx, cross(m.cy, m.cz))
+    inv = 1.0 / d
+    sx = cross(m.cy, m.cz)
+    sy = cross(m.cz, m.cx)
+    sz = cross(m.cx, m.cy)
+    zero = f64splat4(0.0)
+    return select3(f64abs4(d) > 1000.0 * math.TINY, V3 { x: inv * dot(sx, a), y: inv * dot(sy, a), z: inv * dot(sz, a) }, v3(zero, zero, zero))
+}
+
+qv(q: Q4) -> V3 { return V3 { x: q.x, y: q.y, z: q.z } }
+quat_vs(v: V3, s: f64x4) -> Q4 { return Q4 { x: v.x, y: v.y, z: v.z, w: s } }
+dot_quat(a: Q4, b: Q4) -> f64x4 { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+negate_quat(q: Q4) -> Q4 { return quat_vs(neg(qv(q)), 0.0 - q.w) }
+conjugate(q: Q4) -> Q4 { return quat_vs(neg(qv(q)), q.w) }
+
+mul_quat(q1: Q4, q2: Q4) -> Q4 {
+    t1 = cross(qv(q1), qv(q2))
+    t2 = mul_add(t1, q1.w, qv(q2))
+    t3 = mul_add(t2, q2.w, qv(q1))
+    return quat_vs(t3, q1.w * q2.w - dot(qv(q1), qv(q2)))
+}
+
+inv_mul_quat(q1: Q4, q2: Q4) -> Q4 {
+    t1 = cross(qv(q2), qv(q1))
+    t2 = mul_add(t1, q1.w, qv(q2))
+    t3 = mul_sub(t2, q2.w, qv(q1))
+    return quat_vs(t3, q1.w * q2.w + dot(qv(q1), qv(q2)))
+}
+
+rotate_vector(q: Q4, v: V3) -> V3 {
+    t1 = cross(qv(q), v)
+    t2 = mul_add(t1, q.w, v)
+    t3 = cross(qv(q), t2)
+    return mul_add(v, f64splat4(2.0), t3)
+}
+
+// math.delta_quat_to_rotation(q, identity).
+delta_to_identity(q: Q4) -> V3 {
+    zero = f64splat4(0.0)
+    one = f64splat4(1.0)
+    target = Q4 { x: zero, y: zero, z: zero, w: one }
+    s = select_quat(dot_quat(q, target) < 0.0, negate_quat(q), q)
+    diff = quat_vs(sub(qv(target), qv(s)), target.w - s.w)
+    product = mul_quat(diff, conjugate(s))
+    return mul_sv(f64splat4(2.0), qv(product))
+}
+
+// --- aephysics.joint_solver's twins --------------------------------------------------------------------------------
+
+skew_times(r: V3, c: V3) -> V3 {
+    return V3 { x: (0.0 - r.z) * c.y + r.y * c.z, y: r.z * c.x + (0.0 - r.x) * c.z, z: (0.0 - r.y) * c.x + r.x * c.y }
+}
+
+skew_sandwich(i: M3, r: V3) -> M3 {
+    mx = V3 { x: i.cy.x * r.z + i.cz.x * (0.0 - r.y), y: i.cy.y * r.z + i.cz.y * (0.0 - r.y), z: i.cy.z * r.z + i.cz.z * (0.0 - r.y) }
+    my = V3 { x: i.cx.x * (0.0 - r.z) + i.cz.x * r.x, y: i.cx.y * (0.0 - r.z) + i.cz.y * r.x, z: i.cx.z * (0.0 - r.z) + i.cz.z * r.x }
+    mz = V3 { x: i.cx.x * r.y + i.cy.x * (0.0 - r.x), y: i.cx.y * r.y + i.cy.y * (0.0 - r.x), z: i.cx.z * r.y + i.cy.z * (0.0 - r.x) }
+    return M3 { cx: skew_times(r, mx), cy: skew_times(r, my), cz: skew_times(r, mz) }
+}
+
+point_mass_matrix(m_a: f64x4, i_a: M3, r_a: V3, m_b: f64x4, i_b: M3, r_b: V3) -> M3 {
+    k = negate_mat3(add_mm(skew_sandwich(i_a, r_a), skew_sandwich(i_b, r_b)))
+    k.cx.x = k.cx.x + m_a + m_b
+    k.cy.y = k.cy.y + m_a + m_b
+    k.cz.z = k.cz.z + m_a + m_b
+    return k
+}
+
+// An accumulated impulse held to its length: the scalar solve's
+// `if length_squared(j) > max * max { j = max * normalize(j) }`.
+clamp_length(j: V3, max_impulse: f64x4) -> V3 {
+    return select3(length_squared(j) > max_impulse * max_impulse, mul_sv(max_impulse, normalize(j)), j)
+}
+
+// --- the motor joint -----------------------------------------------------------------------------------------------
+
+// Four motor joints of one colour, each lane joint_solver.solve_motor_joint
+// to the bit.
+solve_motor_joints4(s0: *JointSim, s1: *JointSim, s2: *JointSim, s3: *JointSim, ctx: *StepContext) {
+    j0 = dynamics.motor_joint_of(s0)
+    j1 = dynamics.motor_joint_of(s1)
+    j2 = dynamics.motor_joint_of(s2)
+    j3 = dynamics.motor_joint_of(s3)
+    a0 = joint_solver.state_of(ctx, j0.index_a)
+    a1 = joint_solver.state_of(ctx, j1.index_a)
+    a2 = joint_solver.state_of(ctx, j2.index_a)
+    a3 = joint_solver.state_of(ctx, j3.index_a)
+    b0 = joint_solver.state_of(ctx, j0.index_b)
+    b1 = joint_solver.state_of(ctx, j1.index_b)
+    b2 = joint_solver.state_of(ctx, j2.index_b)
+    b3 = joint_solver.state_of(ctx, j3.index_b)
+    h = ctx.h
+
+    m_a = f64x4(s0.inv_mass_a, s1.inv_mass_a, s2.inv_mass_a, s3.inv_mass_a)
+    m_b = f64x4(s0.inv_mass_b, s1.inv_mass_b, s2.inv_mass_b, s3.inv_mass_b)
+    i_a = gather_mat3f(s0.inv_inertia_a, s1.inv_inertia_a, s2.inv_inertia_a, s3.inv_inertia_a)
+    i_b = gather_mat3f(s0.inv_inertia_b, s1.inv_inertia_b, s2.inv_inertia_b, s3.inv_inertia_b)
+    v_a = gather3f(a0.v, a1.v, a2.v, a3.v)
+    w_a = gather3f(a0.w, a1.w, a2.w, a3.w)
+    v_b = gather3f(b0.v, b1.v, b2.v, b3.v)
+    w_b = gather3f(b0.w, b1.w, b2.w, b3.w)
+    dq_a = gather_quatf(a0.dq, a1.dq, a2.dq, a3.dq)
+    dq_b = gather_quatf(b0.dq, b1.dq, b2.dq, b3.dq)
+    quat_a = mul_quat(dq_a, gather_quat(j0.frame_a.q, j1.frame_a.q, j2.frame_a.q, j3.frame_a.q))
+    quat_b = mul_quat(dq_b, gather_quat(j0.frame_b.q, j1.frame_b.q, j2.frame_b.q, j3.frame_b.q))
+    quat_b = select_quat(dot_quat(quat_a, quat_b) < 0.0, negate_quat(quat_b), quat_b)
+    rel_q = inv_mul_quat(quat_a, quat_b)
+    angular_mass = gather_mat3(j0.angular_mass, j1.angular_mass, j2.angular_mass, j3.angular_mass)
+
+    max_spring_torque = f64x4(j0.max_spring_torque, j1.max_spring_torque, j2.max_spring_torque, j3.max_spring_torque)
+    angular_hertz = f64x4(j0.angular_hertz, j1.angular_hertz, j2.angular_hertz, j3.angular_hertz)
+    on = i64and4(max_spring_torque > 0.0, angular_hertz > 0.0)
+    if i64any4(on) {
+        delta_rotation = delta_to_identity(rel_q)
+        c = neg(rotate_vector(quat_a, delta_rotation))
+        bias = mul_sv(f64x4(j0.angular_spring.bias_rate, j1.angular_spring.bias_rate, j2.angular_spring.bias_rate, j3.angular_spring.bias_rate), c)
+        cdot = sub(w_b, w_a)
+        max_impulse = h * max_spring_torque
+        old_impulse = gather3(j0.angular_spring_impulse, j1.angular_spring_impulse, j2.angular_spring_impulse, j3.angular_spring_impulse)
+        mass_scale = f64x4(j0.angular_spring.mass_scale, j1.angular_spring.mass_scale, j2.angular_spring.mass_scale, j3.angular_spring.mass_scale)
+        impulse_scale = f64x4(j0.angular_spring.impulse_scale, j1.angular_spring.impulse_scale, j2.angular_spring.impulse_scale, j3.angular_spring.impulse_scale)
+        impulse = mul_sub(mul_sv(0.0 - mass_scale, mul_mv(angular_mass, add(cdot, bias))), impulse_scale, old_impulse)
+        total = clamp_length(add(old_impulse, impulse), max_impulse)
+        impulse = sub(total, old_impulse)
+        w_a = select3(on, sub(w_a, mul_mv(i_a, impulse)), w_a)
+        w_b = select3(on, add(w_b, mul_mv(i_b, impulse)), w_b)
+        total = select3(on, total, old_impulse)
+        j0.angular_spring_impulse = lane3(total, 0)
+        j1.angular_spring_impulse = lane3(total, 1)
+        j2.angular_spring_impulse = lane3(total, 2)
+        j3.angular_spring_impulse = lane3(total, 3)
+    }
+
+    max_velocity_torque = f64x4(j0.max_velocity_torque, j1.max_velocity_torque, j2.max_velocity_torque, j3.max_velocity_torque)
+    on = max_velocity_torque > 0.0
+    if i64any4(on) {
+        cdot = sub(sub(w_b, w_a), gather3(j0.angular_velocity, j1.angular_velocity, j2.angular_velocity, j3.angular_velocity))
+        impulse = neg(mul_mv(angular_mass, cdot))
+        max_impulse = h * max_velocity_torque
+        old_impulse = gather3(j0.angular_velocity_impulse, j1.angular_velocity_impulse, j2.angular_velocity_impulse, j3.angular_velocity_impulse)
+        total = clamp_length(add(old_impulse, impulse), max_impulse)
+        impulse = sub(total, old_impulse)
+        w_a = select3(on, sub(w_a, mul_mv(i_a, impulse)), w_a)
+        w_b = select3(on, add(w_b, mul_mv(i_b, impulse)), w_b)
+        total = select3(on, total, old_impulse)
+        j0.angular_velocity_impulse = lane3(total, 0)
+        j1.angular_velocity_impulse = lane3(total, 1)
+        j2.angular_velocity_impulse = lane3(total, 2)
+        j3.angular_velocity_impulse = lane3(total, 3)
+    }
+
+    max_spring_force = f64x4(j0.max_spring_force, j1.max_spring_force, j2.max_spring_force, j3.max_spring_force)
+    linear_hertz = f64x4(j0.linear_hertz, j1.linear_hertz, j2.linear_hertz, j3.linear_hertz)
+    max_velocity_force = f64x4(j0.max_velocity_force, j1.max_velocity_force, j2.max_velocity_force, j3.max_velocity_force)
+    spring_on = i64and4(max_spring_force > 0.0, linear_hertz > 0.0)
+    velocity_on = max_velocity_force > 0.0
+    if i64any4(i64or4(spring_on, velocity_on)) {
+        r_a = rotate_vector(dq_a, gather3(j0.frame_a.p, j1.frame_a.p, j2.frame_a.p, j3.frame_a.p))
+        r_b = rotate_vector(dq_b, gather3(j0.frame_b.p, j1.frame_b.p, j2.frame_b.p, j3.frame_b.p))
+        if i64any4(spring_on) {
+            dp_a = gather3f(a0.dp, a1.dp, a2.dp, a3.dp)
+            dp_b = gather3f(b0.dp, b1.dp, b2.dp, b3.dp)
+            c = add(add(sub(dp_b, dp_a), sub(r_b, r_a)), gather3(j0.delta_center, j1.delta_center, j2.delta_center, j3.delta_center))
+            bias = mul_sv(f64x4(j0.linear_spring.bias_rate, j1.linear_spring.bias_rate, j2.linear_spring.bias_rate, j3.linear_spring.bias_rate), c)
+            cdot = sub(add(v_b, cross(w_b, r_b)), add(v_a, cross(w_a, r_a)))
+            k = point_mass_matrix(m_a, i_a, r_a, m_b, i_b, r_b)
+            b = solve3(k, add(cdot, bias))
+            old_impulse = gather3(j0.linear_spring_impulse, j1.linear_spring_impulse, j2.linear_spring_impulse, j3.linear_spring_impulse)
+            mass_scale = f64x4(j0.linear_spring.mass_scale, j1.linear_spring.mass_scale, j2.linear_spring.mass_scale, j3.linear_spring.mass_scale)
+            impulse_scale = f64x4(j0.linear_spring.impulse_scale, j1.linear_spring.impulse_scale, j2.linear_spring.impulse_scale, j3.linear_spring.impulse_scale)
+            impulse = mul_sub(mul_sv(0.0 - mass_scale, b), impulse_scale, old_impulse)
+            max_impulse = h * max_spring_force
+            total = clamp_length(add(old_impulse, impulse), max_impulse)
+            impulse = sub(total, old_impulse)
+            v_a = select3(spring_on, mul_sub(v_a, m_a, impulse), v_a)
+            w_a = select3(spring_on, sub(w_a, mul_mv(i_a, cross(r_a, impulse))), w_a)
+            v_b = select3(spring_on, mul_add(v_b, m_b, impulse), v_b)
+            w_b = select3(spring_on, add(w_b, mul_mv(i_b, cross(r_b, impulse))), w_b)
+            total = select3(spring_on, total, old_impulse)
+            j0.linear_spring_impulse = lane3(total, 0)
+            j1.linear_spring_impulse = lane3(total, 1)
+            j2.linear_spring_impulse = lane3(total, 2)
+            j3.linear_spring_impulse = lane3(total, 3)
+        }
+        if i64any4(velocity_on) {
+            cdot = sub(sub(add(v_b, cross(w_b, r_b)), add(v_a, cross(w_a, r_a))), gather3(j0.linear_velocity, j1.linear_velocity, j2.linear_velocity, j3.linear_velocity))
+            k = point_mass_matrix(m_a, i_a, r_a, m_b, i_b, r_b)
+            impulse = neg(solve3(k, cdot))
+            old_impulse = gather3(j0.linear_velocity_impulse, j1.linear_velocity_impulse, j2.linear_velocity_impulse, j3.linear_velocity_impulse)
+            max_impulse = h * max_velocity_force
+            total = clamp_length(add(old_impulse, impulse), max_impulse)
+            impulse = sub(total, old_impulse)
+            v_a = select3(velocity_on, mul_sub(v_a, m_a, impulse), v_a)
+            w_a = select3(velocity_on, sub(w_a, mul_mv(i_a, cross(r_a, impulse))), w_a)
+            v_b = select3(velocity_on, mul_add(v_b, m_b, impulse), v_b)
+            w_b = select3(velocity_on, add(w_b, mul_mv(i_b, cross(r_b, impulse))), w_b)
+            total = select3(velocity_on, total, old_impulse)
+            j0.linear_velocity_impulse = lane3(total, 0)
+            j1.linear_velocity_impulse = lane3(total, 1)
+            j2.linear_velocity_impulse = lane3(total, 2)
+            j3.linear_velocity_impulse = lane3(total, 3)
+        }
+    }
+
+    joint_solver.store_velocities(a0, lane3(v_a, 0), lane3(w_a, 0), b0, lane3(v_b, 0), lane3(w_b, 0))
+    joint_solver.store_velocities(a1, lane3(v_a, 1), lane3(w_a, 1), b1, lane3(v_b, 1), lane3(w_b, 1))
+    joint_solver.store_velocities(a2, lane3(v_a, 2), lane3(w_a, 2), b2, lane3(v_b, 2), lane3(w_b, 2))
+    joint_solver.store_velocities(a3, lane3(v_a, 3), lane3(w_a, 3), b3, lane3(v_b, 3), lane3(w_b, 3))
+}
+
+// --- the revolute joint ----------------------------------------------------------------------------------------------
+
+// All ones where the bool is true: a lane mask from four joints' flags.
+flag(b: bool) -> long {
+    if b { return 0 - 1 }
+    return 0
+}
+mask4(a: bool, b: bool, c: bool, d: bool) -> i64x4 { return i64x4(flag(a), flag(b), flag(c), flag(d)) }
+
+// math.max_float and min_float: `a > b ? a : b`, `a < b ? a : b`.
+max4(a: f64x4, b: f64x4) -> f64x4 { return f64select4(a > b, a, b) }
+min4(a: f64x4, b: f64x4) -> f64x4 { return f64select4(a < b, a, b) }
+// math.abs_float: max_float(a, 0 - a), the same bits for a zero's sign.
+abs4(a: f64x4) -> f64x4 { return max4(a, 0.0 - a) }
+// math.clamp_float.
+clamp4(a: f64x4, lower: f64x4, upper: f64x4) -> f64x4 { return f64select4(a < lower, lower, f64select4(upper < a, upper, a)) }
+
+// math.atan2_approx.
+atan2_approx(y: f64x4, x: f64x4) -> f64x4 {
+    ax = abs4(x)
+    ay = abs4(y)
+    mx = max4(ay, ax)
+    mn = min4(ay, ax)
+    a = mn / mx
+    s = a * a
+    c = s * a
+    q = s * s
+    r = 0.024840285 * q + 0.18681418
+    t = 0.0 - 0.094097948 * q - 0.33213072
+    r = r * s + t
+    r = r * c + a
+    r = f64select4(ay > ax, math.PI_OVER_TWO - r, r)
+    r = f64select4(x < 0.0, math.PI - r, r)
+    r = f64select4(y < 0.0, 0.0 - r, r)
+    return f64select4(i64and4(x == 0.0, y == 0.0), f64splat4(0.0), r)
+}
+
+// math.get_twist_angle.
+twist_angle(q: Q4) -> f64x4 {
+    negative = q.w < 0.0
+    return 2.0 * atan2_approx(f64select4(negative, 0.0 - q.z, q.z), f64select4(negative, 0.0 - q.w, q.w))
+}
+
+// joint_solver.perp_axis.
+perp_axis(quat_a: Q4, rel_q: Q4, axis: V3) -> V3 {
+    return mul_sv(f64splat4(0.5), rotate_vector(quat_a, add(mul_sv(rel_q.w, axis), cross(qv(rel_q), axis))))
+}
+
+// joint_solver.limit_scales: the bias, mass scale and impulse scale of a
+// limit row, speculative where it is clear.
+struct Scales {
+    bias: f64x4
+    mass_scale: f64x4
+    impulse_scale: f64x4
+}
+
+limit_scales(c: f64x4, bias_rate: f64x4, mass_scale: f64x4, impulse_scale: f64x4, inv_h: float, use_bias: bool) -> Scales {
+    zero = f64splat4(0.0)
+    one = f64splat4(1.0)
+    clear = c > 0.0
+    s = Scales { bias: zero, mass_scale: one, impulse_scale: zero }
+    if use_bias { s = Scales { bias: bias_rate * c, mass_scale: mass_scale, impulse_scale: impulse_scale } }
+    return Scales { bias: f64select4(clear, c * inv_h, s.bias), mass_scale: f64select4(clear, one, s.mass_scale), impulse_scale: f64select4(clear, zero, s.impulse_scale) }
+}
+
+// One axial row's velocity change: w_a - delta i_a axis, w_b + delta i_b axis.
+struct Spin {
+    w_a: V3
+    w_b: V3
+}
+
+push_axial(on: i64x4, w_a: V3, w_b: V3, delta: f64x4, ia_axis: V3, ib_axis: V3) -> Spin {
+    return Spin { w_a: select3(on, mul_sub(w_a, delta, ia_axis), w_a), w_b: select3(on, mul_add(w_b, delta, ib_axis), w_b) }
+}
+
+// Four revolute joints of one colour, each lane
+// joint_solver.solve_revolute_joint to the bit.
+solve_revolute_joints4(s0: *JointSim, s1: *JointSim, s2: *JointSim, s3: *JointSim, ctx: *StepContext, use_bias: bool) {
+    j0 = dynamics.revolute_joint_of(s0)
+    j1 = dynamics.revolute_joint_of(s1)
+    j2 = dynamics.revolute_joint_of(s2)
+    j3 = dynamics.revolute_joint_of(s3)
+    a0 = joint_solver.state_of(ctx, j0.index_a)
+    a1 = joint_solver.state_of(ctx, j1.index_a)
+    a2 = joint_solver.state_of(ctx, j2.index_a)
+    a3 = joint_solver.state_of(ctx, j3.index_a)
+    b0 = joint_solver.state_of(ctx, j0.index_b)
+    b1 = joint_solver.state_of(ctx, j1.index_b)
+    b2 = joint_solver.state_of(ctx, j2.index_b)
+    b3 = joint_solver.state_of(ctx, j3.index_b)
+
+    m_a = f64x4(s0.inv_mass_a, s1.inv_mass_a, s2.inv_mass_a, s3.inv_mass_a)
+    m_b = f64x4(s0.inv_mass_b, s1.inv_mass_b, s2.inv_mass_b, s3.inv_mass_b)
+    i_a = gather_mat3f(s0.inv_inertia_a, s1.inv_inertia_a, s2.inv_inertia_a, s3.inv_inertia_a)
+    i_b = gather_mat3f(s0.inv_inertia_b, s1.inv_inertia_b, s2.inv_inertia_b, s3.inv_inertia_b)
+    v_a = gather3f(a0.v, a1.v, a2.v, a3.v)
+    w_a = gather3f(a0.w, a1.w, a2.w, a3.w)
+    v_b = gather3f(b0.v, b1.v, b2.v, b3.v)
+    w_b = gather3f(b0.w, b1.w, b2.w, b3.w)
+    dq_a = gather_quatf(a0.dq, a1.dq, a2.dq, a3.dq)
+    dq_b = gather_quatf(b0.dq, b1.dq, b2.dq, b3.dq)
+    turns = mask4(s0.fixed_rotation == false, s1.fixed_rotation == false, s2.fixed_rotation == false, s3.fixed_rotation == false)
+    quat_a = mul_quat(dq_a, gather_quat(j0.frame_a.q, j1.frame_a.q, j2.frame_a.q, j3.frame_a.q))
+    quat_b = mul_quat(dq_b, gather_quat(j0.frame_b.q, j1.frame_b.q, j2.frame_b.q, j3.frame_b.q))
+    quat_b = select_quat(dot_quat(quat_a, quat_b) < 0.0, negate_quat(quat_b), quat_b)
+    rel_q = inv_mul_quat(quat_a, quat_b)
+    axis = gather3(j0.rotation_axis_z, j1.rotation_axis_z, j2.rotation_axis_z, j3.rotation_axis_z)
+    axial_mass = f64x4(j0.axial_mass, j1.axial_mass, j2.axial_mass, j3.axial_mass)
+    ia_axis = mul_mv(i_a, axis)
+    ib_axis = mul_mv(i_b, axis)
+
+    spring_on = i64and4(turns, mask4(j0.enable_spring, j1.enable_spring, j2.enable_spring, j3.enable_spring))
+    motor_on = i64and4(turns, mask4(j0.enable_motor, j1.enable_motor, j2.enable_motor, j3.enable_motor))
+    limit_on = i64and4(turns, mask4(j0.enable_limit, j1.enable_limit, j2.enable_limit, j3.enable_limit))
+    angle = f64splat4(0.0)
+    if i64any4(i64or4(spring_on, limit_on)) { angle = twist_angle(rel_q) }
+
+    if i64any4(spring_on) {
+        c = angle - f64x4(j0.target_angle, j1.target_angle, j2.target_angle, j3.target_angle)
+        bias = f64x4(j0.spring_softness.bias_rate, j1.spring_softness.bias_rate, j2.spring_softness.bias_rate, j3.spring_softness.bias_rate) * c
+        cdot = dot(sub(w_b, w_a), axis)
+        old = f64x4(j0.spring_impulse, j1.spring_impulse, j2.spring_impulse, j3.spring_impulse)
+        mass_scale = f64x4(j0.spring_softness.mass_scale, j1.spring_softness.mass_scale, j2.spring_softness.mass_scale, j3.spring_softness.mass_scale)
+        impulse_scale = f64x4(j0.spring_softness.impulse_scale, j1.spring_softness.impulse_scale, j2.spring_softness.impulse_scale, j3.spring_softness.impulse_scale)
+        delta = 0.0 - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old
+        total = f64select4(spring_on, old + delta, old)
+        j0.spring_impulse = f64lane4(total, 0)
+        j1.spring_impulse = f64lane4(total, 1)
+        j2.spring_impulse = f64lane4(total, 2)
+        j3.spring_impulse = f64lane4(total, 3)
+        spin = push_axial(spring_on, w_a, w_b, delta, ia_axis, ib_axis)
+        w_a = spin.w_a
+        w_b = spin.w_b
+    }
+    if i64any4(motor_on) {
+        cdot = dot(sub(w_b, w_a), axis) - f64x4(j0.motor_speed, j1.motor_speed, j2.motor_speed, j3.motor_speed)
+        delta = 0.0 - axial_mass * cdot
+        max_impulse = f64x4(j0.max_motor_torque, j1.max_motor_torque, j2.max_motor_torque, j3.max_motor_torque) * ctx.h
+        old = f64x4(j0.motor_impulse, j1.motor_impulse, j2.motor_impulse, j3.motor_impulse)
+        new_impulse = clamp4(old + delta, 0.0 - max_impulse, max_impulse)
+        delta = new_impulse - old
+        total = f64select4(motor_on, new_impulse, old)
+        j0.motor_impulse = f64lane4(total, 0)
+        j1.motor_impulse = f64lane4(total, 1)
+        j2.motor_impulse = f64lane4(total, 2)
+        j3.motor_impulse = f64lane4(total, 3)
+        spin = push_axial(motor_on, w_a, w_b, delta, ia_axis, ib_axis)
+        w_a = spin.w_a
+        w_b = spin.w_b
+    }
+    if i64any4(limit_on) {
+        bias_rate = f64x4(s0.limit_softness.bias_rate, s1.limit_softness.bias_rate, s2.limit_softness.bias_rate, s3.limit_softness.bias_rate)
+        limit_mass = f64x4(s0.limit_softness.mass_scale, s1.limit_softness.mass_scale, s2.limit_softness.mass_scale, s3.limit_softness.mass_scale)
+        limit_impulse = f64x4(s0.limit_softness.impulse_scale, s1.limit_softness.impulse_scale, s2.limit_softness.impulse_scale, s3.limit_softness.impulse_scale)
+        // Lower.
+        scales = limit_scales(angle - f64x4(j0.lower_angle, j1.lower_angle, j2.lower_angle, j3.lower_angle), bias_rate, limit_mass, limit_impulse, ctx.inv_h, use_bias)
+        cdot = dot(sub(w_b, w_a), axis)
+        old = f64x4(j0.lower_impulse, j1.lower_impulse, j2.lower_impulse, j3.lower_impulse)
+        delta = 0.0 - scales.mass_scale * axial_mass * (cdot + scales.bias) - scales.impulse_scale * old
+        total = max4(old + delta, f64splat4(0.0))
+        delta = total - old
+        total = f64select4(limit_on, total, old)
+        j0.lower_impulse = f64lane4(total, 0)
+        j1.lower_impulse = f64lane4(total, 1)
+        j2.lower_impulse = f64lane4(total, 2)
+        j3.lower_impulse = f64lane4(total, 3)
+        spin = push_axial(limit_on, w_a, w_b, delta, ia_axis, ib_axis)
+        w_a = spin.w_a
+        w_b = spin.w_b
+        // Upper, the signs flipped.
+        scales = limit_scales(f64x4(j0.upper_angle, j1.upper_angle, j2.upper_angle, j3.upper_angle) - angle, bias_rate, limit_mass, limit_impulse, ctx.inv_h, use_bias)
+        cdot = dot(sub(w_a, w_b), axis)
+        old = f64x4(j0.upper_impulse, j1.upper_impulse, j2.upper_impulse, j3.upper_impulse)
+        delta = 0.0 - scales.mass_scale * axial_mass * (cdot + scales.bias) - scales.impulse_scale * old
+        total = max4(old + delta, f64splat4(0.0))
+        delta = total - old
+        total = f64select4(limit_on, total, old)
+        j0.upper_impulse = f64lane4(total, 0)
+        j1.upper_impulse = f64lane4(total, 1)
+        j2.upper_impulse = f64lane4(total, 2)
+        j3.upper_impulse = f64lane4(total, 3)
+        w_a = select3(limit_on, mul_add(w_a, delta, ia_axis), w_a)
+        w_b = select3(limit_on, mul_sub(w_b, delta, ib_axis), w_b)
+    }
+    if i64any4(turns) {
+        zero = f64splat4(0.0)
+        bias_x = zero
+        bias_y = zero
+        mass_scale = f64splat4(1.0)
+        impulse_scale = zero
+        if use_bias {
+            bias_rate = f64x4(s0.constraint_softness.bias_rate, s1.constraint_softness.bias_rate, s2.constraint_softness.bias_rate, s3.constraint_softness.bias_rate)
+            bias_x = bias_rate * rel_q.x
+            bias_y = bias_rate * rel_q.y
+            mass_scale = f64x4(s0.constraint_softness.mass_scale, s1.constraint_softness.mass_scale, s2.constraint_softness.mass_scale, s3.constraint_softness.mass_scale)
+            impulse_scale = f64x4(s0.constraint_softness.impulse_scale, s1.constraint_softness.impulse_scale, s2.constraint_softness.impulse_scale, s3.constraint_softness.impulse_scale)
+        }
+        one = f64splat4(1.0)
+        perp_x = perp_axis(quat_a, rel_q, v3(one, zero, zero))
+        perp_y = perp_axis(quat_a, rel_q, v3(zero, one, zero))
+        if s0.fixed_rotation == false { j0.perp_axis_x = lane3(perp_x, 0); j0.perp_axis_y = lane3(perp_y, 0) }
+        if s1.fixed_rotation == false { j1.perp_axis_x = lane3(perp_x, 1); j1.perp_axis_y = lane3(perp_y, 1) }
+        if s2.fixed_rotation == false { j2.perp_axis_x = lane3(perp_x, 2); j2.perp_axis_y = lane3(perp_y, 2) }
+        if s3.fixed_rotation == false { j3.perp_axis_x = lane3(perp_x, 3); j3.perp_axis_y = lane3(perp_y, 3) }
+        inertia_sum = add_mm(i_a, i_b)
+        kxx = dot(perp_x, mul_mv(inertia_sum, perp_x))
+        kyy = dot(perp_y, mul_mv(inertia_sum, perp_y))
+        kxy = dot(perp_x, mul_mv(inertia_sum, perp_y))
+        w_rel = sub(w_b, w_a)
+        cdot_x = dot(w_rel, perp_x) + bias_x
+        cdot_y = dot(w_rel, perp_y) + bias_y
+        // math.solve2 of [kxx kxy; kxy kyy].
+        d = kxx * kyy - kxy * kxy
+        inv = 1.0 / d
+        solvable = d > 1000.0 * math.TINY
+        sol_x = f64select4(solvable, inv * kyy * cdot_x - inv * kxy * cdot_y, zero)
+        sol_y = f64select4(solvable, 0.0 - inv * kxy * cdot_x + inv * kxx * cdot_y, zero)
+        old_x = f64x4(j0.perp_impulse.x, j1.perp_impulse.x, j2.perp_impulse.x, j3.perp_impulse.x)
+        old_y = f64x4(j0.perp_impulse.y, j1.perp_impulse.y, j2.perp_impulse.y, j3.perp_impulse.y)
+        delta_x = (0.0 - mass_scale) * sol_x - impulse_scale * old_x
+        delta_y = (0.0 - mass_scale) * sol_y - impulse_scale * old_y
+        total_x = f64select4(turns, old_x + delta_x, old_x)
+        total_y = f64select4(turns, old_y + delta_y, old_y)
+        j0.perp_impulse = Vec2 { x: f64lane4(total_x, 0), y: f64lane4(total_y, 0) }
+        j1.perp_impulse = Vec2 { x: f64lane4(total_x, 1), y: f64lane4(total_y, 1) }
+        j2.perp_impulse = Vec2 { x: f64lane4(total_x, 2), y: f64lane4(total_y, 2) }
+        j3.perp_impulse = Vec2 { x: f64lane4(total_x, 3), y: f64lane4(total_y, 3) }
+        // math.blend2.
+        angular = V3 { x: delta_x * perp_x.x + delta_y * perp_y.x, y: delta_x * perp_x.y + delta_y * perp_y.y, z: delta_x * perp_x.z + delta_y * perp_y.z }
+        w_a = select3(turns, sub(w_a, mul_mv(i_a, angular)), w_a)
+        w_b = select3(turns, add(w_b, mul_mv(i_b, angular)), w_b)
+    }
+
+    // The point.
+    r_a = rotate_vector(dq_a, gather3(j0.frame_a.p, j1.frame_a.p, j2.frame_a.p, j3.frame_a.p))
+    r_b = rotate_vector(dq_b, gather3(j0.frame_b.p, j1.frame_b.p, j2.frame_b.p, j3.frame_b.p))
+    cdot3 = sub(sub(add(v_b, cross(w_b, r_b)), v_a), cross(w_a, r_a))
+    zero = f64splat4(0.0)
+    bias3 = v3(zero, zero, zero)
+    mass_scale3 = f64splat4(1.0)
+    impulse_scale3 = zero
+    if use_bias {
+        dp_a = gather3f(a0.dp, a1.dp, a2.dp, a3.dp)
+        dp_b = gather3f(b0.dp, b1.dp, b2.dp, b3.dp)
+        separation = add(add(sub(dp_b, dp_a), sub(r_b, r_a)), gather3(j0.delta_center, j1.delta_center, j2.delta_center, j3.delta_center))
+        bias3 = mul_sv(f64x4(s0.constraint_softness.bias_rate, s1.constraint_softness.bias_rate, s2.constraint_softness.bias_rate, s3.constraint_softness.bias_rate), separation)
+        mass_scale3 = f64x4(s0.constraint_softness.mass_scale, s1.constraint_softness.mass_scale, s2.constraint_softness.mass_scale, s3.constraint_softness.mass_scale)
+        impulse_scale3 = f64x4(s0.constraint_softness.impulse_scale, s1.constraint_softness.impulse_scale, s2.constraint_softness.impulse_scale, s3.constraint_softness.impulse_scale)
+    }
+    k3 = point_mass_matrix(m_a, i_a, r_a, m_b, i_b, r_b)
+    b = solve3(k3, add(cdot3, bias3))
+    old3 = gather3(j0.linear_impulse, j1.linear_impulse, j2.linear_impulse, j3.linear_impulse)
+    impulse3 = sub(mul_sv(0.0 - mass_scale3, b), mul_sv(impulse_scale3, old3))
+    total3 = add(old3, impulse3)
+    j0.linear_impulse = lane3(total3, 0)
+    j1.linear_impulse = lane3(total3, 1)
+    j2.linear_impulse = lane3(total3, 2)
+    j3.linear_impulse = lane3(total3, 3)
+    v_a = mul_sub(v_a, m_a, impulse3)
+    w_a = sub(w_a, mul_mv(i_a, cross(r_a, impulse3)))
+    v_b = mul_add(v_b, m_b, impulse3)
+    w_b = add(w_b, mul_mv(i_b, cross(r_b, impulse3)))
+
+    joint_solver.store_velocities(a0, lane3(v_a, 0), lane3(w_a, 0), b0, lane3(v_b, 0), lane3(w_b, 0))
+    joint_solver.store_velocities(a1, lane3(v_a, 1), lane3(w_a, 1), b1, lane3(v_b, 1), lane3(w_b, 1))
+    joint_solver.store_velocities(a2, lane3(v_a, 2), lane3(w_a, 2), b2, lane3(v_b, 2), lane3(w_b, 2))
+    joint_solver.store_velocities(a3, lane3(v_a, 3), lane3(w_a, 3), b3, lane3(v_b, 3), lane3(w_b, 3))
+}
+
+// --- the spherical joint ---------------------------------------------------------------------------------------------
+
+// math.delta_quat_to_rotation.
+delta_quat_to_rotation(q: Q4, target: Q4) -> V3 {
+    s = select_quat(dot_quat(q, target) < 0.0, negate_quat(q), q)
+    diff = quat_vs(sub(qv(target), qv(s)), target.w - s.w)
+    product = mul_quat(diff, conjugate(s))
+    return mul_sv(f64splat4(2.0), qv(product))
+}
+
+quat_of(p: SphericalPose, which: int) -> Quat {
+    if which == 0 { return p.quat_a }
+    if which == 1 { return p.quat_b }
+    return p.rel_q
+}
+
+gather_pose_quat(p0: SphericalPose, p1: SphericalPose, p2: SphericalPose, p3: SphericalPose, which: int) -> Q4 {
+    return gather_quat(quat_of(p0, which), quat_of(p1, which), quat_of(p2, which), quat_of(p3, which))
+}
+
+// The minor lock's error, where the lock's row is biased.
+lock_error(j: *SphericalJoint, p: SphericalPose, use_bias: bool) -> float {
+    if use_bias && j.lock_cone_minor { return dynamics.spherical_lock_error(j, p.quat_a, p.quat_b) }
+    return 0.0
+}
+
+// Four spherical joints of one colour that are not plain ball joints and
+// whose spring is not per axis, each lane joint_solver.solve_spherical_joint
+// to the bit. The pose's part (the frames, the cone's gap, the twist and
+// the limit rows rebuilt from the pose) is joint_solver.spherical_pose,
+// joint by joint: it reads only the velocities the solve starts from. The
+// rows after it are solved in the lanes.
+solve_spherical_joints4(s0: *JointSim, s1: *JointSim, s2: *JointSim, s3: *JointSim, ctx: *StepContext, use_bias: bool) {
+    j0 = dynamics.spherical_joint_of(s0)
+    j1 = dynamics.spherical_joint_of(s1)
+    j2 = dynamics.spherical_joint_of(s2)
+    j3 = dynamics.spherical_joint_of(s3)
+    a0 = joint_solver.state_of(ctx, j0.index_a)
+    a1 = joint_solver.state_of(ctx, j1.index_a)
+    a2 = joint_solver.state_of(ctx, j2.index_a)
+    a3 = joint_solver.state_of(ctx, j3.index_a)
+    b0 = joint_solver.state_of(ctx, j0.index_b)
+    b1 = joint_solver.state_of(ctx, j1.index_b)
+    b2 = joint_solver.state_of(ctx, j2.index_b)
+    b3 = joint_solver.state_of(ctx, j3.index_b)
+
+    m_a = f64x4(s0.inv_mass_a, s1.inv_mass_a, s2.inv_mass_a, s3.inv_mass_a)
+    m_b = f64x4(s0.inv_mass_b, s1.inv_mass_b, s2.inv_mass_b, s3.inv_mass_b)
+    i_a = gather_mat3f(s0.inv_inertia_a, s1.inv_inertia_a, s2.inv_inertia_a, s3.inv_inertia_a)
+    i_b = gather_mat3f(s0.inv_inertia_b, s1.inv_inertia_b, s2.inv_inertia_b, s3.inv_inertia_b)
+    v_a = gather3f(a0.v, a1.v, a2.v, a3.v)
+    w_a = gather3f(a0.w, a1.w, a2.w, a3.w)
+    v_b = gather3f(b0.v, b1.v, b2.v, b3.v)
+    w_b = gather3f(b0.w, b1.w, b2.w, b3.w)
+    p0 = joint_solver.spherical_pose(s0, ctx, j0, lane3(w_a, 0), lane3(w_b, 0))
+    p1 = joint_solver.spherical_pose(s1, ctx, j1, lane3(w_a, 1), lane3(w_b, 1))
+    p2 = joint_solver.spherical_pose(s2, ctx, j2, lane3(w_a, 2), lane3(w_b, 2))
+    p3 = joint_solver.spherical_pose(s3, ctx, j3, lane3(w_a, 3), lane3(w_b, 3))
+    turns = mask4(s0.fixed_rotation == false, s1.fixed_rotation == false, s2.fixed_rotation == false, s3.fixed_rotation == false)
+    spring_on = i64and4(turns, mask4(j0.enable_spring, j1.enable_spring, j2.enable_spring, j3.enable_spring))
+    motor_on = i64and4(turns, mask4(j0.enable_motor, j1.enable_motor, j2.enable_motor, j3.enable_motor))
+    twist_on = i64and4(turns, mask4(j0.enable_twist_limit, j1.enable_twist_limit, j2.enable_twist_limit, j3.enable_twist_limit))
+    cone_on = i64and4(turns, mask4(j0.enable_cone_limit, j1.enable_cone_limit, j2.enable_cone_limit, j3.enable_cone_limit))
+    lock_on = i64and4(turns, mask4(j0.lock_cone_minor, j1.lock_cone_minor, j2.lock_cone_minor, j3.lock_cone_minor))
+    if i64any4(i64or4(spring_on, motor_on)) {
+        rotation_mass = gather_mat3(j0.rotation_mass, j1.rotation_mass, j2.rotation_mass, j3.rotation_mass)
+        if i64any4(spring_on) {
+            quat_a = gather_pose_quat(p0, p1, p2, p3, 0)
+            rel_q = gather_pose_quat(p0, p1, p2, p3, 2)
+            delta_rotation = delta_quat_to_rotation(rel_q, gather_quat(j0.target_rotation, j1.target_rotation, j2.target_rotation, j3.target_rotation))
+            c = neg(rotate_vector(quat_a, delta_rotation))
+            bias = mul_sv(f64x4(j0.spring_softness.bias_rate, j1.spring_softness.bias_rate, j2.spring_softness.bias_rate, j3.spring_softness.bias_rate), c)
+            cdot = sub(w_b, w_a)
+            old = gather3(j0.spring_impulse, j1.spring_impulse, j2.spring_impulse, j3.spring_impulse)
+            mass_scale = f64x4(j0.spring_softness.mass_scale, j1.spring_softness.mass_scale, j2.spring_softness.mass_scale, j3.spring_softness.mass_scale)
+            impulse_scale = f64x4(j0.spring_softness.impulse_scale, j1.spring_softness.impulse_scale, j2.spring_softness.impulse_scale, j3.spring_softness.impulse_scale)
+            impulse = mul_sub(mul_sv(0.0 - mass_scale, mul_mv(rotation_mass, add(cdot, bias))), impulse_scale, old)
+            total = select3(spring_on, add(old, impulse), old)
+            j0.spring_impulse = lane3(total, 0)
+            j1.spring_impulse = lane3(total, 1)
+            j2.spring_impulse = lane3(total, 2)
+            j3.spring_impulse = lane3(total, 3)
+            w_a = select3(spring_on, sub(w_a, mul_mv(i_a, impulse)), w_a)
+            w_b = select3(spring_on, add(w_b, mul_mv(i_b, impulse)), w_b)
+        }
+        if i64any4(motor_on) {
+            cdot = sub(w_b, w_a)
+            lambda = neg(mul_mv(rotation_mass, sub(cdot, gather3(j0.motor_velocity, j1.motor_velocity, j2.motor_velocity, j3.motor_velocity))))
+            old = gather3(j0.motor_impulse, j1.motor_impulse, j2.motor_impulse, j3.motor_impulse)
+            new_impulse = add(old, lambda)
+            len = f64sqrt4(dot(new_impulse, new_impulse))
+            max_impulse = f64x4(j0.max_motor_torque, j1.max_motor_torque, j2.max_motor_torque, j3.max_motor_torque) * ctx.h
+            new_impulse = select3(len > max_impulse, mul_sv(max_impulse / len, new_impulse), new_impulse)
+            lambda = sub(new_impulse, old)
+            total = select3(motor_on, new_impulse, old)
+            j0.motor_impulse = lane3(total, 0)
+            j1.motor_impulse = lane3(total, 1)
+            j2.motor_impulse = lane3(total, 2)
+            j3.motor_impulse = lane3(total, 3)
+            w_a = select3(motor_on, sub(w_a, mul_mv(i_a, lambda)), w_a)
+            w_b = select3(motor_on, add(w_b, mul_mv(i_b, lambda)), w_b)
+        }
+    }
+    if i64any4(twist_on) {
+        jacobian = gather3(j0.twist_jacobian, j1.twist_jacobian, j2.twist_jacobian, j3.twist_jacobian)
+        ia_jacobian = mul_mv(i_a, jacobian)
+        ib_jacobian = mul_mv(i_b, jacobian)
+        twist = f64x4(p0.twist, p1.twist, p2.twist, p3.twist)
+        twist_mass = f64x4(j0.twist_mass, j1.twist_mass, j2.twist_mass, j3.twist_mass)
+        bias_rate = f64x4(j0.twist_limit_softness.bias_rate, j1.twist_limit_softness.bias_rate, j2.twist_limit_softness.bias_rate, j3.twist_limit_softness.bias_rate)
+        limit_mass = f64x4(j0.twist_limit_softness.mass_scale, j1.twist_limit_softness.mass_scale, j2.twist_limit_softness.mass_scale, j3.twist_limit_softness.mass_scale)
+        limit_impulse = f64x4(j0.twist_limit_softness.impulse_scale, j1.twist_limit_softness.impulse_scale, j2.twist_limit_softness.impulse_scale, j3.twist_limit_softness.impulse_scale)
+        // Lower.
+        scales = limit_scales(twist - f64x4(j0.lower_twist_angle, j1.lower_twist_angle, j2.lower_twist_angle, j3.lower_twist_angle), bias_rate, limit_mass, limit_impulse, ctx.inv_h, use_bias)
+        cdot = dot(sub(w_b, w_a), jacobian)
+        old = f64x4(j0.lower_twist_impulse, j1.lower_twist_impulse, j2.lower_twist_impulse, j3.lower_twist_impulse)
+        delta = 0.0 - scales.mass_scale * twist_mass * (cdot + scales.bias) - scales.impulse_scale * old
+        total = max4(old + delta, f64splat4(0.0))
+        delta = total - old
+        total = f64select4(twist_on, total, old)
+        j0.lower_twist_impulse = f64lane4(total, 0)
+        j1.lower_twist_impulse = f64lane4(total, 1)
+        j2.lower_twist_impulse = f64lane4(total, 2)
+        j3.lower_twist_impulse = f64lane4(total, 3)
+        spin = push_axial(twist_on, w_a, w_b, delta, ia_jacobian, ib_jacobian)
+        w_a = spin.w_a
+        w_b = spin.w_b
+        // Upper, the signs flipped.
+        scales = limit_scales(f64x4(j0.upper_twist_angle, j1.upper_twist_angle, j2.upper_twist_angle, j3.upper_twist_angle) - twist, bias_rate, limit_mass, limit_impulse, ctx.inv_h, use_bias)
+        cdot = dot(sub(w_a, w_b), jacobian)
+        old = f64x4(j0.upper_twist_impulse, j1.upper_twist_impulse, j2.upper_twist_impulse, j3.upper_twist_impulse)
+        delta = 0.0 - scales.mass_scale * twist_mass * (cdot + scales.bias) - scales.impulse_scale * old
+        total = max4(old + delta, f64splat4(0.0))
+        delta = total - old
+        total = f64select4(twist_on, total, old)
+        j0.upper_twist_impulse = f64lane4(total, 0)
+        j1.upper_twist_impulse = f64lane4(total, 1)
+        j2.upper_twist_impulse = f64lane4(total, 2)
+        j3.upper_twist_impulse = f64lane4(total, 3)
+        w_a = select3(twist_on, mul_add(w_a, delta, ia_jacobian), w_a)
+        w_b = select3(twist_on, mul_sub(w_b, delta, ib_jacobian), w_b)
+    }
+    if i64any4(cone_on) {
+        swing_axis = gather3(j0.swing_axis, j1.swing_axis, j2.swing_axis, j3.swing_axis)
+        scales = limit_scales(f64x4(p0.cone_gap, p1.cone_gap, p2.cone_gap, p3.cone_gap),
+                              f64x4(s0.limit_softness.bias_rate, s1.limit_softness.bias_rate, s2.limit_softness.bias_rate, s3.limit_softness.bias_rate),
+                              f64x4(s0.limit_softness.mass_scale, s1.limit_softness.mass_scale, s2.limit_softness.mass_scale, s3.limit_softness.mass_scale),
+                              f64x4(s0.limit_softness.impulse_scale, s1.limit_softness.impulse_scale, s2.limit_softness.impulse_scale, s3.limit_softness.impulse_scale), ctx.inv_h, use_bias)
+        cdot = dot(sub(w_a, w_b), swing_axis)
+        old = f64x4(j0.swing_impulse, j1.swing_impulse, j2.swing_impulse, j3.swing_impulse)
+        swing_mass = f64x4(j0.swing_mass, j1.swing_mass, j2.swing_mass, j3.swing_mass)
+        delta = 0.0 - scales.mass_scale * swing_mass * (cdot + scales.bias) - scales.impulse_scale * old
+        total = max4(old + delta, f64splat4(0.0))
+        delta = total - old
+        total = f64select4(cone_on, total, old)
+        j0.swing_impulse = f64lane4(total, 0)
+        j1.swing_impulse = f64lane4(total, 1)
+        j2.swing_impulse = f64lane4(total, 2)
+        j3.swing_impulse = f64lane4(total, 3)
+        w_a = select3(cone_on, mul_add(w_a, delta, mul_mv(i_a, swing_axis)), w_a)
+        w_b = select3(cone_on, mul_sub(w_b, delta, mul_mv(i_b, swing_axis)), w_b)
+    }
+    // The minor lock, an equality softened as the point is.
+    if i64any4(lock_on) {
+        lock_axis = gather3(j0.lock_axis, j1.lock_axis, j2.lock_axis, j3.lock_axis)
+        cdot = dot(sub(w_b, w_a), lock_axis)
+        zero = f64splat4(0.0)
+        bias = zero
+        mass_scale = f64splat4(1.0)
+        impulse_scale = zero
+        if use_bias {
+            bias = f64x4(s0.constraint_softness.bias_rate, s1.constraint_softness.bias_rate, s2.constraint_softness.bias_rate, s3.constraint_softness.bias_rate) *
+                   f64x4(lock_error(j0, p0, use_bias), lock_error(j1, p1, use_bias), lock_error(j2, p2, use_bias), lock_error(j3, p3, use_bias))
+            mass_scale = f64x4(s0.constraint_softness.mass_scale, s1.constraint_softness.mass_scale, s2.constraint_softness.mass_scale, s3.constraint_softness.mass_scale)
+            impulse_scale = f64x4(s0.constraint_softness.impulse_scale, s1.constraint_softness.impulse_scale, s2.constraint_softness.impulse_scale, s3.constraint_softness.impulse_scale)
+        }
+        old = f64x4(j0.lock_impulse, j1.lock_impulse, j2.lock_impulse, j3.lock_impulse)
+        delta = 0.0 - mass_scale * f64x4(j0.lock_mass, j1.lock_mass, j2.lock_mass, j3.lock_mass) * (cdot + bias) - impulse_scale * old
+        total = f64select4(lock_on, old + delta, old)
+        j0.lock_impulse = f64lane4(total, 0)
+        j1.lock_impulse = f64lane4(total, 1)
+        j2.lock_impulse = f64lane4(total, 2)
+        j3.lock_impulse = f64lane4(total, 3)
+        spin = push_axial(lock_on, w_a, w_b, delta, mul_mv(i_a, lock_axis), mul_mv(i_b, lock_axis))
+        w_a = spin.w_a
+        w_b = spin.w_b
+    }
+
+    // The point.
+    dq_a = gather_quatf(a0.dq, a1.dq, a2.dq, a3.dq)
+    dq_b = gather_quatf(b0.dq, b1.dq, b2.dq, b3.dq)
+    r_a = rotate_vector(dq_a, gather3(j0.frame_a.p, j1.frame_a.p, j2.frame_a.p, j3.frame_a.p))
+    r_b = rotate_vector(dq_b, gather3(j0.frame_b.p, j1.frame_b.p, j2.frame_b.p, j3.frame_b.p))
+    cdot3 = sub(sub(add(v_b, cross(w_b, r_b)), v_a), cross(w_a, r_a))
+    zero3 = f64splat4(0.0)
+    bias3 = v3(zero3, zero3, zero3)
+    mass_scale3 = f64splat4(1.0)
+    impulse_scale3 = zero3
+    if use_bias {
+        dp_a = gather3f(a0.dp, a1.dp, a2.dp, a3.dp)
+        dp_b = gather3f(b0.dp, b1.dp, b2.dp, b3.dp)
+        separation = add(add(sub(dp_b, dp_a), sub(r_b, r_a)), gather3(j0.delta_center, j1.delta_center, j2.delta_center, j3.delta_center))
+        bias3 = mul_sv(f64x4(s0.constraint_softness.bias_rate, s1.constraint_softness.bias_rate, s2.constraint_softness.bias_rate, s3.constraint_softness.bias_rate), separation)
+        mass_scale3 = f64x4(s0.constraint_softness.mass_scale, s1.constraint_softness.mass_scale, s2.constraint_softness.mass_scale, s3.constraint_softness.mass_scale)
+        impulse_scale3 = f64x4(s0.constraint_softness.impulse_scale, s1.constraint_softness.impulse_scale, s2.constraint_softness.impulse_scale, s3.constraint_softness.impulse_scale)
+    }
+    k3 = point_mass_matrix(m_a, i_a, r_a, m_b, i_b, r_b)
+    b = solve3(k3, add(cdot3, bias3))
+    old3 = gather3(j0.linear_impulse, j1.linear_impulse, j2.linear_impulse, j3.linear_impulse)
+    impulse3 = mul_sub(mul_sv(0.0 - mass_scale3, b), impulse_scale3, old3)
+    total3 = add(old3, impulse3)
+    j0.linear_impulse = lane3(total3, 0)
+    j1.linear_impulse = lane3(total3, 1)
+    j2.linear_impulse = lane3(total3, 2)
+    j3.linear_impulse = lane3(total3, 3)
+    v_a = mul_sub(v_a, m_a, impulse3)
+    w_a = sub(w_a, mul_mv(i_a, cross(r_a, impulse3)))
+    v_b = mul_add(v_b, m_b, impulse3)
+    w_b = add(w_b, mul_mv(i_b, cross(r_b, impulse3)))
+
+    joint_solver.store_velocities(a0, lane3(v_a, 0), lane3(w_a, 0), b0, lane3(v_b, 0), lane3(w_b, 0))
+    joint_solver.store_velocities(a1, lane3(v_a, 1), lane3(w_a, 1), b1, lane3(v_b, 1), lane3(w_b, 1))
+    joint_solver.store_velocities(a2, lane3(v_a, 2), lane3(w_a, 2), b2, lane3(v_b, 2), lane3(w_b, 2))
+    joint_solver.store_velocities(a3, lane3(v_a, 3), lane3(w_a, 3), b3, lane3(v_b, 3), lane3(w_b, 3))
+}
+
+// Whether a spherical joint's solve goes to the lanes: not a plain ball
+// joint (its point alone, solved in single precision) and not a spring per
+// axis (three rows with their own drives, solved one joint at a time).
+spherical_in_lanes(sim: *JointSim) -> bool {
+    j = dynamics.spherical_joint_of(sim)
+    if joint_solver.spherical_is_plain(j) { return false }
+    return (j.enable_spring && j.spring_per_axis) == false
+}

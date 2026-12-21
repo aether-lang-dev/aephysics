@@ -33,6 +33,7 @@ import aephysics.dynamics
 import aephysics.parallel
 import aephysics.contact_solver
 import aephysics.contact_solver_wide
+@target("avx2") import aephysics.joint_solver_wide as joint_solver_wide8
 // #156: the wide stages a second time, compiled for AVX2, chosen per world by
 // its simd_width (basics.set_simd_width, b3SetSIMDWidth): one binary runs
 // eight lanes to a register where the CPU has AVX2 and anywhere else.
@@ -41,7 +42,7 @@ import aephysics.joint_solver
 import aephysics.articulation
 
 exports (
-    solve, integrate_velocities, integrate_positions, finalize_bodies, solve_continuous, set_wide_contacts, wide_contacts_enabled,
+    solve, integrate_velocities, integrate_positions, finalize_bodies, solve_continuous, set_wide_contacts, wide_contacts_enabled, set_wide_joints, wide_joints_enabled,
     set_island_batches, island_batches_enabled, set_island_batch_limit,
     stage_report, stage_step, stage_worker_count, barrier_count, STAGE_UNITS_PER_BARRIER,
     MAX_ROTATION, GYROSCOPIC_ITERATIONS, RESTITUTION_ITERATIONS
@@ -132,6 +133,13 @@ var g_wide_contacts = true
 
 set_wide_contacts(enabled: bool) { g_wide_contacts = enabled }
 wide_contacts_enabled() -> bool { return g_wide_contacts }
+// A colour's motor, revolute and spherical joints solved four at a time (#409), with the same
+// bits as one at a time, where the CPU has AVX2 (the world's simd_width
+// 8): four doubles are one register there, and two SSE2 halves bought
+// nothing over the scalar solve. Off solves each alone (the tests compare).
+var g_wide_joints = true
+set_wide_joints(enabled: bool) { g_wide_joints = enabled }
+wide_joints_enabled() -> bool { return g_wide_joints }
 const MAX_CONTINUOUS_SENSOR_HITS = 8
 
 state_at(base: @into ptr, index: int) -> *BodyState { return (base + index * sizeof(BodyState)) as *BodyState }
@@ -954,6 +962,23 @@ finalize_range(start: int, end: int, worker: int, context: ptr) {
 solve_joints_flagging_range(ctx: *StepContext, color: *GraphColor, start: int, end: int, use_bias: bool, joint_bits: *BitSet) {
     w = ctx.world
     max = math.MAX_FLOAT
+    if g_wide_joints && w.simd_width == 8 && end - start >= 4 {
+        // The solves first, the flags after: a joint's reaction is its own
+        // impulses, which the others in its colour never touch.
+        solve_joints_grouped(ctx, color, start, end, use_bias)
+        i = start
+        while i < end {
+            sim = dynamics.color_joint_at(color, i)
+            if use_bias && (sim.force_threshold < max || sim.torque_threshold < max) && basics.bitset_get(joint_bits, sim.joint_id) == false {
+                reaction = dynamics.get_joint_reaction(w, sim, ctx.inv_h)
+                if reaction.force >= sim.force_threshold || reaction.torque >= sim.torque_threshold {
+                    basics.bitset_set(joint_bits, sim.joint_id)
+                }
+            }
+            i = i + 1
+        }
+        return
+    }
     i = start
     while i < end {
         sim = dynamics.color_joint_at(color, i)
@@ -966,6 +991,70 @@ solve_joints_flagging_range(ctx: *StepContext, color: *GraphColor, start: int, e
         }
         i = i + 1
     }
+}
+
+// A block of a colour's joints, its motor, revolute and spherical joints
+// four of a kind at a time and the rest (plain ball joints, springs per
+// axis, other kinds, and the last few of each kind) one at a time. A colour's joints share no dynamic body, so solving them out of
+// order changes no bit.
+solve_joints_grouped(ctx: *StepContext, color: *GraphColor, start: int, end: int, use_bias: bool) {
+    motors = 0
+    m0 = dynamics.color_joint_at(color, start)
+    m1 = m0
+    m2 = m0
+    hinges = 0
+    h0 = m0
+    h1 = m0
+    h2 = m0
+    balls = 0
+    b0 = m0
+    b1 = m0
+    b2 = m0
+    i = start
+    while i < end {
+        sim = dynamics.color_joint_at(color, i)
+        kind = sim.kind
+        if kind == dynamics.JOINT_MOTOR {
+            if motors == 0 { m0 = sim }
+            else if motors == 1 { m1 = sim }
+            else if motors == 2 { m2 = sim }
+            else {
+                joint_solver_wide8.solve_motor_joints4(m0, m1, m2, sim, ctx)
+                motors = 0 - 1
+            }
+            motors = motors + 1
+        } else if kind == dynamics.JOINT_REVOLUTE {
+            if hinges == 0 { h0 = sim }
+            else if hinges == 1 { h1 = sim }
+            else if hinges == 2 { h2 = sim }
+            else {
+                joint_solver_wide8.solve_revolute_joints4(h0, h1, h2, sim, ctx, use_bias)
+                hinges = 0 - 1
+            }
+            hinges = hinges + 1
+        } else if kind == dynamics.JOINT_SPHERICAL && joint_solver_wide8.spherical_in_lanes(sim) {
+            if balls == 0 { b0 = sim }
+            else if balls == 1 { b1 = sim }
+            else if balls == 2 { b2 = sim }
+            else {
+                joint_solver_wide8.solve_spherical_joints4(b0, b1, b2, sim, ctx, use_bias)
+                balls = 0 - 1
+            }
+            balls = balls + 1
+        } else {
+            joint_solver.solve_joint(sim, ctx, use_bias)
+        }
+        i = i + 1
+    }
+    if motors > 0 { joint_solver.solve_joint(m0, ctx, use_bias) }
+    if motors > 1 { joint_solver.solve_joint(m1, ctx, use_bias) }
+    if motors > 2 { joint_solver.solve_joint(m2, ctx, use_bias) }
+    if hinges > 0 { joint_solver.solve_joint(h0, ctx, use_bias) }
+    if hinges > 1 { joint_solver.solve_joint(h1, ctx, use_bias) }
+    if hinges > 2 { joint_solver.solve_joint(h2, ctx, use_bias) }
+    if balls > 0 { joint_solver.solve_joint(b0, ctx, use_bias) }
+    if balls > 1 { joint_solver.solve_joint(b1, ctx, use_bias) }
+    if balls > 2 { joint_solver.solve_joint(b2, ctx, use_bias) }
 }
 
 // The joint events from the flagged joints.

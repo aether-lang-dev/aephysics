@@ -1,0 +1,380 @@
+// aephysics.joint_solver_wide's checks (#409): a colour's motor,
+// revolute and spherical joints solved four at a time land on the same
+// bits as one at a time. One
+// scene, stepped with the lanes and without, on one worker and on four,
+// must give the same world hash after every step and the same joint
+// forces and torques at the end. The scene mixes in each lane what the
+// scalar solve branches on: each part of the motor (angular spring,
+// angular velocity, linear spring, linear velocity) on in some joints and
+// off in others, caps small enough to bind, frames turned and offset (so
+// the frames' quaternions flip sign), anchors static, kinematic and
+// moving, and pairs of dynamic bodies. The revolute joints mix the same
+// way: spring, motor (its cap binding) and limits each on in some and off
+// in others, a limit's speculative and violated rows, and one hinge whose
+// sides cannot turn (a box with its rotation locked on a kinematic body),
+// where only the point is solved. The spherical joints mix cones (about
+// frame A's z, off it, elliptical, with the minor lock), twist limits, a
+// spring, a motor whose cap binds, and the two kinds the lanes leave to
+// the scalar solve (a spring per axis, a plain ball joint) in the same
+// colours. Joint counts that are not a multiple
+// of four leave some of each kind solved alone beside the lanes. The lanes run where the CPU has AVX2 (the world's simd_width
+// 8); elsewhere both runs are the scalar solve.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.joint_solver
+import aephysics.parallel
+import aephysics.solver
+import aephysics.physics_world
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("joint_solver_wide: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const STEPS = 180
+// A motor joint on each of the first 23 boxes, a revolute joint on each
+// of the next 22.
+const MOTORS = 23
+const HINGES = 22
+const BALLS = 26
+const BOXES = 71
+const JOINTS = 71
+// The hinge whose box has its rotation locked.
+const LOCKED_HINGE = 7
+
+struct Run {
+    hashes: ptr                    // long[STEPS]
+    forces: ptr                    // Vec3[JOINTS]
+    torques: ptr                   // Vec3[JOINTS]
+    simd_width: int
+    locked_fixed: bool             // the locked hinge's sides cannot turn
+    limit_pushed: bool             // some hinge's limit pushed
+    cone_pushed: bool              // some cone and some twist limit pushed
+    twist_pushed: bool
+}
+
+var g_box: ptr = null
+
+// The motor of box i: which parts are on and how hard, by i % 6.
+motor_def(i: int, a: BodyId, b: BodyId) -> MotorJointDef {
+    def = dynamics.default_motor_joint_def()
+    def.base.body_id_a = a
+    def.base.body_id_b = b
+    // Frames turned and offset, a different turn per joint.
+    angle = 0.4 * (i as float) + 0.3
+    def.base.local_frame_a = Transform { p: math.vec3(0.1 * (i as float), 1.5, 0.0 - 0.2), q: math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 0.5, 0.25)), angle) }
+    def.base.local_frame_b = Transform { p: math.vec3(0.3, 0.0 - 0.4, 0.2), q: math.make_quat_from_axis_angle(math.vec3_axis_z(), 0.0 - angle) }
+    kind = i % 6
+    if kind == 0 || kind == 5 {
+        def.angular_hertz = 4.0
+        def.angular_damping_ratio = 0.7
+        def.max_spring_torque = 500.0
+    }
+    if kind == 1 {
+        // A spring held to a small cap: its impulse is clamped.
+        def.angular_hertz = 8.0
+        def.angular_damping_ratio = 0.2
+        def.max_spring_torque = 2.0
+    }
+    if kind == 2 || kind == 5 {
+        def.angular_velocity = math.vec3(0.0, 1.5, 0.5)
+        def.max_velocity_torque = 3.0
+    }
+    if kind == 3 || kind == 5 {
+        def.linear_hertz = 3.0
+        def.linear_damping_ratio = 0.5
+        def.max_spring_force = 40.0
+    }
+    if kind == 4 || kind == 5 {
+        def.linear_velocity = math.vec3(0.5, 0.0, 0.0 - 0.25)
+        def.max_velocity_force = 6.0
+    }
+    return def
+}
+
+// The revolute joint of hinge i: which parts are on, by i % 6.
+hinge_def(i: int, a: BodyId, b: BodyId) -> RevoluteJointDef {
+    def = dynamics.default_revolute_joint_def()
+    def.base.body_id_a = a
+    def.base.body_id_b = b
+    angle = 0.3 * (i as float) + 0.2
+    def.base.local_frame_a = Transform { p: math.vec3(0.0, 1.5, 0.1), q: math.make_quat_from_axis_angle(math.normalize(math.vec3(0.25, 1.0, 0.5)), angle) }
+    def.base.local_frame_b = Transform { p: math.vec3(0.0 - 0.4, 0.3, 0.0), q: math.make_quat_from_axis_angle(math.vec3_axis_x(), 0.5 * angle) }
+    kind = i % 6
+    if kind == 1 || kind == 4 || kind == 5 {
+        def.enable_spring = true
+        def.hertz = 3.0
+        def.damping_ratio = 0.4
+        def.target_angle = 0.5
+    }
+    if kind == 2 || kind == 5 {
+        // A motor held to a small cap: its impulse is clamped.
+        def.enable_motor = true
+        def.motor_speed = 2.0
+        def.max_motor_torque = 4.0
+    }
+    if kind == 3 || kind == 4 || kind == 5 {
+        def.enable_limit = true
+        def.lower_angle = 0.0 - 0.3
+        def.upper_angle = 0.2
+    }
+    return def
+}
+
+// The spherical joint of ball i: its parts by i % 8.
+ball_def(i: int, a: BodyId, b: BodyId) -> SphericalJointDef {
+    def = dynamics.default_spherical_joint_def()
+    def.base.body_id_a = a
+    def.base.body_id_b = b
+    angle = 0.35 * (i as float) + 0.1
+    def.base.local_frame_a = Transform { p: math.vec3(0.2, 1.4, 0.0), q: math.make_quat_from_axis_angle(math.normalize(math.vec3(0.5, 0.25, 1.0)), angle) }
+    def.base.local_frame_b = Transform { p: math.vec3(0.0, 0.5, 0.0 - 0.3), q: math.make_quat_from_axis_angle(math.vec3_axis_y(), 0.0 - 0.5 * angle) }
+    kind = i % 8
+    if kind == 0 || kind == 3 || kind == 4 || kind == 5 || kind == 6 {
+        def.enable_cone_limit = true
+        def.cone_angle = 0.5
+    }
+    if kind == 3 { def.cone_axis = math.normalize(math.vec3(0.3, 0.0, 1.0)) }
+    if kind == 4 {
+        def.cone_minor_angle = 0.2
+        def.cone_major_axis = math.vec3_axis_x()
+    }
+    if kind == 0 || kind == 3 {
+        def.enable_twist_limit = true
+        def.lower_twist_angle = 0.0 - 0.4
+        def.upper_twist_angle = 0.3
+    }
+    if kind == 1 || kind == 4 {
+        def.enable_spring = true
+        def.hertz = 3.0
+        def.damping_ratio = 0.5
+        def.target_rotation = math.make_quat_from_axis_angle(math.vec3_axis_x(), 0.4)
+    }
+    if kind == 2 || kind == 5 {
+        def.enable_motor = true
+        def.max_motor_torque = 3.0
+        def.motor_velocity = math.vec3(0.0, 1.0, 0.5)
+    }
+    if kind == 6 {
+        // A spring per axis: solved one joint at a time beside the lanes.
+        def.enable_spring = true
+        def.spring_per_axis = true
+        def.axis_hertz = math.vec3(2.0, 4.0, 0.0)
+        def.axis_damping_ratio = math.vec3(0.5, 0.5, 0.0)
+    }
+    // kind 7: a plain ball joint, its point alone in single precision.
+    return def
+}
+
+run_scene(wide: bool, workers: int) -> Run {
+    solver.set_wide_joints(wide)
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    scheduler = parallel.create_scheduler(math.max_int(workers, 1))
+    if workers > 1 {
+        wdef.scheduler = scheduler as ptr
+        wdef.worker_count = workers
+    }
+    world_id = dynamics.create_world(&wdef)
+    w = dynamics.get_world(world_id.index1 - 1)
+    box = g_box as *HullData
+
+    ground_def = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &ground_def)
+
+    boxes = calloc(BOXES, sizeof(BodyId)) as BodyId[]
+    joints = calloc(JOINTS, sizeof(JointId)) as JointId[]
+    i = 0
+    while i < BOXES {
+        bdef = dynamics.default_body_def()
+        bdef.kind = dynamics.BODY_DYNAMIC
+        bdef.position = math.vec3(2.5 * (i as float), 3.0 + 0.1 * ((i % 3) as float), 0.0)
+        bdef.rotation = math.make_quat_from_axis_angle(math.vec3_axis_y(), 0.2 * (i as float))
+        bdef.angular_velocity = math.vec3(0.0, 0.0, 0.3 * ((i % 4) as float) - 0.5)
+        if i == MOTORS + LOCKED_HINGE { bdef.motion_locks = MotionLocks { linear_x: false, linear_y: false, linear_z: false, angular_x: true, angular_y: true, angular_z: true } }
+        body = dynamics.create_body(world_id, &bdef)
+        sdef = dynamics.default_shape_def()
+        sdef.density = 1.0 + 0.5 * ((i % 5) as float)
+        dynamics.create_hull_shape(body, &sdef, box)
+        boxes[i] = body
+        i = i + 1
+    }
+    i = 0
+    while i < MOTORS {
+        // Anchors: the ground (static), a kinematic body of its own that
+        // moves, or the box before (two dynamic bodies).
+        anchor = ground
+        if i % 3 == 1 {
+            kdef = dynamics.default_body_def()
+            kdef.kind = dynamics.BODY_KINEMATIC
+            kdef.position = math.vec3(2.5 * (i as float), 5.0, 0.0)
+            kdef.linear_velocity = math.vec3(0.0, 0.0, 0.4)
+            kdef.angular_velocity = math.vec3(0.3, 0.0, 0.0)
+            anchor = dynamics.create_body(world_id, &kdef)
+        } else if i % 3 == 2 {
+            anchor = boxes[i - 1]
+        }
+        def = motor_def(i, anchor, boxes[i])
+        joints[i] = dynamics.create_motor_joint(world_id, &def)
+        i = i + 1
+    }
+    i = 0
+    while i < HINGES {
+        // Anchors as the motors': the ground, a kinematic body of its own
+        // that moves, or the hinge's box before.
+        anchor = ground
+        if i % 3 == 1 {
+            kdef = dynamics.default_body_def()
+            kdef.kind = dynamics.BODY_KINEMATIC
+            kdef.position = math.vec3(2.5 * ((MOTORS + i) as float), 5.0, 0.0)
+            kdef.linear_velocity = math.vec3(0.0, 0.0, 0.0 - 0.3)
+            kdef.angular_velocity = math.vec3(0.0, 0.4, 0.0)
+            anchor = dynamics.create_body(world_id, &kdef)
+        } else if i % 3 == 2 {
+            anchor = boxes[MOTORS + i - 1]
+        }
+        hdef = hinge_def(i, anchor, boxes[MOTORS + i])
+        joints[MOTORS + i] = dynamics.create_revolute_joint(world_id, &hdef)
+        i = i + 1
+    }
+
+    i = 0
+    while i < BALLS {
+        anchor = ground
+        if i % 3 == 1 {
+            kdef = dynamics.default_body_def()
+            kdef.kind = dynamics.BODY_KINEMATIC
+            kdef.position = math.vec3(2.5 * ((MOTORS + HINGES + i) as float), 5.0, 0.0)
+            kdef.linear_velocity = math.vec3(0.2, 0.0, 0.0)
+            kdef.angular_velocity = math.vec3(0.0, 0.0, 0.5)
+            anchor = dynamics.create_body(world_id, &kdef)
+        } else if i % 3 == 2 {
+            anchor = boxes[MOTORS + HINGES + i - 1]
+        }
+        bdef_ = ball_def(i, anchor, boxes[MOTORS + HINGES + i])
+        joints[MOTORS + HINGES + i] = dynamics.create_spherical_joint(world_id, &bdef_)
+        if i % 8 == 5 { joint_solver.spherical_joint_lock_cone_minor(joints[MOTORS + HINGES + i], true) }
+        i = i + 1
+    }
+
+    run = Run { hashes: calloc(STEPS, sizeof(long)), forces: calloc(JOINTS, sizeof(Vec3)), torques: calloc(JOINTS, sizeof(Vec3)), simd_width: w.simd_width, locked_fixed: false, limit_pushed: false, cone_pushed: false, twist_pushed: false }
+    s = 0
+    while s < STEPS {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        (run.hashes as long[])[s] = dynamics.hash_world_state(w)
+        k = 0
+        while k < HINGES {
+            hinge = dynamics.revolute_joint_of(dynamics.get_joint_sim_of_kind(joints[MOTORS + k], dynamics.JOINT_REVOLUTE))
+            if hinge.lower_impulse > 0.0 || hinge.upper_impulse > 0.0 { run.limit_pushed = true }
+            k = k + 1
+        }
+        k = 0
+        while k < BALLS {
+            ball = dynamics.spherical_joint_of(dynamics.get_joint_sim_of_kind(joints[MOTORS + HINGES + k], dynamics.JOINT_SPHERICAL))
+            if ball.swing_impulse > 0.0 { run.cone_pushed = true }
+            if ball.lower_twist_impulse > 0.0 || ball.upper_twist_impulse > 0.0 { run.twist_pushed = true }
+            k = k + 1
+        }
+        s = s + 1
+    }
+    run.locked_fixed = dynamics.get_joint_sim_of_kind(joints[MOTORS + LOCKED_HINGE], dynamics.JOINT_REVOLUTE).fixed_rotation
+    i = 0
+    while i < JOINTS {
+        (run.forces as Vec3[])[i] = joint_solver.joint_get_constraint_force(joints[i])
+        (run.torques as Vec3[])[i] = joint_solver.joint_get_constraint_torque(joints[i])
+        i = i + 1
+    }
+    dynamics.destroy_world(world_id)
+    parallel.destroy_scheduler(scheduler)
+    free(boxes as ptr)
+    free(joints as ptr)
+    solver.set_wide_joints(true)
+    return run
+}
+
+// The first step two runs' hashes differ at, -1 for none.
+first_apart(a: Run, b: Run) -> int {
+    s = 0
+    while s < STEPS {
+        if (a.hashes as long[])[s] != (b.hashes as long[])[s] { return s }
+        s = s + 1
+    }
+    return 0 - 1
+}
+
+same_vec3(a: Vec3, b: Vec3) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z }
+
+// The first joint whose force or torque differs, -1 for none.
+first_joint_apart(a: Run, b: Run) -> int {
+    i = 0
+    while i < JOINTS {
+        if same_vec3((a.forces as Vec3[])[i], (b.forces as Vec3[])[i]) == false { return i }
+        if same_vec3((a.torques as Vec3[])[i], (b.torques as Vec3[])[i]) == false { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Whether the joints pulled: every joint with some force or torque.
+all_pulled(r: Run) -> bool {
+    i = 0
+    while i < JOINTS {
+        if math.length((r.forces as Vec3[])[i]) == 0.0 && math.length((r.torques as Vec3[])[i]) == 0.0 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+free_run(r: Run) {
+    free(r.hashes)
+    free(r.forces)
+    free(r.torques)
+}
+
+main() {
+    g_box = hull.make_box_hull(0.5, 0.5, 0.5) as ptr
+    ensure("the lanes are on by default", solver.wide_joints_enabled())
+
+    workers = 1
+    while workers <= 4 {
+        scalar = run_scene(false, workers)
+        lanes = run_scene(true, workers)
+        where = "${workers} worker(s)"
+        if workers == 1 && scalar.simd_width != 8 { println("joint_solver_wide: no AVX2 here, both runs are the scalar solve") }
+        ensure("${where}: every joint pulled", all_pulled(scalar))
+        ensure("${where}: the locked hinge solves its point alone", scalar.locked_fixed)
+        ensure("${where}: some hinge limit pushed", scalar.limit_pushed)
+        ensure("${where}: some cone limit pushed", scalar.cone_pushed)
+        ensure("${where}: some twist limit pushed", scalar.twist_pushed)
+        apart = first_apart(scalar, lanes)
+        ensure("${where}: the world hash the same after every step (first apart: ${apart})", apart < 0)
+        joint = first_joint_apart(scalar, lanes)
+        ensure("${where}: every joint's force and torque the same (first apart: ${joint})", joint < 0)
+        free_run(scalar)
+        free_run(lanes)
+        workers = workers + 3
+    }
+
+    hull.destroy_hull(g_box as *HullData)
+    println("joint_solver_wide: ${checks} checks")
+    if failures == 0 {
+        println("joint_solver_wide: all checks passed")
+    } else {
+        println("joint_solver_wide: ${failures} failure(s)")
+        exit(1)
+    }
+}
