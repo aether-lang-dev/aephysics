@@ -1421,6 +1421,7 @@ They stay readable until the next step.
 | a shape left a sensor | `sensor_end_event_count`, `sensor_end_event` | both the sensor and the shape have `enable_sensor_events` |
 | a body moved | `body_event_count`, `body_event` | every awake body that moved |
 | a joint pulled harder than its threshold | `joint_event_count`, `joint_event` | joints with a force or torque threshold |
+| a joint broke, and was destroyed | `joint_break_event_count`, `joint_break_event` | joints with a break force or torque |
 | a pair of bodies pressed harder than a threshold, still pressed, or let go | `contact_force_event_count`, `contact_force_event` | either body has a `contact_force_threshold` |
 
 ```aether
@@ -1435,6 +1436,42 @@ while k < physics_world.contact_hit_event_count(world) {
 A body move event carries the body's id, its new transform, its user data
 and whether it fell asleep: the one list a renderer needs to update what
 moved.
+
+### Joints that break
+
+A joint can break by itself (#438): `break_force` and `break_torque` on its
+definition's `base`, or `dynamics.joint_set_break_thresholds(joint, force,
+torque)`. After each step's solve, a joint whose reaction force or torque
+(as `joint_get_constraint_force` and `_torque` read it) is more than either
+value is destroyed at the end of the step, and its bodies are woken.
+
+- **The break event** carries the joint's id, which is no longer valid,
+  its user data, its two bodies, and the force and torque that broke it.
+- **Contacts:** the two bodies collide again from the next step, as PhysX
+  re-enables a broken constraint's contacts.
+- **Defaults:** `MAX_FLOAT`, the default, never breaks.
+- **Cost:** a world with no breakable joint checks nothing. With 5,000 awake
+  breakable joints the check costs about 0.03 ms a step.
+
+This is PhysX's `PxJoint::setBreakForce` (`PxConstraintFlag::eBROKEN` and
+`onConstraintBreak`), and Unity's `breakForce` and `breakTorque`, which
+destroy the joint as here. The step's joint events, read before the break,
+may still name it.
+
+```aether
+bolt_def = dynamics.default_weld_joint_def()
+bolt_def.base.body_id_a = chassis
+bolt_def.base.body_id_b = bumper
+bolt_def.base.break_force = 8000.0         // the bumper tears off past 8 kN
+bolt = dynamics.create_weld_joint(world, &bolt_def)
+// after a step:
+k = 0
+while k < physics_world.joint_break_event_count(world) {
+    gone = physics_world.joint_break_event(world, k)
+    // gone.body_id_a, gone.body_id_b, gone.user_data, gone.force, gone.torque
+    k = k + 1
+}
+```
 
 ### Contact force reports
 
@@ -2958,6 +2995,9 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   target velocity, as PhysX D6's drive force limit and drive velocity. A
   pose spring given the target's velocity follows a moving target instead
   of trailing it.
+- **Joints that break** (`break_force`, `break_torque`): past either after
+  the solve, a joint is destroyed and reported, and its bodies collide
+  again, as PhysX's `setBreakForce` and Unity's `breakForce`.
 - **Mass scales per joint side** (`joint_set_inv_mass_scales`): a joint
   sees either body as heavier or lighter, as PhysX's
   `PxJoint::setInvMassScale0/1`. At 0 a ragdoll's parent bone is not moved
