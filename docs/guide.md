@@ -2299,8 +2299,10 @@ sub-steps, gains energy without end. Two answers, as PhysX gives:
 - The guards on the default explicit step. `articulation_set_joint_damping`
   damps every joint's rate (1/s, none by default), and
   `articulation_set_max_joint_velocity` caps it (100 rad/s by default,
-  PhysX's). The cap keeps a step that outruns its sub-steps finite; it
-  does not make it right.
+  PhysX's), with an equal and opposite impulse on the joint's two links,
+  so it only takes energy out and a floating tree keeps its momentum. The
+  cap keeps a step that outruns its sub-steps finite; it does not make it
+  right.
 - The implicit step, `articulation_enable_implicit`: linearly implicit
   Euler in the joint coordinates, its derivatives by finite differences of
   the articulated-body algorithm. The heavy chain at 4 sub-steps holds for

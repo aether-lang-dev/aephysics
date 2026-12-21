@@ -1027,12 +1027,13 @@ articulation_settle(a: *Articulation) {
     }
 }
 // Every joint's rate damped at `rate` per second (0, the default, for
-// none), implicitly: a rate falls by 1 / (1 + h rate) each sub-step.
+// none), implicitly: a rate falls by 1 / (1 + h rate) each sub-step, a
+// floating root taking the reaction.
 articulation_set_joint_damping(a: *Articulation, rate: float) { if rate >= 0.0 { a.joint_damping = rate } }
 articulation_get_joint_damping(a: *Articulation) -> float { return a.joint_damping }
 // The most any joint turns or slides in rad/s or m/s (100 by default, as
-// PhysX's): a guard, not physics; a step that reaches it has outrun its
-// sub-steps (#259).
+// PhysX's), by an impulse of the joint: a guard, not physics; a step that
+// reaches it has outrun its sub-steps (#259).
 articulation_set_max_joint_velocity(a: *Articulation, speed: float) { if speed > 0.0 { a.max_joint_velocity = speed } }
 articulation_get_max_joint_velocity(a: *Articulation) -> float { return a.max_joint_velocity }
 // The implicit step (#259): stable whatever the links' masses, at the cost
@@ -2029,22 +2030,96 @@ classical_root(a: *Articulation, before: SpatialVector, h: float) {
 }
 
 // The joint damping and the speed cap; the floating root is not a joint.
+//
+// The cap is an impulse of the joint, as PhysX's is
+// (solveInternalJointConstraintRecursive's velocity limit): equal and
+// opposite on the link and its parent, what takes the joint's rate to the
+// cap by its own response, the rest of the tree answering. It works against
+// the rate, so it only takes energy out. A rate written down to the cap
+// instead throws every link past the joint to a new velocity: a ragdoll
+// landing at 28 m/s, one joint over the cap, went from 38 kJ to 109 kJ in
+// a sub-step (#472). One pass from the root out; a joint a later one's
+// impulse left over the cap then has every joint's rate scaled alike to
+// bring it there (PhysX's `ratio`, computeLinkStates), so the cap is a
+// bound whatever the tree.
 guard_velocities(a: *Articulation, h: float) {
-    keep = 1.0 / (1.0 + h * a.joint_damping)
     top = a.max_joint_velocity
     i = 0
+    if a.joint_damping > 0.0 { scale_joints(a, 1.0 / (1.0 + h * a.joint_damping)) }
+    capped = false
     while i < a.count {
         link = articulation_link(a, i)
-        if link.dofs == 1 {
-            link.velocity = math.vec3(math.clamp_float(keep * link.velocity.x, 0.0 - top, top), 0.0, 0.0)
-        } else if link.dofs == 3 {
-            w = math.mul_sv(keep, link.velocity)
-            speed = math.length(w)
-            if speed > top { w = math.mul_sv(top / speed, w) }
-            link.velocity = w
+        if link.dofs > 0 && link.kind != JOINT_FREE {
+            speed = math.length(link.velocity)
+            if speed > top {
+                cap_joint(a, i, link, speed, top)
+                capped = true
+            }
         }
         i = i + 1
     }
+    if capped == false { return }
+    fastest = 0.0
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.dofs > 0 && link.kind != JOINT_FREE { fastest = math.max_float(fastest, math.length(link.velocity)) }
+        i = i + 1
+    }
+    if fastest > top { scale_joints(a, top / fastest) }
+}
+
+// Every joint's rate times `keep`. A floating root takes the joints'
+// reaction: the turn and the shift of the whole tree that leave its momentum
+// as it was, so what goes is the joints' share of the energy alone. (The
+// rates scaled with the root held turned a tree's momentum with them, #472.)
+scale_joints(a: *Articulation, keep: float) {
+    floating = is_floating(a)
+    p = math.vec3_zero()
+    l = math.vec3_zero()
+    if floating {
+        update_velocities(a)
+        p = articulation_linear_momentum(a)
+        l = articulation_angular_momentum(a)
+    }
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        if link.kind != JOINT_FREE { link.velocity = math.mul_sv(keep, link.velocity) }
+        i = i + 1
+    }
+    if floating == false { return }
+    update_velocities(a)
+    dp = math.sub(p, articulation_linear_momentum(a))
+    dl = math.sub(l, articulation_angular_momentum(a))
+    center = articulation_center_of_mass(a)
+    mass = 0.0
+    inertia = math.mat3_zero()
+    i = 0
+    while i < a.count {
+        link = articulation_link(a, i)
+        mass = mass + link.mass
+        inertia = math.add_mm(inertia, math.add_mm(math.rotate_inertia(link.world.q, link.inertia), math.steiner(link.mass, math.sub(articulation_link_com(a, i), center))))
+        i = i + 1
+    }
+    if mass <= 0.0 { return }
+    dw = math.semidefinite_solve(inertia, math.sub(dl, math.cross(center, dp)))
+    dv = math.add(math.mul_sv(1.0 / mass, dp), math.cross(dw, math.sub(a.root_pose.p, center)))
+    q = a.root_pose.q
+    a.root_velocity = spatial_add(a.root_velocity, SpatialVector { angular: math.inv_rotate_vector(q, dw), linear: math.inv_rotate_vector(q, dv) })
+}
+
+// Joint `index`'s rate, `speed` long, taken down to `top` by its impulse.
+cap_joint(a: *Articulation, index: int, link: *ArticulationLink, speed: float, top: float) {
+    change = math.mul_sv(top / speed - 1.0, link.velocity)
+    response = articulation_joint_response(a, index)
+    tau = math.vec3_zero()
+    if link.dofs == 1 {
+        if response.cx.x > 0.0 { tau = math.vec3(change.x / response.cx.x, 0.0, 0.0) }
+    } else {
+        tau = math.semidefinite_solve(response, change)
+    }
+    articulation_propagate_joint_impulse(a, index, tau, true)
 }
 
 // Every joint moved on by its velocity for `h`: a slide or an angle along
