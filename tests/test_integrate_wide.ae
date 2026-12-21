@@ -1,0 +1,294 @@
+// aephysics.integrate_wide's checks (#443): the awake bodies integrated
+// eight at a time land on the same bits as one at a time. One scene,
+// stepped with the lanes and without, on one worker and on four, must
+// give the same world hash after every step and the same position,
+// rotation and velocities of every body at the end. The scene mixes in
+// each group of eight what the scalar integration branches on and reads:
+// forces and torques, gravity scales (0 among them), motion
+// locks (linear and angular, each axis), spins past the quarter turn a
+// step that the world caps, the same spin on a body that allows fast
+// rotation, speeds past the world's cap, damping, and kinematic bodies
+// that move. The boxes have three different extents, so the gyroscopic
+// step turns them, and which bodies are capped at each step is compared
+// too. On four workers the small islands run as island batches (#410),
+// whose bodies come through the step's body order. Two bodies have caps of their own, which the lanes leave to
+// the scalar loop with the rest of their group of eight. 61 bodies leave
+// the last few integrated alone. The lanes run where the CPU has AVX2
+// (the world's simd_width 8); elsewhere both runs are the scalar loop.
+import std.string
+import aephysics.math
+import aephysics.hull
+import aephysics.dynamics
+import aephysics.parallel
+import aephysics.solver
+import aephysics.physics_world
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("integrate_wide: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const STEPS = 120
+const BODIES = 61
+// The world's speed cap, m/s, low enough that the fast bodies reach it.
+const WORLD_SPEED = 8.0
+// The spin given to the spinners, rad/s: past a quarter turn a step at
+// 60 Hz (47.1 rad/s).
+const SPIN = 80.0
+// The bodies with caps of their own.
+const OWN_CAPS_A = 13
+const OWN_CAPS_B = 40
+
+struct Run {
+    hashes: ptr                    // long[STEPS]
+    capped: ptr                    // long[STEPS]: bit i where body i's speed was capped that step
+    poses: ptr                     // Transform[BODIES]
+    linear: ptr                    // Vec3[BODIES]
+    angular: ptr                   // Vec3[BODIES]
+    simd_width: int
+    batches: int                   // the island batches of the last step (#410: their bodies come through a body order)
+    peak: ptr                      // float[8]: the largest speed (kinds 0, 5) or spin (3, 4) of each kind over the run
+}
+
+var g_box: ptr = null
+
+// Body i's kind of motion, by i % 8.
+body_def(i: int) -> BodyDef {
+    def = dynamics.default_body_def()
+    def.kind = dynamics.BODY_DYNAMIC
+    def.position = math.vec3(1.5 * ((i % 10) as float), 0.6 + 1.2 * ((i / 10) as float), 0.3 * ((i % 3) as float))
+    def.rotation = math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 2.0, 0.5)), 0.3 * (i as float))
+    def.angular_velocity = math.vec3(0.4 * ((i % 4) as float) - 0.6, 0.2, 0.1)
+    kind = i % 8
+    if kind == 0 {
+        def.gravity_scale = 0.5 * ((i % 3) as float)
+    } else if kind == 1 {
+        def.linear_damping = 0.4
+        def.angular_damping = 0.7
+    } else if kind == 2 {
+        def.motion_locks = MotionLocks { linear_x: false, linear_y: false, linear_z: true, angular_x: true, angular_y: false, angular_z: false }
+    } else if kind == 3 {
+        def.angular_velocity = math.vec3(0.0, SPIN, 3.0)
+    } else if kind == 4 {
+        def.angular_velocity = math.vec3(SPIN, 0.0, 0.0 - 2.0)
+        def.allow_fast_rotation = true
+    } else if kind == 5 {
+        def.linear_velocity = math.vec3(1.5 * WORLD_SPEED, 2.0, 0.0 - 1.0)
+    } else if kind == 6 {
+        def.motion_locks = MotionLocks { linear_x: true, linear_y: false, linear_z: false, angular_x: false, angular_y: true, angular_z: true }
+        def.linear_velocity = math.vec3(0.0, 0.0, 2.0 * WORLD_SPEED)
+    } else if kind == 7 {
+        def.kind = dynamics.BODY_KINEMATIC
+        def.linear_velocity = math.vec3(0.0, 0.0, 0.5)
+        def.angular_velocity = math.vec3(0.0, 1.5, 0.0)
+    }
+    if i == OWN_CAPS_A || i == OWN_CAPS_B {
+        def.linear_velocity = math.vec3(5.0, 0.0, 0.0)
+        def.angular_velocity = math.vec3(0.0, 0.0, 30.0)
+        def.max_linear_velocity = 3.0
+        def.max_angular_velocity = 20.0
+    }
+    return def
+}
+
+run_scene(wide: bool, workers: int) -> Run {
+    solver.set_wide_bodies(wide)
+    wdef = dynamics.default_world_def()
+    wdef.enable_sleep = false
+    wdef.maximum_linear_speed = WORLD_SPEED
+    scheduler = parallel.create_scheduler(math.max_int(workers, 1))
+    if workers > 1 {
+        wdef.scheduler = scheduler as ptr
+        wdef.worker_count = workers
+    }
+    world_id = dynamics.create_world(&wdef)
+    w = dynamics.get_world(world_id.index1 - 1)
+    box = g_box as *HullData
+
+    ground_def = dynamics.default_body_def()
+    ground_def.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    ground = dynamics.create_body(world_id, &ground_def)
+    slab = hull.make_box_hull(40.0, 1.0, 40.0)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(ground, &sdef, slab)
+
+    bodies = calloc(BODIES, sizeof(BodyId)) as BodyId[]
+    i = 0
+    while i < BODIES {
+        def = body_def(i)
+        body = dynamics.create_body(world_id, &def)
+        bsdef = dynamics.default_shape_def()
+        bsdef.density = 1.0 + 0.5 * ((i % 5) as float)
+        dynamics.create_hull_shape(body, &bsdef, box)
+        bodies[i] = body
+        i = i + 1
+    }
+
+    run = Run { hashes: calloc(STEPS, sizeof(long)), capped: calloc(STEPS, sizeof(long)), poses: calloc(BODIES, sizeof(Transform)), linear: calloc(BODIES, sizeof(Vec3)),
+                angular: calloc(BODIES, sizeof(Vec3)), simd_width: w.simd_width, batches: 0, peak: calloc(8, sizeof(float)) }
+    s = 0
+    while s < STEPS {
+        // A push and a twist on the plain bodies, different each step.
+        i = 0
+        while i < BODIES {
+            if i % 8 == 0 {
+                phase = (((s + i) % 7) as float) - 3.0
+                dynamics.body_apply_force_to_center(bodies[i], math.vec3(phase, 2.0, 0.5 * phase), true)
+                dynamics.body_apply_torque(bodies[i], math.vec3(0.2, 0.1 * phase, 0.0 - 0.1), true)
+            }
+            i = i + 1
+        }
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        (run.hashes as long[])[s] = dynamics.hash_world_state(w)
+        note_peaks(run, bodies)
+        bits = 0 as long
+        i = 0
+        while i < BODIES {
+            if (dynamics.get_body_full_id(w, bodies[i]).flags & dynamics.IS_SPEED_CAPPED) != 0 { bits = bits | ((1 as long) << i) }
+            i = i + 1
+        }
+        (run.capped as long[])[s] = bits
+        s = s + 1
+    }
+    run.batches = physics_world.get_counters(world_id).island_batch_count
+    i = 0
+    while i < BODIES {
+        (run.poses as Transform[])[i] = dynamics.body_get_transform(bodies[i])
+        (run.linear as Vec3[])[i] = dynamics.body_get_linear_velocity(bodies[i])
+        (run.angular as Vec3[])[i] = dynamics.body_get_angular_velocity(bodies[i])
+        i = i + 1
+    }
+    dynamics.destroy_world(world_id)
+    parallel.destroy_scheduler(scheduler)
+    hull.destroy_hull(slab)
+    free(bodies as ptr)
+    solver.set_wide_bodies(true)
+    return run
+}
+
+// The first step two runs' hashes differ at, -1 for none.
+first_apart(a: Run, b: Run) -> int {
+    s = 0
+    while s < STEPS {
+        if (a.hashes as long[])[s] != (b.hashes as long[])[s] { return s }
+        s = s + 1
+    }
+    return 0 - 1
+}
+
+// The first step whose capped bodies differ, -1 for none.
+first_capped_apart(a: Run, b: Run) -> int {
+    s = 0
+    while s < STEPS {
+        if (a.capped as long[])[s] != (b.capped as long[])[s] { return s }
+        s = s + 1
+    }
+    return 0 - 1
+}
+
+// Whether some body's speed was capped at some step.
+some_capped(r: Run) -> bool {
+    s = 0
+    while s < STEPS {
+        if (r.capped as long[])[s] != 0 { return true }
+        s = s + 1
+    }
+    return false
+}
+
+same_vec3(a: Vec3, b: Vec3) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z }
+same_quat(a: Quat, b: Quat) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+
+// The first body whose pose or velocity differs, -1 for none.
+first_body_apart(a: Run, b: Run) -> int {
+    i = 0
+    while i < BODIES {
+        pa = (a.poses as Transform[])[i]
+        pb = (b.poses as Transform[])[i]
+        if same_vec3(pa.p, pb.p) == false || same_quat(pa.q, pb.q) == false { return i }
+        if same_vec3((a.linear as Vec3[])[i], (b.linear as Vec3[])[i]) == false { return i }
+        if same_vec3((a.angular as Vec3[])[i], (b.angular as Vec3[])[i]) == false { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// The largest speed (or for the spinners, kinds 3 and 4, spin) of each
+// kind of body so far, the bodies with caps of their own aside.
+note_peaks(r: Run, bodies: BodyId[]) {
+    peak = r.peak as float[]
+    i = 0
+    while i < BODIES {
+        if i != OWN_CAPS_A && i != OWN_CAPS_B {
+            kind = i % 8
+            v = dynamics.body_get_linear_velocity(bodies[i])
+            if kind == 3 || kind == 4 { v = dynamics.body_get_angular_velocity(bodies[i]) }
+            speed = math.length(v)
+            if speed > peak[kind] { peak[kind] = speed }
+        }
+        i = i + 1
+    }
+}
+
+free_run(r: Run) {
+    free(r.hashes)
+    free(r.capped)
+    free(r.poses)
+    free(r.linear)
+    free(r.angular)
+    free(r.peak)
+}
+
+main() {
+    // Three different half extents: a cube's inertia is a multiple of the
+    // identity, which has no gyroscopic torque.
+    g_box = hull.make_box_hull(0.35, 0.15, 0.25) as ptr
+    ensure("the lanes are on by default", solver.wide_bodies_enabled())
+
+    workers = 1
+    while workers <= 4 {
+        scalar = run_scene(false, workers)
+        lanes = run_scene(true, workers)
+        where = "${workers} worker(s)"
+        if workers == 1 && scalar.simd_width != 8 { println("integrate_wide: no AVX2 here, both runs are the scalar loop") }
+        // The caps bound: the capped spinners turn at most a quarter turn
+        // a step, one allowed fast rotation goes past it, and no fast body
+        // outruns the world's cap.
+        peak = scalar.peak as float[]
+        ensure("${where}: the world's spin cap holds the spinners (${peak[3]} rad/s)", peak[3] <= 47.2)
+        ensure("${where}: a body allowed fast rotation keeps its spin (${peak[4]} rad/s)", peak[4] > 47.2)
+        // The cap holds as positions integrate; the relax and restitution
+        // after it may add a little (8.03 m/s here). They start at 12.
+        ensure("${where}: the world's speed cap holds the fast bodies (${peak[5]} m/s)", peak[5] <= 1.05 * WORLD_SPEED)
+        apart = first_apart(scalar, lanes)
+        ensure("${where}: the world hash the same after every step (first apart: ${apart})", apart < 0)
+        ensure("${where}: some body's speed capped", some_capped(scalar))
+        if workers > 1 { ensure("${where}: some islands solved in batches (${lanes.batches})", lanes.batches > 0) }
+        capped = first_capped_apart(scalar, lanes)
+        ensure("${where}: the same bodies capped at every step (first apart: ${capped})", capped < 0)
+        body = first_body_apart(scalar, lanes)
+        ensure("${where}: every body's pose and velocities the same (first apart: ${body})", body < 0)
+        free_run(scalar)
+        free_run(lanes)
+        workers = workers + 3
+    }
+
+    hull.destroy_hull(g_box as *HullData)
+    println("integrate_wide: ${checks} checks")
+    if failures == 0 {
+        println("integrate_wide: all checks passed")
+    } else {
+        println("integrate_wide: ${failures} failure(s)")
+        exit(1)
+    }
+}

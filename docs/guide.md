@@ -2813,7 +2813,14 @@ and released when the shape, its geometry or the world goes.
   springs per axis stay one at a time); without AVX2 they are
   solved one at a time, since two SSE2 halves bought nothing over the
   scalar solve. The lanes give the scalar solve's bits:
-  `solver.set_wide_joints(false)` turns them off to compare.
+  `solver.set_wide_joints(false)` turns them off to compare. On AVX2 the
+  awake bodies are also integrated eight at a time (#443), their
+  velocities (forces, gravity, damping, the gyroscopic step) and their
+  positions (locks, speed caps, the sub-step's motion), in single
+  precision as the scalar loop; a group of eight with a body that has
+  speed caps of its own is integrated one body at a time, and so are the
+  last few of a block or an island batch. `solver.set_wide_bodies(false)`
+  turns them off to compare.
 
 ## Where aephysics goes past Box3D
 
