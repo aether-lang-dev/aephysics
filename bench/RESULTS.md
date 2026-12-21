@@ -4235,3 +4235,28 @@ patch was EPA's one point, always an end of the straight side while they
 overlapped (an overlap's depth along one axis is deepest at an end). The
 cone was held at its apex or its rim in turn and rocked into the drum.
 The golden trace is bit for bit: no scene in it crosses two such sides.
+
+## The ragdoll's calves at the reference's masses (2026-12-21, #453)
+
+Box3D's `shared/human.c` makes each calf's shin at the default density and
+its foot at half; `aephysics.human` made them the other way round, so a calf
+weighed 9.342 kg against the reference's 13.065. Now every bone's mass,
+centre of mass and inertia is Box3D's (`b3Body_GetMassData` on a fresh
+double build of the current reference).
+
+Dropped from 30 to 50 m (21 heights, 8 ragdolls each: 168), the ragdolls
+lost off the ground:
+
+| figure | ground | Box3D | main | branch |
+|---|---|---|---|---|
+| the reference's (tight limits, slick shins and soles) | torus on the grid | 1 | 0 | 3 |
+| the reference's | flat grid | 24 | 72 | 48 |
+| the default (anatomical limits, gripping soles) | torus on the grid | | 55 | 31 |
+| the default | flat grid | | 84 | 62 |
+
+With the spherical joints' limit rows kept from the start of the step, as the
+reference keeps them, instead of made each sub-step (#204), the reference
+figure loses 1 and 22 (Box3D 1 and 24); #204 stays for the extra bones'
+sake (they overrun by up to 1.19 rad without it). The determinism scene's
+ragdolls sleep at step 271 counted from 0, the reference's test 273 (single)
+and 274 (double); main 258.
