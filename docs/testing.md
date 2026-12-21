@@ -152,7 +152,7 @@ change that alters it by accident is a bug.
 |---|---|
 | Linux x86-64, two parts | `scripts/test.sh`, then (part 2) the determinism, wide solver, soak and solver tests again with `-mavx2 -mfma` and the trace checked |
 | macOS arm64 | `scripts/test.sh`, where the C compiler would fuse multiply-adds without `-ffp-contract=off` |
-| Windows x86-64, two parts | `scripts/test.sh` under MSYS2 UCRT64, without the benches, then (part 2) `test_determinism` at `-O0` with the trace checked |
+| Windows x86-64, three parts | `scripts/test.sh` under MSYS2 UCRT64, without the benches, then (part 3) `test_determinism` at `-O0` with the trace checked |
 
 The two-part legs run at once, each with `AE_TEST_SHARD=k/2`: part 1
 checks the modules, part 2 runs the examples and the golden trace, and
