@@ -1152,18 +1152,27 @@ while b < human.BONE_COUNT {
 }
 ```
 
-Measured in tests/test_solver_iterations.ae (60 Hz, 4 sub-steps, the
-wide and scalar paths alike). A 1380 kg car dropped 1, 2 and 3 m onto a
-limp figure on the ground moves up after landing:
+Measured over nine drops of 1 to 3 m (60 Hz, 4 sub-steps, the wide and
+scalar paths alike, a 1380 kg car onto a limp figure on the ground): how
+deep the bones sink under the car, and how fast the car moves up after
+landing, each the mean of the drops' worst (in brackets the worst drop):
 
-| the figure's bones | 1 m | 2 m | 3 m |
-|---|---|---|---|
-| 1 and 1 (Box3D's one pass) | 0.88 m/s | 1.17 | 2.12 |
-| 2 and 2 | 0.20 | 0.74 | 0.41 |
-| 4 and 4 | 0.023 | 0.19 | 0.32 |
-| 8 and 8 | 0.0006 | 0.11 | 0.28 |
+| the figure's bones | bones sink | car moves up |
+|---|---|---|
+| 1 and 1 (Box3D's one pass) | 0.103 m (0.133) | 0.82 m/s (1.37) |
+| 2 and 2 | 0.053 (0.093) | 0.32 (0.46) |
+| 4 and 4 | 0.049 (0.080) | 0.56 (0.98) |
+| 8 and 8 | 0.058 (0.095) | 0.22 (0.42) |
 
-The same car landing on bare ground moves up at most 0.06 m/s. Passes do
+The depth halves from one pass to two and holds there. The rebound
+follows the pose the car lands on more than the passes: each drop meets
+the limbs differently, and the figure's resting pose itself moves with
+any change to how bones land (#446 moved the one-pass mean from 1.43 to
+0.82 m/s and 4 and 4 from 0.30 to 0.56, where with the figure settled
+the same way it moves them under 0.04). The same car landing on bare
+ground moves up at most 0.19 m/s over drops of 0.5 to 3.5 m, 0.044 on
+average: the soft contact pushing the balls back out of the ground they
+reached in the step before their contact. Passes do
 not stiffen a soft joint: a 200 kg weight on ten 0.5 kg links stretches
 the chain 0.85 m at one pass and 0.70 at eight, because most of it is the
 joints' spring, sized to the light links.
