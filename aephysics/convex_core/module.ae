@@ -30,7 +30,7 @@ exports (
     convex_shape, point_core, segment_core, cylinder_core, cone_core, cone_sine, cone_inset, points_core, box_core, ellipsoid_core, ellipsoid_ball_radius, custom_core_of,
     convex_support, support_local, convex_bounds_lower, convex_bounds_upper,
     gjk_distance, gjk_distance_from, gjk_distance_seeded, signed_distance, rounded_inside, certified_distance, ray_enter_torus,
-    generate_contacts, generate_contacts_from, generate_contacts_seeded, generate_plane_contacts, patch_point, patch_depth
+    generate_contacts, generate_contacts_from, generate_contacts_seeded, generate_contacts_pivoting, generate_plane_contacts, patch_point, patch_depth
 )
 
 const CORE_POINT = 0
@@ -1614,7 +1614,7 @@ clip_none(point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
 // both sides' when both are such), and its place along the axis and the
 // separation stay GJK's. A face's support is any point of it, so a side
 // with one leaves the place across to the other.
-clip_one(a: *ConvexShape, b: *ConvexShape, n0: int, n1: int, point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
+clip_one(a: *ConvexShape, b: *ConvexShape, f0: *Face, f1: *Face, n0: int, n1: int, point0: Vec3, point1: Vec3, axis: Vec3, pivot_reach: float, out: *ContactPatch) {
     middle = math.mul_sv(0.5, math.add(point0, point1))
     across = middle
     if n0 < 2 && n1 < 2 {
@@ -1627,6 +1627,81 @@ clip_one(a: *ConvexShape, b: *ConvexShape, n0: int, n1: int, point0: Vec3, point
     point = math.mul_add(across, math.dot(axis, math.sub(middle, across)), axis)
     out.points.n = 0
     poly_push(&out.points, point, math.dot(axis, math.sub(point1, point0)))
+    // One round side against a face, closing faster than the speculative
+    // distance covers (#457): the one point stops the touching part only,
+    // and the body turns about it, its far side swinging through a thin
+    // wall within the step. The round side's parts nearest the face away
+    // from that point, its supports tilted off the axis three ways, become
+    // speculative points too where they lie over the face within the
+    // pivot reach (0 but for such a pair turning slowly, see
+    // manifold.pivot_reach).
+    if pivot_reach > 0.0 && (n0 < 2) != (n1 < 2) {
+        if n0 < 2 && f1.points.n >= 3 { pivot_cover(a, f1, 1.0, axis, pivot_reach, out) }
+        if n1 < 2 && f0.points.n >= 3 { pivot_cover(b, f0, 0.0 - 1.0, axis, pivot_reach, out) }
+    }
+}
+
+// The round shape's supports tilted off `sign * axis` (toward the face) by
+// 45 and 75 degrees three ways, 120 degrees apart: in each way the one
+// nearest the face, if over it, within `reach` and away from the points
+// already in the patch, put midway to the face with its separation, the
+// gap along the axis to the face's own plane (its height over the plane
+// over the cosine between them). A face turned more than 45 degrees off
+// the axis gives none: the pair's normal is not its.
+pivot_cover(round: *ConvexShape, face: *Face, sign: float, axis: Vec3, reach: float, out: *ContactPatch) {
+    towards = math.mul_sv(sign, axis)
+    facing = 0.0 - math.dot(face.normal, towards)
+    if facing < 0.7071 { return }
+    on_face = poly_at(&face.points, 0)
+    planes = new_poly()
+    make_planes(face, axis, &planes)
+    ux = math.normalize(math.arbitrary_perp(axis))
+    uy = math.cross(axis, ux)
+    k = 0
+    while k < 3 {
+        u = ux
+        if k == 1 { u = math.add(math.mul_sv(0.0 - 0.5, ux), math.mul_sv(0.8660254, uy)) }
+        if k == 2 { u = math.sub(math.mul_sv(0.0 - 0.5, ux), math.mul_sv(0.8660254, uy)) }
+        best = BIG
+        best_point = math.vec3_zero()
+        t = 0
+        while t < 2 {
+            tilt = 1.0
+            if t == 1 { tilt = 3.7320508 }
+            p = convex_support(round, math.normalize(math.add(towards, math.mul_sv(tilt, u))))
+            sep = math.dot(face.normal, math.sub(p, on_face)) / facing
+            if sep < reach && sep < best && over_planes(&planes, p) && away_from(out, p, axis) {
+                best = sep
+                best_point = p
+            }
+            t = t + 1
+        }
+        if best < BIG && out.points.n < MAX_CONTACTS {
+            poly_push(&out.points, math.mul_add(best_point, 0.5 * best, towards), best)
+        }
+        k = k + 1
+    }
+}
+
+over_planes(planes: *Poly, p: Vec3) -> bool {
+    i = 0
+    while i < planes.n {
+        if math.dot(poly_at(planes, i), p) + planes.w[i] < 0.0 - 0.00001 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Farther than 5 mm across the axis from every point in the patch.
+away_from(out: *ContactPatch, p: Vec3, axis: Vec3) -> bool {
+    i = 0
+    while i < out.points.n {
+        d = math.sub(p, poly_at(&out.points, i))
+        d = math.mul_add(d, 0.0 - math.dot(axis, d), axis)
+        if math.length_squared(d) < 0.000025 { return false }
+        i = i + 1
+    }
+    return true
 }
 
 // Two faces, one of three or four points: a quad about the reference
@@ -1731,14 +1806,14 @@ clip_nxn(f0: *Face, f1: *Face, point0: Vec3, point1: Vec3, axis: Vec3, out: *Con
 // generateContactPatch): each shape's face meeting the other along the
 // axis, clipped against each other; a single point when either has no
 // face (a round part, or between faces).
-contact_patch(a: *ConvexShape, b: *ConvexShape, point0: Vec3, point1: Vec3, axis: Vec3, out: *ContactPatch) {
+contact_patch(a: *ConvexShape, b: *ConvexShape, point0: Vec3, point1: Vec3, axis: Vec3, pivot_reach: float, out: *ContactPatch) {
     out.normal = axis
     f0 = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
     f1 = Face { normal: math.vec3_zero(), points: new_poly(), round: 0.0 }
     contact_face(a, axis, point0, &f0)
     contact_face(b, math.neg(axis), point1, &f1)
     if f0.points.n < 2 || f1.points.n < 2 {
-        clip_one(a, b, f0.points.n, f1.points.n, point0, point1, axis, out)
+        clip_one(a, b, &f0, &f1, f0.points.n, f1.points.n, point0, point1, axis, pivot_reach, out)
     } else if f0.points.n == 2 && f1.points.n == 2 {
         clip_2x2(&f0, &f1, point0, point1, axis, out)
     } else {
@@ -1960,6 +2035,12 @@ ellipsoid_certified(a: *ConvexShape, b: *ConvexShape, max_distance: float, hint:
 // The same starting GJK from `seed` (gjk_distance_seeded), which it leaves
 // where this pair's GJK ended.
 generate_contacts_seeded(a: *ConvexShape, b: *ConvexShape, contact_distance: float, cull_dir: Vec3, hint: Vec3, seed: *GjkSeed, out: *ContactPatch) {
+    generate_contacts_pivoting(a, b, contact_distance, 0.0, cull_dir, hint, seed, out)
+}
+
+// The same with a round side's pivot points against a face within
+// `pivot_reach` (#457; 0 for none): manifold.pivot_reach().
+generate_contacts_pivoting(a: *ConvexShape, b: *ConvexShape, contact_distance: float, pivot_reach: float, cull_dir: Vec3, hint: Vec3, seed: *GjkSeed, out: *ContactPatch) {
     out.points.n = 0
     out.normal = math.vec3_zero()
     max_distance = a.margin + b.margin + contact_distance
@@ -1972,7 +2053,7 @@ generate_contacts_seeded(a: *ConvexShape, b: *ConvexShape, contact_distance: flo
     if math.dot(cull_dir, r.axis) < 0.0 - 0.00001 { return }
     point0 = math.add(r.point_a, math.mul_sv(a.margin, r.axis))
     point1 = math.sub(r.point_b, math.mul_sv(b.margin, r.axis))
-    contact_patch(a, b, point0, point1, r.axis, out)
+    contact_patch(a, b, point0, point1, r.axis, pivot_reach, out)
 }
 
 // A plane (its unit normal `n` facing out and offset `d`: n.x = d on it)

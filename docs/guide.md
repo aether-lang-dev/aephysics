@@ -240,12 +240,22 @@ and its spin sweeps, along its last normals, or at its bodies' relative
 speed while it has no manifold yet; such a shape travelling that fast
 has its bounds grown over its next step, so its pair exists the step
 before its sweep stops it. A wheel rolling or spinning in place keeps
-the speculative distance and its own bounds. Now none of 1344 such
-throws goes through a hull wall or a mesh sheet, but for a cone, which
-touches at one point of its tip or rim and can pivot its far side in at
-30 m/s and more (8 of 5376 throws, #457). A round side's one contact
+the speculative distance and its own bounds. A round side's one contact
 point is its support along the normal (#452), on the line of centres of
-a head-on impact.
+a head-on impact. Against a face, closing that fast, the body could turn
+about that one point and swing its far side through: the round side's
+parts nearest the face away from it, its supports tilted 45 and 75
+degrees off the normal three ways, are speculative points too where
+they lie over the face within the pair's reach. On a mesh or height
+field a round shape's contact whose normal is not the triangle's is
+what a hull's would be: over the triangle, its own surface is the
+reference (a hull face's feature), and past it, the edge or corner it
+lies beyond; at a flat one either takes the triangle's normal. Each was
+taken for one edge before, and inside a flat area every edge is flat,
+so a cone whose base lay a few degrees off a mesh sheet had every
+contact held back as a ghost and went through. Now none of 5376 round
+throws at 12 to 120 m/s goes through a 2 cm hull wall or a mesh sheet
+(#457).
 
 ### Retiring a sleeping island
 
