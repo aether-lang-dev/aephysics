@@ -4618,3 +4618,46 @@ angle, the cars' hashes, the golden trace. tests/test_mesh_contact.ae's
 room refresh checks that no room is proved from the mesh. Against the old
 code, 2 and 4 walks from the mesh proved one, as the box left it.
 
+## The continuous sweep's body box from the shapes' own boxes (2026-12-21, #463)
+
+trees100 (Box3D's suite: fifty stacks of 22 cylinders falling over a wave
+mesh of 1 m cells) was the widest gap left after the rooms: 1.26x
+Box3D's step. In its first 100 steps, while the stacks fall with 50
+contacts, ours took 0.378 ms a step to Box3D's 0.267, and the difference
+was the finalize stage (`transforms`: 0.171 against 0.079), the
+continuous sweep of the fast stacks.
+
+Clocked per fast body: the mesh culling (#385) took 3.9 us of it, 2.7 us
+of that in each shape's swept box (22 a body) and 0.3 us in the walk that
+looks for a triangle in the body's box. Only the lowest shapes' sweeps
+reach the mesh's bounds, so the other swept boxes were made for nothing.
+With the culling's walk off alone, the stage went from 0.173 to 0.163;
+with the whole culling off, to 0.112.
+
+The culling's box is now the union of each shape's boxes at the start
+and the end of the step, which the sweep's gather (#447) makes anyway,
+grown by the turn as before; the culling runs after the gather, and
+skips a body of one shape (its own sweep finds the same triangles). A
+shape's swept box is made when its own sweep meets a mesh, by the same
+function, so the bits are the same.
+
+Pinned to one core, ms per step (best), before (#464's head) / after:
+
+| scene | before | after |
+|---|---|---|
+| trees100, 100 steps | 0.378 (transforms 0.171) | 0.333 (0.126) |
+| trees100 | 0.368 (0.079) | 0.354 (0.063) |
+| trees50 | 0.587 (0.109) | 0.570 (0.093) |
+| trees25 | 1.202 (0.195) | 1.196 (0.180) |
+| spinner | 3.413 (0.538) | 3.373 (0.536) |
+
+`bench/circuit_cars.ae`, best of three, the hash the same in every row:
+default 0.00760 / 0.00767, PARTS=36 MESHES=9 0.2461 / 0.2362, WHEELS=1
+0.0596 / 0.0599, WHEELS=1 PARTS=36 MESHES=9 CARS=40 1.541 / 1.551,
+WALL=3 0.01017 / 0.01016.
+
+tests/test_continuous_cull.ae has a wall whose mesh's bounds reach past
+the step's end. A body box from the end boxes alone culls it, and the
+part goes through to 6.05 (the check fails); from start to end, the part
+stops at the wall. The golden trace is bit for bit.
+
