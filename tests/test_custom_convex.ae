@@ -21,6 +21,12 @@
 //   recording replays every frame.
 // - A type out of range, one not registered and parameters with no solid
 //   are refused; a shape reads its block back and takes another.
+// - The signed distance proven without GJK or EPA (#448): the custom box,
+//   ball, cylinder and egg against a hull box, a box core, a sphere, a
+//   capsule and a cylinder, either side first, over seeded poses from 3 mm
+//   in to 3 mm apart and hints off by up to 0.3 rad, is what GJK and EPA
+//   give to their tolerance, and resting on a box's top face every pose
+//   is proven.
 
 extern exit(code: int)
 extern sin(x: float) -> float
@@ -38,6 +44,7 @@ import aephysics.ellipsoid
 import aephysics.rounded_box
 import aephysics.custom_core
 import aephysics.custom_convex
+import aephysics.convex_core
 import aephysics.dynamics
 import aephysics.physics_world
 import aephysics.snapshot
@@ -857,6 +864,130 @@ api() {
     dynamics.destroy_world(world_id)
 }
 
+random_unit() -> Vec3 {
+    while true {
+        v = math.vec3(2.0 * next_random() - 1.0, 2.0 * next_random() - 1.0, 2.0 * next_random() - 1.0)
+        l = math.length(v)
+        if l > 0.1 && l <= 1.0 { return math.mul_sv(1.0 / l, v) }
+    }
+    return math.vec3_axis_x()
+}
+
+random_turn() -> Quat {
+    return math.make_quat_from_axis_angle(random_unit(), 6.283185307179586 * next_random())
+}
+
+// The other core of kind k (0 a hull box, 1 a box core with a margin, 2 a
+// sphere, 3 a capsule, 4 a cylinder) at `pose`.
+other_core(k: int, ground: *HullData, pose: Transform) -> ConvexShape {
+    if k == 0 { return convex_core.points_core(hull.points(ground) as ptr, ground.vertex_count, 0.0, pose) }
+    if k == 1 { return convex_core.box_core(math.vec3(0.4, 0.25, 0.3), 0.02, pose) }
+    if k == 2 { return convex_core.point_core(0.2, pose) }
+    if k == 3 { return convex_core.segment_core(0.3, 0.1, pose) }
+    return convex_core.cylinder_core(0.3, 0.25, 0.01, pose)
+}
+
+struct Tally {
+    proven: int
+    tried: int
+    worst: float
+    bad_axis: int
+}
+
+// The certified distance against GJK and EPA's, for the pair either way
+// round, counted into `t`.
+compare_certified(c: *ConvexShape, o: *ConvexShape, hint: Vec3, t: *Tally) {
+    order = 0
+    while order < 2 {
+        a = c
+        b = o
+        h = hint
+        if order == 1 {
+            a = o
+            b = c
+            h = math.neg(hint)
+        }
+        seed = convex_core.empty_seed()
+        r = convex_core.certified_distance(a, b, 0.05, h, &seed)
+        t.tried = t.tried + 1
+        if r.distance < 1000000.0 {
+            t.proven = t.proven + 1
+            ref = convex_core.signed_distance(a, b)
+            if r.distance <= 0.05 {
+                t.worst = math.max_float(t.worst, math.abs_float(r.distance - ref.distance) - ref.tolerance - r.tolerance)
+                if math.dot(r.axis, ref.axis) < 0.999 && math.abs_float(ref.distance) > 0.0001 { t.bad_axis = t.bad_axis + 1 }
+            } else if ref.distance <= 0.05 {
+                t.worst = math.max_float(t.worst, 0.05 - ref.distance)
+            }
+        }
+        order = order + 1
+    }
+}
+
+certified() {
+    eggp = BoxParams { e: math.vec3(0.3, 0.2, 0.15) }
+    egg = custom_core.create_custom_data(TYPE_EGG, (&eggp) as ptr, sizeof(BoxParams))
+    ground = hull.make_box_hull(0.4, 0.25, 0.3)
+    customs = [box_data() as ptr, ball_data() as ptr, cylinder_data() as ptr, egg as ptr]
+    gaps = [0.0 - 0.003, 0.0 - 0.00005, 0.0005, 0.003]
+    t = Tally { proven: 0, tried: 0, worst: 0.0, bad_axis: 0 }
+    ci = 0
+    while ci < 4 {
+        d = customs[ci] as *CustomData
+        k = 0
+        while k < 5 {
+            pose_i = 0
+            while pose_i < 24 {
+                c = custom_convex.core_of(d, Transform { p: math.vec3_zero(), q: random_turn() })
+                u = random_unit()
+                place = other_core(k, ground, Transform { p: math.vec3_zero(), q: random_turn() })
+                // The other moved along u to its separation along u.
+                along = math.dot(u, convex_core.convex_support(&c, u)) - math.dot(u, convex_core.convex_support(&place, math.neg(u)))
+                g = gaps[pose_i % 4]
+                o = other_core(k, ground, Transform { p: math.mul_sv(along + g, u), q: place.pose.q })
+                // The hint off u by up to 0.3 rad.
+                hint = math.normalize(math.add(u, math.mul_sv(0.3 * next_random(), random_unit())))
+                compare_certified(&c, &o, hint, &t)
+                pose_i = pose_i + 1
+            }
+            k = k + 1
+        }
+        ci = ci + 1
+    }
+    println("custom_convex: certified ${t.proven} of ${t.tried} random pairs, worst ${t.worst} m past GJK and EPA's tolerance, ${t.bad_axis} axes apart")
+    ensure("certified: what GJK and EPA give, to their tolerance (${t.worst} m)", t.worst <= 0.000001)
+    ensure("certified: along their axis (${t.bad_axis} apart)", t.bad_axis == 0)
+    ensure("certified: some random pairs proven (${t.proven} of ${t.tried})", t.proven > t.tried / 4)
+    // Resting on the hull box's top face, turned any way, its lowest point
+    // within 0.1 m of the face's middle, 0.05 mm in: every pose proven, at
+    // that depth.
+    resting_proven = 0
+    resting_tried = 0
+    resting_worst = 0.0
+    ci = 0
+    while ci < 4 {
+        d = customs[ci] as *CustomData
+        pose_i = 0
+        while pose_i < 32 {
+            c = custom_convex.core_of(d, Transform { p: math.vec3_zero(), q: random_turn() })
+            low = convex_core.convex_support(&c, math.vec3(0.0, 0.0 - 1.0, 0.0))
+            o = other_core(0, ground, Transform { p: math.vec3(low.x + 0.2 * next_random() - 0.1, low.y - 0.25 + 0.00005, low.z + 0.2 * next_random() - 0.1), q: math.quat_identity() })
+            seed = convex_core.empty_seed()
+            r = convex_core.certified_distance(&c, &o, 0.05, math.vec3(0.0, 0.0 - 1.0, 0.0), &seed)
+            resting_tried = resting_tried + 1
+            if r.distance < 1000000.0 {
+                resting_proven = resting_proven + 1
+                resting_worst = math.max_float(resting_worst, math.abs_float(r.distance + 0.00005))
+            }
+            pose_i = pose_i + 1
+        }
+        ci = ci + 1
+    }
+    ensure("certified: resting on a face, every pose proven (${resting_proven} of ${resting_tried})", resting_proven == resting_tried)
+    ensure("certified: at its depth (${resting_worst} m off)", resting_worst <= 0.000001)
+    custom_core.destroy_custom_data(egg)
+}
+
 main() {
     register_types()
     make_blocks()
@@ -871,6 +1002,7 @@ main() {
     workers_and_snapshot()
     recorded()
     api()
+    certified()
     custom_core.destroy_custom_data(box_data())
     custom_core.destroy_custom_data(ball_data())
     custom_core.destroy_custom_data(cylinder_data())

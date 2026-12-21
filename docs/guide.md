@@ -789,8 +789,16 @@ as deep as the built-in cylinder to the last printed digit, and stays up
 on its rim. PhysX gives its custom geometry one point a step and, for its
 cylinder and cone, swaps in a box or a capsule on a cap or the side
 (`useSubstituteGeometry`); here the faces, lines and radii come from the
-support, with nothing per shape. A contact costs more than the built-in
-cylinder's (EPA at rest, #448). Rays, shape casts, overlaps, the closest
+support, with nothing per shape. Against a box (a hull box or a box
+core), a sphere, a capsule or a cylinder the distance is proven without
+GJK or EPA where it can be (#448): the support point into the other along
+the other's normal is a point of the shape, so its exact signed distance
+to the other bounds the pair's from above, and the supports' separation
+along that normal bounds it from below. A side, a rim or a cap resting on
+a face meets both in one turn. A custom wheel resting 0.05 mm into a box
+then takes 0.59 us a contact where GJK and EPA took 1.86, and 256 rolling
+wheels step in 0.71 ms where they took 1.02. A flat cap still costs about
+2 us a contact, for its face's corners reduced to four each time. Rays, shape casts, overlaps, the closest
 point and the mover's planes run GJK on the support (a ray to a
 millionth of the shape's size: 0.9 µm on a ball of 25 cm against its
 closed form). The continuous sweep takes the hull grown by its gap, which

@@ -4432,3 +4432,54 @@ sphere, 61.2 to 64.6 ms over 100000 steps at best, +5 to +10% in either
 order, about 30 ns a step. A sphere's path through the mesh pass is the
 same code; the pass's body grew by the five calls, which is the likely
 cause. Its box and capsule cases are even.
+
+## Custom shapes' distance proven without GJK or EPA (2026-12-21, #448)
+
+A custom convex shape resting in what holds it overlaps it a little, so
+every contact ran GJK and then EPA on its support. Against a box (a hull
+box or a box core), a sphere, a capsule or a cylinder, `convex_core.custom_certified`
+now bounds the pair's signed distance from both sides. The custom shape's
+support point p into the other, along the other's outward normal n, is a
+point of the shape, so p's exact signed distance to the other is an upper
+bound. The supports' separation along n is a lower bound. When they meet,
+that is the distance, and n its axis; otherwise n turns to the other's
+normal nearest p, up to four turns, and GJK and EPA run when they still do
+not meet.
+
+One contact of the custom wheel (radius 0.33 m, 0.24 m wide) against a box
+hull, AVX2, 20000 calls of `collide_custom_and_core_seeded` each:
+
+| pose | GJK and EPA | proven |
+|---|---|---|
+| rolling, 0.05 mm in | 1.86 us | 0.59 us |
+| rolling, 1 mm apart | 1.07 us | 0.53 us |
+| rolling, 2 mm in | 1.76 us | 0.52 us |
+| the ground tilted 0.2 rad | 1.58 us | 0.39 us |
+| on its cap, 0.1 mm in | 2.95 us | 2.11 us |
+
+The proof alone costs 0.18 us. On the cap the rest is the face's corners,
+reduced to four point by point each contact, a cost the proof does not
+touch.
+
+`bench/custom_convex.ae`, 256 wheels, ms a step (three interleaved runs,
+the median, against #459's head):
+
+| scene | before | after | built-in cylinder |
+|---|---|---|---|
+| rolling | 1.02 | 0.71 | 0.56 |
+| lying on its cap | 0.52 | 0.54 | 0.28 |
+| standing on its cap | 0.22 | 0.19 | 0.19 |
+
+Rolling wheels ride the same 0.0510001 mm off the ground, and the fastest
+any moves up falls from 5.2e-9 to 5.0e-28 m/s: the normal is the ground's
+exactly, where EPA's was 2e-9 off. Standing on its cap a wheel rests
+flatter (0.1216 mm off the ground at worst, against 0.1447).
+
+`tests/test_custom_convex.ae` checks the proof against GJK and EPA: the
+custom box, ball, cylinder and egg against a hull box, a box core with a
+margin, a sphere, a capsule and a cylinder, either side first, 3 mm in to
+3 mm apart, with hints up to 0.3 rad off. 698 of 960 pairs are proven,
+within 5.8e-7 m of what GJK and EPA give to their tolerances, along the
+same axes, and every pose resting on a box's face is proven, at its depth.
+Accepting the first axis without the bounds meeting drops a custom stack
+through the ground in the same test.
