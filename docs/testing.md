@@ -154,10 +154,11 @@ change that alters it by accident is a bug.
 | macOS arm64 | `scripts/test.sh`, where the C compiler would fuse multiply-adds without `-ffp-contract=off` |
 | Windows x86-64, three parts | `scripts/test.sh` under MSYS2 UCRT64, without the benches, then (part 3) `test_determinism` at `-O0` with the trace checked |
 
-The two-part legs run at once, each with `AE_TEST_SHARD=k/2`: part 1
-checks the modules, part 2 runs the examples and the golden trace, and
-each builds every other test (and on Linux every other bench). The same
-variable splits a local run: `AE_TEST_SHARD=0/2 scripts/test.sh`.
+A leg's parts run at once, each with `AE_TEST_SHARD=k/n` (two on Linux,
+three on Windows): each checks every n-th module and builds every n-th
+test (and on Linux every other bench), and the last runs the examples
+and the golden trace. The same variable splits a local run:
+`AE_TEST_SHARD=0/2 scripts/test.sh`.
 
 CI installs one Aether release, pinned in the workflow's `env`. Moving the
 pin is a pull request of its own, green on every job.

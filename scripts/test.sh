@@ -4,11 +4,14 @@
 #
 #   scripts/test.sh
 #
-# AE_TEST_SHARD=k/n runs part k of n (from 0): the module checks in part
-# 0, the tests and benches whose place in tests/ or bench/ is k modulo n,
+# AE_TEST_SHARD=k/n runs part k of n (from 0): the module checks, tests
+# and benches whose place in aephysics/, tests/ or bench/ is k modulo n,
 # and the examples and the golden trace in part n - 1. CI runs the Linux
-# and Windows legs as two parts each, at once: built one after another,
-# Windows's tests took 38 of its 45 minutes and Linux's 30 of its 33.
+# leg as two parts and the Windows leg as three, at once: built one after
+# another, Windows's tests took 38 of its 45 minutes and Linux's 30 of its
+# 33. The module checks took about 5 minutes on Windows, all in part 0
+# until #469, which made it the slowest part (19.4 minutes, the others 14
+# and 16).
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -53,7 +56,11 @@ build_all() {
 # function of every imported module (aether#2613), and every module is
 # imported by one.
 checked=""
-[ "$part" -ne 0 ] || checked="$(ls aephysics/*/module.ae)"
+index=0
+for module in aephysics/*/module.ae; do
+    [ $((index % parts)) -ne "$part" ] || checked="$checked $module"
+    index=$((index + 1))
+done
 for module in $checked; do
     name="$(basename "$(dirname "$module")")"
     if ! AETHER_LIB_DIR="$root" ae check "$module" >"target/check_$name.log" 2>&1 || grep -q "warning\[" "target/check_$name.log"; then
