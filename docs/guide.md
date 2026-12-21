@@ -2040,6 +2040,10 @@ pelvis = human.bone_at(&figure, human.BONE_PELVIS).body_id
 human.destroy_human(&figure)
 ```
 
+- **Masses.** The reference's, bone for bone: 146 kg in all at the default
+  density, each calf's shin at that density and its foot at half, as Box3D's
+  figure is built (#453; the calves were 3.7 kg light before, their shins at
+  half and their feet at full).
 - **Self-collision.** The lower spine and the thighs share the negative
   filter group of the index given, so they never collide with each other,
   and filter joints keep the other limbs that would clash apart. Give each
