@@ -4320,3 +4320,61 @@ ms on #446, the same hash.
 
 A custom ball stopped this way shows its contact point 4 mm off the line
 of centres (#452): the impact spins it at 5 rad/s and lets it 0.7 mm in.
+
+## A round side's one contact point on the line of centres (2026-12-21, #452)
+
+The custom ball (radius 0.25) thrown head-on at a 2 cm hull wall at
+120 m/s with no gravity, the step after the sweep stops it
+(`tests/test_custom_convex.ae`, `thrown()`):
+
+| | contact point off the line of centres | spin after | past touching |
+|---|---|---|---|
+| main | 4 mm | 5.35 rad/s | 0.71 mm |
+| #452 | 0 | 2e-11 rad/s | 0.03 mm |
+
+GJK's closest points are barycentric on supports welded within 1% of the
+thinnest extent; a round side's support along the normal is the touching
+point. The golden trace is bit for bit.
+
+## Round shapes through thin walls (2026-12-21, #457)
+
+Each shape was turned 12 seeded ways, sizes 0.1, 0.3 and 1 m, and thrown
+along x at 12, 30, 60 and 120 m/s with no gravity, 60 Hz, 4 sub-steps:
+1344 throws a wall, a case. The ellipsoid, the cylinder, the cone, the
+rounded box and the rounded cylinder took part, with a sphere and a hull
+box as yardsticks. The table counts the throws that end past the wall:
+
+| wall, throw | main | #457 |
+|---|---|---|
+| hull 2 cm, flat | 162 | 3 (cones) |
+| hull 2 cm, tumbling at 20 rad/s | 178 | 3 (cones) |
+| single-sided mesh sheet, flat | 18 | 0 |
+| mesh sheet, tumbling | 17 | 2 (cones) |
+
+Spheres and hull boxes pass none either way. Before the change, at 12 m/s
+alone, half the 0.1 m rounded boxes went through the hull wall.
+
+The cones that still pass do so at 30 to 60 m/s. Each touches at one point
+of its tip or rim and pivots its far side in within the step: 8 of 5376
+throws, left open on #457. `tests/test_thin_walls.ae` holds none of the
+others passing, at 216 throws a shape. With the change off it fails four
+checks: 61 rounded boxes, 34 rounded cylinders, 26 ellipsoids and 2
+cylinders through.
+
+The golden trace is bit for bit. Step cost, ms a step, the median of 3
+interleaved runs on main and on the branch (AVX2, -O2; this machine
+varied by up to 30% from run to run):
+
+| bench | main | branch |
+|---|---|---|
+| cylinder, rolling at 10 m/s (8 runs; 0.507 with #457 off) | 0.484 | 0.512 |
+| cylinder, spinning against the road | 0.581 | 0.557 |
+| ellipsoid, pile of 1024 | 2.540 | 2.420 |
+| cone, pile of 1024 | 2.760 | 2.587 |
+| rounded box, step | 0.415 | 0.339 |
+| custom cylinder, rolling | 0.887 | 0.882 |
+
+Giving a round shape's bounds the spin as well as the travel was measured
+first, and dropped. A wheel spinning at 200 rad/s reached 1.3 m and paired
+with its neighbours: 0.47 to 0.79 ms in "spinning against the road". The
+contact's reach takes the spin instead.

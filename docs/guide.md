@@ -225,6 +225,28 @@ convex shape; against a surface it ends a slop apart as before (#433). A
 sensor's sweep keeps Box3D's target, and so does `distance.time_of_impact`;
 `distance.time_of_impact_apart` is the sweep's.
 
+A shape the sweep stands in for with something larger reaches out like a
+field pair (#457). The ellipsoid sweeps as a polytope 7% wider than it,
+a rounded box or rounded cylinder as its sharp outline (up to 0.73 times
+the rounding past a corner), a cylinder as a prism and a cone as a
+pyramid, a custom shape as its hull grown by its gap. A stop could leave
+the shape farther off than the speculative distance, and the step after
+its contact held no point while its sweep, starting touching, was
+skipped: a rounded box thrown at 12 m/s at a 2 cm wall went through it
+half the time, and 162 of 1344 round throws at 12 to 120 m/s did. A pair
+with such a shape closing faster than the speculative distance and a
+step of push-out recover keeps points out to what it closes in the step
+and its spin sweeps, along its last normals, or at its bodies' relative
+speed while it has no manifold yet; such a shape travelling that fast
+has its bounds grown over its next step, so its pair exists the step
+before its sweep stops it. A wheel rolling or spinning in place keeps
+the speculative distance and its own bounds. Now none of 1344 such
+throws goes through a hull wall or a mesh sheet, but for a cone, which
+touches at one point of its tip or rim and can pivot its far side in at
+30 m/s and more (8 of 5376 throws, #457). A round side's one contact
+point is its support along the normal (#452), on the line of centres of
+a head-on impact.
+
 ### Retiring a sleeping island
 
 Debris that has come to rest still costs a body each: a sleeping island
