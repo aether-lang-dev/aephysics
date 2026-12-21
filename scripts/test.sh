@@ -3,6 +3,11 @@
 # ae: what CI runs, runnable anywhere ae is.
 #
 #   scripts/test.sh
+#
+# AE_TEST_SHARD=k/n runs part k of n (from 0): the module checks in part
+# 0, the tests whose place in tests/ is k modulo n, and the examples and
+# the golden trace in part n - 1. CI runs the Windows leg as two parts at
+# once: built one after another its tests took 38 of its 45 minutes.
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -11,6 +16,17 @@ cd "$root"
 export AETHER_AEPHYSICS_CFLAGS="${AETHER_AEPHYSICS_CFLAGS:-}"
 mkdir -p target
 failures=0
+shard="${AE_TEST_SHARD:-0/1}"
+part="${shard%/*}"
+parts="${shard#*/}"
+case "$part/$parts" in
+    *[!0-9/]* | /* | */) echo "AE_TEST_SHARD is k/n, got $shard"; exit 2 ;;
+esac
+if [ "$parts" -lt 1 ] || [ "$part" -ge "$parts" ]; then
+    echo "AE_TEST_SHARD is k/n with k < n, got $shard"
+    exit 2
+fi
+last=$((parts - 1))
 # The builds run AE_TEST_JOBS at a time (the machine's cores by default):
 # one at a time they were most of the Windows leg's 45 minutes, about a
 # minute a program. The programs then run one after another, in order, as
@@ -35,7 +51,9 @@ build_all() {
 # the checks of the modules importing it and the tests' builds take every
 # function of every imported module (aether#2613), and every module is
 # imported by one.
-for module in aephysics/*/module.ae; do
+checked=""
+[ "$part" -ne 0 ] || checked="$(ls aephysics/*/module.ae)"
+for module in $checked; do
     name="$(basename "$(dirname "$module")")"
     if ! AETHER_LIB_DIR="$root" ae check "$module" >"target/check_$name.log" 2>&1 || grep -q "warning\[" "target/check_$name.log"; then
         echo "FAIL  check $name"
@@ -50,7 +68,7 @@ done
 # catch that, and the Windows leg, where each build takes a minute, sets
 # it (#377).
 benches=""
-[ "${AE_TEST_SKIP_BENCH:-0}" = 1 ] || benches="$(ls bench/*.ae)"
+[ "${AE_TEST_SKIP_BENCH:-0}" = 1 ] || [ "$part" -ne 0 ] || benches="$(ls bench/*.ae)"
 [ -z "$benches" ] || build_all bench_ $benches
 for bench in $benches; do
     name="$(basename "$bench" .ae)"
@@ -60,8 +78,15 @@ for bench in $benches; do
         failures=$((failures + 1))
     fi
 done
-build_all "" tests/test_*.ae
+# This part's tests: every n-th from the k-th.
+tests=""
+index=0
 for test in tests/test_*.ae; do
+    [ $((index % parts)) -ne "$part" ] || tests="$tests $test"
+    index=$((index + 1))
+done
+[ -z "$tests" ] || build_all "" $tests
+for test in $tests; do
     name="$(basename "$test" .ae)"
     if [ ! -f "target/$name.built" ]; then
         echo "FAIL  $name (build)"
@@ -80,8 +105,10 @@ for test in tests/test_*.ae; do
 done
 # The examples the README and docs/guide.md point to, built and run, so
 # the documentation's programs keep working.
-build_all example_ examples/*.ae
-for example in examples/*.ae; do
+examples=""
+[ "$part" -ne "$last" ] || examples="$(ls examples/*.ae)"
+[ -z "$examples" ] || build_all example_ $examples
+for example in $examples; do
     name="$(basename "$example" .ae)"
     if [ ! -f "target/example_$name.built" ]; then
         echo "FAIL  example $name (build)"
@@ -102,11 +129,11 @@ done
 # The determinism scenes' every step against the golden trace: the same
 # bits on every platform and build (#125). A deliberate change of results
 # regenerates it with scripts/golden_trace.sh and says why in its commit.
-if ! scripts/golden_trace.sh check; then
+if [ "$part" -eq "$last" ] && ! scripts/golden_trace.sh check; then
     failures=$((failures + 1))
 fi
 if [ "$failures" -ne 0 ]; then
     echo "$failures failure(s)"
     exit 1
 fi
-echo "every test passed"
+if [ "$parts" -gt 1 ]; then echo "every test of part $part of $parts passed"; else echo "every test passed"; fi
