@@ -28,6 +28,7 @@ import aephysics.physics_world
 import aephysics.native
 import aephysics.joint_solver
 import aephysics.solver
+import aephysics.snapshot
 
 extern exit(code: int)
 extern calloc(count: int, size: int) -> ptr
@@ -2801,6 +2802,180 @@ test_kinematic_mesh_sweeps() {
     free(indices_block)
 }
 
+// A 1 kg box hung from a fixed point at 4 m, by a ball joint with a break
+// force of 30 N or by a weld with a break torque of 5 N m (#438).
+struct Hung {
+    world_id: WorldId
+    ceiling: BodyId
+    box: BodyId
+    joint: JointId
+}
+
+var g_break_cube: ptr = null
+
+hang_breakable(weld: bool, world_id: WorldId) -> Hung {
+    if g_break_cube == null { g_break_cube = hull.make_box_hull(0.5, 0.5, 0.5) as ptr }
+    cdef = dynamics.default_body_def()
+    cdef.position = math.vec3(0.0, 5.0, 0.0)
+    ceiling = dynamics.create_body(world_id, &cdef)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.0, 4.0, 0.0)
+    box = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    sdef.density = 1.0
+    dynamics.create_hull_shape(box, &sdef, g_break_cube as *HullData)
+    joint = dynamics.null_joint_id()
+    if weld {
+        wdef = dynamics.default_weld_joint_def()
+        wdef.base.body_id_a = ceiling
+        wdef.base.body_id_b = box
+        wdef.base.local_frame_a.p = math.vec3(0.0, 0.0 - 1.0, 0.0)
+        wdef.base.break_torque = 5.0
+        wdef.base.user_data = g_break_cube
+        joint = dynamics.create_weld_joint(world_id, &wdef)
+    } else {
+        sdef2 = dynamics.default_spherical_joint_def()
+        sdef2.base.body_id_a = ceiling
+        sdef2.base.body_id_b = box
+        sdef2.base.local_frame_a.p = math.vec3(0.0, 0.0 - 1.0, 0.0)
+        sdef2.base.break_force = 30.0
+        sdef2.base.user_data = g_break_cube
+        joint = dynamics.create_spherical_joint(world_id, &sdef2)
+    }
+    return Hung { world_id: world_id, ceiling: ceiling, box: box, joint: joint }
+}
+
+// Steps the hung box `steps` times, pushed each step by `force` and
+// turned by `torque`: the step its joint broke (-1 if it held) and that
+// step's break event.
+struct BreakRun {
+    step: int
+    event: JointBreakEvent
+}
+
+push_until_break(h: Hung, force: Vec3, torque: Vec3, steps: int) -> BreakRun {
+    run = BreakRun { step: 0 - 1, event: JointBreakEvent { joint_id: dynamics.null_joint_id(), user_data: null, body_id_a: h.box, body_id_b: h.box, force: 0.0, torque: 0.0 } }
+    i = 0
+    while i < steps && run.step < 0 {
+        dynamics.body_apply_force_to_center(h.box, force, true)
+        dynamics.body_apply_torque(h.box, torque, true)
+        physics_world.step(h.world_id, 1.0 / 60.0, 4)
+        if physics_world.joint_break_event_count(h.world_id) > 0 {
+            run.step = i
+            run.event = physics_world.joint_break_event(h.world_id, 0)
+        }
+        i = i + 1
+    }
+    return run
+}
+
+broken_world() -> WorldId {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - 10.0, 0.0)
+    return dynamics.create_world(&wdef)
+}
+
+// Joints that break by themselves (#438, PhysX's PxJoint::setBreakForce,
+// Unity's breakForce): past its break force or torque after a step's solve,
+// a joint is destroyed at the step's end and reported, its bodies collide
+// again, and a world restored from a snapshot breaks it the same.
+test_joint_breaks() {
+    // A ball joint at 30 N holds the box's own 10 N for a second, then a
+    // 40 N pull down (50 N on the joint) breaks it at once.
+    world_id = broken_world()
+    h = hang_breakable(false, world_id)
+    held = push_until_break(h, math.vec3_zero(), math.vec3_zero(), 60)
+    ensure("breaks: the box's weight alone does not break 30 N", held.step < 0 && dynamics.joint_is_valid(h.joint))
+    data, size = snapshot.save_world(world_id)
+    pulled = push_until_break(h, math.vec3(0.0, 0.0 - 40.0, 0.0), math.vec3_zero(), 10)
+    ensure("breaks: a 40 N pull breaks it on the first step (${pulled.step})", pulled.step == 0)
+    e = pulled.event
+    ensure("breaks: the event names the joint, its bodies and its user data",
+           e.joint_id.index1 == h.joint.index1 && e.joint_id.generation == h.joint.generation && e.user_data == g_break_cube &&
+           e.body_id_a.index1 == h.ceiling.index1 && e.body_id_b.index1 == h.box.index1)
+    small("breaks: at the force that broke it, about 50 N (${e.force})", e.force - 50.0, 2.0)
+    ensure("breaks: the joint is gone and the box free", dynamics.joint_is_valid(h.joint) == false && dynamics.body_get_joint_count(h.box) == 0)
+    i = 0
+    while i < 30 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        i = i + 1
+    }
+    ensure("breaks: no break events once nothing breaks", physics_world.joint_break_event_count(world_id) == 0)
+    ensure("breaks: the box falls (${dynamics.body_get_position(h.box).y} m)", dynamics.body_get_position(h.box).y < 3.0)
+    // Rewound to before the pull (its breakable joint back, counted
+    // again), the world breaks the joint the same.
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - 10.0, 0.0)
+    ensure("breaks: the world rewound", snapshot.restore_world(world_id, &wdef, data, size))
+    snapshot.free_snapshot(data, size)
+    ensure("breaks: the joint back", dynamics.joint_is_valid(h.joint))
+    reborn = push_until_break(h, math.vec3(0.0, 0.0 - 40.0, 0.0), math.vec3_zero(), 10)
+    ensure("breaks: a rewound world breaks it the same (${reborn.step})", reborn.step == 0 && reborn.event.force == e.force)
+    dynamics.destroy_world(world_id)
+
+    // A weld at 5 N m holds a 3 N m turn and breaks under 8.
+    world_id = broken_world()
+    h = hang_breakable(true, world_id)
+    turned = push_until_break(h, math.vec3_zero(), math.vec3(0.0, 0.0, 3.0), 30)
+    ensure("breaks: a weld at 5 N m holds 3 (${turned.step})", turned.step < 0)
+    twisted = push_until_break(h, math.vec3_zero(), math.vec3(0.0, 0.0, 8.0), 10)
+    ensure("breaks: and breaks under 8 (${twisted.event.torque} N m at step ${twisted.step})", twisted.step >= 0 && twisted.step < 3 && twisted.event.torque > 5.0)
+    dynamics.destroy_world(world_id)
+
+    // Two overlapping boxes welded apart from collision: broken, they
+    // touch and push apart.
+    zdef = dynamics.default_world_def()
+    zdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&zdef)
+    adef = dynamics.default_body_def()
+    anchor = dynamics.create_body(world_id, &adef)
+    sdef = dynamics.default_shape_def()
+    sdef.enable_contact_events = true
+    dynamics.create_hull_shape(anchor, &sdef, g_break_cube as *HullData)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(0.8, 0.0, 0.0)
+    part = dynamics.create_body(world_id, &bdef)
+    sdef.density = 1.0
+    dynamics.create_hull_shape(part, &sdef, g_break_cube as *HullData)
+    wdef2 = dynamics.default_weld_joint_def()
+    wdef2.base.body_id_a = anchor
+    wdef2.base.body_id_b = part
+    wdef2.base.local_frame_a.p = math.vec3(0.8, 0.0, 0.0)
+    bolt = dynamics.create_weld_joint(world_id, &wdef2)
+    touched = 0
+    i = 0
+    while i < 10 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        touched = touched + physics_world.contact_begin_event_count(world_id)
+        i = i + 1
+    }
+    ensure("breaks: welded, the overlapping pair never touches", touched == 0)
+    dynamics.joint_set_break_thresholds(bolt, 1.0, math.MAX_FLOAT)
+    force, torque = dynamics.joint_get_break_thresholds(bolt)
+    ensure("breaks: the thresholds set", force == 1.0 && torque == math.MAX_FLOAT)
+    dynamics.joint_set_break_thresholds(bolt, 0.0 - 1.0, 1.0)
+    force, torque = dynamics.joint_get_break_thresholds(bolt)
+    ensure("breaks: a negative threshold ignored", force == 1.0 && torque == math.MAX_FLOAT)
+    pushed = Hung { world_id: world_id, ceiling: anchor, box: part, joint: bolt }
+    snapped = push_until_break(pushed, math.vec3(5.0, 0.0, 0.0), math.vec3_zero(), 5)
+    ensure("breaks: a 5 N push breaks a 1 N bolt (${snapped.step})", snapped.step == 0)
+    i = 0
+    while i < 10 {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        touched = touched + physics_world.contact_begin_event_count(world_id)
+        i = i + 1
+    }
+    ensure("breaks: broken, the pair touches (${touched} begin events)", touched > 0)
+    ensure("breaks: and is pushed apart (${dynamics.body_get_position(part).x} m)", dynamics.body_get_position(part).x > 0.95)
+    wdef2.base.break_force = 0.0 - 1.0
+    ensure("breaks: a def with a negative break force is refused", dynamics.create_weld_joint(world_id, &wdef2).index1 == 0)
+    dynamics.destroy_world(world_id)
+    hull.destroy_hull(g_break_cube as *HullData)
+    g_break_cube = null
+}
+
 main() {
     dynamics.reserve_scratch()
     before = basics.alloc_count()
@@ -2833,6 +3008,7 @@ main() {
     test_compliant_impact()
     test_rest_offset()
     test_joint_springs_and_locks()
+    test_joint_breaks()
     test_parallel_bookkeeping()
     test_continuous_move_event()
     test_continuous_gravity()
