@@ -4260,3 +4260,63 @@ figure loses 1 and 22 (Box3D 1 and 24); #204 stays for the extra bones'
 sake (they overrun by up to 1.19 rad without it). The determinism scene's
 ragdolls sleep at step 271 counted from 0, the reference's test 273 (single)
 and 274 (double); main 258.
+
+## Rigid sweep stops (2026-12-21, #446)
+
+The continuous sweep stops a body at its time of impact and keeps its
+velocity, so the next step's contact takes the impact. Box3D's target ends
+a rounded pair a slop deep. There the contact is soft and lets a share of
+the closing speed in, where a pair with no radius ends a slop apart and its
+speculative contact stops it rigidly. Against a mesh or a height field
+every pair ended where the contact, having taken the surface's 5 mm rest
+offset off the gap, read none or less, so it was soft for every shape. Now
+a body's sweep ends a slop apart at a convex shape, and a slop past the
+rest offset at a surface's triangles (a moving mesh: its own rest offset at
+a convex shape). Sensors, the core spheres that stand in for a body
+already in contact, and `distance.time_of_impact` keep Box3D's target.
+
+`tests/test_impact_response.ae` with the impact response off, a body of
+radius 0.25 m thrown along x with no gravity, 40 steps at 60 Hz: how far it
+came past touching at its deepest, in mm (a mesh's rest offset is 5 mm, so
+-5 is where it rests). 4 sub-steps / 1 sub-step:
+
+| body at | speed | main | #446 |
+|---|---|---|---|
+| sphere, hull wall | 120 m/s | 20.1 / 108.7 | 0.0 / 0.0 |
+| sphere, hull wall | 400 m/s | 60.4 / through the wall | 0.0 / 0.0 |
+| sphere, mesh wall | 120 m/s | 18.0 / 108.0 | -5.0 / -5.0 |
+| sphere, mesh wall | 400 m/s | 58.3 / 125.0 | -5.0 / -5.0 |
+| sphere, height field | 400 m/s | 58.3 / 125.0 | -5.0 / -5.0 |
+| capsule, hull wall | 400 m/s | 60.5 / through the wall | -1.0 / -0.9 |
+| box mesh, static ball | 120 m/s | 18.0 / 108.0 | -5.0 / -5.0 |
+
+The capsule lying on a height field used to leave it at 1.4 m/s from
+400 m/s (4 sub-steps) and now leaves at 0.2, as at a hull wall. The test
+counts 205 checks: main fails 73 of them.
+
+The determinism scenes whose sweeps meet a mesh or a rounded body change
+(ragdolls, mesh drop, fast parts). The golden trace was written again
+(1333 steps, 1346 before). Measured over more runs than the one scene, main
+against #446 (deepest contact with the ground in mm):
+
+| scene | sleep step | mean of each step's deepest | steps past 20 mm |
+|---|---|---|---|
+| 400 slats on a wave mesh, 6 seeds | 214.7 / 213.8 | 2.07 / 2.01 | 24 / 20 |
+| 8 ragdolls dropped from 6 to 22 m | 324.3 / 310.2 | 2.85 / 2.10 | 40 / 39 |
+
+The worst single contact varies from run to run either way (slats 31 to 47
+mm on main, 30 to 71 on the branch, one seed). Ragdolls dropped from 27 m
+or more never sleep in 3000 steps on main or on the branch.
+
+A moving mesh against a surface still ends a slop apart: a rest offset
+further out was mixed for a box mesh landing on a corner, where #431's
+field reach keys on where the sweep ends (on a grid mesh 17 to 55 mm at
+20 m/s and 82 to 129 at 640; on a height field 57 to 32 at 320 m/s and 67
+to 18 spinning at 160), which #433 takes up.
+
+`bench/circuit_cars.ae` (24 cars of 100 parts with wheels on 9 meshes,
+AVX2, 600 steps, interleaved): step 3.43 to 3.53 ms on main, 3.32 to 3.36
+ms on #446, the same hash.
+
+A custom ball stopped this way shows its contact point 4 mm off the line
+of centres (#452): the impact spins it at 5 rad/s and lets it 0.7 mm in.

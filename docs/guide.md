@@ -208,6 +208,23 @@ body's `max_contact_impulse` caps the impulse. The impact raises its hit
 event in the step it happens, at its approach speed, with a null contact
 id, as it has no contact yet (`tests/test_impact_response.ae`).
 
+The sweep ends every body a slop short of touching, rounded or not, so the
+next step's contact is speculative and stops it rigidly where it touches
+(#446). Box3D ends a rounded pair (a sphere, a capsule, anything with a
+radius) a slop deep instead, where the contact is soft and lets a share of
+the closing speed in: a 0.25 m sphere thrown at a 2 cm wall sank 2 cm past
+its face at 120 m/s and 6 cm at 400 m/s, and with one sub-step at 400 m/s
+went through the wall. Now the sphere stops at the wall at rest at 30 to
+400 m/s, with 4 sub-steps or 1, as a box does. Against a mesh or a height
+field the sweep ends a slop past the surface's rest offset, which its
+contact takes off the gap (`shape_set_rest_offset`, 5 mm by default), so
+there too the contact is speculative: a sphere that sank 18 mm past a mesh
+wall's face at 120 m/s and 108 mm with one sub-step stops 5 mm short of
+it, where it rests. A moving mesh ends past its own rest offset against a
+convex shape; against a surface it ends a slop apart as before (#433). A
+sensor's sweep keeps Box3D's target, and so does `distance.time_of_impact`;
+`distance.time_of_impact_apart` is the sweep's.
+
 ### Retiring a sleeping island
 
 Debris that has come to rest still costs a body each: a sleeping island
