@@ -35,16 +35,25 @@ last=$((parts - 1))
 jobs="${AE_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
 # build_all PREFIX SOURCE...: each SOURCE built into target/PREFIX<name>,
 # its log beside it, and target/PREFIX<name>.built made when it built.
+# It prints how long the builds took, in all and the slowest, which is
+# most of a leg's time: what a CI change to the builds is measured by.
 build_all() {
     prefix="$1"
     shift
+    started=$(date +%s)
     for source in "$@"; do
-        rm -f "target/$prefix$(basename "$source" .ae).built"
+        rm -f "target/$prefix$(basename "$source" .ae).built" "target/$prefix$(basename "$source" .ae).secs"
         printf '%s\n' "$source"
     done | AETHER_LIB_DIR="$root" xargs -P "$jobs" -I{} sh -c '
         name="$(basename "$1" .ae)"
+        from=$(date +%s)
         if ae build "$1" -o "target/$2$name" >"target/$2$name.log" 2>&1; then : >"target/$2$name.built"; fi
+        echo "$(( $(date +%s) - from )) $name" >"target/$2$name.secs"
     ' sh {} "$prefix"
+    secs="$(for source in "$@"; do cat "target/$prefix$(basename "$source" .ae).secs" 2>/dev/null; done | sort -rn)"
+    kind="${prefix%_}"
+    echo "built $# ${kind:-test} programs in $(( $(date +%s) - started )) s, $jobs at a time;" \
+        "$(echo "$secs" | awk '{ s += $1 } END { print s }') s of builds, the slowest: $(echo "$secs" | head -3 | awk '{ printf "%s%s %d s", (NR > 1 ? ", " : ""), $2, $1 }')"
 }
 # Every module checked whole first, and a warning fails it too. A module
 # checked on its own once passed what a program importing it was refused
@@ -54,6 +63,7 @@ build_all() {
 # imported by one.
 checked=""
 [ "$part" -ne 0 ] || checked="$(ls aephysics/*/module.ae)"
+started=$(date +%s)
 for module in $checked; do
     name="$(basename "$(dirname "$module")")"
     if ! AETHER_LIB_DIR="$root" ae check "$module" >"target/check_$name.log" 2>&1 || grep -q "warning\[" "target/check_$name.log"; then
@@ -62,6 +72,7 @@ for module in $checked; do
         failures=$((failures + 1))
     fi
 done
+[ -z "$checked" ] || echo "checked $(echo "$checked" | wc -l | tr -d ' ') modules in $(( $(date +%s) - started )) s"
 # The benchmarks are built, not run (scripts/bench.sh runs them against
 # the reference): nothing else builds them, so an API change could leave
 # one behind unseen (bench/broad_phase.ae was, past AABBf).

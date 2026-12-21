@@ -159,6 +159,20 @@ checks the modules, part 2 runs the examples and the golden trace, and
 each builds every other test (and on Linux every other bench). The same
 variable splits a local run: `AE_TEST_SHARD=0/2 scripts/test.sh`.
 
+`scripts/test.sh` prints how long the module checks and each batch of
+builds took, the builds' seconds added up and the three slowest:
+`built N test programs in T s, 4 at a time; S s of builds, the slowest:
+...`. The builds are most of every leg, so a change to them is
+measured by these lines, run against run.
+
+On Windows, ae compiles the Aether runtime itself (the release's
+`libaether.a` is built against an older mingw-w64 than the runner's gcc,
+aether#4156), about 140 core-seconds each time, and until aether#4155 once
+per set of imports. The Windows job keeps the runtime archives in
+`AETHER_CACHE_DIR` from one run to the next with `actions/cache`: it
+prints how many it restored, used and built, and saves them when it built
+one.
+
 CI installs one Aether release, pinned in the workflow's `env`. Moving the
 pin is a pull request of its own, green on every job.
 
