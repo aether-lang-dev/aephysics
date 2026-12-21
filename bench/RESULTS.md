@@ -4530,6 +4530,21 @@ face of the cells within one cell of the box: it asked for 4,023
 triangles a step thrown and cost 30% more, 1.52 ms. So a query should be
 tight. The mesh takes 486,912 bytes, the source's block 128 bytes.
 
+PhysX 5.13 on the same scenes (`bench/triangle_source_physx.cpp`, the
+same triangles cooked as a `PxTriangleMesh`, the wheels its convex core
+cylinder; CPU, one thread, MSVC /O2), ms a step over 3 rounds:
+
+| scene | PhysX, its default (TGS, 1 step, 4/1 iterations) | PhysX at the aephysics budget (4 sub-steps, 1/1) |
+|---|---|---|
+| dropped, at rest | 1.87 / 1.92 / 2.11 | 9.50 / 9.71 / 9.74 |
+| thrown across the cells | 1.24 / 1.68 / 1.71 | 4.49 / 5.81 / 6.32 |
+
+So aephysics' source, and its mesh, run the resting heap 5 times faster
+than PhysX's mesh at PhysX's own setting, and the thrown one about 1.4
+times faster. The bodies stand at 0.653 and 0.342 m on average in PhysX
+(0.643 and 0.347 at the aephysics budget), against aephysics' 0.660 and
+0.366 m: the heaps settle differently, as two engines' do.
+
 The mean heights the bodies stand at are the mesh's to the printed digit
 for the mirror (0.659713 m dropped, 0.366141 m thrown). The voxel source
 gives 0.65737 and 0.364276 m: the same triangles with vertex ids and edge
