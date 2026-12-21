@@ -3067,6 +3067,13 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Travel speculation** (`enable_travel_speculation`): the same for every
   moving body, for fast dynamic bodies below Box3D's continuous threshold,
   such as a car.
+- **Fast links.** An articulation's link is not swept: stopped alone at its
+  time of impact it would come off its neighbours. A link fast enough that a
+  body would be swept has its contacts reach out over its travel in the step
+  instead, against static and kinematic bodies, and against any body when it
+  is a bullet, as PhysX's articulations take speculative contacts (#472).
+  `enable_continuous` turns it off with the sweeps. A link given its speed
+  within a step of a wall may still pass it on that first step.
 - **Compliant materials** (`contact_hertz`, `contact_damping_ratio` on a
   `SurfaceMaterial`): a surface with its own contact spring that a body
   sinks into and bounces off as its frequency and ratio say, as PhysX's
