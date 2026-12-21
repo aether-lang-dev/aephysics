@@ -4296,7 +4296,8 @@ counts 205 checks: main fails 73 of them.
 
 The determinism scenes whose sweeps meet a mesh or a rounded body change
 (ragdolls, mesh drop, fast parts). The golden trace was written again
-(1333 steps, 1346 before). Measured over more runs than the one scene, main
+(1351 steps on the calves of #456, 1359 before: the ragdolls sleep at
+step 296 against 272, the mesh drop at 187 against 219). Measured over more runs than the one scene, main
 against #446 (deepest contact with the ground in mm):
 
 | scene | sleep step | mean of each step's deepest | steps past 20 mm |
