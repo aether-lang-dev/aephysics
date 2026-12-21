@@ -18,8 +18,8 @@ the same machine, aephysics' time per step over Box3D's (`e77352c`):
 | large pyramid: 5,050 boxes | 1.04x | [2026-11-20](#hot-and-cold-paths-and-the-layout-2026-11-20) |
 | many pyramids: 10,780 boxes | 1.16x | [2026-10-09](#the-collide-pass-as-the-reference-keeps-it-2026-10-09-121) |
 | joint grid: 10,000 spheres on 19,800 joints | 0.84x | [2026-11-20](#hot-and-cold-paths-and-the-layout-2026-11-20) |
-| junkyard, washer, spinner, sleep, trees, large world | 1.04x to 1.21x | [the suite](#suite-the-references-benchmark-suite) |
-| convex pile: 5,120 hulls | 1.21x, then 1.19x with the wide separating axis test | [the suite](#suite-the-references-benchmark-suite), [2026-10-20](#the-references-wide-sat-the-lanes-transposed-the-width-at-run-time-2026-10-20-150-121-156) |
+| junkyard, washer, spinner, sleep, trees, large world | 0.95x to 1.26x (the spinner 1.08x after #463, trees100 the widest) | [2026-12-21](#rooms-only-off-the-mesh-and-the-suite-again-2026-12-21-463) |
+| convex pile: 5,120 hulls | 1.04x | [2026-12-21](#rooms-only-off-the-mesh-and-the-suite-again-2026-12-21-463) |
 | rain: 300 ragdolls on meshes | 0.89x (was 1.05x before the joint and body lanes) | [human](#human) |
 
 Vehicles have no Box3D counterpart; against Jolt's VehicleConstraint at
@@ -4560,3 +4560,61 @@ it every step: with the edge flags, it rose 0.03 mm and turned at
 
 The golden trace is bit for bit, and every module checks with no warning
 on Aether 0.1011.0.
+
+## Rooms only off the mesh, and the suite again (2026-12-21, #463)
+
+Box3D's suite on main 6fc8a70 (Aether 0.1011.0), against Box3D
+`e77352c` built with AVX2, one thread, the better of two alternated runs
+(the machine was busy with other work, so read the ratios), ms per step:
+
+| scene | aephysics | Box3D | step ratio | collide ratio |
+|---|---|---|---|---|
+| convex_pile | 9.485 | 9.141 | 1.04 | 1.07 |
+| junkyard | 19.65 | 19.39 | 1.01 | 1.01 |
+| large_world | 0.01004 | 0.00921 | 1.09 | 1.04 |
+| sleep | 1.765 | 1.839 | 0.96 | 1.05 |
+| spinner | 3.51 | 3.157 | 1.11 | 1.46 |
+| trees25 | 1.193 | 1.25 | 0.95 | 0.92 |
+| trees50 | 0.5905 | 0.5246 | 1.13 | 1.10 |
+| trees100 | 0.3775 | 0.2991 | 1.26 | 1.31 |
+| washer | 14.98 | 15.2 | 0.99 | 0.96 |
+
+The SAT runs are past the reference now (complex/complex 0.862 us
+against 0.949, cylinder/cylinder 1.315 against 1.407); GJK is 1.12x cold
+and 1.16x warm.
+
+The spinner's collide pass was the widest gap. Sampled, ours spent
+11.7% in the room walk (`query_mesh_room_on`) and 4.6% in the plain one;
+Box3D 6.0% in `b3QueryMesh` and 4.2% in its triangle test. A room (#388)
+was tried at every walk, and until a triangle meets the query its walk
+visits every node in the room, which is the query box stretched 32 moves
+ahead and 5 cm all round. A sphere on the cylinder's wall finds triangles
+at every walk, so it proved nothing and paid the wider walk each time.
+A room is now tried only after a walk that found no triangles.
+
+Pinned to one core, high priority, three alternated rounds, ms per step
+(best; collide best), before / after / Box3D:
+
+| scene | before | after | Box3D |
+|---|---|---|---|
+| spinner | 3.511 (1.472) | 3.311 (1.303) | 3.062 (0.962) |
+| trees50 | 0.586 (0.338) | 0.580 (0.332) | 0.511 (0.301) |
+| trees100 | 0.371 (0.146) | 0.365 (0.141) | 0.292 (0.111) |
+| junkyard | 19.42 (10.79) | 19.33 (10.76) | 19.33 (10.83) |
+
+`bench/circuit_cars.ae`, where the rooms pay, before / after, best of
+three, the hash the same in every row:
+
+| setting | before | after |
+|---|---|---|
+| default | 0.00764 | 0.00774 |
+| PARTS=36 MESHES=9 | 0.2512 | 0.2464 |
+| WHEELS=1 | 0.0624 | 0.0608 |
+| WHEELS=1 PARTS=36 MESHES=9 CARS=40 | 1.581 | 1.545 |
+| WALL=3 | 0.01016 | 0.01025 |
+
+Every result is the same: the spinner's height sum, contacts and motor
+angle, the cars' hashes, the golden trace. tests/test_mesh_contact.ae's
+room refresh checks that no room is proved from the mesh. Against the old
+code, 2 and 4 walks from the mesh proved one, as the box left it.
+
