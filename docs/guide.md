@@ -3193,7 +3193,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   stretched along the shape's motion, and while the shape's next boxes stay
   inside it the walk is skipped, with the same result bit for bit. Ten
   37-shape cars over nine circuit-wide meshes: collide 0.33 ms a step to
-  0.27, the step 10% cheaper; 24 cars 0.81 to 0.66.
+  0.27, the step 10% cheaper; 24 cars 0.81 to 0.66. A room is tried only
+  after a walk that found nothing (#463): a shape on the mesh proves no
+  room, and the room's wider walk cost it more than the walk itself.
+  Box3D's spinner (1,500 spheres in a cylinder mesh): collide 1.47 ms to
+  1.30, the step 3.51 to 3.31 (Box3D 3.06).
 - **Fast cars over fixed meshes** (#406). A fixed mesh (on a static
   body) with no rotation keeps its proven empty rooms in the world, so a
   far part's contact skips the move into the mesh's frame. A fast shape
