@@ -226,6 +226,15 @@ convex shape; against a surface it ends a slop apart as before (#433). A
 sensor's sweep keeps Box3D's target, and so does `distance.time_of_impact`;
 `distance.time_of_impact_apart` is the sweep's.
 
+A pair that starts the step within a contact's reach (the 2 cm speculative
+distance) stops where Box3D stops it, a slop deep (#467). Its contact was
+in the step's solve and took the closing speed along its normal, so what
+is left is a turn or a slide that dips, which the contact after takes
+softly. Stopped a slop apart, a ragdoll's calf sliding 6 m/s over the
+ground as a car struck the figure dipped toward it while turning, and was
+held for the rest of the step: the car drove 6.4 cm into the held calf,
+and 3.6 cm with the pair stopped a slop deep, as before #446.
+
 A shape the sweep stands in for with something larger reaches out like a
 field pair (#457). The ellipsoid sweeps as a polytope 7% wider than it,
 a rounded box or rounded cylinder as its sharp outline (up to 0.73 times
