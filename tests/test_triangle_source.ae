@@ -1,0 +1,922 @@
+// Triangle sources (#445, part B1): a static surface whose triangles the
+// program gives on demand, through a query and a triangle function it
+// registers under a type id.
+// - A source that hands back a mesh's own triangles (the mirror) steps
+//   bit for bit as the mesh: a box sliding across its edges, a capsule,
+//   a ball, a cylinder, a pile of hull boxes, a bullet at 150 m/s, with 1
+//   and 4 workers; its rays, casts, overlaps and mover planes are the
+//   mesh's. The same with the indices given backwards and twice each.
+// - A voxel ground (columns of cells, the faces between solid and empty,
+//   their edge flags from the cells around) rests a box, a wheel and a
+//   capsule at the depths a mesh of the same triangles gives, a box slides
+//   across its cells without a bump (with the flags dropped, it bumps),
+//   its tops give their material to a ray, and a ray across the whole
+//   ground (past the slot's indices) hits where the mesh's does.
+// - A snapshot steps on as the world it was saved from and loads only
+//   while the type is registered; a recording replays every frame.
+// - A type out of range, one not registered, a box that is not one and a
+//   body that is not static are refused; a shape reads its block back.
+
+extern exit(code: int)
+extern floor(x: float) -> float
+extern sin(x: float) -> float
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.mesh
+import aephysics.distance
+import aephysics.manifold
+import aephysics.shape
+import aephysics.triangle_source
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.snapshot
+import aephysics.recording
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("triangle_source: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+close(name: string, value: float, expected: float, tolerance: float) {
+    ensure("${name} (${value} against ${expected})", math.abs_float(value - expected) <= tolerance)
+}
+
+const STEP = 0.016666666666666666
+
+const TYPE_MIRROR = 1
+const TYPE_BACKWARDS = 2
+const TYPE_VOXEL = 3
+const TYPE_RIDGES = 4
+
+// --- the mirror: a mesh's own triangles ----------------------------------------------------
+
+struct MirrorParams {
+    data: ptr
+}
+
+struct Collect {
+    out: ptr
+    capacity: int
+    count: int
+}
+
+collect_index(a: Vec3, b: Vec3, c: Vec3, index: int, context: ptr) -> bool {
+    k = context as *Collect
+    if k.count < k.capacity { (k.out as int[])[k.count] = index }
+    k.count = k.count + 1
+    return true
+}
+
+mirror_query(bounds: AABB, params: ptr, out: ptr, capacity: int) -> int {
+    p = params as *MirrorParams
+    k = Collect { out: out, capacity: capacity, count: 0 }
+    mesh.query_mesh(mesh.mesh(p.data as *MeshData, math.vec3_one()), bounds, collect_index, (&k) as ptr)
+    return k.count
+}
+
+// Every index forwards, then backwards again: out of order and twice.
+backwards_query(bounds: AABB, params: ptr, out: ptr, capacity: int) -> int {
+    n = mirror_query(bounds, params, out, capacity)
+    if 2 * n > capacity { return 2 * n }
+    items = out as int[]
+    i = 0
+    while i < n {
+        items[n + i] = items[n - 1 - i]
+        i = i + 1
+    }
+    i = 0
+    while i < n / 2 {
+        swap = items[i]
+        items[i] = items[n - 1 - i]
+        items[n - 1 - i] = swap
+        i = i + 1
+    }
+    return 2 * n
+}
+
+mirror_triangle(index: int, params: ptr, out: ptr) -> bool {
+    p = params as *MirrorParams
+    m = p.data as *MeshData
+    if index < 0 || index >= m.triangle_count { return false }
+    t = mesh.get_mesh_triangle(mesh.mesh(m, math.vec3_one()), index)
+    o = out as *SourceTriangle
+    o.v1 = t.v1
+    o.v2 = t.v2
+    o.v3 = t.v3
+    o.i1 = t.i1
+    o.i2 = t.i2
+    o.i3 = t.i3
+    o.flags = t.flags
+    o.material = mesh.mesh_material_indices(m)[index]
+    return true
+}
+
+// --- the voxel ground ---------------------------------------------------------------------
+
+const NX = 48
+const NY = 8
+const NZ = 48
+const CELL = 0.5
+// The plateau's columns, its top at y = 0: x below PLATEAU_X; terraces past it.
+const PLATEAU = 3
+const PLATEAU_X = 28
+
+struct VoxelParams {
+    origin: Vec3
+    cell: float
+    nx: int
+    ny: int
+    nz: int
+}
+
+voxel_params() -> VoxelParams {
+    return VoxelParams { origin: math.vec3(0.0 - 0.5 * CELL * (NX as float), 0.0 - CELL * (PLATEAU as float), 0.0 - 0.5 * CELL * (NZ as float)),
+                         cell: CELL, nx: NX, ny: NY, nz: NZ }
+}
+
+column_height(x: int, z: int) -> int {
+    if x < PLATEAU_X { return PLATEAU }
+    return PLATEAU + 1 + ((x - PLATEAU_X) / 5) % 3 + (z / 16) % 2
+}
+
+solid(p: *VoxelParams, x: int, y: int, z: int) -> bool {
+    if x < 0 || y < 0 || z < 0 || x >= p.nx || y >= p.ny || z >= p.nz { return false }
+    return y < column_height(x, z)
+}
+
+// Along axis k (0 x, 1 y, 2 z).
+unit(k: int) -> Vec3 {
+    if k == 0 { return math.vec3(1.0, 0.0, 0.0) }
+    if k == 1 { return math.vec3(0.0, 1.0, 0.0) }
+    return math.vec3(0.0, 0.0, 1.0)
+}
+
+struct Cell3 {
+    x: int
+    y: int
+    z: int
+}
+
+step3(c: Cell3, k: int, s: int) -> Cell3 {
+    if k == 0 { return Cell3 { x: c.x + s, y: c.y, z: c.z } }
+    if k == 1 { return Cell3 { x: c.x, y: c.y + s, z: c.z } }
+    return Cell3 { x: c.x, y: c.y, z: c.z + s }
+}
+
+coord(c: Cell3, k: int) -> int {
+    if k == 0 { return c.x }
+    if k == 1 { return c.y }
+    return c.z
+}
+
+solid3(p: *VoxelParams, c: Cell3) -> bool { return solid(p, c.x, c.y, c.z) }
+
+lattice_point(p: *VoxelParams, c: Cell3) -> Vec3 {
+    return math.add(p.origin, math.mul_sv(p.cell, math.vec3(c.x as float, c.y as float, c.z as float)))
+}
+
+lattice_id(c: Cell3) -> int { return (c.x * (NY + 1) + c.y) * (NZ + 1) + c.z }
+
+// Face direction d: 0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z.
+face_sign(d: int) -> int {
+    if d % 2 == 0 { return 1 }
+    return 0 - 1
+}
+
+// Whether a face's square meets the box: the query sends only those, so
+// the engine asks for no triangle it would throw away.
+face_meets(p: *VoxelParams, x: int, y: int, z: int, d: int, bounds: AABB) -> bool {
+    lower = lattice_point(p, Cell3 { x: x, y: y, z: z })
+    upper = lattice_point(p, Cell3 { x: x + 1, y: y + 1, z: z + 1 })
+    k = d / 2
+    if face_sign(d) > 0 {
+        if k == 0 { lower.x = upper.x } else if k == 1 { lower.y = upper.y } else { lower.z = upper.z }
+    } else {
+        if k == 0 { upper.x = lower.x } else if k == 1 { upper.y = lower.y } else { upper.z = lower.z }
+    }
+    return math.aabb_overlaps(bounds, AABB { lower: lower, upper: upper })
+}
+
+voxel_query(bounds: AABB, params: ptr, out: ptr, capacity: int) -> int {
+    p = params as *VoxelParams
+    items = out as int[]
+    x0 = math.max_int(floor((bounds.lower.x - p.origin.x) / p.cell) as int - 1, 0)
+    x1 = math.min_int(floor((bounds.upper.x - p.origin.x) / p.cell) as int + 1, p.nx - 1)
+    y0 = math.max_int(floor((bounds.lower.y - p.origin.y) / p.cell) as int - 1, 0)
+    y1 = math.min_int(floor((bounds.upper.y - p.origin.y) / p.cell) as int + 1, p.ny - 1)
+    z0 = math.max_int(floor((bounds.lower.z - p.origin.z) / p.cell) as int - 1, 0)
+    z1 = math.min_int(floor((bounds.upper.z - p.origin.z) / p.cell) as int + 1, p.nz - 1)
+    count = 0
+    x = x0
+    while x <= x1 {
+        y = y0
+        while y <= y1 {
+            z = z0
+            while z <= z1 {
+                if solid(p, x, y, z) {
+                    d = 0
+                    while d < 6 {
+                        n = step3(Cell3 { x: x, y: y, z: z }, d / 2, face_sign(d))
+                        if solid3(p, n) == false && face_meets(p, x, y, z, d, bounds) {
+                            face = ((x * p.ny + y) * p.nz + z) * 6 + d
+                            if count + 2 <= capacity {
+                                items[count] = 2 * face
+                                items[count + 1] = 2 * face + 1
+                            }
+                            count = count + 2
+                        }
+                        d = d + 1
+                    }
+                }
+                z = z + 1
+            }
+            y = y + 1
+        }
+        x = x + 1
+    }
+    return count
+}
+
+// The far point of the face across an edge (its midpoint `mid`, on the
+// side `e` along axis `k`) of a face of cell `c` facing `s` along `n`.
+across(p: *VoxelParams, c: Cell3, n: int, s: int, k: int, e: int, mid: Vec3) -> Vec3 {
+    beside = step3(c, k, e)
+    diagonal = step3(beside, n, s)
+    if solid3(p, diagonal) { return math.mul_add(mid, (s as float) * p.cell, unit(n)) }
+    if solid3(p, beside) { return math.mul_add(mid, (e as float) * p.cell, unit(k)) }
+    return math.mul_add(mid, 0.0 - (s as float) * p.cell, unit(n))
+}
+
+edge_flag(p: *VoxelParams, t: SourceTriangle, edge: int, u: Cell3, w: Cell3, diagonal_a: Cell3, diagonal_b: Cell3,
+          c: Cell3, base: Cell3, n: int, s: int, a: int, b: int) -> int {
+    same = lattice_id(u) == lattice_id(diagonal_a) && lattice_id(w) == lattice_id(diagonal_b) ||
+           lattice_id(u) == lattice_id(diagonal_b) && lattice_id(w) == lattice_id(diagonal_a)
+    if same { return 0x11 << (edge - 1) }
+    mid = math.lerp(lattice_point(p, u), lattice_point(p, w), 0.5)
+    k = a
+    e = 0 - 1
+    if coord(u, a) == coord(w, a) {
+        if coord(u, a) != coord(base, a) { e = 1 }
+    } else {
+        k = b
+        if coord(u, b) != coord(base, b) { e = 1 }
+    }
+    return triangle_source.source_edge_flags(t, edge, across(p, c, n, s, k, e, mid))
+}
+
+voxel_triangle_flags(index: int, params: ptr, out: ptr, flagged: bool) -> bool {
+    p = params as *VoxelParams
+    if index < 0 { return false }
+    face = index >> 1
+    half = index & 1
+    d = face % 6
+    cell_index = face / 6
+    z = cell_index % p.nz
+    y = (cell_index / p.nz) % p.ny
+    x = cell_index / (p.nz * p.ny)
+    if x >= p.nx { return false }
+    c = Cell3 { x: x, y: y, z: z }
+    n = d / 2
+    s = face_sign(d)
+    if solid3(p, c) == false || solid3(p, step3(c, n, s)) { return false }
+    a = (n + 1) % 3
+    b = (n + 2) % 3
+    base = c
+    if s > 0 { base = step3(c, n, 1) }
+    p00 = base
+    p10 = step3(base, a, 1)
+    p11 = step3(p10, b, 1)
+    p01 = step3(base, b, 1)
+    // Counter-clockwise about the outward normal: a cross b is +n.
+    k1 = p00
+    k2 = p10
+    k3 = p11
+    if half == 1 {
+        k2 = p11
+        k3 = p01
+    }
+    if s < 0 {
+        swap = k2
+        k2 = k3
+        k3 = swap
+    }
+    o = out as *SourceTriangle
+    o.v1 = lattice_point(p, k1)
+    o.v2 = lattice_point(p, k2)
+    o.v3 = lattice_point(p, k3)
+    o.i1 = lattice_id(k1)
+    o.i2 = lattice_id(k2)
+    o.i3 = lattice_id(k3)
+    o.material = 0
+    if d == 2 { o.material = 1 }
+    o.flags = 0
+    if flagged {
+        t = SourceTriangle { v1: o.v1, v2: o.v2, v3: o.v3, i1: o.i1, i2: o.i2, i3: o.i3, flags: 0, material: o.material }
+        o.flags = edge_flag(p, t, 1, k1, k2, p00, p11, c, base, n, s, a, b) |
+                  edge_flag(p, t, 2, k2, k3, p00, p11, c, base, n, s, a, b) |
+                  edge_flag(p, t, 3, k3, k1, p00, p11, c, base, n, s, a, b)
+    }
+    return true
+}
+
+voxel_triangle(index: int, params: ptr, out: ptr) -> bool { return voxel_triangle_flags(index, params, out, true) }
+ridged_triangle(index: int, params: ptr, out: ptr) -> bool { return voxel_triangle_flags(index, params, out, false) }
+
+register_types() {
+    triangle_source.register_triangle_source_type(TYPE_MIRROR, mirror_query, mirror_triangle)
+    triangle_source.register_triangle_source_type(TYPE_BACKWARDS, backwards_query, mirror_triangle)
+    triangle_source.register_triangle_source_type(TYPE_VOXEL, voxel_query, voxel_triangle)
+    triangle_source.register_triangle_source_type(TYPE_RIDGES, voxel_query, ridged_triangle)
+}
+
+voxel_bounds() -> AABB {
+    p = voxel_params()
+    upper = math.add(p.origin, math.mul_sv(CELL, math.vec3(NX as float, NY as float, NZ as float)))
+    return AABB { lower: p.origin, upper: upper }
+}
+
+voxel_data(type_id: int) -> *TriangleSourceData {
+    p = voxel_params()
+    return triangle_source.create_triangle_source_data(type_id, voxel_bounds(), (&p) as ptr, sizeof(VoxelParams))
+}
+
+mirror_data(type_id: int, m: *MeshData) -> *TriangleSourceData {
+    p = MirrorParams { data: m as ptr }
+    return triangle_source.create_triangle_source_data(type_id, m.bounds, (&p) as ptr, sizeof(MirrorParams))
+}
+
+// Every triangle of the voxel ground as a mesh (welded, its own edges).
+voxel_mesh() -> *MeshData {
+    p = voxel_params()
+    capacity = 2 * 6 * NX * NY * NZ
+    indices_block = basics.alloc(capacity * 4)
+    count = voxel_query(voxel_bounds(), (&p) as ptr, indices_block, capacity)
+    items = indices_block as int[]
+    vertices_block = basics.alloc(3 * count * sizeof(Vec3))
+    vertices = vertices_block as Vec3[]
+    corner_block = basics.alloc(3 * count * 4)
+    corners = corner_block as int[]
+    materials_block = basics.alloc(count * 4)
+    materials = materials_block as int[]
+    t = triangle_source.empty_source_triangle()
+    i = 0
+    while i < count {
+        voxel_triangle(items[i], (&p) as ptr, (&t) as ptr)
+        vertices[3 * i] = t.v1
+        vertices[3 * i + 1] = t.v2
+        vertices[3 * i + 2] = t.v3
+        corners[3 * i] = 3 * i
+        corners[3 * i + 1] = 3 * i + 1
+        corners[3 * i + 2] = 3 * i + 2
+        materials[i] = t.material
+        i = i + 1
+    }
+    def = mesh.mesh_def()
+    def.vertices = vertices_block
+    def.indices = corner_block
+    def.material_indices = materials_block
+    def.vertex_count = 3 * count
+    def.triangle_count = count
+    def.weld_vertices = true
+    def.weld_tolerance = 0.001
+    def.identify_edges = true
+    def.use_median_split = true
+    m = mesh.create_mesh(&def, null, 0)
+    basics.free_bytes(indices_block, capacity * 4)
+    basics.free_bytes(vertices_block, 3 * count * sizeof(Vec3))
+    basics.free_bytes(corner_block, 3 * count * 4)
+    basics.free_bytes(materials_block, count * 4)
+    return m
+}
+
+// --- worlds -------------------------------------------------------------------------------
+
+new_world(workers: int) -> WorldId {
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = workers
+    return dynamics.create_world(&wdef)
+}
+
+run(world_id: WorldId, seconds: float) {
+    steps = (seconds / STEP + 0.5) as int
+    i = 0
+    while i < steps {
+        physics_world.step(world_id, STEP, 4)
+        i = i + 1
+    }
+}
+
+state_hash(world_id: WorldId) -> long { return dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1)) }
+
+// The ground: a mesh, or a source (when `d` is not null), on a static
+// body, or a kinematic one sliding and turning when `moving`.
+add_ground(world_id: WorldId, m: *MeshData, d: *TriangleSourceData) -> ShapeId { return add_moving_ground(world_id, m, d, false) }
+
+var g_ground: BodyId = BodyId { index1: 0, world0: 0, generation: 0 }
+
+// The last ground made (one world at a time asks).
+ground_of(world_id: WorldId) -> BodyId { return g_ground }
+
+add_moving_ground(world_id: WorldId, m: *MeshData, d: *TriangleSourceData, moving: bool) -> ShapeId {
+    bdef = dynamics.default_body_def()
+    if moving {
+        bdef.kind = dynamics.BODY_KINEMATIC
+        bdef.linear_velocity = math.vec3(0.4, 0.05, 0.0 - 0.2)
+        bdef.angular_velocity = math.vec3(0.02, 0.15, 0.0)
+    }
+    ground = dynamics.create_body(world_id, &bdef)
+    g_ground = ground
+    sdef = dynamics.default_shape_def()
+    sdef.base_material.friction = 0.6
+    if d != null { return dynamics.create_triangle_source_shape(ground, &sdef, d) }
+    return dynamics.create_mesh_shape(ground, &sdef, m, math.vec3_one())
+}
+
+dynamic_body(world_id: WorldId, p: Vec3, q: Quat, v: Vec3) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = p
+    bdef.rotation = q
+    bdef.linear_velocity = v
+    return dynamics.create_body(world_id, &bdef)
+}
+
+shape_def() -> ShapeDef {
+    sdef = dynamics.default_shape_def()
+    sdef.density = 500.0
+    sdef.base_material.friction = 0.6
+    return sdef
+}
+
+add_box(world_id: WorldId, p: Vec3, q: Quat, v: Vec3, half: Vec3) -> BodyId {
+    body = dynamic_body(world_id, p, q, v)
+    sdef = shape_def()
+    box = hull.make_box_hull(half.x, half.y, half.z)
+    dynamics.create_hull_shape(body, &sdef, box)
+    hull.destroy_hull(box)
+    return body
+}
+
+add_ball(world_id: WorldId, p: Vec3, v: Vec3, r: float) -> BodyId {
+    body = dynamic_body(world_id, p, math.quat_identity(), v)
+    sdef = shape_def()
+    dynamics.create_sphere_shape(body, &sdef, manifold.sphere(math.vec3_zero(), r))
+    return body
+}
+
+add_capsule(world_id: WorldId, p: Vec3, q: Quat, v: Vec3) -> BodyId {
+    body = dynamic_body(world_id, p, q, v)
+    sdef = shape_def()
+    dynamics.create_capsule_shape(body, &sdef, manifold.capsule(math.vec3(0.0 - 0.3, 0.0, 0.0), math.vec3(0.3, 0.0, 0.0), 0.15))
+    return body
+}
+
+add_wheel(world_id: WorldId, p: Vec3, q: Quat, v: Vec3) -> BodyId {
+    body = dynamic_body(world_id, p, q, v)
+    sdef = shape_def()
+    dynamics.create_cylinder_shape(body, &sdef, manifold.capsule(math.vec3(0.0, 0.0, 0.0 - 0.1), math.vec3(0.0, 0.0, 0.1), 0.3))
+    return body
+}
+
+// --- the mirror steps as the mesh ---------------------------------------------------------
+
+const MIRROR_BODIES = 12
+
+// A scene on a wavy mesh: a box sliding across its edges, a capsule, a
+// ball and a wheel rolling, a pile of hull boxes, and a bullet ball.
+build_scene(world_id: WorldId, bodies: BodyId[]) {
+    tilt = math.normalize_quat(Quat { x: 0.05, y: 0.2, z: 0.03, w: 1.0 })
+    bodies[0] = add_box(world_id, math.vec3(0.0 - 3.0, 0.6, 0.3), math.quat_identity(), math.vec3(5.0, 0.0, 0.5), math.vec3(0.3, 0.2, 0.25))
+    bodies[1] = add_capsule(world_id, math.vec3(1.0, 0.8, 0.0 - 2.0), tilt, math.vec3(0.0, 0.0, 3.0))
+    bodies[2] = add_ball(world_id, math.vec3(0.0 - 1.0, 1.0, 2.0), math.vec3(2.0, 0.0, 0.0 - 1.0), 0.25)
+    bodies[3] = add_wheel(world_id, math.vec3(2.0, 0.8, 1.5), math.quat_identity(), math.vec3(1.5, 0.0, 0.0))
+    i = 0
+    while i < 7 {
+        q = math.normalize_quat(Quat { x: 0.1 * (i as float), y: 0.3, z: 0.05 * (i as float), w: 1.0 })
+        x = ((i % 3) as float) * 0.5 - 0.5
+        bodies[4 + i] = add_box(world_id, math.vec3(x, 0.8 + 0.5 * ((i / 3) as float), 0.0 - 0.5), q, math.vec3_zero(), math.vec3(0.2, 0.15, 0.2))
+        i = i + 1
+    }
+    bullet = add_ball(world_id, math.vec3(0.0 - 2.0, 6.0, 0.0 - 2.0), math.vec3(1.0, 0.0 - 150.0, 0.0), 0.1)
+    dynamics.body_set_bullet(bullet, true)
+    bodies[11] = bullet
+}
+
+struct Pose {
+    p: Vec3
+    q: Quat
+}
+
+same_pose(a: BodyId, b: BodyId) -> bool {
+    pa = dynamics.body_get_position(a)
+    pb = dynamics.body_get_position(b)
+    qa = dynamics.body_get_rotation(a)
+    qb = dynamics.body_get_rotation(b)
+    return pa.x == pb.x && pa.y == pb.y && pa.z == pb.z && qa.x == qb.x && qa.y == qb.y && qa.z == qb.z && qa.w == qb.w
+}
+
+// Steps two worlds side by side, a mesh's and a source's: the steps at
+// which every body stands where it does in the other.
+mirror_steps(m: *MeshData, type_id: int, workers: int, steps: int, moving: bool) -> int {
+    d = mirror_data(type_id, m)
+    mesh_world = new_world(workers)
+    source_world = new_world(workers)
+    add_moving_ground(mesh_world, m, null, moving)
+    made = add_moving_ground(source_world, m, d, moving)
+    ensure("mirror: the source shape made", dynamics.shape_is_valid(made))
+    block_a = basics.alloc(MIRROR_BODIES * sizeof(BodyId))
+    block_b = basics.alloc(MIRROR_BODIES * sizeof(BodyId))
+    a = block_a as BodyId[]
+    b = block_b as BodyId[]
+    build_scene(mesh_world, a)
+    build_scene(source_world, b)
+    same_steps = 0
+    i = 0
+    while i < steps {
+        physics_world.step(mesh_world, STEP, 4)
+        physics_world.step(source_world, STEP, 4)
+        same = true
+        k = 0
+        while k < MIRROR_BODIES {
+            if same_pose(a[k], b[k]) == false { same = false }
+            k = k + 1
+        }
+        if same { same_steps = same_steps + 1 }
+        i = i + 1
+    }
+    // The bullet stopped on the surface, not through it (the waves reach
+    // 0.15 m down).
+    on_ground = 0
+    k = 0
+    while k < MIRROR_BODIES {
+        at = dynamics.body_get_position(b[k])
+        if moving { at = dynamics.body_get_local_point(ground_of(source_world), at) }
+        if at.y > 0.0 - 0.15 && at.y < 1.0 && math.abs_float(at.x) < 6.0 && math.abs_float(at.z) < 6.0 { on_ground = on_ground + 1 }
+        else { println("triangle_source: body ${k} off at ${at.x} ${at.y} ${at.z}") }
+        k = k + 1
+    }
+    ensure("mirror: every body ends on the ground (${on_ground} of ${MIRROR_BODIES})", on_ground == MIRROR_BODIES)
+    bullet_at = dynamics.body_get_position(b[11])
+    if moving { bullet_at = dynamics.body_get_local_point(ground_of(source_world), bullet_at) }
+    ensure("mirror: the bullet stays on the ground (${bullet_at.y} m)", bullet_at.y > 0.0 - 0.15)
+    basics.free_bytes(block_a, MIRROR_BODIES * sizeof(BodyId))
+    basics.free_bytes(block_b, MIRROR_BODIES * sizeof(BodyId))
+    dynamics.destroy_world(mesh_world)
+    dynamics.destroy_world(source_world)
+    triangle_source.destroy_triangle_source_data(d)
+    return same_steps
+}
+
+mirror() {
+    wave = mesh.create_wave_mesh(24, 24, 0.5, 0.15, 0.4, 0.3)
+    steps = 240
+    one = mirror_steps(wave, TYPE_MIRROR, 1, steps, false)
+    ensure("mirror: every step as the mesh, 1 worker (${one} of ${steps})", one == steps)
+    four = mirror_steps(wave, TYPE_MIRROR, 4, steps, false)
+    ensure("mirror: every step as the mesh, 4 workers (${four} of ${steps})", four == steps)
+    backwards = mirror_steps(wave, TYPE_BACKWARDS, 1, steps, false)
+    ensure("backwards and twice: every step as the mesh (${backwards} of ${steps})", backwards == steps)
+    // On a kinematic body sliding and turning: as a kinematic mesh.
+    carried = mirror_steps(wave, TYPE_MIRROR, 4, steps, true)
+    ensure("kinematic: every step as a kinematic mesh (${carried} of ${steps})", carried == steps)
+    mesh.destroy_mesh(wave)
+}
+
+// --- queries --------------------------------------------------------------------------------
+
+var g_seed: int = 12345
+
+next_random() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (g_seed as float) / 2147483647.0
+}
+
+random_in(low: float, high: float) -> float { return low + (high - low) * next_random() }
+
+same_cast(a: CastOutput, b: CastOutput) -> bool {
+    if a.hit != b.hit { return false }
+    if a.hit == false { return true }
+    return a.fraction == b.fraction && a.normal.x == b.normal.x && a.normal.y == b.normal.y && a.normal.z == b.normal.z &&
+           a.point.x == b.point.x && a.point.y == b.point.y && a.point.z == b.point.z &&
+           a.triangle_index == b.triangle_index && a.material_index == b.material_index
+}
+
+queries() {
+    wave = mesh.create_wave_mesh(24, 24, 0.5, 0.15, 0.4, 0.3)
+    d = mirror_data(TYPE_MIRROR, wave)
+    by_mesh = shape.mesh_shape(mesh.mesh(wave, math.vec3_one()), 1)
+    by_source = shape.triangle_source_shape(d, 1)
+    t = Transform { p: math.vec3(0.5, 0.0 - 0.2, 0.25), q: math.normalize_quat(Quat { x: 0.02, y: 0.3, z: 0.01, w: 1.0 }) }
+    rays_same = 0
+    casts_same = 0
+    overlaps_same = 0
+    movers_same = 0
+    cast_ties = 0
+    hits = 0
+    planes_block_a = basics.alloc(16 * sizeof(PlaneResult))
+    planes_block_b = basics.alloc(16 * sizeof(PlaneResult))
+    planes_a = planes_block_a as PlaneResult[]
+    planes_b = planes_block_b as PlaneResult[]
+    tries = 300
+    i = 0
+    while i < tries {
+        origin = math.vec3(random_in(0.0 - 5.5, 5.5), random_in(0.5, 3.0), random_in(0.0 - 5.5, 5.5))
+        translation = math.vec3(random_in(0.0 - 4.0, 4.0), random_in(0.0 - 5.0, 0.0 - 0.5), random_in(0.0 - 4.0, 4.0))
+        ray_a = shape.ray_cast_shape(&by_mesh, t, origin, translation, 1.0)
+        ray_b = shape.ray_cast_shape(&by_source, t, origin, translation, 1.0)
+        if ray_a.hit { hits = hits + 1 }
+        if same_cast(ray_a, ray_b) { rays_same = rays_same + 1 }
+        ball = manifold.sphere(origin, random_in(0.05, 0.4))
+        proxy = distance.shape_proxy((&ball.center) as ptr, 1, ball.radius)
+        cast_a = shape.shape_cast_shape(&by_mesh, t, proxy, translation, 1.0, false)
+        cast_b = shape.shape_cast_shape(&by_source, t, proxy, translation, 1.0, false)
+        // A ball meeting two triangles at once (in a trough, one on each
+        // side) is reported on the one met first: the mesh walks its tree
+        // front to back, the source in index order. It stops at the same
+        // fraction, to the bit.
+        if same_cast(cast_a, cast_b) { casts_same = casts_same + 1 }
+        else if cast_a.hit && cast_b.hit && cast_a.fraction == cast_b.fraction { cast_ties = cast_ties + 1 }
+        low = math.vec3(origin.x, random_in(0.0 - 0.6, 0.4), origin.z)
+        near = manifold.sphere(low, random_in(0.05, 0.4))
+        near_proxy = distance.shape_proxy((&near.center) as ptr, 1, near.radius)
+        if shape.overlap_shape(&by_mesh, t, near_proxy) == shape.overlap_shape(&by_source, t, near_proxy) { overlaps_same = overlaps_same + 1 }
+        mover = manifold.capsule(low, math.add(low, math.vec3(0.0, 0.8, 0.0)), 0.3)
+        count_a = shape.collide_mover(planes_a, 16, &by_mesh, t, mover)
+        count_b = shape.collide_mover(planes_b, 16, &by_source, t, mover)
+        same = count_a == count_b
+        k = 0
+        while same && k < count_a {
+            pa = planes_a[k]
+            pb = planes_b[k]
+            same = pa.plane.offset == pb.plane.offset && pa.plane.normal.y == pb.plane.normal.y && pa.triangle_index == pb.triangle_index
+            k = k + 1
+        }
+        if same { movers_same = movers_same + 1 }
+        i = i + 1
+    }
+    ensure("queries: most rays hit (${hits} of ${tries})", hits > tries / 2)
+    ensure("queries: rays as the mesh's (${rays_same} of ${tries})", rays_same == tries)
+    ensure("queries: casts stop where the mesh's do (${casts_same}, ties ${cast_ties}, of ${tries})", casts_same + cast_ties == tries && cast_ties <= 3)
+    ensure("queries: overlaps as the mesh's (${overlaps_same} of ${tries})", overlaps_same == tries)
+    ensure("queries: mover planes as the mesh's (${movers_same} of ${tries})", movers_same == tries)
+    basics.free_bytes(planes_block_a, 16 * sizeof(PlaneResult))
+    basics.free_bytes(planes_block_b, 16 * sizeof(PlaneResult))
+    triangle_source.destroy_triangle_source_data(d)
+    mesh.destroy_mesh(wave)
+}
+
+// --- the voxel ground ---------------------------------------------------------------------
+
+struct Rest {
+    box: float
+    wheel: float
+    capsule: float
+    box_x: float
+}
+
+// The heights a box, a wheel and a capsule rest at on the plateau, put
+// down across cell corners.
+rest_on(m: *MeshData, d: *TriangleSourceData) -> Rest {
+    world_id = new_world(1)
+    add_ground(world_id, m, d)
+    box = add_box(world_id, math.vec3(0.0 - 4.0, 0.25, 0.0), math.quat_identity(), math.vec3_zero(), math.vec3(0.4, 0.2, 0.3))
+    wheel = add_wheel(world_id, math.vec3(0.0 - 2.0, 0.35, 3.0), math.quat_identity(), math.vec3_zero())
+    capsule = add_capsule(world_id, math.vec3(0.0 - 6.0, 0.2, 0.0 - 3.0), math.quat_identity(), math.vec3_zero())
+    run(world_id, 2.0)
+    r = Rest { box: dynamics.body_get_position(box).y, wheel: dynamics.body_get_position(wheel).y,
+               capsule: dynamics.body_get_position(capsule).y, box_x: dynamics.body_get_position(box).x }
+    dynamics.destroy_world(world_id)
+    return r
+}
+
+struct Slide {
+    rise: float      // the most the box's centre rose above where it slid
+    spin: float      // the fastest it turned, rad/s
+    travelled: float
+}
+
+// A box slid along x across the plateau's cells, a cell's corner under
+// its edges at every step.
+slide_on(d: *TriangleSourceData) -> Slide {
+    world_id = new_world(1)
+    add_ground(world_id, null, d)
+    box = add_box(world_id, math.vec3(0.0 - 11.0, 0.2, 0.13), math.quat_identity(), math.vec3(10.0, 0.0, 0.0), math.vec3(0.4, 0.2, 0.3))
+    run(world_id, 0.3)
+    rest = dynamics.body_get_position(box).y
+    start = dynamics.body_get_position(box).x
+    rise = 0.0
+    spin = 0.0
+    i = 0
+    while i < 60 {
+        physics_world.step(world_id, STEP, 4)
+        rise = math.max_float(rise, dynamics.body_get_position(box).y - rest)
+        spin = math.max_float(spin, math.length(dynamics.body_get_angular_velocity(box)))
+        i = i + 1
+    }
+    r = Slide { rise: rise, spin: spin, travelled: dynamics.body_get_position(box).x - start }
+    dynamics.destroy_world(world_id)
+    return r
+}
+
+voxels() {
+    flat = voxel_data(TYPE_VOXEL)
+    ensure("voxels: the block made", flat != null)
+    welded = voxel_mesh()
+    ensure("voxels: the same triangles as a mesh", welded != null)
+    by_source = rest_on(null, flat)
+    by_mesh = rest_on(welded, null)
+    close("voxels: the box rests on the plateau", by_source.box, 0.2, 0.006)
+    close("voxels: the box at the mesh's depth", by_source.box, by_mesh.box, 0.0005)
+    close("voxels: the box stays put", by_source.box_x, 0.0 - 4.0, 0.002)
+    close("voxels: the wheel on its rim", by_source.wheel, 0.3, 0.006)
+    close("voxels: the wheel at the mesh's depth", by_source.wheel, by_mesh.wheel, 0.0005)
+    close("voxels: the capsule at its radius", by_source.capsule, 0.15, 0.006)
+    close("voxels: the capsule at the mesh's depth", by_source.capsule, by_mesh.capsule, 0.0005)
+    slid = slide_on(flat)
+    ridged = voxel_data(TYPE_RIDGES)
+    bumped = slide_on(ridged)
+    println("triangle_source: slide rise ${slid.rise} spin ${slid.spin} travelled ${slid.travelled}; ridges rise ${bumped.rise} spin ${bumped.spin}")
+    ensure("voxels: the box slides across the cells (${slid.travelled} m)", slid.travelled > 4.0)
+    ensure("voxels: no bump at the cells' edges (${slid.rise} m)", slid.rise < 0.0005)
+    ensure("voxels: no spin at the cells' edges (${slid.spin} rad/s)", slid.spin < 0.05)
+    // Fail-check: with every edge a ridge, the edges bump the box.
+    ensure("voxels: with the flags dropped, the edges bump (${bumped.rise} m, ${bumped.spin} rad/s)", bumped.rise > 4.0 * math.max_float(slid.rise, 0.0001) || bumped.spin > 4.0 * math.max_float(slid.spin, 0.01))
+    // A ray down onto a top: its material; a ray across the whole ground
+    // (past the slot's indices) as the mesh's.
+    g = shape.triangle_source_shape(flat, 2)
+    mg = shape.mesh_shape(mesh.mesh(welded, math.vec3_one()), 2)
+    down = shape.ray_cast_shape(&g, math.transform_identity(), math.vec3(0.0 - 3.1, 2.0, 1.3), math.vec3(0.0, 0.0 - 4.0, 0.0), 1.0)
+    ensure("voxels: a ray down hits a top", down.hit)
+    close("voxels: at the plateau", down.point.y, 0.0, 0.000001)
+    ensure("voxels: the top's material", down.material_index == 1)
+    long_from = math.vec3(0.0 - 11.9, 2.6, 0.0 - 11.9)
+    long_way = math.vec3(23.8, 0.0 - 2.4, 23.8)
+    long_a = shape.ray_cast_shape(&g, math.transform_identity(), long_from, long_way, 1.0)
+    long_b = shape.ray_cast_shape(&mg, math.transform_identity(), long_from, long_way, 1.0)
+    println("triangle_source: long ray ${long_a.hit} at ${long_a.point.x} ${long_a.point.y} ${long_a.point.z}")
+    ensure("voxels: the long ray hits a terrace", long_a.hit && long_a.point.x > 1.9)
+    close("voxels: the long ray where the mesh's stops", long_a.fraction, long_b.fraction, 0.000001)
+    ensure("voxels: the long ray on the mesh's face", math.abs_float(long_a.normal.x - long_b.normal.x) < 0.000001 && math.abs_float(long_a.normal.y - long_b.normal.y) < 0.000001)
+    triangle_source.destroy_triangle_source_data(ridged)
+    triangle_source.destroy_triangle_source_data(flat)
+    mesh.destroy_mesh(welded)
+}
+
+// --- snapshots, recordings, workers ---------------------------------------------------------
+
+build_heap(world_id: WorldId, d: *TriangleSourceData) {
+    add_ground(world_id, null, d)
+    i = 0
+    while i < 18 {
+        x = ((i % 3) as float) * 0.7 - 0.7 + 3.0
+        z = (((i / 3) % 2) as float) * 0.7 - 0.35
+        y = 1.5 + ((i / 6) as float) * 0.8
+        q = math.normalize_quat(Quat { x: 0.1 * (i as float), y: 0.3, z: 0.05 * (i as float), w: 1.0 })
+        if i % 3 == 0 { add_box(world_id, math.vec3(x, y, z), q, math.vec3_zero(), math.vec3(0.25, 0.15, 0.2)) }
+        else if i % 3 == 1 { add_ball(world_id, math.vec3(x, y, z), math.vec3_zero(), 0.2) }
+        else { add_wheel(world_id, math.vec3(x, y, z), q, math.vec3_zero()) }
+        i = i + 1
+    }
+}
+
+heap_hash(d: *TriangleSourceData, workers: int, steps: int) -> long {
+    world_id = new_world(workers)
+    build_heap(world_id, d)
+    run(world_id, (steps as float) * STEP)
+    h = state_hash(world_id)
+    dynamics.destroy_world(world_id)
+    return h
+}
+
+replays() {
+    d = voxel_data(TYPE_VOXEL)
+    ensure("the heap the same with 1 and 4 workers", heap_hash(d, 1, 120) == heap_hash(d, 4, 120))
+    world_id = new_world(1)
+    build_heap(world_id, d)
+    run(world_id, 1.0)
+    block, byte_count = snapshot.save_world(world_id)
+    wdef = dynamics.default_world_def()
+    loaded = snapshot.load_world(&wdef, block, byte_count)
+    ensure("snapshot: loaded", dynamics.world_is_valid(loaded))
+    if dynamics.world_is_valid(loaded) {
+        ensure("snapshot: the same state", state_hash(loaded) == state_hash(world_id))
+        same = 0
+        i = 0
+        while i < 60 {
+            physics_world.step(world_id, STEP, 4)
+            physics_world.step(loaded, STEP, 4)
+            if state_hash(loaded) == state_hash(world_id) { same = same + 1 }
+            i = i + 1
+        }
+        ensure("snapshot: steps on as the world it was saved from (${same} of 60)", same == 60)
+        dynamics.destroy_world(loaded)
+    }
+    triangle_source.unregister_triangle_source_type(TYPE_VOXEL)
+    refused = snapshot.load_world(&wdef, block, byte_count)
+    ensure("snapshot: refused while the type is not registered", dynamics.world_is_valid(refused) == false)
+    register_types()
+    again = snapshot.load_world(&wdef, block, byte_count)
+    ensure("snapshot: loads once it is registered again", dynamics.world_is_valid(again))
+    if dynamics.world_is_valid(again) { dynamics.destroy_world(again) }
+    snapshot.free_snapshot(block, byte_count)
+    dynamics.destroy_world(world_id)
+
+    world_id = new_world(1)
+    r = recording.create_recording()
+    frames = 90
+    hashes_block = basics.alloc((frames + 1) * 8)
+    each = hashes_block as long[]
+    ensure("recording: started", recording.start_recording(world_id, r))
+    each[0] = state_hash(world_id)
+    build_heap(world_id, d)
+    frame = 0
+    while frame < frames {
+        physics_world.step(world_id, STEP, 4)
+        frame = frame + 1
+        each[frame] = state_hash(world_id)
+    }
+    recording.stop_recording(world_id)
+    workers = 1
+    while workers <= 4 {
+        p = recording.create_player(recording.recording_data(r), recording.recording_size(r), workers)
+        ensure("recording: the player loads", p != null)
+        if p != null {
+            matched = 0
+            while recording.player_step_frame(p) {
+                if state_hash(recording.player_world(p)) == each[recording.player_frame(p)] { matched = matched + 1 }
+            }
+            ensure("recording, ${workers} workers: every frame as recorded (${matched} of ${frames})", matched == frames)
+            ensure("recording, ${workers} workers: no divergence", recording.player_has_diverged(p) == false)
+            recording.destroy_player(p)
+        }
+        workers = workers + 3
+    }
+    recording.destroy_recording(r)
+    basics.free_bytes(hashes_block, (frames + 1) * 8)
+    dynamics.destroy_world(world_id)
+    triangle_source.destroy_triangle_source_data(d)
+}
+
+// --- the interface ------------------------------------------------------------------------
+
+api() {
+    ensure("a type past the last refused", triangle_source.register_triangle_source_type(triangle_source.MAX_SOURCE_TYPES, voxel_query, voxel_triangle) == false)
+    ensure("a negative type refused", triangle_source.register_triangle_source_type(0 - 1, voxel_query, voxel_triangle) == false)
+    p = voxel_params()
+    ensure("a type not registered makes no block", triangle_source.create_triangle_source_data(77, voxel_bounds(), (&p) as ptr, sizeof(VoxelParams)) == null)
+    inside_out = AABB { lower: math.vec3(1.0, 0.0, 0.0), upper: math.vec3(0.0, 1.0, 1.0) }
+    ensure("a box inside out makes no block", triangle_source.create_triangle_source_data(TYPE_VOXEL, inside_out, (&p) as ptr, sizeof(VoxelParams)) == null)
+    nan = AABB { lower: math.vec3(0.0 / 0.0, 0.0, 0.0), upper: math.vec3(1.0, 1.0, 1.0) }
+    ensure("a box off the numbers makes no block", triangle_source.create_triangle_source_data(TYPE_VOXEL, nan, (&p) as ptr, sizeof(VoxelParams)) == null)
+    d = voxel_data(TYPE_VOXEL)
+    world_id = new_world(1)
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    ensure("a null block refused", dynamics.shape_is_valid(dynamics.create_triangle_source_shape(ground, &sdef, null)) == false)
+    made = dynamics.create_triangle_source_shape(ground, &sdef, d)
+    ensure("a source made", dynamics.shape_is_valid(made))
+    ensure("its block reads back", dynamics.shape_get_triangle_source(made) == d)
+    ball_shape = dynamics.create_sphere_shape(ground, &sdef, manifold.sphere(math.vec3(0.0, 5.0, 0.0), 0.1))
+    ensure("a sphere has no source block", dynamics.shape_get_triangle_source(ball_shape) == null)
+    moving = dynamic_body(world_id, math.vec3(0.0, 3.0, 0.0), math.quat_identity(), math.vec3_zero())
+    ensure("a source on a dynamic body refused", dynamics.shape_is_valid(dynamics.create_triangle_source_shape(moving, &sdef, d)) == false)
+    bdef.kind = dynamics.BODY_KINEMATIC
+    turning = dynamics.create_body(world_id, &bdef)
+    carried = dynamics.create_triangle_source_shape(turning, &sdef, d)
+    ensure("a source on a kinematic body made", dynamics.shape_is_valid(carried))
+    dynamics.body_set_type(turning, dynamics.BODY_DYNAMIC)
+    ensure("a kinematic source's body not made dynamic", dynamics.body_get_type(turning) == dynamics.BODY_KINEMATIC)
+    dynamics.body_set_type(turning, dynamics.BODY_STATIC)
+    ensure("a kinematic source's body made static", dynamics.body_get_type(turning) == dynamics.BODY_STATIC)
+    dynamics.body_set_type(turning, dynamics.BODY_KINEMATIC)
+    ensure("and kinematic again", dynamics.body_get_type(turning) == dynamics.BODY_KINEMATIC)
+    dynamics.destroy_world(world_id)
+    triangle_source.unregister_triangle_source_type(TYPE_RIDGES)
+    world_id = new_world(1)
+    ground = dynamics.create_body(world_id, &bdef)
+    ridged = voxel_data(TYPE_RIDGES)
+    ensure("a type unregistered makes no block", ridged == null)
+    register_types()
+    dynamics.destroy_world(world_id)
+    triangle_source.destroy_triangle_source_data(d)
+}
+
+main() {
+    register_types()
+    api()
+    queries()
+    mirror()
+    voxels()
+    replays()
+    println("triangle_source: ${checks - failures} of ${checks} checks passed")
+    if failures > 0 { exit(1) }
+}

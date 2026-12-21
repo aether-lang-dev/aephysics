@@ -20,7 +20,9 @@
 # target/max_velocity_physx.exe, and the contact force reports
 # bench/contact_force_physx.cpp into target/contact_force_physx.exe, and
 # the penetration queries bench/penetration_physx.cpp into
-# target/penetration_physx.exe, and the convex decomposition bench
+# target/penetration_physx.exe, the voxel ground bench
+# bench/triangle_source_physx.cpp into target/triangle_source_physx.exe,
+# and the convex decomposition bench
 # bench/decompose_vhacd.cpp with Blast's V-HACD sources (as Blast's premake
 # compiles them: every source, no OpenMP, no OpenCL) into
 # target/decompose_vhacd.exe.
@@ -77,6 +79,7 @@ cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/max_velocity_physx.cpp /Fetarget/max_velocity_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/contact_force_physx.cpp /Fetarget/contact_force_physx.exe /Fotarget/ /link $libs
 cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/penetration_physx.cpp /Fetarget/penetration_physx.exe /Fotarget/ /link $libs
+cl /nologo /O2 /MT /EHsc /DNDEBUG /DPX_PHYSX_STATIC_LIB /std:c++17 /I$px/include bench/triangle_source_physx.cpp /Fetarget/triangle_source_physx.exe /Fotarget/ /link $libs
 if not exist target\\vhacd mkdir target\\vhacd
 cl /nologo /O2 /MT /EHsc /DNDEBUG /std:c++17 /I$vhacd/inc /I$vhacd/public bench/decompose_vhacd.cpp $vhacd/src/*.cpp /Fetarget/decompose_vhacd.exe /Fotarget/vhacd/
 BAT

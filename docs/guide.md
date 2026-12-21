@@ -51,6 +51,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
 | `aephysics.custom_core` | custom convex shapes: a type's support function registered under its id, a shape's block made from it (`custom_core.register_custom_type`, `custom_core.create_custom_data`) |
+| `aephysics.triangle_source` | triangle sources: a type's query and triangle functions registered under its id, a shape's block (`triangle_source.register_triangle_source_type`, `triangle_source.create_triangle_source_data`) |
 | `aephysics.mesh`, `aephysics.height_field`, `aephysics.compound` | triangle meshes, height fields and baked compounds |
 | `aephysics.decompose` | a concave mesh as a few convex hulls (V-HACD), at load time |
 | `aephysics.shape` | collision and query filters (`shape.default_filter`, `shape.default_query_filter`) |
@@ -362,6 +363,7 @@ The eleven kinds:
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
+| triangle source | a static or kinematic surface whose triangles the program gives on demand: voxel ground, procedural or streamed terrain | `triangle_source.register_triangle_source_type(type_id, query, triangle)`, then `triangle_source.create_triangle_source_data(type_id, bounds, params, size)` to `create_triangle_source_shape` |
 | compound | spheres, capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide with
@@ -817,6 +819,71 @@ refused. The block is the host's, as a mesh is: destroy it
 (`custom_core.destroy_custom_data`) after the shapes. `shape_get_custom`
 reads it back and `shape_set_custom` changes it
 (`tests/test_custom_convex.ae`, bench/custom_convex.ae).
+
+**Triangle sources (#445).** A static surface whose triangles the
+program gives when the engine asks: voxel ground, procedural terrain, a
+world streamed in tiles, anything too large or too changeable to hold as
+a mesh. PhysX 5.13 brings such shapes through `PxCustomGeometry`'s
+callbacks, which leave every contact, ray, overlap and sweep to the
+program. Here the program gives triangles, and the engine treats them as
+a height field's (itself a triangle source over a grid): the mesh
+contacts with each triangle's warm start and the ghost-edge rules, rays,
+shape casts, overlaps, the mover's planes and continuous sweeps. The
+program registers two functions under a type id (0 to 255),
+`triangle_source.register_triangle_source_type(type_id, query, triangle)`:
+
+- `query(bounds, params, out, capacity) -> int` writes the indices of
+  every triangle that may touch `bounds` (a box in the shape's frame) to
+  `out` (an `int[]` of `capacity`) and returns how many there are in all.
+  When that is more than the capacity, the engine asks again with room for
+  all of them. Order and repeats do not matter: the engine sorts the
+  indices and drops repeats. An index is the program's own stable id for
+  a triangle, such as a voxel cell's face times two plus a half. A
+  contact keeps each triangle's warm start by its index from step to step.
+  Send only triangles near the box: each index sent is a `triangle` call.
+- `triangle(index, params, out) -> bool` writes that triangle to `out` (a
+  `*SourceTriangle`). It gives the corners in the shape's frame, wound
+  counter-clockwise seen from the front, and three vertex ids, equal
+  where two triangles share a corner, so a contact on a shared edge is
+  made once. It gives the edge flags and a material index. It returns
+  false for an index with no triangle.
+
+The edge flags are the mesh's. Edge 1 runs from v1 to v2, edge 2 from v2
+to v3, and edge 3 from v3 to v1. `0x01 << (edge - 1)` marks an edge whose
+neighbour does not fold behind it, `0x10 << (edge - 1)` one whose
+neighbour does not fold in front, and both mark a flat edge.
+`triangle_source.source_edge_flags(t, edge, far_corner)` works them out
+from the far corner of the triangle across the edge. With the flags, a
+box slides across a voxel ground's cells as on one plane: it rose 0.03 mm
+and turned 0.002 rad/s at most. Without them every edge is a ridge, and
+the same slide rose 0.27 m and spun at 6 rad/s.
+
+`triangle_source.create_triangle_source_data(type_id, bounds, params,
+size)` copies the parameters and the box every triangle lies in (the
+shape's bounds for the broad phase) into a block, and
+`create_triangle_source_shape(body, &def, data)` makes the shape, on a
+static body or a kinematic one. A kinematic body carries the source as it
+carries a mesh, with the contacts kept in the source's own frame (#407):
+a source on a sliding, turning kinematic body steps bit for bit as a
+mesh does there. A dynamic body is refused, as a source has no mass, and
+`body_set_type` will not make its body dynamic. `def.materials` maps the triangles'
+material indices, clamped to the count, as a mesh's do. Both functions
+are called from the step's workers at once, so they must read their
+parameters and what does not change while the world steps. Snapshots and
+recordings keep the parameters' bytes and find the functions again by
+the type id: register every type before loading one, or the load is
+refused. The block is the program's: destroy it
+(`triangle_source.destroy_triangle_source_data`) after the shapes. A
+source takes no part in the seams between static surfaces, because a
+seam is found from a surface's whole set of triangles and a source does
+not list them.
+
+What it costs: a source that hands back a mesh's own triangles steps bit
+for bit as the mesh does. On a voxel ground of 11,228 triangles, 256
+bodies cost the same per step on the mesh and on the source, within the
+noise: 0.36 to 0.39 ms at rest, 1.1 ms thrown across the cells. The mesh
+takes 486,912 bytes and the source's block 128
+(`tests/test_triangle_source.ae`, bench/triangle_source.ae).
 
 A round surface's contact points are predicted through the sub-steps from
 the shape's core (its axle), which turns with the body, not from the
@@ -3044,6 +3111,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   registers, its mass, bounds, flat faces, ruled lines and radii of
   curvature taken from the support, so a custom wheel rolls as the
   built-in cylinder does. See [Shapes](#shapes).
+- **Triangle sources** (`create_triangle_source_shape`): a static surface
+  whose triangles the program gives on demand, a voxel or streamed ground
+  that collides as a mesh does, at a mesh's cost and none of its memory.
+  PhysX's custom geometry leaves those contacts to the program. See
+  [Shapes](#shapes).
 - **Round contacts** (`enable_round_contacts`, `WorldDef.enable_round_contacts`):
   a sphere's or capsule's contact predicted through the sub-steps from its
   core, as a cylinder's always is. Box3D predicts it from the contact point,
