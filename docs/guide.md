@@ -208,6 +208,55 @@ body's `max_contact_impulse` caps the impulse. The impact raises its hit
 event in the step it happens, at its approach speed, with a null contact
 id, as it has no contact yet (`tests/test_impact_response.ae`).
 
+The sweep ends every body a slop short of touching, rounded or not, so the
+next step's contact is speculative and stops it rigidly where it touches
+(#446). Box3D ends a rounded pair (a sphere, a capsule, anything with a
+radius) a slop deep instead, where the contact is soft and lets a share of
+the closing speed in: a 0.25 m sphere thrown at a 2 cm wall sank 2 cm past
+its face at 120 m/s and 6 cm at 400 m/s, and with one sub-step at 400 m/s
+went through the wall. Now the sphere stops at the wall at rest at 30 to
+400 m/s, with 4 sub-steps or 1, as a box does. Against a mesh or a height
+field the sweep ends a slop past the surface's rest offset, which its
+contact takes off the gap (`shape_set_rest_offset`, 5 mm by default), so
+there too the contact is speculative: a sphere that sank 18 mm past a mesh
+wall's face at 120 m/s and 108 mm with one sub-step stops 5 mm short of
+it, where it rests. A moving mesh ends past its own rest offset against a
+convex shape; against a surface it ends a slop apart as before (#433). A
+sensor's sweep keeps Box3D's target, and so does `distance.time_of_impact`;
+`distance.time_of_impact_apart` is the sweep's.
+
+A shape the sweep stands in for with something larger reaches out like a
+field pair (#457). The ellipsoid sweeps as a polytope 7% wider than it,
+a rounded box or rounded cylinder as its sharp outline (up to 0.73 times
+the rounding past a corner), a cylinder as a prism and a cone as a
+pyramid, a custom shape as its hull grown by its gap. A stop could leave
+the shape farther off than the speculative distance, and the step after
+its contact held no point while its sweep, starting touching, was
+skipped: a rounded box thrown at 12 m/s at a 2 cm wall went through it
+half the time, and 162 of 1344 round throws at 12 to 120 m/s did. A pair
+with such a shape closing faster than the speculative distance and a
+step of push-out recover keeps points out to what it closes in the step
+and its spin sweeps, along its last normals, or at its bodies' relative
+speed while it has no manifold yet; such a shape travelling that fast
+has its bounds grown over its next step, so its pair exists the step
+before its sweep stops it. A wheel rolling or spinning in place keeps
+the speculative distance and its own bounds. A round side's one contact
+point is its support along the normal (#452), on the line of centres of
+a head-on impact. Against a face, closing that fast, the body could turn
+about that one point and swing its far side through: the round side's
+parts nearest the face away from it, its supports tilted 45 and 75
+degrees off the normal three ways, are speculative points too where
+they lie over the face within the pair's reach. On a mesh or height
+field a round shape's contact whose normal is not the triangle's is
+what a hull's would be: over the triangle, its own surface is the
+reference (a hull face's feature), and past it, the edge or corner it
+lies beyond; at a flat one either takes the triangle's normal. Each was
+taken for one edge before, and inside a flat area every edge is flat,
+so a cone whose base lay a few degrees off a mesh sheet had every
+contact held back as a ghost and went through. Now none of 5376 round
+throws at 12 to 120 m/s goes through a 2 cm hull wall or a mesh sheet
+(#457).
+
 ### Retiring a sleeping island
 
 Debris that has come to rest still costs a body each: a sleeping island
@@ -1103,18 +1152,27 @@ while b < human.BONE_COUNT {
 }
 ```
 
-Measured in tests/test_solver_iterations.ae (60 Hz, 4 sub-steps, the
-wide and scalar paths alike). A 1380 kg car dropped 1, 2 and 3 m onto a
-limp figure on the ground moves up after landing:
+Measured over nine drops of 1 to 3 m (60 Hz, 4 sub-steps, the wide and
+scalar paths alike, a 1380 kg car onto a limp figure on the ground): how
+deep the bones sink under the car, and how fast the car moves up after
+landing, each the mean of the drops' worst (in brackets the worst drop):
 
-| the figure's bones | 1 m | 2 m | 3 m |
-|---|---|---|---|
-| 1 and 1 (Box3D's one pass) | 0.88 m/s | 1.17 | 2.12 |
-| 2 and 2 | 0.20 | 0.74 | 0.41 |
-| 4 and 4 | 0.023 | 0.19 | 0.32 |
-| 8 and 8 | 0.0006 | 0.11 | 0.28 |
+| the figure's bones | bones sink | car moves up |
+|---|---|---|
+| 1 and 1 (Box3D's one pass) | 0.103 m (0.133) | 0.82 m/s (1.37) |
+| 2 and 2 | 0.053 (0.093) | 0.32 (0.46) |
+| 4 and 4 | 0.049 (0.080) | 0.56 (0.98) |
+| 8 and 8 | 0.058 (0.095) | 0.22 (0.42) |
 
-The same car landing on bare ground moves up at most 0.06 m/s. Passes do
+The depth halves from one pass to two and holds there. The rebound
+follows the pose the car lands on more than the passes: each drop meets
+the limbs differently, and the figure's resting pose itself moves with
+any change to how bones land (#446 moved the one-pass mean from 1.43 to
+0.82 m/s and 4 and 4 from 0.30 to 0.56, where with the figure settled
+the same way it moves them under 0.04). The same car landing on bare
+ground moves up at most 0.19 m/s over drops of 0.5 to 3.5 m, 0.044 on
+average: the soft contact pushing the balls back out of the ground they
+reached in the step before their contact. Passes do
 not stiffen a soft joint: a 200 kg weight on ten 0.5 kg links stretches
 the chain 0.85 m at one pass and 0.70 at eight, because most of it is the
 joints' spring, sized to the light links.

@@ -65,7 +65,7 @@ import aephysics.mesh_seam
 import aephysics.articulation
 
 exports (
-    reserve_scratch, update_mesh_seams, mesh_cache_of, convex_cache_of, ConvexCache, CONTACT_CACHE_WORDS,
+    reserve_scratch, update_mesh_seams, mesh_cache_of, convex_cache_of, ConvexCache, CONTACT_CACHE_WORDS, sweeps_past,
     WorldDef, BodyDef, ShapeDef, MotionLocks, WorldId, BodyId, ShapeId,
     WorldArticulation, LinkResponseSlot, BodyLink, ContactSide, ArticulatedContact, ArticulatedJoint, IS_ARTICULATION_LINK, add_articulation, articulated_contact_at, articulated_joint_at, joint_on_link, kind_on_links,
     write_articulation_velocities, write_articulation_poses, articulations_moved, sync_articulation_bodies, remove_articulation, articulation_link_body,
@@ -9988,6 +9988,50 @@ try_recycle_contact(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, st
 // deeper than a step lifts it. A pair sliding or rolling keeps the
 // speculative distance, and so costs no more.
 field_reach(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim) -> float {
+    return closing_reach(w, c, sim_a, sim_b, false)
+}
+
+// A shape whose time of impact sweeps a stand-in reaching past it (#457):
+// the ellipsoid's polytope (7% of its largest radius), a rounded box's or
+// rounded cylinder's sharp outline (up to 0.73 times the rounding), a
+// cylinder's prism, a cone's pyramid, a custom shape's grown hull. The
+// sweep stops the stand-in where Box3D stops its exact proxies, which can
+// leave the shape itself farther off than the speculative distance; the
+// step after, its contact held no point and its sweep, starting touching,
+// was skipped, and a rounded box thrown at 12 m/s went through a 2 cm wall
+// half the time. Its side is round where it meets, too, one point a patch,
+// about which a fast body pivots its far side in (a cylinder at 30 m/s).
+sweeps_past(kind: int) -> bool {
+    return kind == shape.SHAPE_ELLIPSOID || kind == shape.SHAPE_CYLINDER || kind == shape.SHAPE_CONE || kind == shape.SHAPE_ROUNDED_BOX || kind == shape.SHAPE_CUSTOM
+}
+
+// A pair with such a shape reaches out as a field pair does when it
+// closes fast (field_reach), and with no manifold yet (the step after a
+// sweep stopped it short) at its bodies' relative speed, aimed or not:
+// what it closes in the step and its spin sweeps, up to the larger body.
+// Slower, it keeps the speculative distance, Box3D's.
+round_reach(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim) -> float {
+    return closing_reach(w, c, sim_a, sim_b, true)
+}
+
+// Whether both bodies turn under a quarter radian a sub-step (#457): a
+// round side's pivot points (manifold.pivot_reach) are points of the body
+// the solver carries along straight lines, and a part turning about the
+// shape's own axis then seems to close on the face. A rim point tilted
+// an angle a off the normal closes falsely past a turn of tan(a / 2) a
+// sub-step, 0.41 at 45 degrees: a torn wheel spinning at 148 rad/s, 0.62
+// a sub-step, hung over the ground on them.
+turns_slowly(w: *World, c: *Contact) -> bool {
+    if w.inv_h <= 0.0 { return false }
+    limit = 0.25 * w.inv_h
+    state_a = get_body_state(w, body_at(w, c.edge_a.body_id))
+    if state_a != null && math.length(math.widen3(state_a.w)) > limit { return false }
+    state_b = get_body_state(w, body_at(w, c.edge_b.body_id))
+    if state_b != null && math.length(math.widen3(state_b.w)) > limit { return false }
+    return true
+}
+
+closing_reach(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, unaimed: bool) -> float {
     v = math.vec3_zero()
     spin = 0.0
     state_a = get_body_state(w, body_at(w, c.edge_a.body_id))
@@ -10006,7 +10050,11 @@ field_reach(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim) -> float {
         closing = math.max_float(closing, 0.0 - math.dot(v, math.widen3(manifold_at(c, i).normal)))
         i = i + 1
     }
+    if unaimed && c.manifold_count == 0 { closing = math.length(v) }
     if closing <= SPECULATIVE_DISTANCE * w.inv_dt + pair_contact_speed(w, sim_a, sim_b) { return SPECULATIVE_DISTANCE }
+    // A round pair reaches what it closes, as travel speculation's
+    // (kinematic_reach): its gap after a sweep is the sweep's, not a depth.
+    if unaimed { return SPECULATIVE_DISTANCE + (closing + spin) / w.inv_dt }
     size = math.max_float(math.length(math.widen3(sim_a.max_extent)), math.length(math.widen3(sim_b.max_extent)))
     return SPECULATIVE_DISTANCE + math.min_float((closing + spin) / w.inv_dt, size)
 }
@@ -10086,7 +10134,14 @@ collide_contact(w: *World, contact_id: int) {
     field = (c.flags & CONTACT_FIELD) != 0 && w.inv_dt > 0.0
     first = field && c.manifold_count == 0
     if field { reach = math.max_float(reach, field_reach(w, c, sim_a, sim_b)) }
+    pivots = false
+    if w.inv_dt > 0.0 && (sweeps_past(shape_a.geometry.kind) || sweeps_past(shape_b.geometry.kind)) {
+        round = round_reach(w, c, sim_a, sim_b)
+        reach = math.max_float(reach, round)
+        pivots = round > SPECULATIVE_DISTANCE && turns_slowly(w, c)
+    }
     if reach != SPECULATIVE_DISTANCE { manifold.set_speculative_distance(reach) }
+    if pivots { manifold.set_pivot_reach(reach) }
     touching = false
     if mesh_contact_empty(c, shape_a, sim_a.transform, shape_b) == false {
         touching = update_contact(w, c, shape_a, math.widen3(sim_a.local_center), sim_a.transform, shape_b, math.widen3(sim_b.local_center), sim_b.transform, is_fast)
@@ -10100,6 +10155,7 @@ collide_contact(w: *World, contact_id: int) {
         }
     }
     if reach != SPECULATIVE_DISTANCE { manifold.set_speculative_distance(SPECULATIVE_DISTANCE) }
+    if pivots { manifold.set_pivot_reach(0.0) }
     count_manifolds(task_context(w), c.manifold_count)
     // A reported pair (#440) touches in no colour.
     if touching && was_touching && (c.flags & SIM_MESH_CONTACT) != 0 && c.color_index != NULL_INDEX {
