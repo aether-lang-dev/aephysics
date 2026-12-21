@@ -1,0 +1,537 @@
+// aephysics.triangle_source -- a static surface whose triangles the
+// program gives on demand (#445, part B1): voxel ground, procedural or
+// streamed terrain, any surface too large or too changing to hold as a
+// mesh. PhysX 5.13 lets a program bring such a shape through
+// PxCustomGeometry's callbacks (generateContacts, raycast, overlap,
+// sweep), which leave every contact to the program. Here the program
+// gives triangles instead, and the engine's own triangle machinery does
+// the rest, as for a height field (itself a triangle source over a grid):
+// mesh contacts with their per-triangle warm starts and ghost-edge rules,
+// rays, casts, overlaps, the mover's planes, and continuous sweeps.
+//
+// A type is two functions the program registers under a type id:
+//
+// - query(bounds, params, out, capacity) -> count: the indices of every
+//   triangle that may touch `bounds` (a box in the shape's frame), written
+//   to `out` (an int[] of `capacity`), and how many there are in all. When
+//   that is more than the capacity, the engine asks again with room for
+//   them all. Any order, repeats allowed: the engine sorts them and drops
+//   repeats. Indices are the program's own stable ids (a voxel cell's face,
+//   a tile's triangle), not below zero: a contact keeps each triangle's
+//   warm start by its index from step to step.
+// - triangle(index, params, out) -> bool: that triangle, written to `out`
+//   (a *SourceTriangle): its corners in the shape's frame, wound counter-
+//   clockwise seen from its front; three vertex ids, the same for a corner
+//   two triangles share (contacts on a shared edge are made once); its
+//   edge flags; its material index. False for an index with no triangle.
+//
+// Edge flags are the mesh's: edge 1 runs from v1 to v2, edge 2 from v2 to
+// v3, edge 3 from v3 to v1; 0x01 << (edge - 1) marks an edge whose
+// neighbour does not fold behind it, 0x10 << (edge - 1) one whose neighbour
+// does not fold in front, both a flat edge, where a shape sliding across
+// gets no ghost bump. source_edge_flags gives them from the neighbour's far
+// corner. With no flags, every edge is a ridge, as on a mesh with no
+// neighbours.
+//
+// Both functions are called from the step's workers at once: they must
+// read their parameters and what does not change while the world steps.
+// The block holds the parameters' bytes and no pointer, so a snapshot or a
+// recording keeps them, and the functions are found again by the type id,
+// which the program registers before loading.
+//
+// A source sits on a static body, as a height field does. It takes no part
+// in the seams between static surfaces (#412): a seam is found from a
+// surface's whole set of triangles, which a source does not list.
+
+import aephysics.math
+import aephysics.native
+import aephysics.basics
+import aephysics.distance
+import aephysics.mesh
+
+exports (
+    reserve_scratch,
+    SourceTriangle, TriangleSourceData, MAX_SOURCE_TYPES, SOURCE_VERSION,
+    register_triangle_source_type, unregister_triangle_source_type, is_triangle_source_type_registered,
+    create_triangle_source_data, destroy_triangle_source_data, triangle_source_bytes_valid, triangle_source_params,
+    empty_source_triangle, source_edge_flags,
+    query_triangle_source, get_triangle_source_triangle, get_triangle_source_material, compute_triangle_source_aabb,
+    ray_cast_triangle_source, shape_cast_triangle_source, overlap_triangle_source, collide_mover_and_triangle_source
+)
+
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+extern memset(block: ptr, value: int, size: int) -> ptr
+
+const MAX_SOURCE_TYPES = 256
+const SOURCE_VERSION = 1
+// The indices a worker's outermost query gathers in its own slot; more,
+// or a query inside another's visit, take a block of their own.
+const SLOT_INDICES = 4096
+const LOCAL_POINTS = 128
+
+// A triangle as the program gives it.
+struct SourceTriangle {
+    v1: Vec3
+    v2: Vec3
+    v3: Vec3
+    i1: int
+    i2: int
+    i3: int
+    flags: int
+    material: int
+}
+
+struct SourceType {
+    query: fn(AABB, ptr, ptr, int) -> int
+    triangle: fn(int, ptr, ptr) -> bool
+    registered: bool
+}
+
+struct TriangleSourceData {
+    version: int
+    type_id: int
+    params_size: int
+    params_offset: int
+    aabb: AABB                 // the program's, in the shape's frame: every triangle inside
+    byte_count: int
+}
+
+// --- the types -----------------------------------------------------------------------
+
+var g_types: ptr = null
+
+types() -> ptr {
+    if g_types == null {
+        g_types = basics.alloc(MAX_SOURCE_TYPES * sizeof(SourceType))
+        memset(g_types, 0, MAX_SOURCE_TYPES * sizeof(SourceType))
+    }
+    return g_types
+}
+
+type_at(type_id: int) -> *SourceType { return (types() + type_id * sizeof(SourceType)) as *SourceType }
+
+// The functions for `type_id` (0 to MAX_SOURCE_TYPES - 1), replacing any
+// registered before. Register before any block of the type is made or
+// loaded, and not while a world steps.
+register_triangle_source_type(type_id: int, query: fn(AABB, ptr, ptr, int) -> int, triangle: fn(int, ptr, ptr) -> bool) -> bool {
+    if type_id < 0 || type_id >= MAX_SOURCE_TYPES { return false }
+    t = type_at(type_id)
+    t.query = query
+    t.triangle = triangle
+    t.registered = true
+    return true
+}
+
+unregister_triangle_source_type(type_id: int) {
+    if type_id < 0 || type_id >= MAX_SOURCE_TYPES { return }
+    type_at(type_id).registered = false
+}
+
+is_triangle_source_type_registered(type_id: int) -> bool {
+    if type_id < 0 || type_id >= MAX_SOURCE_TYPES { return false }
+    return type_at(type_id).registered
+}
+
+// --- the block -----------------------------------------------------------------------
+
+align16(n: int) -> int { return (n + 15) & (0 - 16) }
+
+finite_box(b: AABB) -> bool {
+    lower = b.lower
+    upper = b.upper
+    if math.is_valid_vec3(lower) == false || math.is_valid_vec3(upper) == false { return false }
+    return lower.x <= upper.x && lower.y <= upper.y && lower.z <= upper.z
+}
+
+// The block for a registered type, the box every triangle lies in, and
+// the parameters (copied); null for a type not registered or a box that
+// is not one. Destroy it with destroy_triangle_source_data once no shape
+// holds it.
+create_triangle_source_data(type_id: int, bounds: AABB, params: ptr, params_size: int) -> *TriangleSourceData {
+    if is_triangle_source_type_registered(type_id) == false || params_size < 0 { return null }
+    if params_size > 0 && params == null { return null }
+    if finite_box(bounds) == false { return null }
+    params_offset = align16(sizeof(TriangleSourceData))
+    byte_count = align16(params_offset + params_size)
+    block = basics.alloc(byte_count)
+    memset(block, 0, byte_count)
+    d = block as *TriangleSourceData
+    d.version = SOURCE_VERSION
+    d.type_id = type_id
+    d.params_size = params_size
+    d.params_offset = params_offset
+    d.aabb = bounds
+    d.byte_count = byte_count
+    if params_size > 0 { memcpy(block + params_offset, params, params_size) }
+    return d
+}
+
+destroy_triangle_source_data(d: *TriangleSourceData) {
+    if d != null { basics.free_bytes(d as ptr, d.byte_count) }
+}
+
+// A block from outside (a snapshot's, a recording's): its parameters
+// inside it, its box one, its type registered.
+triangle_source_bytes_valid(d: *TriangleSourceData, available: int) -> bool {
+    if available < sizeof(TriangleSourceData) { return false }
+    if d.version != SOURCE_VERSION || d.byte_count != available { return false }
+    if is_triangle_source_type_registered(d.type_id) == false { return false }
+    if d.params_size < 0 || d.params_offset < sizeof(TriangleSourceData) || d.params_offset + d.params_size > available { return false }
+    return finite_box(d.aabb)
+}
+
+triangle_source_params(d: *TriangleSourceData) -> ptr { return (d as ptr) + d.params_offset }
+
+compute_triangle_source_aabb(d: *TriangleSourceData, t: Transform) -> AABB { return math.aabb_transform(t, d.aabb) }
+
+empty_source_triangle() -> SourceTriangle {
+    return SourceTriangle { v1: math.vec3_zero(), v2: math.vec3_zero(), v3: math.vec3_zero(), i1: 0, i2: 0, i3: 0, flags: 0, material: 0 }
+}
+
+// An edge's flags (edge 1, 2 or 3) from the far corner of the triangle
+// across it, wound as this one: flat (both flags) within 5 degrees, else
+// the side the neighbour folds to, as the mesh and the height field find
+// them.
+source_edge_flags(t: SourceTriangle, edge: int, other_vertex: Vec3) -> int {
+    if edge < 1 || edge > 3 { return 0 }
+    a = t.v1
+    b = t.v2
+    if edge == 2 {
+        a = t.v2
+        b = t.v3
+    } else if edge == 3 {
+        a = t.v3
+        b = t.v1
+    }
+    normal = math.normalize(math.cross(math.sub(t.v2, t.v1), math.sub(t.v3, t.v1)))
+    other_normal = math.normalize(math.cross(math.sub(a, b), math.sub(other_vertex, b)))
+    separation = math.dot(normal, math.sub(other_vertex, t.v1))
+    cos_angle = math.dot(normal, other_normal)
+    cos_5_deg = 0.9962
+    bit = 1 << (edge - 1)
+    flags = 0
+    if separation > 0.0 || cos_angle > cos_5_deg { flags = flags | bit }
+    if separation < 0.0 || cos_angle > cos_5_deg { flags = flags | (bit << 4) }
+    return flags
+}
+
+// --- scratch ---------------------------------------------------------------------------
+
+var g_indices: ptr = null    // int[SLOT_INDICES] a slot, then int[MAX_WORKERS] the depths
+var g_triangle: ptr = null   // Vec3[3]
+var g_local: ptr = null      // Vec3[LOCAL_POINTS]
+slot_indices() -> ptr { return native.scratch(g_indices, SLOT_INDICES * 4) }
+depths() -> ptr { return g_indices + native.MAX_WORKERS * (SLOT_INDICES * 4) }
+triangle_points() -> ptr { return native.scratch(g_triangle, 3 * sizeof(Vec3)) }
+local_points() -> ptr { return native.scratch(g_local, LOCAL_POINTS * sizeof(Vec3)) }
+
+scratch_ready() {
+    if g_indices == null {
+        g_indices = basics.alloc(native.MAX_WORKERS * (SLOT_INDICES * 4) + native.MAX_WORKERS * 4)
+        memset(depths(), 0, native.MAX_WORKERS * 4)
+        g_triangle = basics.alloc(native.MAX_WORKERS * (3 * sizeof(Vec3)))
+        g_local = basics.alloc(native.MAX_WORKERS * (LOCAL_POINTS * sizeof(Vec3)))
+    }
+}
+
+reserve_scratch() {
+    scratch_ready()
+    types()
+}
+
+// --- gathering ---------------------------------------------------------------------------
+
+// The indices a query found, sorted, each once. `owned` is the block of
+// its own a query took (null when it used the slot), of `capacity` ints.
+struct Gathered {
+    indices: ptr
+    count: int
+    owned: ptr
+    capacity: int
+}
+
+// Shell sort on the gaps 1, 4, 13, 40, ... (Knuth): in place, the same
+// order on every platform, quick on the nearly sorted lists queries give.
+sort_indices(items: int[], count: int) {
+    gap = 1
+    while gap < count / 3 { gap = 3 * gap + 1 }
+    while gap >= 1 {
+        i = gap
+        while i < count {
+            value = items[i]
+            j = i
+            while j >= gap && items[j - gap] > value {
+                items[j] = items[j - gap]
+                j = j - gap
+            }
+            items[j] = value
+            i = i + 1
+        }
+        gap = gap / 3
+    }
+}
+
+// The program's indices for a box: into the slot when this is the
+// thread's outermost gather and they fit, else into a block of their own
+// (asked again with room for all). Then sorted, repeats and negatives
+// dropped. End it with release.
+gather(d: *TriangleSourceData, bounds: AABB) -> Gathered {
+    scratch_ready()
+    t = type_at(d.type_id)
+    query = t.query
+    params = triangle_source_params(d)
+    result = Gathered { indices: null, count: 0, owned: null, capacity: 0 }
+    if native.enter_traversal(depths()) == 0 {
+        result.indices = slot_indices()
+        result.capacity = SLOT_INDICES
+    } else {
+        result.capacity = 256
+        result.owned = basics.alloc(result.capacity * 4)
+        result.indices = result.owned
+    }
+    count = query(bounds, params, result.indices, result.capacity)
+    if count > result.capacity {
+        if result.owned != null { basics.free_bytes(result.owned, result.capacity * 4) }
+        result.capacity = count
+        result.owned = basics.alloc(result.capacity * 4)
+        result.indices = result.owned
+        count = math.min_int(query(bounds, params, result.indices, result.capacity), result.capacity)
+    }
+    if count < 0 { count = 0 }
+    items = result.indices as int[]
+    sorted = true
+    i = 1
+    while i < count {
+        if items[i - 1] >= items[i] { sorted = false }
+        i = i + 1
+    }
+    if sorted == false { sort_indices(items, count) }
+    kept = 0
+    i = 0
+    while i < count {
+        if items[i] >= 0 && (kept == 0 || items[kept - 1] != items[i]) {
+            items[kept] = items[i]
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    result.count = kept
+    return result
+}
+
+release(g: *Gathered) {
+    if g.owned != null { basics.free_bytes(g.owned, g.capacity * 4) }
+    native.leave_traversal(depths())
+}
+
+// The program's triangle; false for none.
+fetch(d: *TriangleSourceData, index: int, out: *SourceTriangle) -> bool {
+    t = type_at(d.type_id)
+    triangle = t.triangle
+    out.flags = 0
+    out.material = 0
+    return triangle(index, triangle_source_params(d), out as ptr)
+}
+
+triangle_bounds(t: *SourceTriangle) -> AABB {
+    return AABB { lower: math.min_vec3(t.v1, math.min_vec3(t.v2, t.v3)), upper: math.max_vec3(t.v1, math.max_vec3(t.v2, t.v3)) }
+}
+
+// --- the queries ---------------------------------------------------------------------------
+
+// Every triangle that overlaps `bounds`, to the visitor, in index order
+// (the height field's and the mesh's query, for the contacts and the
+// sweeps). The overlap is the mesh query's exact box-triangle test, so the
+// caches hold no triangle the program sent from a coarser cell.
+query_triangle_source(d: *TriangleSourceData, bounds: AABB, visitor: fn(Vec3, Vec3, Vec3, int, ptr) -> bool, context: ptr) {
+    g = gather(d, bounds)
+    items = g.indices as int[]
+    center = math.aabb_center(bounds)
+    extent = math.aabb_extents(bounds)
+    t = empty_source_triangle()
+    i = 0
+    while i < g.count {
+        index = items[i]
+        if fetch(d, index, &t) && mesh.test_bounds_triangle_overlap(center, extent, t.v1, t.v2, t.v3) {
+            if visitor(t.v1, t.v2, t.v3, index, context) == false { break }
+        }
+        i = i + 1
+    }
+    release(&g)
+}
+
+// One triangle for the contacts (mesh.Triangle: corners, vertex ids, edge
+// flags); a point for an index with none, which touches nothing.
+get_triangle_source_triangle(d: *TriangleSourceData, triangle_index: int) -> Triangle {
+    t = empty_source_triangle()
+    if fetch(d, triangle_index, &t) == false {
+        return Triangle { v1: math.vec3_zero(), v2: math.vec3_zero(), v3: math.vec3_zero(), i1: 0, i2: 0, i3: 0, flags: 0 }
+    }
+    return Triangle { v1: t.v1, v2: t.v2, v3: t.v3, i1: t.i1, i2: t.i2, i3: t.i3, flags: t.flags & 0x77 }
+}
+
+get_triangle_source_material(d: *TriangleSourceData, triangle_index: int) -> int {
+    t = empty_source_triangle()
+    if fetch(d, triangle_index, &t) == false { return 0 }
+    return t.material
+}
+
+// The nearest front-facing triangle along a ray in the shape's frame, by
+// the watertight test the mesh uses.
+ray_cast_triangle_source(d: *TriangleSourceData, origin: Vec3, translation: Vec3, max_fraction: float) -> CastOutput {
+    best = distance.empty_cast_output()
+    best.fraction = max_fraction
+    end = math.mul_add(origin, max_fraction, translation)
+    bounds = AABB { lower: math.min_vec3(origin, end), upper: math.max_vec3(origin, end) }
+    if math.aabb_overlaps(bounds, d.aabb) == false { return best }
+    frame = mesh.ray_frame(origin, translation)
+    g = gather(d, bounds)
+    items = g.indices as int[]
+    t = empty_source_triangle()
+    i = 0
+    while i < g.count {
+        index = items[i]
+        if fetch(d, index, &t) {
+            alpha = mesh.intersect_ray_frame_triangle(frame, t.v1, t.v2, t.v3)
+            if alpha < best.fraction {
+                best.normal = math.normalize(math.cross(math.sub(t.v2, t.v1), math.sub(t.v3, t.v1)))
+                best.point = math.mul_add(origin, alpha, translation)
+                best.fraction = alpha
+                best.triangle_index = index
+                best.material_index = t.material
+                best.hit = true
+            }
+        }
+        i = i + 1
+    }
+    release(&g)
+    return best
+}
+
+// A proxy swept through the source: the nearest hit among the front-
+// facing triangles its swept box reaches, each cast in its own frame as
+// the mesh casts them.
+shape_cast_triangle_source(d: *TriangleSourceData, proxy: ShapeProxy, translation: Vec3, max_fraction: float, can_encroach: bool) -> CastOutput {
+    best = distance.empty_cast_output()
+    best.fraction = max_fraction
+    shape_bounds = mesh.compute_proxy_aabb(proxy)
+    center = math.aabb_center(shape_bounds)
+    extents = math.aabb_extents(shape_bounds)
+    shift = math.mul_sv(max_fraction, translation)
+    swept = AABB { lower: math.add(shape_bounds.lower, math.min_vec3(shift, math.vec3_zero())),
+                   upper: math.add(shape_bounds.upper, math.max_vec3(shift, math.vec3_zero())) }
+    if math.aabb_overlaps(swept, d.aabb) == false { return best }
+    ray_end = math.mul_add(center, max_fraction, translation)
+    ray_box = AABB { lower: math.min_vec3(center, ray_end), upper: math.max_vec3(center, ray_end) }
+    scratch_ready()
+    g = gather(d, swept)
+    items = g.indices as int[]
+    t = empty_source_triangle()
+    i = 0
+    while i < g.count {
+        index = items[i]
+        if fetch(d, index, &t) {
+            box = triangle_bounds(&t)
+            tri_box = AABB { lower: math.sub(box.lower, extents), upper: math.add(box.upper, extents) }
+            if math.aabb_overlaps(tri_box, ray_box) && math.signed_volume(t.v1, t.v2, t.v3, center) >= 0.0 {
+                origin = t.v1
+                local = triangle_points() as Vec3[]
+                local[0] = math.vec3_zero()
+                local[1] = math.sub(t.v2, origin)
+                local[2] = math.sub(t.v3, origin)
+                pair = ShapeCastPairInput { proxy_a: distance.shape_proxy(triangle_points(), 3, 0.0), proxy_b: proxy,
+                                            transform: Transform { p: math.neg(origin), q: math.quat_identity() },
+                                            translation_b: translation, max_fraction: best.fraction, can_encroach: can_encroach }
+                pair_output = distance.shape_cast(&pair)
+                if pair_output.hit {
+                    best = pair_output
+                    best.point = math.add(pair_output.point, origin)
+                    best.triangle_index = index
+                    best.material_index = t.material
+                    ray_end = math.mul_add(center, best.fraction, translation)
+                    ray_box = AABB { lower: math.min_vec3(center, ray_end), upper: math.max_vec3(center, ray_end) }
+                }
+            }
+        }
+        i = i + 1
+    }
+    release(&g)
+    return best
+}
+
+// Whether a proxy in world space comes within the overlap slop of any
+// triangle under the source's transform.
+overlap_triangle_source(d: *TriangleSourceData, shape_transform: Transform, proxy: ShapeProxy) -> bool {
+    scratch_ready()
+    local_proxy = mesh.make_local_proxy(proxy, shape_transform, local_points())
+    bounds = mesh.compute_proxy_aabb(local_proxy)
+    if math.aabb_overlaps(bounds, d.aabb) == false { return false }
+    center = math.aabb_center(bounds)
+    extent = math.aabb_extents(bounds)
+    input = DistanceInput { proxy_a: distance.shape_proxy(triangle_points(), 3, 0.0), proxy_b: local_proxy,
+                            transform: math.transform_identity(), use_radii: true }
+    cache = distance.empty_cache()
+    tri = triangle_points() as Vec3[]
+    tolerance = 0.1 * math.LINEAR_SLOP
+    found = false
+    g = gather(d, bounds)
+    items = g.indices as int[]
+    t = empty_source_triangle()
+    i = 0
+    while i < g.count && found == false {
+        if fetch(d, items[i], &t) && mesh.test_bounds_triangle_overlap(center, extent, t.v1, t.v2, t.v3) {
+            tri[0] = t.v1
+            tri[1] = t.v2
+            tri[2] = t.v3
+            cache.count = 0
+            output = distance.shape_distance(&input, &cache, null, 0)
+            if output.distance < tolerance { found = true }
+        }
+        i = i + 1
+    }
+    release(&g)
+    return found
+}
+
+// The planes of the front-facing triangles the mover's capsule is within
+// its radius of, up to the capacity; returns how many.
+collide_mover_and_triangle_source(planes: PlaneResult[], capacity: int, d: *TriangleSourceData, mover: Capsule) -> int {
+    if capacity == 0 { return 0 }
+    scratch_ready()
+    input = DistanceInput { proxy_a: distance.shape_proxy(triangle_points(), 3, 0.0), proxy_b: distance.shape_proxy((&mover) as ptr, 2, 0.0),
+                            transform: math.transform_identity(), use_radii: false }
+    cache = distance.empty_cache()
+    radius = mover.radius
+    center = math.lerp(mover.center1, mover.center2, 0.5)
+    bounds = math.aabb_inflate(AABB { lower: math.min_vec3(mover.center1, mover.center2), upper: math.max_vec3(mover.center1, mover.center2) }, radius)
+    if math.aabb_overlaps(bounds, d.aabb) == false { return 0 }
+    bounds_center = math.aabb_center(bounds)
+    bounds_extent = math.aabb_extents(bounds)
+    tri = triangle_points() as Vec3[]
+    plane_count = 0
+    g = gather(d, bounds)
+    items = g.indices as int[]
+    t = empty_source_triangle()
+    i = 0
+    while i < g.count && plane_count < capacity {
+        index = items[i]
+        if fetch(d, index, &t) && mesh.test_bounds_triangle_overlap(bounds_center, bounds_extent, t.v1, t.v2, t.v3) {
+            if math.signed_volume(t.v1, t.v2, t.v3, center) >= 0.0 {
+                tri[0] = t.v1
+                tri[1] = t.v2
+                tri[2] = t.v3
+                cache.count = 0
+                output = distance.shape_distance(&input, &cache, null, 0)
+                if output.distance > 0.0 && output.distance <= radius {
+                    planes[plane_count] = PlaneResult { plane: Plane { normal: output.normal, offset: radius - output.distance },
+                                                        point: output.point_a, triangle_index: index, child_index: 0,
+                                                        material_index: t.material }
+                    plane_count = plane_count + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    release(&g)
+    return plane_count
+}

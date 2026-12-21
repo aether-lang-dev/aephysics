@@ -4496,3 +4496,52 @@ within 5.8e-7 m of what GJK and EPA give to their tolerances, along the
 same axes, and every pose resting on a box's face is proven, at its depth.
 Accepting the first axis without the bounds meeting drops a custom stack
 through the ground in the same test.
+
+## Triangle sources (2026-12-21, #445 part B1)
+
+A triangle source is a static surface whose triangles the program gives
+on demand, through a query and a triangle function it registers. PhysX
+5.13 has no counterpart that keeps its own contact machinery:
+`PxCustomGeometry` leaves contacts, rays, overlaps and sweeps to the
+program. So the comparison here is against a mesh of the same triangles.
+
+`bench/triangle_source.ae` builds a voxel ground of 48 by 8 by 48 cells of
+0.5 m, a plateau and terraces, whose exposed faces make 11,228 triangles.
+The source works out each face and its edge flags from the cells in the
+callbacks. The mesh is those triangles welded, with its own edge flags.
+The mirror is a source that hands back the mesh's own triangles, so its
+contacts are the mesh's bit for bit and the difference is the callbacks
+alone. 256 bodies (boxes, balls and wheels) are dropped from a 16 by 16
+grid and stepped 600 times, sleep off, one worker. Then they are thrown at
+4 m/s for 120 steps so they slide and roll across the cells. The table
+gives ms a step over 3 interleaved rounds (-O2 with no extra flags, as
+CI builds):
+
+| scene | mesh | voxel source | mirror source |
+|---|---|---|---|
+| dropped, at rest | 0.358 / 0.371 / 0.371 | 0.383 / 0.388 / 0.390 | 0.354 / 0.389 / 0.409 |
+| thrown across the cells | 1.099 / 1.121 / 1.186 | 1.082 / 1.138 / 1.302 | 0.959 / 0.963 / 1.099 |
+
+The three are the same within this machine's noise. The source asks for
+13.4 queries and 71 triangles a step at rest, and 174 queries and 1,135
+triangles thrown (the mirror 153 and 1,088). The voxel query sends only
+the faces whose squares meet the box. An earlier one sent every exposed
+face of the cells within one cell of the box: it asked for 4,023
+triangles a step thrown and cost 30% more, 1.52 ms. So a query should be
+tight. The mesh takes 486,912 bytes, the source's block 128 bytes.
+
+The mean heights the bodies stand at are the mesh's to the printed digit
+for the mirror (0.659713 m dropped, 0.366141 m thrown). The voxel source
+gives 0.65737 and 0.364276 m: the same triangles with vertex ids and edge
+flags worked out from the cells instead of welded, and in another index
+order, so the contacts come in another order and the heap settles
+differently. Resting alone on the plateau, a box, a wheel and a capsule
+sit within 0.5 mm of their depths on the mesh (`tests/test_triangle_source.ae`).
+
+Sliding a box at 10 m/s across the plateau's cells, a cell's corner under
+it every step: with the edge flags, it rose 0.03 mm and turned at
+0.002 rad/s at most. With the flags dropped (every edge a ridge), it rose
+0.27 m and spun at 6 rad/s.
+
+The golden trace is bit for bit, and every module checks with no warning
+on Aether 0.1011.0.

@@ -33,7 +33,9 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   that rest and stack, round edges that slide over a step a sharp box
   stops at), custom convex shapes (PhysX's custom geometry: a support
   function the host registers, its faces, lines and radii found from it,
-  so a custom wheel rolls as the built-in one), convex hulls (quickhull),
+  so a custom wheel rolls as the built-in one), triangle sources (a
+  static surface whose triangles the program gives on demand, a voxel or
+  streamed ground at a mesh's cost and none of its memory), convex hulls (quickhull),
   triangle meshes (a closed one also as a dynamic body's concave shape, its
   mass from its triangles, and with a signed distance field resting on
   other meshes and height fields as PhysX's SDF meshes do, #415, two
