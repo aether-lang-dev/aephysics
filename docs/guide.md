@@ -1422,6 +1422,7 @@ They stay readable until the next step.
 | a body moved | `body_event_count`, `body_event` | every awake body that moved |
 | a joint pulled harder than its threshold | `joint_event_count`, `joint_event` | joints with a force or torque threshold |
 | a joint broke, and was destroyed | `joint_break_event_count`, `joint_break_event` | joints with a break force or torque |
+| a kinematic body began or stopped touching a static or kinematic shape | the contact begin and end events | the kinematic body asked (`body_enable_kinematic_contacts`) and either shape has `enable_contact_events` |
 | a pair of bodies pressed harder than a threshold, still pressed, or let go | `contact_force_event_count`, `contact_force_event` | either body has a `contact_force_threshold` |
 
 ```aether
@@ -1471,6 +1472,62 @@ while k < physics_world.joint_break_event_count(world) {
     // gone.body_id_a, gone.body_id_b, gone.user_data, gone.force, gone.torque
     k = k + 1
 }
+```
+
+### Kinematic touch reports
+
+Two bodies of which neither is dynamic never collide: nothing could move
+either of them. A kinematic body can still ask to know what it touches
+(#440): `dynamics.body_enable_kinematic_contacts(body, with_static,
+with_kinematic)`, read back with `body_get_kinematic_contacts`. With
+`with_static`, the body pairs with static shapes; with `with_kinematic`,
+with other kinematic bodies' shapes. Either side's flag is enough for a
+pair of two kinematic bodies.
+
+- **What is reported:** as for a dynamic body. Begin and end touch events
+  come where either shape has `enable_contact_events`, and the manifolds
+  (points, normal, separations) are in `body_get_contact_data` and
+  `shape_get_contact_data`.
+- **Never solved:** the contacts are kept in no island and no graph
+  colour, and no impulse is applied. The bodies move exactly as they
+  would without the flag.
+- **Timing:** a contact touches when its shapes come within the
+  speculative distance (2 cm). With contact recycling (on by default), a
+  touching contact keeps its manifold until the pair moves 5 cm, so its
+  separations and its end can lag by up to that. Turn recycling off on the
+  body (`BodyDef.enable_contact_recycling = false`) for exact separations
+  every step.
+- **Sleep:** a kinematic body at rest falls asleep with its contacts still
+  touching, and sends no end event until it moves away.
+- **Turned off:** turning the flag off destroys the contacts it allowed,
+  each with its end event. The flag is recorded and kept in snapshots.
+- **Cost:** the broad phase looks for these pairs only while some body
+  has the flag; a world without it does no extra work. While fewer than
+  a third of the kinematic proxies ask, each one is looked up in the
+  static and kinematic trees, so the cost follows the bodies that ask.
+  From a third on, the kinematic tree is walked against the static tree
+  and its own moved siblings, which is cheaper than as many lookups.
+  `bench/kinematic_contacts.ae` (2,000 sliding kinematic cubes on a
+  floor) measures 0.32 ms per step with no body asking, the same with
+  one asking, 0.63 ms with all asking for static pairs and 0.95 ms with
+  all asking for both kinds.
+
+This is PhysX's `PxRigidBodyFlag::eFORCE_STATIC_KINE_NOTIFICATIONS` and
+`eFORCE_KINE_KINE_NOTIFICATIONS` (per body, as here, rather than the
+scene's `PxPairFilteringMode::eKEEP`). Unity gives the same through a
+kinematic rigidbody's `OnCollisionEnter`. A sensor on the kinematic body
+sees the same overlaps, but gives no points, no normal and no depth.
+
+```aether
+// A pit-crew jack, moved by animation, that should know when it meets the car's floor pan.
+jdef = dynamics.default_body_def()
+jdef.kind = dynamics.BODY_KINEMATIC
+jack = dynamics.create_body(world, &jdef)
+sdef = dynamics.default_shape_def()
+sdef.enable_contact_events = true
+dynamics.create_hull_shape(jack, &sdef, saddle_hull)
+dynamics.body_enable_kinematic_contacts(jack, true, true)
+// after a step: contact_begin_event / contact_end_event name the jack's shape
 ```
 
 ### Contact force reports
@@ -2998,6 +3055,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
 - **Joints that break** (`break_force`, `break_torque`): past either after
   the solve, a joint is destroyed and reported, and its bodies collide
   again, as PhysX's `setBreakForce` and Unity's `breakForce`.
+- **Kinematic touch reports** (`body_enable_kinematic_contacts`): a
+  kinematic body's contacts with static shapes and with other kinematic
+  bodies, reported with points and never solved, as PhysX's
+  `eFORCE_STATIC_KINE_NOTIFICATIONS` and `eFORCE_KINE_KINE_NOTIFICATIONS`
+  (#440). Box3D pairs no two bodies of which neither is dynamic.
 - **Mass scales per joint side** (`joint_set_inv_mass_scales`): a joint
   sees either body as heavier or lighter, as PhysX's
   `PxJoint::setInvMassScale0/1`. At 0 a ragdoll's parent bone is not moved

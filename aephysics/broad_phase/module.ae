@@ -65,6 +65,11 @@ extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 const NULL_INDEX = 0 - 1
 const BODY_STATIC = 0
 const BODY_KINEMATIC = 1
+// Kinematic touch reports (#440): when at least one kinematic proxy in
+// REPORT_WALK_SHARE asks, the update walks the kinematic tree instead of
+// looking each one up. bench/kinematic_contacts.ae (2,000 kinematic cubes)
+// has the lookups ahead up to a quarter asking and the walk ahead from half.
+const REPORT_WALK_SHARE = 3
 const BODY_DYNAMIC = 2
 const BODY_TYPE_COUNT = 3
 // The members' tree: the proxies of shapes whose bodies are in an
@@ -125,6 +130,12 @@ struct BroadPhase {
     record_map: LongMap      // a record's key to its slot
     stamp: int               // the updates so far
     pending_reset: bool      // an aggregate was reset: the next update runs
+    // The client's kinematic touch reports (#440): the proxies of the
+    // kinematic bodies that ask, each looked up in the static and kinematic
+    // trees at an update. Set before each update; none when report_key_count is 0.
+    kinematic_reports: bool
+    report_keys: ptr         // int[report_key_count], proxy keys
+    report_key_count: int
     candidate_total: long    // candidates asked of the pair set, all updates
     found: ptr               // int[]: an aggregate query's hits
     found_capacity: int
@@ -1419,6 +1430,21 @@ collide_proxy_and_subtree(ctx: *PairContext, leaf: DynamicTreeNode, leaf_key: in
     }
 }
 
+// A leaf against a whole tree (#440): its root culled by the moved flags
+// and the boxes, then walked. A leaf meeting itself in its own tree is a
+// candidate the client refuses (one body).
+collide_proxy_and_tree(ctx: *PairContext, leaf: DynamicTreeNode, leaf_key: int, tree: *DynamicTree, tree_kind: int) {
+    if tree.proxy_count == 0 { return }
+    root = (tree.nodes as DynamicTreeNode[])[dynamic_tree.ROOT_NODE]
+    if ((root.flag_index | leaf.flag_index) & dynamic_tree.MOVED_NODE) == 0 { return }
+    if math.aabbf_overlaps(leaf.aabb, root.aabb) == false { return }
+    if dynamic_tree.is_leaf(root.flag_index) {
+        add_candidate_pair(ctx, leaf.height, root.height, leaf_key, proxy_key(dynamic_tree.proxy_id_of(root.flag_index), tree_kind))
+    } else {
+        collide_proxy_and_subtree(ctx, leaf, leaf_key, tree, tree_kind, dynamic_tree.left_child(root.flag_index))
+    }
+}
+
 // One node against another: a pair of leaves is a candidate, a leaf
 // against a subtree walks it, two subtrees go on the stack.
 visit_pair(ctx: *PairContext, tree_a: *DynamicTree, kind_a: int, tree_b: *DynamicTree, kind_b: int, a: int, b: int) {
@@ -1643,6 +1669,54 @@ update_broad_phase_pairs(bp: *BroadPhase, visitors: PairVisitors, has_compounds:
         }
         collide_cross_pairs(&ctx, member_tree, TREE_MEMBER, other_tree, other_kind, seeds[2 * k], seeds[2 * k + 1])
         i = i + 1
+    }
+    // Kinematic touch reports (#440). With few kinematic proxies asking,
+    // each is looked up in the static tree (compounds expanded) and the
+    // kinematic tree, a pair a candidate when either side moved, as the
+    // walks take one: the cost follows the bodies that ask, not every
+    // kinematic body. With many, the kinematic tree is walked against the
+    // static tree and its own moved siblings, as the dynamic tree is,
+    // which costs less than as many lookups. Either way the client keeps
+    // the pairs a flagged side allows (a pair found twice, the sort below
+    // drops one).
+    if bp.report_key_count > 0 && bp.report_key_count * REPORT_WALK_SHARE >= kinematic_tree.proxy_count {
+        ctx.check_compounds = has_compounds
+        seed_count = gather_cross_seeds(bp, kinematic_tree, static_tree, seeds, 0)
+        i = 0
+        while i < seed_count {
+            collide_cross_pairs(&ctx, kinematic_tree, BODY_KINEMATIC, static_tree, BODY_STATIC, seeds[2 * i], seeds[2 * i + 1])
+            i = i + 1
+        }
+        ctx.check_compounds = false
+        kinematic_pairs = math.max_int(kinematic_tree.node_end / 2, 1)
+        if kinematic_pairs > bp.moved_capacity {
+            basics.free_bytes(bp.moved_siblings, bp.moved_capacity * 4)
+            bp.moved_capacity = kinematic_pairs
+            bp.moved_siblings = basics.alloc(kinematic_pairs * 4)
+        }
+        siblings = bp.moved_siblings as int[]
+        kinematic_move_count = gather_moved_siblings(kinematic_tree, siblings)
+        i = 0
+        while i < kinematic_move_count {
+            collide_cross_pairs(&ctx, kinematic_tree, BODY_KINEMATIC, kinematic_tree, BODY_KINEMATIC, siblings[i], siblings[i] + 1)
+            i = i + 1
+        }
+    } else if bp.report_key_count > 0 {
+        ctx.check_compounds = has_compounds
+        report_keys = bp.report_keys as int[]
+        kinematic_proxies = kinematic_tree.proxies as TreeProxy[]
+        kinematic_nodes = kinematic_tree.nodes as DynamicTreeNode[]
+        i = 0
+        while i < bp.report_key_count {
+            report_key = report_keys[i]
+            if proxy_type(report_key) == BODY_KINEMATIC {
+                leaf = kinematic_nodes[kinematic_proxies[proxy_id(report_key)].node]
+                collide_proxy_and_tree(&ctx, leaf, report_key, static_tree, BODY_STATIC)
+                collide_proxy_and_tree(&ctx, leaf, report_key, kinematic_tree, BODY_KINEMATIC)
+            }
+            i = i + 1
+        }
+        ctx.check_compounds = false
     }
     // The aggregates: against the static tree (compounds expanded), each
     // other and themselves.
