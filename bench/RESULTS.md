@@ -4174,3 +4174,35 @@ thrown body sinks about 2 cm after its sweep, the built-in sphere too
 
 Scenes without a custom shape are bit-identical: the determinism trace
 matches its golden file.
+
+## Continuous sweeps: one static query a body (2026-12-21, #447)
+
+Paddock's race (24 cars of about 100 hulls each) sampled `solve_continuous`
+at 3.8% of its main thread, of which the static tree's queries were 21%
+and the shapes' extents 20%: each fast shape queried the static tree with
+its own sweep, and its extent from the centre of mass walked its hull's
+points, every step. Now each shape keeps its extents (its reach from the
+body's centre of mass, found again when the centre or the geometry
+changes, and its least extent), and a fast body with several shapes
+queries the static tree once with the union of its shapes' query boxes;
+each shape tries the proxies whose boxes meet its own, in the tree's
+order, so every sweep meets the same proxies in the same order:
+bit for bit.
+
+`bench/circuit_cars.ae`, 1200 steps at 240 Hz in 4 sub-steps, AVX2, main
+and the branch interleaved three times on a loaded machine; transforms is
+finalize, which holds the sweep (0.065 ms for the 24 cars at 1 m/s, no
+sweep at all):
+
+| world | transforms, main | branch | step, main | branch | state hash |
+|---|---|---|---|---|---|
+| 10 cars of 36 parts, 9 meshes | 0.080 to 0.084 | 0.064 to 0.068 | 0.37 to 0.39 | 0.36 to 0.38 | same |
+| 24 cars of 100 parts, 9 meshes | 0.53 to 0.59 | 0.41 to 0.44 | 2.42 to 2.70 | 2.20 to 2.42 | same |
+| the same with 4 wheels on the road | 1.02 to 1.12 | 0.87 to 0.91 | 3.06 to 3.32 | 2.95 to 3.06 | same |
+
+The sweep of the 24 cars drops from about 0.48 to 0.36 ms a step. This
+world's static tree holds only the 9 track meshes; Paddock's also holds
+its trackside objects, which each shape's query walked. What is left per
+shape is its bounds at both ends of the step, which every sweep needs.
+The list holds 256 proxies; a body whose sweep meets more queries the
+tree a shape, as before.

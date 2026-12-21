@@ -406,10 +406,23 @@ struct ContinuousContext {
     min_extent: float
     seeds: ptr                     // AABB[MAX_SEEDED_SHAPES]: the culling's swept bounds per swept shape
     seed_count: int
+    // The static proxies the whole body's sweep meets, in the tree's order
+    // (#447), with their boxes: each shape tries those its own sweep meets.
+    static_tree: *DynamicTree
+    statics: ptr                   // StaticProxy[MAX_GATHERED_STATICS]
+    static_count: int
+    starts: ptr                    // AABB[MAX_GATHERED_SHAPES]: each swept shape's bounds before the step
+}
+
+struct StaticProxy {
+    box: AABBf
+    shape_id: int
 }
 
 const MAX_CULLED_MESHES = 16
 const MAX_SEEDED_SHAPES = 64
+const MAX_GATHERED_STATICS = 256
+const MAX_GATHERED_SHAPES = 256
 
 var g_sensor_hits: ptr = null
 sensor_hits() -> ptr { return native.scratch(g_sensor_hits, MAX_CONTINUOUS_SENSOR_HITS * sizeof(SensorHit)) }
@@ -417,13 +430,36 @@ var g_sensor_fractions: ptr = null
 sensor_fractions() -> ptr { return native.scratch(g_sensor_fractions, MAX_CONTINUOUS_SENSOR_HITS * 8) }
 var g_seeds: ptr = null
 seeds() -> ptr { return native.scratch(g_seeds, MAX_SEEDED_SHAPES * sizeof(AABB)) }
+var g_statics: ptr = null
+statics() -> ptr { return native.scratch(g_statics, MAX_GATHERED_STATICS * sizeof(StaticProxy)) }
+var g_starts: ptr = null
+starts() -> ptr { return native.scratch(g_starts, MAX_GATHERED_SHAPES * sizeof(AABB)) }
 
 continuous_buffers_ready() {
-    if g_sensor_hits == null || g_sensor_fractions == null || g_seeds == null {
+    if g_sensor_hits == null || g_sensor_fractions == null || g_seeds == null || g_statics == null || g_starts == null {
         g_sensor_hits = basics.alloc(native.MAX_WORKERS * (MAX_CONTINUOUS_SENSOR_HITS * sizeof(SensorHit)))
         g_sensor_fractions = basics.alloc(native.MAX_WORKERS * (MAX_CONTINUOUS_SENSOR_HITS * 8))
         g_seeds = basics.alloc(native.MAX_WORKERS * (MAX_SEEDED_SHAPES * sizeof(AABB)))
+        g_statics = basics.alloc(native.MAX_WORKERS * (MAX_GATHERED_STATICS * sizeof(StaticProxy)))
+        g_starts = basics.alloc(native.MAX_WORKERS * (MAX_GATHERED_SHAPES * sizeof(AABB)))
     }
+}
+
+// A shape's extents, kept on it while its geometry and its body's centre
+// of mass stay (#447): a hull's walks its points, every step, for each
+// shape of a fast body (Box3D keeps a body's extents from its mass update).
+shape_reach(s: *WorldShape, local_center: Vec3) -> float {
+    c = s.reach_center
+    if s.reach < 0.0 || c.x != local_center.x || c.y != local_center.y || c.z != local_center.z {
+        s.reach = math.length(shape.compute_shape_extent(&s.geometry, local_center).max_extent)
+        s.reach_center = local_center
+    }
+    return s.reach
+}
+
+shape_least(s: *WorldShape) -> float {
+    if s.least < 0.0 { s.least = shape.compute_shape_extent(&s.geometry, s.local_centroid).min_extent }
+    return s.least
 }
 
 // A proxy in the swept bounds of a fast shape: the time of impact
@@ -467,7 +503,7 @@ fast_time_of_impact(ctx: *ContinuousContext, s: *WorldShape, sweep_a: Sweep, is_
             ctx.swept = shape.compute_swept_shape_aabb(&fast_shape.geometry, ctx.sweep, ctx.fraction)
             ctx.swept_fraction = ctx.fraction
         }
-        if ctx.min_extent < 0.0 { ctx.min_extent = shape.compute_shape_extent(&fast_shape.geometry, fast_shape.local_centroid).min_extent }
+        if ctx.min_extent < 0.0 { ctx.min_extent = shape_least(fast_shape) }
         return shape.surface_time_of_impact(&s.geometry, &fast_shape.geometry, sweep_a, ctx.sweep, ctx.fraction, is_sensor,
                                             fast_shape.local_centroid, ctx.min_extent, ctx.swept)
     }
@@ -593,7 +629,7 @@ cull_meshes(w: *World, ctx: *ContinuousContext, fast_body: *Body, static_tree: *
             own = shape.compute_shape_aabb(&s.geometry, math.transform_identity())
             r = math.length(math.sub(shape.farthest_point_on_aabb(own, sweep.local_center), sweep.local_center))
         } else {
-            r = math.length(shape.compute_shape_extent(&s.geometry, sweep.local_center).max_extent)
+            r = shape_reach(s, sweep.local_center)
         }
         pad = 2.0 * r * turn + math.LINEAR_SLOP
         swept = AABB { lower: math.sub(swept.lower, math.vec3(pad, pad, pad)), upper: math.add(swept.upper, math.vec3(pad, pad, pad)) }
@@ -605,6 +641,79 @@ cull_meshes(w: *World, ctx: *ContinuousContext, fast_body: *Body, static_tree: *
     if count < 2 { return }
     ctx.body_box = box
     dynamic_tree.tree_query(static_tree, math.offset_aabb(box, ctx.base), mask, false, cull_visitor, ctx as ptr)
+}
+
+// A static proxy the whole body's sweep meets, noted with its box; false
+// (the query stops) when there are more than the list holds.
+static_visitor(proxy_id: int, user_data: long, context: ptr) -> bool {
+    ctx = context as *ContinuousContext
+    if ctx.static_count == MAX_GATHERED_STATICS {
+        ctx.static_count = ctx.static_count + 1
+        return false
+    }
+    (ctx.statics as StaticProxy[])[ctx.static_count] = StaticProxy { box: dynamic_tree.tree_get_aabbf(ctx.static_tree, proxy_id), shape_id: user_data as int }
+    ctx.static_count = ctx.static_count + 1
+    return true
+}
+
+// The static proxies a fast body with several shapes may hit, found once
+// (#447): each shape queried the static tree with its own sweep, a hundred
+// queries a step for a car of a hundred hulls. The tree is queried once
+// with the union of the shapes' query boxes, and each shape tries the
+// proxies whose boxes meet its own, tested as the tree tests them. A
+// query visits leaves in the order of the tree's walk, and a smaller box
+// prunes subtrees without reordering what is left, so each shape meets
+// the same proxies in the same order as with its own query: bit for bit.
+// The boxes after the step are set here, those before kept in starts.
+// False when the body is left to a query a shape (one shape, or more
+// shapes or proxies than the lists hold).
+gather_statics(ctx: *ContinuousContext, fast_body: *Body, xf2: Transform, mask: long) -> bool {
+    w = ctx.w
+    count = 0
+    shape_id = fast_body.head_shape_id
+    while shape_id != NULL_INDEX {
+        s = dynamics.world_shape_at(w, shape_id)
+        shape_id = s.next_shape_id
+        if s.geometry.kind == shape.SHAPE_HEIGHT_FIELD || s.sensor_index != NULL_INDEX { continue }
+        count = count + 1
+    }
+    if count < 2 || count > MAX_GATHERED_SHAPES { return false }
+    starts = ctx.starts as AABB[]
+    reach_box = AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }
+    k = 0
+    shape_id = fast_body.head_shape_id
+    while shape_id != NULL_INDEX {
+        s = dynamics.world_shape_at(w, shape_id)
+        shape_id = s.next_shape_id
+        box1 = s.aabb
+        box2 = math.offset_aabb(shape.compute_shape_aabb(&s.geometry, xf2), ctx.base)
+        s.aabb = box2
+        if s.geometry.kind == shape.SHAPE_HEIGHT_FIELD || s.sensor_index != NULL_INDEX { continue }
+        starts[k] = box1
+        swept = math.aabb_union(box1, box2)
+        if k == 0 { reach_box = swept } else { reach_box = math.aabb_union(reach_box, swept) }
+        k = k + 1
+    }
+    ctx.static_count = 0
+    dynamic_tree.tree_query(ctx.static_tree, reach_box, mask, false, static_visitor, ctx as ptr)
+    // Too many to list: the boxes are set, each shape queries the tree.
+    if ctx.static_count > MAX_GATHERED_STATICS { ctx.static_count = 0 - 1 }
+    return true
+}
+
+// The gathered proxies a shape's swept box meets, in order, tried.
+visit_statics(ctx: *ContinuousContext, swept: AABB) {
+    statics = ctx.statics as StaticProxy[]
+    i = 0
+    while i < ctx.static_count {
+        lo = statics[i].box.lower
+        up = statics[i].box.upper
+        i = i + 1
+        if (up.x as float) < swept.lower.x || (lo.x as float) > swept.upper.x { continue }
+        if (up.y as float) < swept.lower.y || (lo.y as float) > swept.upper.y { continue }
+        if (up.z as float) < swept.lower.z || (lo.z as float) > swept.upper.z { continue }
+        continuous_query_visitor(NULL_INDEX, statics[i - 1].shape_id as long, ctx as ptr)
+    }
 }
 
 // A shape's bounds after the sweep, and the fat bounds and proxy grown when
@@ -656,10 +765,12 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
                               body_box: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, culled_count: 0,
                               gathered: null, gathered_count: 0, gathered_capacity: 0,
                               swept: AABB { lower: math.vec3_zero(), upper: math.vec3_zero() }, swept_fraction: 0.0 - 1.0, min_extent: 0.0 - 1.0,
-                              seeds: seeds(), seed_count: 0 }
+                              seeds: seeds(), seed_count: 0,
+                              static_tree: static_tree, statics: statics(), static_count: 0, starts: starts() }
     is_bullet = (fast_sim.flags & dynamics.IS_BULLET) != 0
     mask = dynamic_tree.default_mask_bits()
     cull_meshes(w, &ctx, fast_body, static_tree, mask)
+    listed = gather_statics(&ctx, fast_body, xf2, mask)
     swept_index = 0
     shape_id = fast_body.head_shape_id
     while shape_id != NULL_INDEX {
@@ -667,12 +778,16 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
         shape_id = fast_shape.next_shape_id
         ctx.fast_shape = fast_shape
         box1 = fast_shape.aabb
-        // xf2 is relative to the base; the box back in world space, kept for the no-impact case.
-        box2 = math.offset_aabb(shape.compute_shape_aabb(&fast_shape.geometry, xf2), base)
-        fast_shape.aabb = box2
+        box2 = fast_shape.aabb
+        if listed == false {
+            // xf2 is relative to the base; the box back in world space, kept for the no-impact case.
+            box2 = math.offset_aabb(shape.compute_shape_aabb(&fast_shape.geometry, xf2), base)
+            fast_shape.aabb = box2
+        }
         kind = fast_shape.geometry.kind
         if kind == shape.SHAPE_HEIGHT_FIELD { continue }
         if fast_shape.sensor_index != NULL_INDEX { continue }
+        if listed { box1 = (ctx.starts as AABB[])[swept_index] }
         // The culling's sweep of this shape (the same shapes in the same order).
         ctx.swept_fraction = 0.0 - 1.0
         ctx.min_extent = 0.0 - 1.0
@@ -682,7 +797,8 @@ solve_continuous(w: *World, sim_index: int, dt: float) {
         }
         swept_index = swept_index + 1
         swept = math.aabb_union(box1, box2)
-        dynamic_tree.tree_query(static_tree, swept, mask, false, continuous_query_visitor, (&ctx) as ptr)
+        if listed && ctx.static_count >= 0 { visit_statics(&ctx, swept) }
+        else { dynamic_tree.tree_query(static_tree, swept, mask, false, continuous_query_visitor, (&ctx) as ptr) }
         if is_bullet {
             // The moving shapes in id order, whatever trees hold them and
             // however they lie there: each sweep is bounded by the earliest
