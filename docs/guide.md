@@ -363,7 +363,7 @@ The eleven kinds:
 | convex hull | up to 128 vertices | `hull.make_box_hull`, `make_cube_hull`, `make_offset_box_hull`, `create_cylinder`, `create_cone`, `create_rock`, or `hull.create_hull(points, count, max_vertex_count)` for any points |
 | triangle mesh | vertices and triangles under a tree | `mesh.mesh_def()` filled in, then `mesh.create_mesh(&def, null, 0)`; also `create_grid_mesh`, `create_wave_mesh`, `create_box_mesh` |
 | height field | a grid of heights with materials and holes | `height_field.height_field_def()` filled in, then `height_field.create_height_field(&def)` |
-| triangle source | a static surface whose triangles the program gives on demand: voxel ground, procedural or streamed terrain | `triangle_source.register_triangle_source_type(type_id, query, triangle)`, then `triangle_source.create_triangle_source_data(type_id, bounds, params, size)` to `create_triangle_source_shape` |
+| triangle source | a static or kinematic surface whose triangles the program gives on demand: voxel ground, procedural or streamed terrain | `triangle_source.register_triangle_source_type(type_id, query, triangle)`, then `triangle_source.create_triangle_source_data(type_id, bounds, params, size)` to `create_triangle_source_shape` |
 | compound | spheres, capsules, hulls, meshes, cylinders, ellipsoids, cones and rounded boxes baked into one shape | `compound.compound_def()` filled in, then `compound.create_compound(&def)` |
 
 Meshes and height fields, and a compound's mesh children, collide with
@@ -862,7 +862,11 @@ the same slide rose 0.27 m and spun at 6 rad/s.
 size)` copies the parameters and the box every triangle lies in (the
 shape's bounds for the broad phase) into a block, and
 `create_triangle_source_shape(body, &def, data)` makes the shape, on a
-static body only, as a height field. `def.materials` maps the triangles'
+static body or a kinematic one. A kinematic body carries the source as it
+carries a mesh, with the contacts kept in the source's own frame (#407):
+a source on a sliding, turning kinematic body steps bit for bit as a
+mesh does there. A dynamic body is refused, as a source has no mass, and
+`body_set_type` will not make its body dynamic. `def.materials` maps the triangles'
 material indices, clamped to the count, as a mesh's do. Both functions
 are called from the step's workers at once, so they must read their
 parameters and what does not change while the world steps. Snapshots and
