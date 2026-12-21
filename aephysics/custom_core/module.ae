@@ -32,7 +32,7 @@ exports (
     CustomData, CustomType, MAX_CUSTOM_TYPES, CUSTOM_VERSION, GRID, HULL_VERTICES,
     register_custom_type, unregister_custom_type, is_custom_type_registered,
     create_custom_data, destroy_custom_data, custom_bytes_valid, clone_custom_data,
-    custom_params, custom_hull, custom_is_flat, custom_support, custom_face_index, grid_direction,
+    custom_params, custom_hull, custom_is_flat, custom_face_corners, custom_support, custom_face_index, grid_direction,
     LocalSurface, LINE_SIN, local_surface, line_of, tilted, rolling_round, roll_of
 )
 
@@ -40,7 +40,7 @@ extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
 extern memset(block: ptr, value: int, size: int) -> ptr
 
 const MAX_CUSTOM_TYPES = 256
-const CUSTOM_VERSION = 1
+const CUSTOM_VERSION = 2
 // Cells per side of each of the cube's faces the directions are drawn on.
 const GRID = 48
 // The hull's corners: a triangulated hull of 42 has 120 edges and 80
@@ -61,6 +61,7 @@ struct CustomData {
     params_offset: int
     hull_offset: int
     flat_offset: int           // a byte per hull face: 1 when it lies on the shape
+    corner_offset: int         // four hull point indices per face, a flat face's contact corners (-1 none)
     volume: float              // at unit density, the mass
     center: Vec3
     central_inertia: Matrix3   // about the centre, at unit density
@@ -107,6 +108,8 @@ is_custom_type_registered(type_id: int) -> bool {
 custom_params(d: *CustomData) -> ptr { return (d as ptr) + d.params_offset }
 custom_hull(d: *CustomData) -> *HullData { return ((d as ptr) + d.hull_offset) as *HullData }
 custom_is_flat(d: *CustomData, face: int) -> bool { return (((d as ptr) + d.flat_offset) as byte[])[face] != (0 as byte) }
+// A face's contact corners: four hull point indices, -1 past the last.
+custom_face_corners(d: *CustomData, face: int) -> int[] { return ((d as ptr) + d.corner_offset + 4 * face * sizeof(int)) as int[] }
 
 // The farthest point along `dir` (in the shape's frame), from the type's
 // support.
@@ -295,7 +298,8 @@ create_custom_data(type_id: int, params: ptr, params_size: int) -> *CustomData {
     params_offset = align16(sizeof(CustomData))
     hull_offset = align16(params_offset + params_size)
     flat_offset = align16(hull_offset + h.byte_count)
-    byte_count = align16(flat_offset + h.face_count)
+    corner_offset = align16(flat_offset + h.face_count)
+    byte_count = align16(corner_offset + 4 * h.face_count * sizeof(int))
     block = basics.alloc(byte_count)
     memset(block, 0, byte_count)
     d = block as *CustomData
@@ -305,6 +309,7 @@ create_custom_data(type_id: int, params: ptr, params_size: int) -> *CustomData {
     d.params_offset = params_offset
     d.hull_offset = hull_offset
     d.flat_offset = flat_offset
+    d.corner_offset = corner_offset
     d.byte_count = byte_count
     if params_size > 0 { memcpy(block + params_offset, params, params_size) }
     memcpy(block + hull_offset, h as ptr, h.byte_count)
@@ -317,6 +322,7 @@ create_custom_data(type_id: int, params: ptr, params_size: int) -> *CustomData {
     }
     bounds(d)
     faces(d)
+    corners(d)
     return d
 }
 
@@ -484,6 +490,109 @@ faces(d: *CustomData) {
     d.gap = gap
 }
 
+// Each flat face's contact corners (#448), made once with the block: the
+// face's widest pair, then on each side of it the corner that adds the
+// most area, kept in the face's own order around it, so a face rests on
+// the quadrilateral that covers most of it. A face of four corners or
+// fewer keeps them all. The contact reduced a face's corners to four on
+// every contact, about 1.9 us of a custom cylinder's 2.1 on its cap.
+corners(d: *CustomData) {
+    h = custom_hull(d)
+    points = hull.points(h)
+    words = hull.half_edge_words(h)
+    first_edges = hull.faces(h)
+    planes = hull.planes(h)
+    face = 0
+    while face < h.face_count {
+        table = custom_face_corners(d, face)
+        table[0] = 0 - 1
+        table[1] = 0 - 1
+        table[2] = 0 - 1
+        table[3] = 0 - 1
+        if custom_is_flat(d, face) {
+            n = planes[face].normal
+            start = first_edges[face]
+            // The face's corner count, and its widest pair: the corner
+            // farthest along a tangent, then the one farthest from it.
+            t = math.normalize(math.arbitrary_perp(n))
+            count = 0
+            i0 = 0 - 1
+            best = 0.0
+            e = start
+            while true {
+                v = hull.half_edge_origin(words[e])
+                along = math.dot(t, points[v])
+                if i0 < 0 || along > best {
+                    i0 = v
+                    best = along
+                }
+                count = count + 1
+                e = hull.half_edge_next(words[e])
+                if e == start { break }
+            }
+            i1 = 0 - 1
+            i2 = 0 - 1
+            i3 = 0 - 1
+            if count <= 4 {
+                // Every corner, in order.
+                k = 0
+                e = start
+                while true {
+                    table[k] = hull.half_edge_origin(words[e])
+                    k = k + 1
+                    e = hull.half_edge_next(words[e])
+                    if e == start { break }
+                }
+            } else {
+                best = 0.0 - 1.0
+                e = start
+                while true {
+                    v = hull.half_edge_origin(words[e])
+                    far = math.length_squared(math.sub(points[v], points[i0]))
+                    if far > best {
+                        i1 = v
+                        best = far
+                    }
+                    e = hull.half_edge_next(words[e])
+                    if e == start { break }
+                }
+                // The most area on either side of the pair.
+                across = math.sub(points[i1], points[i0])
+                left = 0.0
+                right = 0.0
+                e = start
+                while true {
+                    v = hull.half_edge_origin(words[e])
+                    area = math.dot(n, math.cross(across, math.sub(points[v], points[i0])))
+                    if area > left {
+                        i2 = v
+                        left = area
+                    }
+                    if area < right {
+                        i3 = v
+                        right = area
+                    }
+                    e = hull.half_edge_next(words[e])
+                    if e == start { break }
+                }
+                // In the face's order.
+                k = 0
+                e = start
+                while true {
+                    v = hull.half_edge_origin(words[e])
+                    if v == i0 || v == i1 || v == i2 || v == i3 {
+                        table[k] = v
+                        k = k + 1
+                    }
+                    e = hull.half_edge_next(words[e])
+                    if e == start { break }
+                }
+            }
+        }
+        face = face + 1
+    }
+}
+
 // A block from outside (a snapshot's, a recording's): its offsets inside
 // it, its hull whole, its type registered. The flags and the bulk are the
 // bytes' own: the same bits the block was saved with.
@@ -496,6 +605,13 @@ custom_bytes_valid(d: *CustomData, available: int) -> bool {
     if d.flat_offset <= d.hull_offset || d.flat_offset > available { return false }
     h = custom_hull(d)
     if hull.bytes_valid(h, d.flat_offset - d.hull_offset) == false { return false }
-    if d.flat_offset + h.face_count > available { return false }
+    if d.flat_offset + h.face_count > d.corner_offset || d.corner_offset + 4 * h.face_count * sizeof(int) > available { return false }
+    // Each face's corners points of the hull, or none.
+    table = ((d as ptr) + d.corner_offset) as int[]
+    i = 0
+    while i < 4 * h.face_count {
+        if table[i] < 0 - 1 || table[i] >= h.vertex_count { return false }
+        i = i + 1
+    }
     return d.volume > 0.0
 }
