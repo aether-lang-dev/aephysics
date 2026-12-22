@@ -47,6 +47,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.math` | `Vec3`, `Quat`, `Transform`, `AABB` and their arithmetic (`math.vec3`, `math.quat_identity`, `math.transform`) |
 | `aephysics.dynamics` | creating and destroying worlds, bodies, shapes and joints; every body, shape and joint accessor; the definitions and their defaults |
 | `aephysics.physics_world` | stepping, the world's settings and callbacks, events, queries, explosions, counters, drawing |
+| `aephysics.character` | a character controller: a capsule that walks, climbs steps, rides platforms and pushes |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -1922,7 +1923,67 @@ sphere; two points a capsule.
 The character mover is Box3D's: `cast_mover` sweeps a capsule and returns
 the fraction it can travel, `collide_mover` gathers the planes it touches,
 and `mover.solve_planes` and `mover.clip_vector` turn those into a
-movement that slides along walls and stands on slopes.
+movement that slides along walls and stands on slopes. For a whole
+character, that also climbs steps, rides platforms and pushes crates, use
+the controller below.
+
+### Character controller
+
+`aephysics.character` (#506) is PhysX's `PxCapsuleController`: the program
+asks for a displacement and a capsule goes there, as far as the world lets
+it.
+
+```aether
+import aephysics.character
+
+// A capsule 1.8 m tall and 0.6 m wide, by its middle.
+who = character.character(math.vec3(0.0, 0.95, 0.0), 0.3, 0.6)
+
+// Each frame: the program's own walk, gravity and jump in one displacement.
+if who.grounded { fall = 0.0 } else { fall = fall - 10.0 * dt }
+went = character.move(world, &who, math.vec3(walk.x * dt, fall * dt - 0.001, walk.z * dt), dt)
+if went.hits & character.HIT_ABOVE != 0 { fall = 0.0 }
+```
+
+`Character` is a plain struct the program holds, so a copy is a saved
+state. After a move, `position`, `grounded`, `ground` (the shape under it),
+`ground_normal` and `ground_velocity` say where it is and what it stands on.
+Its fields are its settings, free to change between moves:
+
+| field | default | meaning |
+|---|---|---|
+| `radius`, `half_height` | given | the capsule; `half_height` from its middle to a cap's centre |
+| `up` | y | any unit vector: planets, walls |
+| `step_height` | 0.35 m | the highest step it climbs |
+| `step_down` | 0.35 m | how far it follows the ground down stairs and slopes; past it, it falls |
+| `least_ground` | 0.7071 | the cosine of the steepest slope it walks up and stands on; steeper is a wall |
+| `skin` | 0.02 m | the gap it keeps from every surface; above twice the linear slop |
+| `push_force` | 0 N | what it pushes dynamic bodies with; a crate whose friction is higher stays |
+| `filter` | everything | what it meets, a `QueryFilter` as every query's |
+
+- **The ground carries it:** on a kinematic or dynamic body it goes where
+  the point under it goes, lifts and turning platforms too.
+  `went.turned` is how the ground turned, for its facing.
+- **Uphill it keeps its speed:** a displacement along the level is made in
+  full along the level, on a slope too.
+- **What moves into it pushes it aside:** a car's nose at walking pace puts
+  it out of the way at the car's own speed. It is moved by `move`, so call
+  that every frame, with no displacement when it stands.
+- **A jump** is a displacement upward: it leaves the ground, and lands when
+  the program's own fall brings it down.
+- **In the world:** `add_body(world, &who)` makes a kinematic body for it,
+  so bodies and other characters meet it, and `follow(&who, dt)` after each
+  move sends that body along. Without it nothing sees the character, and it
+  still sees everything.
+- **Threads:** characters move between steps. Those with no `push_force`
+  may move on several threads at once, each thread its own. Pushing and
+  `follow` change bodies, so call them while no other thread uses the
+  world. A recording holds the queries and the pushes.
+
+It costs 2.7 us a move on a mesh of 80,000 triangles with 400 blocks where
+PhysX takes 1.7, and 4.6 in a crowd of 1,000 where PhysX takes 11: here
+characters find one another through the world's tree, there each move looks
+at every other controller (bench/character.ae, bench/character_physx.cpp).
 
 ### Penetration depth
 
