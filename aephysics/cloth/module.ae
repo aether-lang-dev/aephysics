@@ -38,7 +38,7 @@ import aephysics.physics_world
 
 exports (
     ClothDef, Cloth, def, create, destroy, step, step_in, step_all, pin, unpin, tie, untie, is_tied, set_tie_strength, tie_force, place, velocity, set_velocity, mass,
-    particle_count, triangle_count, energy
+    particle_count, triangle_count, energy, save_state, load_state, free_state
 )
 
 struct ClothDef {
@@ -95,6 +95,7 @@ struct Fold {
 
 struct Cloth {
     particles: ptr
+    rest: ptr               // Vec3[count], as it was made: what the cuts go by
     count: int
     indices: ptr
     triangle_count: int
@@ -283,6 +284,8 @@ create(d: *ClothDef) -> *Cloth {
     k.friction = d.friction
     k.filter = d.filter
     k.particles = basics.alloc_lines(k.count * sizeof(Particle))
+    k.rest = basics.alloc(k.count * sizeof(Vec3))
+    memcpy(k.rest, d.vertices, k.count * sizeof(Vec3))
     k.indices = basics.alloc(12 * k.triangle_count)
     k.edge_capacity = 3 * k.triangle_count
     k.edges = basics.alloc_lines(k.edge_capacity * sizeof(Edge))
@@ -379,6 +382,7 @@ destroy(k: *Cloth) {
     if k == null { return }
     leave_all(k)
     basics.free_lines(k.particles, k.count * sizeof(Particle))
+    basics.free_bytes(k.rest, k.count * sizeof(Vec3))
     basics.free_bytes(k.indices, 12 * k.triangle_count)
     basics.free_lines(k.edges, k.edge_capacity * sizeof(Edge))
     basics.free_lines(k.folds, k.fold_capacity * sizeof(Fold))
@@ -1442,7 +1446,7 @@ lay_out_sums(k: *Cloth) {
     k.sums_count = count
     mark_block = basics.alloc(4 * n)
     spare_block = basics.alloc(4 * n)
-    u = Cut { particles: k.particles, links: links, order: k.sums_order, mark: mark_block, next_mark: 1, spare: spare_block }
+    u = Cut { places: k.rest, links: links, order: k.sums_order, mark: mark_block, next_mark: 1, spare: spare_block }
     dissect(&u, 0, count)
     basics.free_bytes(mark_block, 4 * n)
     basics.free_bytes(spare_block, 4 * n)
@@ -1623,7 +1627,7 @@ struct Links {
 // dissection), which keeps the factor near n log n long. The cuts are made
 // across the longest side of the vertices' box at rest.
 struct Cut {
-    particles: ptr
+    places: ptr             // Vec3[]
     links: Links
     order: ptr              // int[count], filled from the end
     mark: ptr               // int[count]: the part a vertex is in now
@@ -1638,13 +1642,13 @@ dissect(u: *Cut, first: int, count: int) {
     order = u.order as int[]
     mark = u.mark as int[]
     spare = u.spare as int[]
-    particles = u.particles as Particle[]
-    low = particles[order[first]].x
+    places = u.places as Vec3[]
+    low = places[order[first]]
     high = low
     i = first
     while i < first + count {
-        low = math.min_vec3(low, particles[order[i]].x)
-        high = math.max_vec3(high, particles[order[i]].x)
+        low = math.min_vec3(low, places[order[i]])
+        high = math.max_vec3(high, places[order[i]])
         i = i + 1
     }
     size = math.sub(high, low)
@@ -1659,7 +1663,7 @@ dissect(u: *Cut, first: int, count: int) {
         under = 0
         i = first
         while i < first + count {
-            if math.dot(particles[order[i]].x, axis) <= at { under = under + 1 }
+            if math.dot(places[order[i]], axis) <= at { under = under + 1 }
             i = i + 1
         }
         if 2 * under > count { to = at } else { from = at }
@@ -1671,7 +1675,7 @@ dissect(u: *Cut, first: int, count: int) {
     under = 0
     i = first
     while i < first + count {
-        if math.dot(particles[order[i]].x, axis) <= to {
+        if math.dot(places[order[i]], axis) <= to {
             mark[order[i]] = left
             under = under + 1
         } else {
@@ -1845,7 +1849,7 @@ build_matrix(k: *Cloth) {
     }
     mark_block = basics.alloc(4 * n)
     spare_block = basics.alloc(4 * n)
-    u = Cut { particles: k.particles, links: links, order: k.order, mark: mark_block, next_mark: 1, spare: spare_block }
+    u = Cut { places: k.rest, links: links, order: k.order, mark: mark_block, next_mark: 1, spare: spare_block }
     dissect(&u, 0, n)
     i = 0
     while i < n {
@@ -2155,6 +2159,117 @@ solve_folds(k: *Cloth, h: float) {
         particles[order[i]].x = target[i]
         i = i + 1
     }
+}
+
+const STATE_MAGIC = 0x48544C43   // "CLTH"
+const STATE_VERSION = 1
+
+struct State {
+    magic: int
+    version: int
+    count: int
+    triangle_count: int
+    edge_count: int
+    tie_count: int
+    touch_count: int
+    partner_count: int
+    made: long              // of the shape at rest and its triangles
+    sum: long               // of all that follows
+}
+
+state_size(s: *State) -> int {
+    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner)
+}
+
+made_of(k: *Cloth) -> long {
+    return basics.hash_bytes(k.rest, k.count * sizeof(Vec3)) ^ (basics.hash_bytes(k.indices, 12 * k.triangle_count) * 31)
+}
+
+// The cloth's motion between two steps as bytes, for `load_state`: where its
+// particles are and go, which are held, its ties, and what it touches and
+// bears. Free them with `free_state`.
+save_state(k: *Cloth) -> (ptr, int) {
+    head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: k.count, triangle_count: k.triangle_count, edge_count: k.edge_count,
+                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, made: made_of(k), sum: 0 }
+    size = state_size(&head)
+    data = basics.alloc(size)
+    at = sizeof(State)
+    at = put(data, at, k.particles, k.count * sizeof(Particle))
+    at = put(data, at, k.edges, k.edge_count * sizeof(Edge))
+    at = put(data, at, k.ties, k.tie_count * sizeof(Tie))
+    at = put(data, at, k.touches, k.touch_count * sizeof(Touch))
+    at = put(data, at, k.partners, k.partner_count * sizeof(Partner))
+    head.sum = basics.hash_bytes(data + sizeof(State), size - sizeof(State))
+    memcpy(data, (&head) as ptr, sizeof(State))
+    return data, size
+}
+
+put(data: ptr, at: int, from: ptr, size: int) -> int {
+    if size > 0 { memcpy(data + at, from, size) }
+    return at + size
+}
+
+free_state(data: ptr, size: int) { basics.free_bytes(data, size) }
+
+// The state into a cloth made from the same mesh, which goes on bit for bit as
+// the saved one does if its settings are the same. `world` holds the same
+// bodies under the same ids: the world itself, or one loaded from a snapshot
+// of it. False, and nothing changed, for bytes of another cloth or damaged.
+load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
+    if k == null || data == null || size < sizeof(State) || physics_world.is_valid(world) == false { return false }
+    s = data as *State
+    if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
+    if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count { return false }
+    if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
+    if s.tie_count > k.count || state_size(s) != size || s.made != made_of(k) { return false }
+    if basics.hash_bytes(data + sizeof(State), size - sizeof(State)) != s.sum { return false }
+    at = sizeof(State)
+    memcpy(k.particles, data + at, k.count * sizeof(Particle))
+    at = at + k.count * sizeof(Particle)
+    memcpy(k.edges, data + at, k.edge_count * sizeof(Edge))
+    at = at + k.edge_count * sizeof(Edge)
+    basics.free_bytes(k.ties, k.tie_capacity * sizeof(Tie))
+    k.tie_count = s.tie_count
+    k.tie_capacity = s.tie_count
+    k.ties = taken(data, at, s.tie_count * sizeof(Tie))
+    at = at + s.tie_count * sizeof(Tie)
+    basics.free_bytes(k.touches, k.touch_capacity * sizeof(Touch))
+    k.touch_count = s.touch_count
+    k.touch_capacity = s.touch_count
+    k.touches = taken(data, at, s.touch_count * sizeof(Touch))
+    at = at + s.touch_count * sizeof(Touch)
+    basics.free_bytes(k.partners, k.partner_capacity * sizeof(Partner))
+    k.partner_count = s.partner_count
+    k.partner_capacity = s.partner_count
+    k.partners = taken(data, at, s.partner_count * sizeof(Partner))
+    basics.free_bytes(k.tied_to, 4 * k.count)
+    k.tied_to = null
+    if k.tie_count > 0 { k.tied_to = basics.alloc(4 * k.count) }
+    tied_to = k.tied_to as int[]
+    ties = k.ties as Tie[]
+    i = 0
+    while i < k.tie_count {
+        ties[i].body.world0 = world.index1 - 1
+        tied_to[ties[i].particle] = ties[i].body.index1
+        i = i + 1
+    }
+    partners = k.partners as Partner[]
+    i = 0
+    while i < k.partner_count {
+        partners[i].body.world0 = world.index1 - 1
+        i = i + 1
+    }
+    // Other vertices may be held than were.
+    drop_sums(k)
+    k.factored_h = 0.0
+    return true
+}
+
+taken(data: ptr, at: int, size: int) -> ptr {
+    if size == 0 { return null }
+    block = basics.alloc(size)
+    memcpy(block, data + at, size)
+    return block
 }
 
 // Its energy under `gravity`: of motion, height, stretch and bending.
