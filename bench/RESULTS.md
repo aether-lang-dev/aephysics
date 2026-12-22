@@ -4860,3 +4860,12 @@ search over the workers, above) and after, the same hash in every run:
 
 One worker runs the same work before and after, and the last row is under
 the 500 proxies: both show the measurement's spread.
+
+The four changes since 3ec7652 together (the finalize's blocks, the waits,
+the search and the rebuild; #483, #484, #486), measured the same way:
+
+| cars, parts | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|
+| 24, 100 | 2.023, 1.942 | 1.493, 1.142 | 1.209, 0.675 | 1.224, 0.535 | 1.092, 0.477 |
+| 24, 36 | 0.662, 0.685 | 0.528, 0.448 | 0.453, 0.319 | 0.396, 0.240 | 0.405, 0.251 |
+| 24, 1 | 0.123, 0.125 | 0.118, 0.114 | 0.110, 0.113 | 0.113, 0.112 | 0.112, 0.114 |
