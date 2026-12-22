@@ -10220,7 +10220,7 @@ roll_recycled_contact(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, 
 // The recycling: when the bodies barely moved relative to each other
 // since the manifolds were computed, the anchors are kept and only the
 // separations updated (the reference's persistent-manifold shortcut).
-try_recycle_contact(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, static_a: bool, static_b: bool, tolerance: float) -> bool {
+try_recycle_contact(w: *World, c: *Contact, shape_a: *WorldShape, shape_b: *WorldShape, sim_a: *BodySim, sim_b: *BodySim, static_a: bool, static_b: bool, tolerance: float) -> bool {
     xf_a = sim_a.transform
     xf_b = sim_b.transform
     rotation_a = math.widen_quat(c.cached_rotation_a)
@@ -10242,6 +10242,11 @@ try_recycle_contact(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim, st
     a = math.abs_vec3(math.qv(qr))
     arc = math.vec3(a.y * max_extent.z + a.z * max_extent.y, a.z * max_extent.x + a.x * max_extent.z, a.x * max_extent.y + a.y * max_extent.x)
     if 4.0 * math.length_squared(arc) >= slack * slack { return false }
+    if (c.flags & SIM_MESH_CONTACT) != 0 && (c.flags & CONTACT_FIELD) == 0 {
+        moved = tolerance - slack + 2.0 * math.length(arc)
+        way, spin = mesh_travel(w, c, shape_b, sim_a, sim_b)
+        if moved + math.length(way) + spin > SPECULATIVE_DISTANCE && surface_ahead(c, shape_a, shape_b, xf_a, sim_b, static_a, way, spin) { return false }
+    }
     dc = math.sub(sim_b.center, sim_a.center)
     if (c.flags & CONTACT_ROLLS) != 0 {
         if contact_rolls_now(w, c) {
@@ -10318,6 +10323,81 @@ sweeps_past(kind: int) -> bool {
 // Slower, it keeps the speculative distance, Box3D's.
 round_reach(w: *World, c: *Contact, sim_a: *BodySim, sim_b: *BodySim) -> float {
     return closing_reach(w, c, sim_a, sim_b, true)
+}
+
+// How a contact's shape moves against its mesh in the coming step (#503):
+// the way its middle goes, and how far its spin carries the rest of it. A
+// round shape's spin about itself brings nothing nearer.
+mesh_travel(w: *World, c: *Contact, shape_b: *WorldShape, sim_a: *BodySim, sim_b: *BodySim) -> {
+    way = math.vec3_zero()
+    spin = 0.0
+    if w.inv_dt <= 0.0 { return way, spin }
+    middle = math.aabb_center(shape_b.aabb)
+    state_a = get_body_state(w, body_at(w, c.edge_a.body_id))
+    if state_a != null {
+        turn_a = math.widen3(state_a.w)
+        way = math.neg(math.add(math.widen3(state_a.v), math.cross(turn_a, math.sub(middle, sim_a.center))))
+        spin = math.length(turn_a)
+    }
+    state_b = get_body_state(w, body_at(w, c.edge_b.body_id))
+    if state_b != null {
+        turn_b = math.widen3(state_b.w)
+        way = math.add(way, math.add(math.widen3(state_b.v), math.cross(turn_b, math.sub(middle, sim_b.center))))
+        if (c.flags & CONTACT_ROLLS) == 0 { spin = spin + math.length(turn_b) }
+    }
+    return math.mul_sv(1.0 / w.inv_dt, way), spin * math.length(math.aabb_extents(shape_b.aabb)) / w.inv_dt
+}
+
+// Whether a contact with a mesh may run into a surface it has no point on
+// (#503). Its points reach the speculative distance: while a pair moved less
+// than that since it last collided, the coming step included, it cannot.
+// Past it, a wall was met only from inside, up to 5 cm deep. Sliding along
+// its manifolds, a pair closes on a surface leaning an angle a off them by
+// its travel times sin(a): under the speculative distance over the whole
+// recycle distance while cos(a) is STEEP_COS or more. So only a steeper
+// triangle asks for a new collide, one the body is in front of and its
+// shape can reach in the step. A compound's child is asked always.
+const STEEP_COS = 0.9165        // sin(a) = SPECULATIVE_DISTANCE / CONTACT_RECYCLE_DISTANCE
+
+surface_ahead(c: *Contact, shape_a: *WorldShape, shape_b: *WorldShape, xf_a: Transform, sim_b: *BodySim, fixed: bool, way: Vec3, spin: float) -> bool {
+    if is_surface_kind(shape_a.geometry.kind) == false { return true }
+    cache = mesh_cache_of(c)
+    // The shape's own box over the coming step. The triangles were asked for
+    // in a box round the shape as it was then: outside it others may stand.
+    own = math.aabb_inflate(shape_b.aabb, spin - SPECULATIVE_DISTANCE)
+    own.lower = math.add(own.lower, math.min_vec3(way, math.vec3_zero()))
+    own.upper = math.add(own.upper, math.max_vec3(way, math.vec3_zero()))
+    if fixed && math.aabb_contains(cache.query_bounds, own) == false { return true }
+    own = math.aabb_transform(math.invert_transform(xf_a), own)
+    if fixed == false && math.aabb_contains(cache.query_bounds, own) == false { return true }
+    // A triangle outside it, or one whose plane is wholly under it, is not
+    // reached.
+    middle = math.aabb_center(own)
+    half = math.aabb_extents(own)
+    center = math.inv_transform_point(xf_a, sim_b.center)
+    i = 0
+    while i < cache.count {
+        t = mesh_contact.cached_triangle(cache, &shape_a.geometry, i)
+        across = math.cross(math.sub(t.v2, t.v1), math.sub(t.v3, t.v1))
+        low = math.min_vec3(t.v1, math.min_vec3(t.v2, t.v3))
+        high = math.max_vec3(t.v1, math.max_vec3(t.v2, t.v3))
+        near = math.aabb_overlaps(own, AABB { lower: low, upper: high })
+        if near { near = math.dot(across, math.sub(middle, t.v1)) <= math.dot(math.abs_vec3(across), half) }
+        if near && math.dot(across, math.sub(center, t.v1)) > 0.0 {
+            normal = math.rotate_vector(xf_a.q, across)
+            least = STEEP_COS * STEEP_COS * math.length_squared(across)
+            met = false
+            j = 0
+            while j < c.manifold_count && met == false {
+                along = math.dot(normal, math.widen3(manifold_at(c, j).normal))
+                met = along > 0.0 && along * along >= least
+                j = j + 1
+            }
+            if met == false { return true }
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // Whether both bodies turn under a quarter radian a sub-step (#457): a
@@ -10457,7 +10537,7 @@ collide_contact(w: *World, contact_id: int) {
     if was_touching == false { tolerance = math.min_float(recycle_distance, SPECULATIVE_DISTANCE) }
     if (c.flags & CONTACT_FIELD) != 0 { tolerance = math.min_float(tolerance, math.LINEAR_SLOP) }
     if is_fast == false && recycle_distance > 0.0 && (c.flags & RELATIVE_TRANSFORM_VALID) != 0 && (c.flags & CONTACT_RECYCLE) != 0 {
-        if try_recycle_contact(w, c, sim_a, sim_b, static_a, static_b, tolerance) { return }
+        if try_recycle_contact(w, c, shape_a, shape_b, sim_a, sim_b, static_a, static_b, tolerance) { return }
     }
     c.cached_rotation_a = math.narrow_quat(sim_a.transform.q)
     c.cached_rotation_b = math.narrow_quat(sim_b.transform.q)
