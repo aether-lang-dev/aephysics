@@ -5001,6 +5001,19 @@ Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
 
+## A mesh's vertices moved in place (2026-12-22, #501)
+
+bench/mesh_change.ae: 81 vertices of a grid mesh on a shape moved, against
+the mesh built and its shape made again, ms, and a ray on the tree after
+1001 such moves against one built from the same vertices, us, median of 3:
+
+| triangles | a move | the first (copies the mesh) | made again | ray, refitted | ray, built |
+|---|---|---|---|---|---|
+| 2,048 | 0.025 | 0.062 | 0.54 | 0.137 | 0.142 |
+| 32,768 | 0.029 | 0.28 | 9.0 | 0.205 | 0.218 |
+| 131,072 | 0.031 | 0.79 | 38 | 0.268 | 0.263 |
+| 524,288 | 0.035 | 3.2 | 169 | 0.553 | 0.489 |
+
 ## A height field changed in place (2026-12-22, #497)
 
 bench/height_field_change.ae: a crater of 17 x 17 grid points cut into a

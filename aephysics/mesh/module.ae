@@ -33,7 +33,7 @@ exports (
     MeshDef, MeshData, MeshNode, MeshTriangle, Mesh, Triangle, RayFrame, PlaneResult,
     MESH_VERSION, NULL_INDEX, MESH_STACK_SIZE, LEAF_NODE,
     mesh_def, mesh, mesh_nodes, mesh_vertices, mesh_triangles, mesh_material_indices, mesh_flags,
-    create_mesh, destroy_mesh, is_valid_mesh, mesh_bytes_valid, get_height,
+    create_mesh, copy_mesh, move_mesh_vertices, MeshChange, destroy_mesh, is_valid_mesh, mesh_bytes_valid, get_height,
     create_grid_mesh, create_wave_mesh, create_torus_mesh, create_box_mesh, create_hollow_box_mesh,
     create_platform_mesh,
     is_mesh_closed, compute_mesh_mass, compute_mesh_least_extent, has_mesh_sdf, add_mesh_sdf, sample_mesh_sdf, mesh_sdf_values, nearest_triangle, nearest_mesh_triangle, SDF_PADDING, MAX_SDF_POINTS,
@@ -807,6 +807,31 @@ edge_flag_bit(edge_index: int, inverse: bool) -> int {
     return bit
 }
 
+triangle_normal(vertices: Vec3f[], t: MeshTriangle) -> Vec3 {
+    a = math.widen3(vertices[t.index1])
+    return math.normalize(math.cross(math.sub(math.widen3(vertices[t.index2]), a), math.sub(math.widen3(vertices[t.index3]), a)))
+}
+
+// The flags of the one edge triangles t1 and t2 share, from their normals.
+flag_edge(triangles: MeshTriangle[], vertices: Vec3f[], flags: int[], t1: int, edge1: int, normal1: Vec3, t2: int, edge2: int, normal2: Vec3) {
+    cos_5_deg = 0.9962
+    triangle2 = triangles[t2]
+    opposite = triangle2.index3
+    if edge2 == 1 { opposite = triangle2.index1 }
+    if edge2 == 2 { opposite = triangle2.index2 }
+    triangle1 = triangles[t1]
+    signed_volume = math.signed_volume(math.widen3(vertices[triangle1.index1]), math.widen3(vertices[triangle1.index2]), math.widen3(vertices[triangle1.index3]), math.widen3(vertices[opposite]))
+    cos_angle = math.dot(normal1, normal2)
+    if signed_volume > 0.0 || cos_angle > cos_5_deg {
+        flags[t1] = flags[t1] | edge_flag_bit(edge1, false)
+        flags[t2] = flags[t2] | edge_flag_bit(edge2, false)
+    }
+    if signed_volume < 0.0 || cos_angle > cos_5_deg {
+        flags[t1] = flags[t1] | edge_flag_bit(edge1, true)
+        flags[t2] = flags[t2] | edge_flag_bit(edge2, true)
+    }
+}
+
 // Pair every edge with its twin across the mesh; where two triangles
 // share an edge and meet concave (or flat), flag it on both, and the
 // inverse for a mirrored mesh.
@@ -844,7 +869,7 @@ identify_edges(m: *MeshData) {
             edges[e + 6] = 1        // triangles on this edge
             k = k + 1
         }
-        normals[i] = math.normalize(math.cross(math.sub(math.widen3(vertices[t.index2]), math.widen3(vertices[t.index1])), math.sub(math.widen3(vertices[t.index3]), math.widen3(vertices[t.index1]))))
+        normals[i] = triangle_normal(vertices, t)
         i = i + 1
     }
 
@@ -910,7 +935,6 @@ identify_edges(m: *MeshData) {
     basics.free_bytes(buckets_block, edge_count * 4)
     basics.free_bytes(starts_block, (vertex_count + 1) * 4)
 
-    cos_5_deg = 0.9962
     i = 0
     while i < edge_count {
         e = i * EDGE_INTS
@@ -919,27 +943,16 @@ identify_edges(m: *MeshData) {
             t2 = edges[e + 3]
             edge1 = edges[e + 4]
             edge2 = edges[e + 5]
-            triangle2 = triangles[t2]
-            opposite = triangle2.index3
-            if edge2 == 1 { opposite = triangle2.index1 }
-            if edge2 == 2 { opposite = triangle2.index2 }
-            triangle1 = triangles[t1]
-            signed_volume = math.signed_volume(math.widen3(vertices[triangle1.index1]), math.widen3(vertices[triangle1.index2]), math.widen3(vertices[triangle1.index3]), math.widen3(vertices[opposite]))
-            cos_angle = math.dot(normals[t1], normals[t2])
-            if signed_volume > 0.0 || cos_angle > cos_5_deg {
-                flags[t1] = flags[t1] | edge_flag_bit(edge1, false)
-                flags[t2] = flags[t2] | edge_flag_bit(edge2, false)
-            }
-            if signed_volume < 0.0 || cos_angle > cos_5_deg {
-                flags[t1] = flags[t1] | edge_flag_bit(edge1, true)
-                flags[t2] = flags[t2] | edge_flag_bit(edge2, true)
-            }
+            flag_edge(triangles, vertices, flags, t1, edge1, normals[t1], t2, edge2, normals[t2])
         }
         i = i + 1
     }
     basics.free_bytes(normals_block, triangle_count * sizeof(Vec3))
     basics.free_bytes(edges_block, edge_count * EDGE_INTS * 4)
 }
+
+// Below it a triangle is degenerate: creation drops it.
+least_triangle_area() -> float { return 0.01 * math.LINEAR_SLOP * math.LINEAR_SLOP }
 
 // --- creation ------------------------------------------------------------------------
 
@@ -1007,7 +1020,7 @@ create_mesh(def: *MeshDef, degenerate_indices: ptr, degenerate_capacity: int) ->
     primitive_count = 0
     degenerate_count = 0
     degenerates = degenerate_indices as int[]
-    min_area = 0.01 * math.LINEAR_SLOP * math.LINEAR_SLOP
+    min_area = least_triangle_area()
     surface_area = 0.0
     material_count = 1
     materials_in = def.material_indices as int[]
@@ -1145,6 +1158,286 @@ create_mesh(def: *MeshDef, degenerate_indices: ptr, degenerate_capacity: int) ->
 }
 
 destroy_mesh(m: *MeshData) { basics.free_bytes(m as ptr, m.byte_count) }
+
+// --- vertices moved in place (#501) -----------------------------------------------------------
+
+// A copy of a mesh, its own block.
+copy_mesh(m: *MeshData) -> *MeshData {
+    copy = basics.alloc(m.byte_count)
+    memcpy(copy, m as ptr, m.byte_count)
+    return copy as *MeshData
+}
+
+// What a move of vertices touched, unscaled: the box of the triangles on
+// them, before and after, and whether an edge no two triangles share is
+// among theirs (a border, which seams are matched on).
+struct MeshChange {
+    ok: bool
+    bounds: AABB
+    border: bool
+}
+
+// Vertices of the mesh moved in place (PhysX's getVerticesForModification
+// and refitBVH): `count` of them, their indices in mesh_vertices (int[])
+// and new places (Vec3[]). The triangles stay, their edges are flagged
+// anew where the mesh has them flagged, and the tree's boxes are refitted
+// down to the triangles moved; the cost goes with those, but for a byte a
+// vertex cleared. The tree keeps its shape: vertices carried far leave its
+// boxes overlapping and queries slower, until the mesh is made again.
+//
+// Nothing is written, and ok is false, for an index off the mesh, a place
+// that is not a number, a triangle left degenerate (creation would drop
+// it), or a mesh with a distance field, which the move would leave wrong.
+// The hash is 0 from here on.
+move_mesh_vertices(m: *MeshData, vertex_indices: ptr, positions: ptr, count: int) -> MeshChange {
+    change = MeshChange { ok: false, bounds: math.aabb_empty(), border: false }
+    if count < 1 || vertex_indices == null || positions == null || m.sdf_offset != 0 { return change }
+    indices = vertex_indices as int[]
+    places = positions as Vec3[]
+    vertices = mesh_vertices(m)
+    triangles = mesh_triangles(m)
+    region = math.aabb_empty()
+    i = 0
+    while i < count {
+        if indices[i] < 0 || indices[i] >= m.vertex_count || math.is_valid_vec3(places[i]) == false { return change }
+        region = math.aabb_add_point(region, math.widen3(vertices[indices[i]]))
+        i = i + 1
+    }
+    moved_block = basics.alloc(m.vertex_count)
+    moved = moved_block as byte[]
+    i = 0
+    while i < count {
+        moved[indices[i]] = 1 as byte
+        i = i + 1
+    }
+    // The triangles on them, while the tree still holds their old places,
+    // and then every triangle that may share an edge with one of those.
+    near = basics.buffer_create(4, 0)
+    gather_triangles(m, 0, region, &near)
+    touched = basics.buffer_create(4, 0)
+    around = math.aabb_empty()
+    i = 0
+    while i < near.count {
+        found = near.data as int[]
+        t = triangles[found[i]]
+        if touches(moved, t) {
+            at = basics.buffer_push(&touched)
+            list = touched.data as int[]
+            list[at] = found[i]
+            around = math.aabb_union(around, triangle_box(vertices, t))
+        }
+        i = i + 1
+    }
+    near.count = 0
+    if touched.count > 0 { gather_triangles(m, 0, around, &near) }
+
+    old_block = basics.alloc(count * sizeof(Vec3f))
+    old = old_block as Vec3f[]
+    area_before = areas(m, &touched)
+    i = 0
+    while i < count {
+        old[i] = vertices[indices[i]]
+        vertices[indices[i]] = math.narrow3(places[i])
+        i = i + 1
+    }
+    change.bounds = around
+    change.ok = true
+    i = 0
+    while i < touched.count {
+        list = touched.data as int[]
+        t = triangles[list[i]]
+        if triangle_area(vertices, t) < least_triangle_area() { change.ok = false }
+        change.bounds = math.aabb_union(change.bounds, triangle_box(vertices, t))
+        i = i + 1
+    }
+    if touched.count > 0 && math.is_sane_aabb(change.bounds) == false { change.ok = false }
+    if change.ok {
+        if touched.count > 0 {
+            refit_node(m, 0, region)
+            m.bounds = node_aabb(mesh_nodes(m)[0])
+            m.surface_area = m.surface_area + areas(m, &touched) - area_before
+            change.border = flag_moved_edges(m, moved, &touched, &near)
+        }
+        m.hash = 0 as long
+    } else {
+        // Back in reverse, for an index given twice.
+        i = count - 1
+        while i >= 0 {
+            vertices[indices[i]] = old[i]
+            i = i - 1
+        }
+    }
+    basics.free_bytes(old_block, count * sizeof(Vec3f))
+    basics.free_bytes(moved_block, m.vertex_count)
+    basics.buffer_destroy(&near)
+    basics.buffer_destroy(&touched)
+    return change
+}
+
+touches(moved: byte[], t: MeshTriangle) -> bool { return (moved[t.index1] as int) != 0 || (moved[t.index2] as int) != 0 || (moved[t.index3] as int) != 0 }
+
+triangle_box(vertices: Vec3f[], t: MeshTriangle) -> AABB {
+    a = math.widen3(vertices[t.index1])
+    b = math.widen3(vertices[t.index2])
+    c = math.widen3(vertices[t.index3])
+    return AABB { lower: math.min_vec3(a, math.min_vec3(b, c)), upper: math.max_vec3(a, math.max_vec3(b, c)) }
+}
+
+triangle_area(vertices: Vec3f[], t: MeshTriangle) -> float {
+    a = math.widen3(vertices[t.index1])
+    return 0.5 * math.length(math.cross(math.sub(math.widen3(vertices[t.index2]), a), math.sub(math.widen3(vertices[t.index3]), a)))
+}
+
+areas(m: *MeshData, list: *Buffer) -> float {
+    triangles = mesh_triangles(m)
+    vertices = mesh_vertices(m)
+    found = list.data as int[]
+    sum = 0.0
+    i = 0
+    while i < list.count {
+        sum = sum + triangle_area(vertices, triangles[found[i]])
+        i = i + 1
+    }
+    return sum
+}
+
+// The triangles of the leaves that meet a box, in the mesh's order.
+gather_triangles(m: *MeshData, index: int, box: AABB, out: *Buffer) {
+    n = mesh_nodes(m)[index]
+    if math.aabb_overlaps(node_aabb(n), box) == false { return }
+    if is_leaf(n) == false {
+        gather_triangles(m, index + 1, box, out)
+        gather_triangles(m, index + node_count(n), box, out)
+        return
+    }
+    i = 0
+    while i < node_count(n) {
+        at = basics.buffer_push(out)
+        found = out.data as int[]
+        found[at] = n.triangle_offset + i
+        i = i + 1
+    }
+}
+
+// The boxes of the nodes that held anything in `region` taken again from
+// their triangles up.
+refit_node(m: *MeshData, index: int, region: AABB) {
+    nodes = mesh_nodes(m)
+    n = nodes[index]
+    if math.aabb_overlaps(node_aabb(n), region) == false { return }
+    box = math.aabb_empty()
+    if is_leaf(n) {
+        triangles = mesh_triangles(m)
+        vertices = mesh_vertices(m)
+        i = 0
+        while i < node_count(n) {
+            box = math.aabb_union(box, triangle_box(vertices, triangles[n.triangle_offset + i]))
+            i = i + 1
+        }
+    } else {
+        refit_node(m, index + 1, region)
+        refit_node(m, index + node_count(n), region)
+        box = math.aabb_union(node_aabb(nodes[index + 1]), node_aabb(nodes[index + node_count(n)]))
+    }
+    n.lower = math.narrow3(box.lower)
+    n.upper = math.narrow3(box.upper)
+    nodes[index] = n
+}
+
+// The edges of the moved triangles flagged as identify_edges flags them:
+// `near` holds every triangle that may share one, in the mesh's order. A
+// mesh with no flag at all was made without them and stays so. Answers
+// whether one of the edges is a border.
+flag_moved_edges(m: *MeshData, moved: byte[], touched: *Buffer, near: *Buffer) -> bool {
+    triangles = mesh_triangles(m)
+    vertices = mesh_vertices(m)
+    flags = mesh_flags(m)
+    flagged = false
+    i = 0
+    while i < m.triangle_count && flagged == false {
+        flagged = flags[i] != 0
+        i = i + 1
+    }
+    // A hash of the edges (at most three to a triangle), each chained to
+    // the next with its slot; an edge keeps its first two triangles.
+    slots = 8
+    while slots < 3 * near.count { slots = 2 * slots }
+    heads_block = basics.alloc(slots * 4)
+    heads = heads_block as int[]
+    edges_block = basics.alloc(3 * near.count * MOVED_EDGE_INTS * 4)
+    edges = edges_block as int[]
+    edge_count = 0
+    list = near.data as int[]
+    i = 0
+    while i < near.count {
+        t = triangles[list[i]]
+        k = 0
+        while k < 3 {
+            a = t.index1
+            b = t.index2
+            if k == 1 {
+                a = t.index2
+                b = t.index3
+            } else if k == 2 {
+                a = t.index3
+                b = t.index1
+            }
+            low = math.min_int(a, b)
+            high = math.max_int(a, b)
+            slot = ((low * 73856093) ^ (high * 19349663)) & (slots - 1)
+            e = heads[slot] - 1
+            while e >= 0 && (edges[e * MOVED_EDGE_INTS] != low || edges[e * MOVED_EDGE_INTS + 1] != high) { e = edges[e * MOVED_EDGE_INTS + 7] - 1 }
+            if e < 0 {
+                e = edge_count
+                edge_count = edge_count + 1
+                at = e * MOVED_EDGE_INTS
+                edges[at] = low
+                edges[at + 1] = high
+                edges[at + 2] = list[i]
+                edges[at + 3] = k
+                edges[at + 6] = 1
+                edges[at + 7] = heads[slot]
+                heads[slot] = e + 1
+            } else {
+                at = e * MOVED_EDGE_INTS
+                if edges[at + 6] == 1 {
+                    edges[at + 4] = list[i]
+                    edges[at + 5] = k
+                }
+                edges[at + 6] = edges[at + 6] + 1
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    border = false
+    e = 0
+    while e < edge_count {
+        at = e * MOVED_EDGE_INTS
+        t1 = edges[at + 2]
+        on_moved = touches(moved, triangles[t1])
+        if edges[at + 6] == 2 {
+            t2 = edges[at + 4]
+            if flagged && (on_moved || touches(moved, triangles[t2])) {
+                edge1 = edges[at + 3]
+                edge2 = edges[at + 5]
+                flags[t1] = flags[t1] & (0 - 1 - edge_flag_bit(edge1, false) - edge_flag_bit(edge1, true))
+                flags[t2] = flags[t2] & (0 - 1 - edge_flag_bit(edge2, false) - edge_flag_bit(edge2, true))
+                flag_edge(triangles, vertices, flags, t1, edge1, triangle_normal(vertices, triangles[t1]), t2, edge2, triangle_normal(vertices, triangles[t2]))
+            }
+        } else if on_moved {
+            border = true
+        }
+        e = e + 1
+    }
+    basics.free_bytes(edges_block, 3 * near.count * MOVED_EDGE_INTS * 4)
+    basics.free_bytes(heads_block, slots * 4)
+    return border
+}
+
+// Low and high vertex, the first triangle and its edge, the second's, the
+// triangles on the edge, the next edge of the slot (1 up, 0 none).
+const MOVED_EDGE_INTS = 8
 
 // --- the built-in meshes ------------------------------------------------------------------
 

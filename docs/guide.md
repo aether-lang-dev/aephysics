@@ -972,6 +972,26 @@ field is touched. The heights are held to the range the field was made with.
 A vehicle asleep on its springs has no contact with the ground: wake it
 with `body_set_awake`.
 
+A triangle mesh's vertices move the same way, for a bent barrier, a dented
+wall or ground that gives way:
+
+```aether
+// `count` vertices by index (int[]) and their new places (Vec3[]), before
+// the shape's scale, in the mesh's frame. The triangles stay as they are.
+mesh_data = dynamics.shape_get_mesh_data(barrier)    // mesh.mesh_vertices(mesh_data)
+dynamics.shape_move_mesh_vertices(barrier, indices, places, count)
+```
+
+The shape holds its own copy here too, and `shape_get_mesh_data` gives it: do
+not keep it past the shape. A move costs what the triangles on its vertices
+do (0.03 ms for 81 vertices, on a mesh of 2,048 triangles or half a million),
+the first also a copy of the mesh. The edges are flagged anew, so bodies
+slide over the changed ground without bumps. The tree's boxes are refitted
+and not built again: vertices carried far across the mesh make queries
+slower, until `shape_set_mesh` with a new one. The mesh of a compound's
+child, and one with a distance field, cannot be changed. If the shape gives
+its body mass, call `body_apply_mass_from_shapes` after.
+
 ### Convex decomposition
 
 A closed triangle mesh can move (see [Shapes](#shapes)), but it touches
@@ -3562,6 +3582,12 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   pass 2 cm, a mesh contact is recycled only while the shape can reach no
   triangle in the step that leans more than 24 degrees off its manifolds
   and that it is in front of. A compound's contact is recycled over 2 cm.
+- **Mesh vertices moved in place (#501).** Box3D has none. PhysX's
+  `getVerticesForModification` and `refitBVH` write the mesh every shape
+  shares, lose its active edges, and are recommended for scene queries only.
+  `shape_move_mesh_vertices` gives the shape its own mesh, flags the edges
+  round the change as creation would, and tells the contacts and sleepers
+  there; nothing else on the mesh is touched.
 - **Height fields changed in place (#497).** Box3D has none. PhysX's
   `modifySamples` writes the block every shape shares and leaves each shape,
   and whatever rests there, to the caller. `shape_change_height_field` gives
