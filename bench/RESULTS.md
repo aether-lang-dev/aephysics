@@ -5001,6 +5001,73 @@ Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
 
+## Shapes against a cloth's triangles (2026-12-22, #508)
+
+bench/cloth.ae: covers of 1.6 m dropped on nine crates of 0.3 m, 300 steps at
+4 sub-steps, one thread held to one fast core at high priority. us a step of
+the cloth and the world, median and range of 5 runs taken in turn:
+
+| vertices | vertices alone meet shapes | triangles too, first version | now |
+|---|---|---|---|
+| 289 | 582 (577 to 611) | 912 (825 to 1,013) | 753 (749 to 832), 1.29x |
+| 1,089 | 3,783 (3,637 to 3,994) | 4,889 (4,535 to 5,284) | 4,152 (4,083 to 4,512), 1.10x |
+
+What took the rest off, with the same result to the bit: a triangle out of
+reach of the fastest vertex is passed by first, and the nearest point is not
+looked for where the triangle's whole plane is no nearer than its vertices, as
+on a crate's face. (Left to Windows, which moved the runs between fast and
+slow cores, one program took 600 or 1,450 us.)
+
+With it a ball, a box on its corner and a thin
+rod are caught by cells wider than they are, where they fell through.
+
+## Many cloths over a world's workers (2026-12-22, #508)
+
+bench/cloth.ae: 64 flags of 247 vertices each by `cloth.step_all`, 200 steps
+at 4 sub-steps, on a machine about half busy with other work. ms a step, 3
+runs:
+
+| workers | ms a step | against one |
+|---|---|---|
+| 1 | 29.1 to 33.5 | |
+| 2 | 15.1 to 17.3 | 1.9 to 2.1x |
+| 4 | 8.0 to 9.0 | 3.6 to 3.8x |
+| 8 | 4.7 to 5.4 | 6.2x |
+
+Each cloth is one task, so a single large one gains nothing.
+
+## Cloth (2026-12-22, #508)
+
+bench/cloth.ae: flags of 1.5 m by 1 m held by one edge in a wind of 8 m/s,
+600 steps of 1/60 s at 4 sub-steps, one thread. PhysX's deformable surfaces
+run on a GPU only, so there is nothing of it to time beside. us a step, the
+range of 3 runs:
+
+| vertices | triangles | us a step | made and first stepped, ms |
+|---|---|---|---|
+| 117 | 192 | 146 to 152 | 0.41 to 0.55 |
+| 425 | 768 | 895 to 931 | 1.9 to 2.8 |
+| 1,617 | 3,072 | 5,946 to 6,047 | 11.2 to 11.7 |
+
+Nearly all of it is the factorization of the edges' sums, once a sub-step.
+What was tried for that, each on these flags or on a sheet holding a 1 kg
+ball, in earlier and noisier sessions:
+
+- a solve along a tree of the edges, the rest one by one: 51, 235 and
+  1,361 us, but a sheet held on two sides and loaded kept 200 J of strain it
+  should not have;
+- conjugate gradients with that tree as preconditioner: 70 to 80 rounds a
+  sub-step under a load;
+- an incomplete factorization as preconditioner: pivots below zero on loaded
+  sheets, and 80 rows at 2 sub-steps fail;
+- a full factorization row by row: about 160, 1,230 and 9,400 us;
+- the same by dense fronts, four doubles at a time: the table's.
+
+A 4 kg box hung from a metre of sheet stretches it 7.99 mm for m g L / (E t W)
+= 7.85, and falls asleep on it. A thrown ball and the sheet that catches it
+keep their momentum to 8e-7 N s of 1.27, the rounding of the body's single
+precision velocity.
+
 ## A character controller (2026-12-22, #506)
 
 bench/character.ae against PhysX 5.13's PxCapsuleController

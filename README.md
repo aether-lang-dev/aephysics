@@ -96,6 +96,11 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   refuses steep slopes, rides platforms and pushes crates, any way up. A
   crowd of 1,000 costs 4.6 us a move against PhysX's 11 (#506). See
   [Character controller](docs/guide.md#character-controller).
+- **Cloth** (`aephysics.cloth`): PhysX's deformable surface, on the CPU:
+  flags, nets, covers. Its edges are solved together and exactly, so a sheet
+  under load stretches by its stiffness and not by its mesh or its
+  iterations; it lies on every kind of shape, is tied to bodies, bears them
+  and lets them sleep (#508). See [Cloth](docs/guide.md#cloth).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
 - **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a
