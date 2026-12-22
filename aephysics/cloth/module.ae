@@ -1,0 +1,1015 @@
+// aephysics.cloth -- thin sheets: flags, nets, covers (#508, PhysX's
+// PxDeformableSurface, which runs on a GPU only).
+//
+// A cloth is a triangle mesh whose vertices are particles, stepped as the
+// world is, in sub-steps. Each is an implicit step by projective dynamics
+// (Bouaziz et al. 2014): every constraint says where it would have its
+// vertices, and one linear system weighs them all against the vertices' own
+// motion. Its matrix is the same from step to step, so it is factored once
+// and a sub-step only solves: a load goes through the whole sheet at once,
+// however fine it is, and it comes to rest where its forces balance. Passes
+// over the constraints one by one (XPBD) stretched a sheet of 20 rows three
+// times too far at 4 sub-steps, and bent it twenty times (#508).
+//
+//   stretch  each triangle by how far it is from its shape at rest turned
+//            (the corotated membrane, |F - R|^2), so the mesh's pattern
+//            adds no stiffness of its own, as springs along edges do
+//   bending  the quadratic bending energy of a pair of triangles (Bergou et
+//            al. 2006): linear in the places for a sheet flat at rest, so
+//            it goes into the matrix whole. Exact on equilateral triangles;
+//            on right ones 1 to 1.5 times as stiff, by the direction
+//
+// A cloth is on its own: nothing else in the world meets it yet.
+import aephysics.math
+import aephysics.basics
+
+exports (
+    ClothDef, Cloth, def, create, destroy, step, pin, unpin, place, velocity, mass,
+    particle_count, triangle_count, energy
+)
+
+struct ClothDef {
+    vertices: ptr           // Vec3[vertex_count]
+    vertex_count: int
+    indices: ptr            // int[3 * triangle_count]
+    triangle_count: int
+    // Of the sheet: kg/m2, N/m (Young's modulus times thickness) and N m
+    // (the flexural rigidity).
+    density: float
+    stretch: float
+    bending: float
+    damping: float          // 1/s, of all its motion
+    // What air does to it: forces along the flow and across it.
+    drag: float
+    lift: float
+}
+
+struct Particle {
+    x: Vec3
+    v: Vec3
+    before: Vec3
+    inv_mass: float
+    mass: float
+}
+
+// A triangle's gradients in its own plane at rest: what turns its corners'
+// places into its deformation, two columns of three.
+struct Patch {
+    a: int
+    b: int
+    c: int
+    bx: float
+    by: float
+    cx: float
+    cy: float
+    stiffness: float        // area times the sheet's, N m
+}
+
+// Two triangles over an edge a, b; c and d across it.
+struct Fold {
+    a: int
+    b: int
+    c: int
+    d: int
+    ka: float
+    kb: float
+    kc: float
+    kd: float
+    rest: float             // the length of the sum at rest: 0 when flat
+    stiffness: float
+}
+
+struct Cloth {
+    particles: ptr
+    count: int
+    indices: ptr
+    triangle_count: int
+    patches: ptr            // Patch[triangle_count]
+    folds: ptr
+    fold_count: int
+    fold_capacity: int
+    stretch: float
+    bending: float
+    damping: float
+    drag: float
+    lift: float
+    // The matrix, in the order its unknowns are eliminated: by columns, the
+    // diagonal first, its pattern, its values and its factor's.
+    order: ptr              // int[count]: the vertex at each row
+    row_of: ptr             // int[count]
+    parent: ptr             // int[count]: the elimination tree
+    a_starts: ptr           // int[count + 1], of the upper triangle by columns
+    a_rows: ptr
+    a_values: ptr
+    a_count: int
+    l_starts: ptr
+    l_rows: ptr
+    l_values: ptr
+    l_count: int
+    target: ptr             // Vec3[count]: the right side, then the answer
+    factored_h: float       // the sub-step it is factored for; 0 is none
+}
+
+def() -> ClothDef {
+    return ClothDef { vertices: null, vertex_count: 0, indices: null, triangle_count: 0, density: 0.2, stretch: 5000.0, bending: 1.0e-4, damping: 0.0, drag: 1.0, lift: 0.4 }
+}
+
+// The cotangent of the angle at `p` between `q` and `r`.
+cotangent(p: Vec3, q: Vec3, r: Vec3) -> float {
+    u = math.sub(q, p)
+    w = math.sub(r, p)
+    return math.dot(u, w) / math.length(math.cross(u, w))
+}
+
+area(a: Vec3, b: Vec3, c: Vec3) -> float { return 0.5 * math.length(math.cross(math.sub(b, a), math.sub(c, a))) }
+
+struct HalfEdge {
+    high: int
+    across: int
+    area: float
+    next: int
+}
+
+// A cloth from a triangle mesh, at rest as it is; null for a bad one. The
+// mesh is copied.
+create(d: *ClothDef) -> *Cloth {
+    if d.vertices == null || d.indices == null || d.vertex_count < 3 || d.triangle_count < 1 { return null }
+    if d.density <= 0.0 || d.stretch <= 0.0 || d.bending < 0.0 || d.damping < 0.0 { return null }
+    places = d.vertices as Vec3[]
+    given = d.indices as int[]
+    i = 0
+    while i < d.vertex_count {
+        if math.is_valid_vec3(places[i]) == false { return null }
+        i = i + 1
+    }
+    i = 0
+    while i < d.triangle_count {
+        a = given[3 * i]
+        b = given[3 * i + 1]
+        c = given[3 * i + 2]
+        if a < 0 || b < 0 || c < 0 || a >= d.vertex_count || b >= d.vertex_count || c >= d.vertex_count { return null }
+        if area(places[a], places[b], places[c]) < 1.0e-12 { return null }
+        i = i + 1
+    }
+
+    k = basics.alloc(sizeof(Cloth)) as *Cloth
+    k.count = d.vertex_count
+    k.triangle_count = d.triangle_count
+    k.stretch = d.stretch
+    k.bending = d.bending
+    k.damping = d.damping
+    k.drag = d.drag
+    k.lift = d.lift
+    k.particles = basics.alloc_lines(k.count * sizeof(Particle))
+    k.indices = basics.alloc(12 * k.triangle_count)
+    k.patches = basics.alloc_lines(k.triangle_count * sizeof(Patch))
+    k.fold_capacity = 3 * k.triangle_count
+    k.folds = basics.alloc_lines(k.fold_capacity * sizeof(Fold))
+    particles = k.particles as Particle[]
+    indices = k.indices as int[]
+    i = 0
+    while i < 3 * k.triangle_count {
+        indices[i] = given[i]
+        i = i + 1
+    }
+    i = 0
+    while i < k.count {
+        particles[i].x = places[i]
+        particles[i].before = places[i]
+        i = i + 1
+    }
+
+    // Edges by their lower vertex: the first triangle on one is kept, each
+    // more makes a fold with it.
+    heads_block = basics.alloc(4 * k.count)
+    heads = heads_block as int[]
+    halves_block = basics.alloc(3 * k.triangle_count * sizeof(HalfEdge))
+    halves = halves_block as HalfEdge[]
+    half_count = 0
+    patches = k.patches as Patch[]
+    t = 0
+    while t < k.triangle_count {
+        size = area(places[indices[3 * t]], places[indices[3 * t + 1]], places[indices[3 * t + 2]])
+        patches[t] = patch_of(places, indices[3 * t], indices[3 * t + 1], indices[3 * t + 2], d.stretch)
+        e = 0
+        while e < 3 {
+            a = indices[3 * t + e]
+            b = indices[3 * t + (e + 1) % 3]
+            c = indices[3 * t + (e + 2) % 3]
+            particles[a].mass = particles[a].mass + d.density * size / 3.0
+            low = math.min_int(a, b)
+            high = math.max_int(a, b)
+            at = heads[low]
+            while at > 0 && halves[at - 1].high != high { at = halves[at - 1].next }
+            if at == 0 {
+                halves[half_count] = HalfEdge { high: high, across: c, area: size, next: heads[low] }
+                half_count = half_count + 1
+                heads[low] = half_count
+            } else {
+                h = halves[at - 1]
+                if d.bending > 0.0 { add_fold(k, places, low, high, h.across, c, h.area + size, d.bending) }
+            }
+            e = e + 1
+        }
+        t = t + 1
+    }
+    basics.free_bytes(heads_block, 4 * k.count)
+    basics.free_bytes(halves_block, 3 * k.triangle_count * sizeof(HalfEdge))
+    i = 0
+    while i < k.count {
+        // A vertex of no triangle stays where it is.
+        if particles[i].mass > 0.0 { particles[i].inv_mass = 1.0 / particles[i].mass }
+        i = i + 1
+    }
+    build_matrix(k)
+    return k
+}
+
+patch_of(places: Vec3[], a: int, b: int, c: int, stretch: float) -> Patch {
+    u = math.sub(places[b], places[a])
+    w = math.sub(places[c], places[a])
+    length = math.length(u)
+    // b at (length, 0), c at (x, y).
+    x = math.dot(u, w) / length
+    y = math.length(math.cross(u, w)) / length
+    return Patch { a: a, b: b, c: c, bx: 1.0 / length, by: 0.0 - x / (length * y), cx: 0.0, cy: 1.0 / y, stiffness: 0.5 * length * y * stretch }
+}
+
+add_fold(k: *Cloth, places: Vec3[], a: int, b: int, c: int, d: int, areas: float, bending: float) {
+    at_a1 = cotangent(places[a], places[b], places[c])
+    at_a2 = cotangent(places[a], places[b], places[d])
+    at_b1 = cotangent(places[b], places[a], places[c])
+    at_b2 = cotangent(places[b], places[a], places[d])
+    f = Fold { a: a, b: b, c: c, d: d, ka: at_b1 + at_b2, kb: at_a1 + at_a2, kc: 0.0 - at_a1 - at_b1, kd: 0.0 - at_a2 - at_b2,
+               rest: 0.0, stiffness: bending / areas }
+    f.rest = math.length(fold_sum(&f, places[a], places[b], places[c], places[d]))
+    // Flat to rounding.
+    if f.rest < 1.0e-6 * math.distance(places[a], places[b]) { f.rest = 0.0 }
+    folds = k.folds as Fold[]
+    folds[k.fold_count] = f
+    k.fold_count = k.fold_count + 1
+}
+
+fold_sum(f: *Fold, a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Vec3 {
+    return math.add(math.add(math.mul_sv(f.ka, a), math.mul_sv(f.kb, b)), math.add(math.mul_sv(f.kc, c), math.mul_sv(f.kd, d)))
+}
+
+destroy(k: *Cloth) {
+    if k == null { return }
+    basics.free_lines(k.particles, k.count * sizeof(Particle))
+    basics.free_bytes(k.indices, 12 * k.triangle_count)
+    basics.free_lines(k.patches, k.triangle_count * sizeof(Patch))
+    basics.free_lines(k.folds, k.fold_capacity * sizeof(Fold))
+    basics.free_bytes(k.order, 4 * k.count)
+    basics.free_bytes(k.row_of, 4 * k.count)
+    basics.free_bytes(k.parent, 4 * k.count)
+    basics.free_bytes(k.a_starts, 4 * (k.count + 1))
+    basics.free_bytes(k.a_rows, 4 * k.a_count)
+    basics.free_bytes(k.a_values, 8 * k.a_count)
+    basics.free_bytes(k.l_starts, 4 * (k.count + 1))
+    basics.free_bytes(k.l_rows, 4 * k.l_count)
+    basics.free_lines(k.l_values, 8 * k.l_count)
+    basics.free_lines(k.target, k.count * sizeof(Vec3))
+    basics.free_bytes(k as ptr, sizeof(Cloth))
+}
+
+particle_count(k: *Cloth) -> int { return k.count }
+triangle_count(k: *Cloth) -> int { return k.triangle_count }
+
+place(k: *Cloth, i: int) -> Vec3 {
+    if i < 0 || i >= k.count { return math.vec3_zero() }
+    particles = k.particles as Particle[]
+    return particles[i].x
+}
+
+velocity(k: *Cloth, i: int) -> Vec3 {
+    if i < 0 || i >= k.count { return math.vec3_zero() }
+    particles = k.particles as Particle[]
+    return particles[i].v
+}
+
+mass(k: *Cloth, i: int) -> float {
+    if i < 0 || i >= k.count { return 0.0 }
+    particles = k.particles as Particle[]
+    return particles[i].mass
+}
+
+// A vertex held at a place, whatever pulls on it; called again it moves
+// there, over the next step.
+pin(k: *Cloth, i: int, at: Vec3) {
+    if i < 0 || i >= k.count || math.is_valid_vec3(at) == false { return }
+    particles = k.particles as Particle[]
+    if particles[i].inv_mass > 0.0 { k.factored_h = 0.0 }
+    particles[i].inv_mass = 0.0
+    particles[i].before = at
+}
+
+unpin(k: *Cloth, i: int) {
+    if i < 0 || i >= k.count { return }
+    particles = k.particles as Particle[]
+    if particles[i].inv_mass > 0.0 || particles[i].mass == 0.0 { return }
+    particles[i].inv_mass = 1.0 / particles[i].mass
+    k.factored_h = 0.0
+}
+
+const AIR = 1.2250
+
+// The air's force on each triangle, on its corners' velocities.
+blow(k: *Cloth, wind: Vec3, h: float) {
+    particles = k.particles as Particle[]
+    indices = k.indices as int[]
+    t = 0
+    while t < k.triangle_count {
+        a = indices[3 * t]
+        b = indices[3 * t + 1]
+        c = indices[3 * t + 2]
+        mean = math.mul_sv(1.0 / 3.0, math.add(particles[a].v, math.add(particles[b].v, particles[c].v)))
+        flow = math.sub(wind, mean)
+        // Twice the area long.
+        normal = math.cross(math.sub(particles[b].x, particles[a].x), math.sub(particles[c].x, particles[a].x))
+        size = math.length(normal)
+        if size > 0.0 {
+            facing = math.dot(flow, normal) / size
+            if facing < 0.0 {
+                facing = 0.0 - facing
+                size = 0.0 - size
+            }
+            across = math.mul_sv(k.lift * math.length_squared(flow) / size, normal)
+            force = math.mul_sv(0.25 * AIR * math.abs_float(size), math.add(math.mul_sv((k.drag - k.lift) * facing, flow), across))
+            push = math.mul_sv(h / 3.0, force)
+            particles[a].v = math.mul_add(particles[a].v, particles[a].inv_mass, push)
+            particles[b].v = math.mul_add(particles[b].v, particles[b].inv_mass, push)
+            particles[c].v = math.mul_add(particles[c].v, particles[c].inv_mass, push)
+        }
+        t = t + 1
+    }
+}
+
+// The cloth `dt` seconds on, in `substeps` equal parts.
+step(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
+    if dt <= 0.0 || substeps < 1 { return }
+    h = dt / (substeps as float)
+    if h != k.factored_h { factor(k, h) }
+    particles = k.particles as Particle[]
+    i = 0
+    while i < k.count {
+        // Where a held one is sent, reached at an even speed.
+        if particles[i].inv_mass == 0.0 { particles[i].v = math.mul_sv(1.0 / dt, math.sub(particles[i].before, particles[i].x)) }
+        i = i + 1
+    }
+    s = 0
+    while s < substeps {
+        keep = 1.0 / (1.0 + h * k.damping)
+        i = 0
+        while i < k.count {
+            p = &particles[i]
+            p.before = p.x
+            p.x = math.mul_add(p.x, h, p.v)
+            if p.inv_mass > 0.0 { p.v = math.mul_sv(keep, math.mul_add(p.v, h, gravity)) }
+            i = i + 1
+        }
+        if k.drag > 0.0 || k.lift > 0.0 { blow(k, wind, h) }
+        solve(k, h)
+        i = 0
+        while i < k.count {
+            p = &particles[i]
+            p.v = math.mul_sv(1.0 / h, math.sub(p.x, p.before))
+            i = i + 1
+        }
+        s = s + 1
+    }
+    // Held where they are, until sent on.
+    i = 0
+    while i < k.count {
+        if particles[i].inv_mass == 0.0 { particles[i].before = particles[i].x }
+        i = i + 1
+    }
+}
+
+// --- the matrix ------------------------------------------------------------------------------
+
+// Its pattern: a neighbour list both ways, by the triangles and the folds.
+struct Links {
+    starts: ptr
+    items: ptr
+    count: int
+}
+
+// The vertices in the order they are eliminated: a sheet cut in two by the
+// vertices along the cut, these last, and each half so in its turn (nested
+// dissection), which keeps the factor near n log n long. The cuts are made
+// across the longest side of the vertices' box at rest.
+struct Cut {
+    particles: ptr
+    links: Links
+    order: ptr              // int[count], filled from the end
+    mark: ptr               // int[count]: the part a vertex is in now
+    next_mark: int
+    spare: ptr              // int[count]
+}
+
+const LEAF = 8
+
+dissect(u: *Cut, first: int, count: int) {
+    if count <= LEAF { return }
+    order = u.order as int[]
+    mark = u.mark as int[]
+    spare = u.spare as int[]
+    particles = u.particles as Particle[]
+    low = particles[order[first]].x
+    high = low
+    i = first
+    while i < first + count {
+        low = math.min_vec3(low, particles[order[i]].x)
+        high = math.max_vec3(high, particles[order[i]].x)
+        i = i + 1
+    }
+    size = math.sub(high, low)
+    axis = math.vec3_axis_z()
+    if size.x >= size.y && size.x >= size.z { axis = math.vec3_axis_x() } else if size.y >= size.z { axis = math.vec3_axis_y() }
+    // The median by counting: the plane that halves them, by halving.
+    from = math.dot(low, axis)
+    to = math.dot(high, axis)
+    n = 0
+    while n < 40 {
+        at = 0.5 * (from + to)
+        under = 0
+        i = first
+        while i < first + count {
+            if math.dot(particles[order[i]].x, axis) <= at { under = under + 1 }
+            i = i + 1
+        }
+        if 2 * under > count { to = at } else { from = at }
+        n = n + 1
+    }
+    left = u.next_mark
+    right = left + 1
+    u.next_mark = left + 2
+    under = 0
+    i = first
+    while i < first + count {
+        if math.dot(particles[order[i]].x, axis) <= to {
+            mark[order[i]] = left
+            under = under + 1
+        } else {
+            mark[order[i]] = right
+        }
+        i = i + 1
+    }
+    // All in one place: as they come.
+    if under == 0 || under == count { return }
+    // Those on the left with one on the right are the cut.
+    starts = u.links.starts as int[]
+    items = u.links.items as int[]
+    head = first
+    i = first
+    while i < first + count {
+        one = order[i]
+        spare[i] = one
+        i = i + 1
+    }
+    lefts = 0
+    rights = 0
+    i = first
+    while i < first + count {
+        one = spare[i]
+        kind = 0
+        if mark[one] == right { kind = 1 } else {
+            j = starts[one]
+            while j < starts[one + 1] && kind == 0 {
+                if mark[items[j]] == right { kind = 2 }
+                j = j + 1
+            }
+        }
+        if kind == 0 {
+            order[head] = one
+            head = head + 1
+            lefts = lefts + 1
+        } else if kind == 1 {
+            rights = rights + 1
+        }
+        i = i + 1
+    }
+    i = first
+    while i < first + count {
+        one = spare[i]
+        if mark[one] == right {
+            order[head] = one
+            head = head + 1
+        }
+        i = i + 1
+    }
+    // The cut last; it is marked neither side, by what its place says.
+    i = first
+    while i < first + count {
+        one = spare[i]
+        if mark[one] == left {
+            placed = false
+            j = starts[one]
+            while j < starts[one + 1] {
+                if mark[items[j]] == right { placed = true }
+                j = j + 1
+            }
+            if placed {
+                order[head] = one
+                head = head + 1
+            }
+        }
+        i = i + 1
+    }
+    dissect(u, first, lefts)
+    dissect(u, first + lefts, rights)
+}
+
+link_pair(counts: int[], items: ptr, a: int, b: int, fill: bool) {
+    if fill {
+        list = items as int[]
+        list[counts[a]] = b
+        list[counts[b]] = a
+    }
+    counts[a] = counts[a] + 1
+    counts[b] = counts[b] + 1
+}
+
+// Every pair a constraint holds together, twice, once from each side.
+find_links(k: *Cloth) -> Links {
+    n = k.count
+    patches = k.patches as Patch[]
+    folds = k.folds as Fold[]
+    starts_block = basics.alloc(4 * (n + 1))
+    starts = starts_block as int[]
+    counts_block = basics.alloc(4 * (n + 1))
+    counts = counts_block as int[]
+    total = 2 * (3 * k.triangle_count + k.fold_count)
+    items = basics.alloc(4 * total)
+    round = 0
+    while round < 2 {
+        i = 0
+        while i < k.triangle_count {
+            link_pair(counts, items, patches[i].a, patches[i].b, round == 1)
+            link_pair(counts, items, patches[i].b, patches[i].c, round == 1)
+            link_pair(counts, items, patches[i].c, patches[i].a, round == 1)
+            i = i + 1
+        }
+        i = 0
+        // A fold's other pairs are its triangles'.
+        while i < k.fold_count {
+            link_pair(counts, items, folds[i].c, folds[i].d, round == 1)
+            i = i + 1
+        }
+        if round == 0 {
+            sum = 0
+            i = 0
+            while i < n {
+                starts[i] = sum
+                sum = sum + counts[i]
+                counts[i] = starts[i]
+                i = i + 1
+            }
+            starts[n] = sum
+        }
+        round = round + 1
+    }
+    basics.free_bytes(counts_block, 4 * (n + 1))
+    return Links { starts: starts_block, items: items, count: total }
+}
+
+build_matrix(k: *Cloth) {
+    n = k.count
+    links = find_links(k)
+    k.order = basics.alloc(4 * n)
+    k.row_of = basics.alloc(4 * n)
+    k.parent = basics.alloc(4 * n)
+    k.target = basics.alloc_lines(n * sizeof(Vec3))
+    order = k.order as int[]
+    row_of = k.row_of as int[]
+    i = 0
+    while i < n {
+        order[i] = i
+        i = i + 1
+    }
+    mark_block = basics.alloc(4 * n)
+    spare_block = basics.alloc(4 * n)
+    u = Cut { particles: k.particles, links: links, order: k.order, mark: mark_block, next_mark: 1, spare: spare_block }
+    dissect(&u, 0, n)
+    i = 0
+    while i < n {
+        row_of[order[i]] = i
+        i = i + 1
+    }
+
+    // The upper triangle by columns, each column's rows once, the diagonal last.
+    starts = links.starts as int[]
+    items = links.items as int[]
+    mark = mark_block as int[]
+    k.a_starts = basics.alloc(4 * (n + 1))
+    a_starts = k.a_starts as int[]
+    round = 0
+    while round < 2 {
+        total = 0
+        a_rows = k.a_rows as int[]
+        i = 0
+        while i < n {
+            mark[i] = 0 - 1
+            i = i + 1
+        }
+        column = 0
+        while column < n {
+            a_starts[column] = total
+            j = starts[order[column]]
+            while j < starts[order[column] + 1] {
+                row = row_of[items[j]]
+                if row < column && mark[row] != column {
+                    mark[row] = column
+                    if round == 1 { a_rows[total] = row }
+                    total = total + 1
+                }
+                j = j + 1
+            }
+            if round == 1 { a_rows[total] = column }
+            total = total + 1
+            column = column + 1
+        }
+        a_starts[n] = total
+        if round == 0 {
+            k.a_count = total
+            k.a_rows = basics.alloc(4 * total)
+            k.a_values = basics.alloc(8 * total)
+        }
+        round = round + 1
+    }
+    basics.free_bytes(links.starts, 4 * (n + 1))
+    basics.free_bytes(links.items, 4 * links.count)
+
+    // The factor's pattern: the elimination tree, then each row's reach up it.
+    parent = k.parent as int[]
+    ancestor = spare_block as int[]
+    rows = k.a_rows as int[]
+    column = 0
+    while column < n {
+        parent[column] = 0 - 1
+        ancestor[column] = 0 - 1
+        p = a_starts[column]
+        while p < a_starts[column + 1] {
+            i = rows[p]
+            while i >= 0 && i < column {
+                next = ancestor[i]
+                ancestor[i] = column
+                if next < 0 { parent[i] = column }
+                i = next
+            }
+            p = p + 1
+        }
+        column = column + 1
+    }
+    k.l_starts = basics.alloc(4 * (n + 1))
+    l_starts = k.l_starts as int[]
+    i = 0
+    while i < n {
+        mark[i] = 0 - 1
+        l_starts[i + 1] = 1
+        i = i + 1
+    }
+    column = 0
+    while column < n {
+        mark[column] = column
+        p = a_starts[column]
+        while p < a_starts[column + 1] {
+            i = rows[p]
+            while mark[i] != column {
+                mark[i] = column
+                l_starts[i + 1] = l_starts[i + 1] + 1
+                i = parent[i]
+            }
+            p = p + 1
+        }
+        column = column + 1
+    }
+    i = 0
+    while i < n {
+        l_starts[i + 1] = l_starts[i + 1] + l_starts[i]
+        i = i + 1
+    }
+    k.l_count = l_starts[n]
+    k.l_rows = basics.alloc(4 * k.l_count)
+    k.l_values = basics.alloc_lines(8 * k.l_count)
+    basics.free_bytes(mark_block, 4 * n)
+    basics.free_bytes(spare_block, 4 * n)
+}
+
+// `value` more where the rows of vertices `a` and `b` meet. A held vertex has
+// no row: what it pulls with goes to the right side.
+add_to(k: *Cloth, a: int, b: int, value: float) {
+    particles = k.particles as Particle[]
+    if particles[a].inv_mass == 0.0 || particles[b].inv_mass == 0.0 { return }
+    row_of = k.row_of as int[]
+    row = math.min_int(row_of[a], row_of[b])
+    column = math.max_int(row_of[a], row_of[b])
+    a_starts = k.a_starts as int[]
+    a_rows = k.a_rows as int[]
+    a_values = k.a_values as float[]
+    p = a_starts[column]
+    if row == column { p = a_starts[column + 1] - 1 }
+    while a_rows[p] != row { p = p + 1 }
+    a_values[p] = a_values[p] + value
+}
+
+// The matrix for sub-steps of `h`, and its Cholesky factor, row by row up
+// the elimination tree (Davis, CSparse).
+factor(k: *Cloth, h: float) {
+    n = k.count
+    particles = k.particles as Particle[]
+    a_starts = k.a_starts as int[]
+    a_rows = k.a_rows as int[]
+    a_values = k.a_values as float[]
+    order = k.order as int[]
+    i = 0
+    while i < k.a_count {
+        a_values[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        one = &particles[order[i]]
+        diagonal = 1.0
+        if one.inv_mass > 0.0 { diagonal = one.mass / (h * h) }
+        a_values[a_starts[i + 1] - 1] = diagonal
+        i = i + 1
+    }
+    patches = k.patches as Patch[]
+    i = 0
+    while i < k.triangle_count {
+        t = &patches[i]
+        s = t.stiffness
+        ax = 0.0 - t.bx - t.cx
+        ay = 0.0 - t.by - t.cy
+        add_to(k, t.a, t.a, s * (ax * ax + ay * ay))
+        add_to(k, t.b, t.b, s * (t.bx * t.bx + t.by * t.by))
+        add_to(k, t.c, t.c, s * (t.cx * t.cx + t.cy * t.cy))
+        add_to(k, t.a, t.b, s * (ax * t.bx + ay * t.by))
+        add_to(k, t.a, t.c, s * (ax * t.cx + ay * t.cy))
+        add_to(k, t.b, t.c, s * (t.bx * t.cx + t.by * t.cy))
+        i = i + 1
+    }
+    folds = k.folds as Fold[]
+    i = 0
+    while i < k.fold_count {
+        f = &folds[i]
+        s = f.stiffness
+        add_to(k, f.a, f.a, s * f.ka * f.ka)
+        add_to(k, f.b, f.b, s * f.kb * f.kb)
+        add_to(k, f.c, f.c, s * f.kc * f.kc)
+        add_to(k, f.d, f.d, s * f.kd * f.kd)
+        add_to(k, f.a, f.b, s * f.ka * f.kb)
+        add_to(k, f.a, f.c, s * f.ka * f.kc)
+        add_to(k, f.a, f.d, s * f.ka * f.kd)
+        add_to(k, f.b, f.c, s * f.kb * f.kc)
+        add_to(k, f.b, f.d, s * f.kb * f.kd)
+        add_to(k, f.c, f.d, s * f.kc * f.kd)
+        i = i + 1
+    }
+
+    parent = k.parent as int[]
+    l_starts = k.l_starts as int[]
+    l_rows = k.l_rows as int[]
+    l_values = k.l_values as float[]
+    fill_block = basics.alloc(4 * n)
+    fill = fill_block as int[]
+    mark_block = basics.alloc(4 * n)
+    mark = mark_block as int[]
+    stack_block = basics.alloc(4 * n)
+    stack = stack_block as int[]
+    row_block = basics.alloc(8 * n)
+    row = row_block as float[]
+    i = 0
+    while i < n {
+        fill[i] = l_starts[i]
+        mark[i] = 0 - 1
+        i = i + 1
+    }
+    column = 0
+    while column < n {
+        // The columns this row meets, each after those it needs.
+        top = n
+        mark[column] = column
+        p = a_starts[column]
+        while p < a_starts[column + 1] {
+            i = a_rows[p]
+            row[i] = a_values[p]
+            length = 0
+            while mark[i] != column {
+                stack[length] = i
+                length = length + 1
+                mark[i] = column
+                i = parent[i]
+            }
+            while length > 0 {
+                length = length - 1
+                top = top - 1
+                stack[top] = stack[length]
+            }
+            p = p + 1
+        }
+        diagonal = row[column]
+        row[column] = 0.0
+        while top < n {
+            i = stack[top]
+            value = row[i] / l_values[l_starts[i]]
+            row[i] = 0.0
+            q = l_starts[i] + 1
+            while q < fill[i] {
+                row[l_rows[q]] = row[l_rows[q]] - l_values[q] * value
+                q = q + 1
+            }
+            diagonal = diagonal - value * value
+            l_rows[fill[i]] = column
+            l_values[fill[i]] = value
+            fill[i] = fill[i] + 1
+            top = top + 1
+        }
+        l_rows[fill[column]] = column
+        l_values[fill[column]] = math.sqrt_float(diagonal)
+        fill[column] = fill[column] + 1
+        column = column + 1
+    }
+    basics.free_bytes(fill_block, 4 * n)
+    basics.free_bytes(mark_block, 4 * n)
+    basics.free_bytes(stack_block, 4 * n)
+    basics.free_bytes(row_block, 8 * n)
+    k.factored_h = h
+}
+
+// The turn nearest a triangle's deformation F: R = F (F'F)^(-1/2), in closed
+// form for its two columns, and the sum of its two stretches.
+struct Turn {
+    one: Vec3
+    two: Vec3
+    stretches: float
+}
+
+patch_turn(t: *Patch, a: Vec3, b: Vec3, c: Vec3) -> Turn {
+    u = math.sub(b, a)
+    w = math.sub(c, a)
+    one = math.add(math.mul_sv(t.bx, u), math.mul_sv(t.cx, w))
+    two = math.add(math.mul_sv(t.by, u), math.mul_sv(t.cy, w))
+    p = math.dot(one, one)
+    q = math.dot(one, two)
+    r = math.dot(two, two)
+    size = math.sqrt_float(math.max_float(p * r - q * q, 0.0))
+    sum = math.sqrt_float(p + r + 2.0 * size)
+    if size > 1.0e-6 * (p + r) {
+        k = 1.0 / (size * sum)
+        return Turn { one: math.mul_sub(math.mul_sv(k * (r + size), one), k * q, two), two: math.mul_sub(math.mul_sv(k * (p + size), two), k * q, one), stretches: sum }
+    }
+    // Crushed to a line or a point: opened along it and across.
+    first = one
+    if r > p { first = two }
+    if p + r < 1.0e-24 { first = math.vec3_axis_x() }
+    first = math.normalize(first)
+    second = math.perp(first)
+    if r > p { return Turn { one: second, two: first, stretches: sum } }
+    return Turn { one: first, two: second, stretches: sum }
+}
+
+// Each vertex from where its motion takes it to where it and the constraints
+// balance.
+solve(k: *Cloth, h: float) {
+    n = k.count
+    particles = k.particles as Particle[]
+    order = k.order as int[]
+    row_of = k.row_of as int[]
+    target = k.target as Vec3[]
+    i = 0
+    while i < n {
+        p = &particles[order[i]]
+        if p.inv_mass > 0.0 { target[i] = math.mul_sv(p.mass / (h * h), math.mul_add(p.before, h, p.v)) } else { target[i] = p.x }
+        i = i + 1
+    }
+    patches = k.patches as Patch[]
+    i = 0
+    while i < k.triangle_count {
+        t = &patches[i]
+        a = &particles[t.a]
+        b = &particles[t.b]
+        c = &particles[t.c]
+        turned = patch_turn(t, a.x, b.x, c.x)
+        // Its columns less what held corners give the deformation.
+        one = turned.one
+        two = turned.two
+        ax = 0.0 - t.bx - t.cx
+        ay = 0.0 - t.by - t.cy
+        if a.inv_mass == 0.0 {
+            one = math.mul_sub(one, ax, a.x)
+            two = math.mul_sub(two, ay, a.x)
+        }
+        if b.inv_mass == 0.0 {
+            one = math.mul_sub(one, t.bx, b.x)
+            two = math.mul_sub(two, t.by, b.x)
+        }
+        if c.inv_mass == 0.0 {
+            one = math.mul_sub(one, t.cx, c.x)
+            two = math.mul_sub(two, t.cy, c.x)
+        }
+        one = math.mul_sv(t.stiffness, one)
+        two = math.mul_sv(t.stiffness, two)
+        if a.inv_mass > 0.0 { target[row_of[t.a]] = math.mul_add(math.mul_add(target[row_of[t.a]], ax, one), ay, two) }
+        if b.inv_mass > 0.0 { target[row_of[t.b]] = math.mul_add(math.mul_add(target[row_of[t.b]], t.bx, one), t.by, two) }
+        if c.inv_mass > 0.0 { target[row_of[t.c]] = math.mul_add(math.mul_add(target[row_of[t.c]], t.cx, one), t.cy, two) }
+        i = i + 1
+    }
+    folds = k.folds as Fold[]
+    i = 0
+    while i < k.fold_count {
+        f = &folds[i]
+        a = &particles[f.a]
+        b = &particles[f.b]
+        c = &particles[f.c]
+        d = &particles[f.d]
+        // What it would have the sum be, less what held vertices give it.
+        want = math.vec3_zero()
+        if f.rest > 0.0 {
+            sum = fold_sum(f, a.x, b.x, c.x, d.x)
+            size = math.length(sum)
+            if size > 0.0 { want = math.mul_sv(f.rest / size, sum) }
+        }
+        held = false
+        if a.inv_mass == 0.0 { want = math.mul_sub(want, f.ka, a.x); held = true }
+        if b.inv_mass == 0.0 { want = math.mul_sub(want, f.kb, b.x); held = true }
+        if c.inv_mass == 0.0 { want = math.mul_sub(want, f.kc, c.x); held = true }
+        if d.inv_mass == 0.0 { want = math.mul_sub(want, f.kd, d.x); held = true }
+        if held || f.rest > 0.0 {
+            want = math.mul_sv(f.stiffness, want)
+            if a.inv_mass > 0.0 { target[row_of[f.a]] = math.mul_add(target[row_of[f.a]], f.ka, want) }
+            if b.inv_mass > 0.0 { target[row_of[f.b]] = math.mul_add(target[row_of[f.b]], f.kb, want) }
+            if c.inv_mass > 0.0 { target[row_of[f.c]] = math.mul_add(target[row_of[f.c]], f.kc, want) }
+            if d.inv_mass > 0.0 { target[row_of[f.d]] = math.mul_add(target[row_of[f.d]], f.kd, want) }
+        }
+        i = i + 1
+    }
+
+    l_starts = k.l_starts as int[]
+    l_rows = k.l_rows as int[]
+    l_values = k.l_values as float[]
+    i = 0
+    while i < n {
+        at = math.mul_sv(1.0 / l_values[l_starts[i]], target[i])
+        target[i] = at
+        q = l_starts[i] + 1
+        end = l_starts[i + 1]
+        while q < end {
+            target[l_rows[q]] = math.mul_sub(target[l_rows[q]], l_values[q], at)
+            q = q + 1
+        }
+        i = i + 1
+    }
+    i = n - 1
+    while i >= 0 {
+        at = target[i]
+        q = l_starts[i] + 1
+        end = l_starts[i + 1]
+        while q < end {
+            at = math.mul_sub(at, l_values[q], target[l_rows[q]])
+            q = q + 1
+        }
+        target[i] = math.mul_sv(1.0 / l_values[l_starts[i]], at)
+        i = i - 1
+    }
+    i = 0
+    while i < n {
+        particles[order[i]].x = target[i]
+        i = i + 1
+    }
+}
+
+// Its energy under `gravity`: of motion, height, stretch and bending.
+energy(k: *Cloth, gravity: Vec3) -> float {
+    particles = k.particles as Particle[]
+    sum = 0.0
+    i = 0
+    while i < k.count {
+        p = &particles[i]
+        sum = sum + p.mass * (0.5 * math.length_squared(p.v) - math.dot(gravity, p.x))
+        i = i + 1
+    }
+    patches = k.patches as Patch[]
+    i = 0
+    while i < k.triangle_count {
+        t = &patches[i]
+        a = particles[t.a].x
+        u = math.sub(particles[t.b].x, a)
+        w = math.sub(particles[t.c].x, a)
+        size = math.length_squared(math.add(math.mul_sv(t.bx, u), math.mul_sv(t.cx, w))) + math.length_squared(math.add(math.mul_sv(t.by, u), math.mul_sv(t.cy, w)))
+        turned = patch_turn(t, a, particles[t.b].x, particles[t.c].x)
+        sum = sum + 0.5 * t.stiffness * (size - 2.0 * turned.stretches + 2.0)
+        i = i + 1
+    }
+    folds = k.folds as Fold[]
+    i = 0
+    while i < k.fold_count {
+        f = &folds[i]
+        over = math.length(fold_sum(f, particles[f.a].x, particles[f.b].x, particles[f.c].x, particles[f.d].x)) - f.rest
+        sum = sum + 0.5 * over * over * f.stiffness
+        i = i + 1
+    }
+    return sum
+}
