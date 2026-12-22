@@ -1,0 +1,193 @@
+// The broad phase's search over the workers (#484): new pairs found on 1,
+// 4 and 24 workers are the same and in the same order, so the world steps
+// the same bit for bit. The scene has each kind of walk: 150 dynamic bodies
+// of 12 shapes thrown together over a static compound floor (its children
+// paired one by one) and static boxes, kinematic movers among them, and
+// aggregates beside free bodies. A host's custom filter is asked by the
+// search on the stepping thread only.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.native
+import aephysics.hull
+import aephysics.material
+import aephysics.compound
+import aephysics.shape
+import aephysics.broad_phase
+import aephysics.dynamics
+import aephysics.physics_world
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("parallel pairs: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const STEPS = 90
+
+// The filter's calls, and those from another worker slot than the stepping
+// thread's: atomic, in case they come from several threads.
+struct Asked {
+    calls: int
+    elsewhere: int
+    slot: int
+}
+
+counting_filter(a: ShapeId, b: ShapeId, context: ptr) -> bool {
+    asked = context as *Asked
+    native.atomic_add((&asked.calls) as ptr, 1)
+    if native.worker_index() != asked.slot { native.atomic_add((&asked.elsewhere) as ptr, 1) }
+    return true
+}
+
+struct Outcome {
+    hash: long
+    candidates: long
+    contacts: int
+    most: long          // the most candidates in one step
+}
+
+// The scene on `workers` workers; the hash after each step into `hashes`.
+run(workers: int, asked: *Asked, hashes: ptr) -> Outcome {
+    per_step = hashes as long[]
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = workers
+    // No sweeps, which call the filter from the workers.
+    if asked != null { wdef.enable_continuous = false }
+    world_id = dynamics.create_world(&wdef)
+    w = dynamics.get_world(world_id.index1 - 1)
+    if asked != null {
+        asked.slot = w.worker_base
+        physics_world.set_custom_filter_callback(world_id, counting_filter, asked as ptr)
+    }
+    sdef = dynamics.default_shape_def()
+    if asked != null { sdef.enable_custom_filtering = true }
+    bdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &bdef)
+    // The floor: a compound of 144 boxes.
+    tile = hull.make_box_hull(1.0, 0.5, 1.0)
+    tiles_block = calloc(144, sizeof(CompoundHullDef))
+    tiles = tiles_block as CompoundHullDef[]
+    mat = material.default_surface_material()
+    i = 0
+    while i < 144 {
+        at = math.vec3(2.0 * ((i % 12) as float) - 11.0, 0.0 - 0.5, 2.0 * ((i / 12) as float) - 11.0)
+        tiles[i] = compound.compound_hull_def(tile, math.transform(at, math.quat_identity()), mat)
+        i = i + 1
+    }
+    cdef = compound.compound_def()
+    cdef.hulls = tiles_block
+    cdef.hull_count = 144
+    floor_data = compound.create_compound(&cdef)
+    dynamics.create_compound_shape(ground, &sdef, floor_data)
+    kerb = hull.make_box_hull(0.3, 0.3, 0.3)
+    i = 0
+    while i < 40 {
+        bdef.position = math.vec3(2.3 * ((i % 8) as float) - 8.0, 0.3, 3.1 * ((i / 8) as float) - 6.0)
+        kerb_body = dynamics.create_body(world_id, &bdef)
+        dynamics.create_hull_shape(kerb_body, &sdef, kerb)
+        i = i + 1
+    }
+    mover = hull.make_box_hull(0.5, 0.5, 2.0)
+    i = 0
+    while i < 6 {
+        kdef = dynamics.default_body_def()
+        kdef.kind = dynamics.BODY_KINEMATIC
+        kdef.position = math.vec3(3.0 * (i as float) - 8.0, 1.2, 0.0)
+        kdef.linear_velocity = math.vec3(1.0, 0.0, 0.5 * (i as float) - 1.0)
+        kdef.angular_velocity = math.vec3(0.0, 2.0, 0.0)
+        kinematic = dynamics.create_body(world_id, &kdef)
+        dynamics.create_hull_shape(kinematic, &sdef, mover)
+        i = i + 1
+    }
+    b = 0
+    while b < 150 {
+        ddef = dynamics.default_body_def()
+        ddef.kind = dynamics.BODY_DYNAMIC
+        x = 1.6 * ((b % 10) as float) - 7.0
+        z = 2.2 * ((b / 10) as float) - 6.0
+        ddef.position = math.vec3(x, 2.0 + 0.3 * ((b % 7) as float), z)
+        ddef.linear_velocity = math.vec3(0.0 - 1.2 * x, 0.0 - 3.0, 0.0 - 1.2 * z)
+        ddef.angular_velocity = math.vec3(0.7 * ((b % 5) as float), 1.0, 0.0)
+        id = dynamics.create_body(world_id, &ddef)
+        k = 0
+        while k < 12 {
+            dynamics.create_sphere_shape(id, &sdef, Sphere { center: math.vec3(0.3 * ((k % 4) as float) - 0.45, 0.3 * ((k / 4) as float), 0.1 * ((k % 3) as float)), radius: 0.2 })
+            k = k + 1
+        }
+        // Every third body in an aggregate of its own.
+        if b % 3 == 0 { dynamics.aggregate_add_body(world_id, dynamics.create_aggregate(world_id, false), id) }
+        b = b + 1
+    }
+    most = 0 as long
+    i = 0
+    while i < STEPS {
+        before = broad_phase.candidate_total(&w.broad_phase)
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        step_candidates = broad_phase.candidate_total(&w.broad_phase) - before
+        if step_candidates > most { most = step_candidates }
+        per_step[i] = dynamics.hash_world_state(w)
+        i = i + 1
+    }
+    counters = physics_world.get_counters(world_id)
+    result = Outcome { hash: per_step[STEPS - 1], candidates: broad_phase.candidate_total(&w.broad_phase), contacts: counters.contact_count, most: most }
+    ensure("${workers} workers: the broad phase is valid", broad_phase.validate_broad_phase(&w.broad_phase))
+    dynamics.destroy_world(world_id)
+    compound.destroy_compound(floor_data)
+    free(tiles_block)
+    return result
+}
+
+first_apart(a: ptr, b: ptr) -> int {
+    x = a as long[]
+    y = b as long[]
+    i = 0
+    while i < STEPS {
+        if x[i] != y[i] { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+main() {
+    one = calloc(STEPS, 8)
+    four = calloc(STEPS, 8)
+    many = calloc(STEPS, 8)
+    filtered = calloc(STEPS, 8)
+    a = run(1, null, one)
+    b = run(4, null, four)
+    c = run(24, null, many)
+    // Enough to go over the workers, or this test proves nothing.
+    ensure("the steps have candidates enough for the workers (at most ${a.most} a step)", a.most >= ((3 * broad_phase.PARALLEL_CANDIDATES) / 2) as long)
+    ensure("contacts were made (${a.contacts})", a.contacts > 200)
+    d4 = first_apart(one, four)
+    d24 = first_apart(one, many)
+    ensure("1 and 4 workers: the same bits (apart at ${d4})", d4 < 0)
+    ensure("1 and 24 workers: the same bits (apart at ${d24})", d24 < 0)
+    ensure("the same candidates on 1, 4 and 24 workers (${a.candidates}, ${b.candidates}, ${c.candidates})", a.candidates == b.candidates && a.candidates == c.candidates)
+    asked = Asked { calls: 0, elsewhere: 0, slot: 0 }
+    f = run(8, &asked, filtered)
+    ensure("the filter was asked (${asked.calls} times)", asked.calls > 500)
+    ensure("the filter was asked on the stepping thread only (${asked.elsewhere} times elsewhere)", asked.elsewhere == 0)
+    ensure("with a filter the steps have as many candidates (${f.most})", f.most >= ((3 * broad_phase.PARALLEL_CANDIDATES) / 2) as long)
+    free(one)
+    free(four)
+    free(many)
+    free(filtered)
+    println("parallel pairs: ${checks} checks")
+    if failures == 0 {
+        println("parallel pairs: all checks passed")
+    } else {
+        println("parallel pairs: ${failures} failure(s)")
+        exit(1)
+    }
+}

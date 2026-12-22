@@ -1946,6 +1946,10 @@ A host with its own job system lends it instead: create an
 `aephysics.parallel` scheduler, keep it, and set `world_def.scheduler` to
 it. The scheduler's worker count then rules.
 
+The search for new pairs is spread over the threads too, except in a world with
+a custom filter callback, whose search calls it on the stepping thread alone.
+(A fast body's sweep may call it from any of the step's threads.)
+
 Queries may run on any number of threads at once, but not while that world
 steps. Each thread takes one of 64 scratch slots the first time it queries,
 and gives it back when it exits.
