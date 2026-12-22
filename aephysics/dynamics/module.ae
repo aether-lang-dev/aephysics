@@ -8912,6 +8912,135 @@ shape_as_other(s: *WorldShape, xf: Transform) -> MeshContactOther {
     return MeshContactOther { geometry: &s.geometry, material: s.material, xf: xf, bounds: s.aabb }
 }
 
+// Closer than this a march past a triangle has met it.
+const MET = 0.0001
+// What a path may clear a triangle by past what the contact reads, m.
+const PAST = 0.0005
+// A normal this near its triangle's own does not lean (a cosine).
+const UPRIGHT = 0.999999
+
+// The clusters without those of triangles the shape goes past (#511). A
+// contact holds the shape to the plane across the gap as it is now. Where that
+// leans against the way it goes, as it does before an edge lying across its
+// path, the plane stands in the way like a wall though the path clears the
+// edge: a car's floor 15 mm over one was thrown up at 18 m/s. So where a
+// cluster would be pressed in the step ahead, the shape is taken along its way
+// past the cluster's triangles, and when it stays farther off them than the
+// plane says, the cluster is let go. Landing, resting and sliding, the two
+// agree; and one that closes on nothing is not asked about.
+keep_met(w: *World, c: *Contact, clusters: Cluster[], count: int, mesh_geometry: *Shape, xf_mesh: Transform, rest: float, other: *Shape, xf_other: Transform, reversed: bool) -> int {
+    if w.inv_dt <= 0.0 || other.kind == KIND_MESH { return count }
+    kept = 0
+    i = 0
+    while i < count {
+        cluster = clusters[i]
+        if cluster.point_count > 0 && goes_past(w, c, &cluster, mesh_geometry, xf_mesh, rest, other, xf_other, reversed) == false {
+            if kept < i { clusters[kept] = cluster }
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    return kept
+}
+
+goes_past(w: *World, c: *Contact, cluster: *Cluster, mesh_geometry: *Shape, xf_mesh: Transform, rest: float, other: *Shape, xf_other: Transform, reversed: bool) -> bool {
+    points = cluster.points as LocalManifoldPoint[]
+    if math.dot(cluster.manifold_normal, cluster.triangle_normal) > UPRIGHT { return false }
+    nearest = 0
+    i = 0
+    while i < cluster.point_count {
+        if points[i].separation <= MET { return false }
+        if points[i].separation < points[nearest].separation { nearest = i }
+        i = i + 1
+    }
+    // The solver's last pass looks a sub-step past the end of the step.
+    ahead = 1.0 / w.inv_dt
+    if w.inv_h > 0.0 { ahead = ahead + 1.0 / w.inv_h }
+    way = math.mul_sv(ahead, way_at(w, c, math.transform_point(xf_other, points[nearest].point)))
+    if reversed { way = math.neg(way) }
+    closing = 0.0 - math.dot(way, math.rotate_vector(xf_other.q, cluster.manifold_normal))
+    read = points[nearest].separation - closing
+    if closing <= PAST || read >= rest { return false }
+    way = math.inv_rotate_vector(xf_mesh.q, way)
+    i = 0
+    while i < cluster.point_count {
+        known = false
+        j = 0
+        while j < i {
+            known = known || points[j].triangle_index == points[i].triangle_index
+            j = j + 1
+        }
+        if known == false {
+            t = mesh_contact.surface_triangle(mesh_geometry, points[i].triangle_index)
+            gap = least_gap(&t, other, math.inv_mul_transforms(xf_mesh, xf_other), way)
+            if gap <= MET || gap <= read + PAST { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Whether a kept contact with a mesh that pressed nothing in the last step
+// may in this one (#511): then its plane is looked at again (goes_past), for
+// it stood across the gap as that was up to the recycle distance ago. Its
+// separations are a step old.
+presses_anew(w: *World, c: *Contact, sim_a: *BodySim) -> bool {
+    if w.inv_dt <= 0.0 { return false }
+    ahead = 2.0 / w.inv_dt
+    if w.inv_h > 0.0 { ahead = ahead + 1.0 / w.inv_h }
+    i = 0
+    while i < c.manifold_count {
+        m = manifold_at(c, i)
+        idle = m.point_count > 0
+        nearest = 0
+        j = 0
+        while j < m.point_count {
+            p = manifold_point_at(m, j)
+            if p.total_normal_impulse > 0.0 { idle = false }
+            if p.separation < manifold_point_at(m, nearest).separation { nearest = j }
+            j = j + 1
+        }
+        if idle {
+            p = manifold_point_at(m, nearest)
+            closing = 0.0 - ahead * math.dot(way_at(w, c, math.add(sim_a.center, math.widen3(p.anchor_a))), math.widen3(m.normal))
+            if closing > PAST && p.separation < closing { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The velocity of the contact's second body against its first at a point.
+way_at(w: *World, c: *Contact, at: Vec3) -> Vec3 {
+    v = math.vec3_zero()
+    body = body_at(w, c.edge_a.body_id)
+    state = get_body_state(w, body)
+    if state != null { v = math.neg(math.add(math.widen3(state.v), math.cross(math.widen3(state.w), math.sub(at, get_body_sim(w, body).center)))) }
+    body = body_at(w, c.edge_b.body_id)
+    state = get_body_state(w, body)
+    if state != null { v = math.add(v, math.add(math.widen3(state.v), math.cross(math.widen3(state.w), math.sub(at, get_body_sim(w, body).center)))) }
+    return v
+}
+
+// The least gap between a triangle and a convex shape going `way`, by
+// conservative advancement: as far as the gap allows along its direction, and
+// again. Once it no longer closes along that, it comes no nearer.
+least_gap(t: *Triangle, other: *Shape, start: Transform, way: Vec3) -> float {
+    input = DistanceInput { proxy_a: triangle_manifold.triangle_proxy(t.v1, t.v2, t.v3), proxy_b: shape.make_shape_proxy(other), transform: start, use_radii: true }
+    cache = distance.empty_cache()
+    done = 0.0
+    i = 0
+    while i < 32 {
+        input.transform.p = math.mul_add(start.p, done, way)
+        found = distance.shape_distance(&input, &cache, null, 0)
+        closing = 0.0 - math.dot(found.normal, way)
+        if found.distance <= MET || closing <= 0.0 || done >= 1.0 { return found.distance }
+        done = math.min_float(done + found.distance / closing, 1.0)
+        i = i + 1
+    }
+    return 0.0
+}
+
 // A mesh or height field shape (or a compound's mesh child) against the
 // other side, a convex shape or field mesh: the clusters from the mesh
 // contact become manifolds matched to the old ones by normal (their
@@ -8935,7 +9064,7 @@ update_mesh_contact(w: *World, c: *Contact, mesh_geometry: *Shape, mesh_shape: *
                                             fixed, &tc.arena)
     tc.sat_call_count = tc.sat_call_count + r.sat_calls
     tc.sat_cache_hit_count = tc.sat_cache_hit_count + r.sat_cache_hits
-    cluster_count = r.cluster_count
+    cluster_count = keep_met(w, c, r.clusters as Cluster[], r.cluster_count, mesh_geometry, xf_mesh, mesh_shape.rest_offset, other_geometry, xf_other, reversed)
     if cluster_count == 0 {
         free_manifolds(w, c)
         tc.arena.index = mark
@@ -10342,6 +10471,7 @@ try_recycle_contact(w: *World, c: *Contact, shape_a: *WorldShape, shape_b: *Worl
         moved = tolerance - slack + 2.0 * math.length(arc)
         way, spin = mesh_travel(w, c, shape_b, sim_a, sim_b)
         if moved + math.length(way) + spin > SPECULATIVE_DISTANCE && surface_ahead(c, shape_a, shape_b, xf_a, sim_b, static_a, way, spin) { return false }
+        if presses_anew(w, c, sim_a) { return false }
     }
     dc = math.sub(sim_b.center, sim_a.center)
     if (c.flags & CONTACT_ROLLS) != 0 {
