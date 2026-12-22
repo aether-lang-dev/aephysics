@@ -1,0 +1,516 @@
+// aephysics.fronts -- a sparse symmetric positive definite matrix of 3 x 3
+// blocks, factored and solved (the cloth's edges, #508).
+//
+// A multifrontal Cholesky factorization (Duff and Reid 1983). Rows one after
+// the other that meet the same later ones make a front: a dense panel of
+// their columns, and the square of what they take from the rows after them,
+// which the front of the first of those takes over. So all of the arithmetic
+// is dense (aephysics.fronts_wide), and only taking a square over looks
+// anything up. Fronts that meet almost the same rows are made one, where the
+// zeros that adds cost less than the taking over (Ashcraft and Grimes 1989).
+//
+// The caller orders the rows; `create` only moves them so that each front
+// comes right after those it takes over from, which leaves the factor as
+// sparse. Then, as often as wished: `clear`, the numbers added in at the
+// places `place_of` gave, `factor`, and `solve`.
+import aephysics.math
+import aephysics.basics
+import aephysics.fronts_wide
+@target("avx2") import aephysics.fronts_wide as fronts_wide8
+
+exports (Fronts, create, destroy, clear, numbers, place_of, factor, solve, front_count, number_count)
+
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+extern memset(block: ptr, value: int, size: int) -> ptr
+
+struct Front {
+    first: int              // its first row, and how many
+    rows: int
+    later: int              // how many it meets after them, listed from here
+    later_start: int
+    wide: int               // of the panel: numbers, a multiple of four
+    tall: int
+    panel: int              // where in the panels
+    square: int             // and the square, in the squares
+    child: int              // the first front it takes over from, or -1
+    sibling: int            // the next with the same taker
+}
+
+struct Fronts {
+    count: int              // rows
+    fronts: ptr             // Front[front_count]
+    front_count: int
+    front_of: ptr           // int[count]
+    laters: ptr             // int[later_count]: rows
+    places: ptr             // int[later_count]: where each is in the taker
+    ends: ptr               // int[later_count]: up to which, by the front's own count, it is so in one run
+    later_count: int
+    panels: ptr
+    panel_count: int
+    squares: ptr
+    square_count: int
+    work: ptr               // one front's part of it
+    work_count: int
+}
+
+struct Shape {
+    starts: ptr             // int[count + 1]
+    rows: ptr               // int[size], each row's in order
+    size: int
+}
+
+fours(n: int) -> int { return (n + 3) / 4 * 4 }
+
+// The later rows each row meets: those it is linked to, and those met by the
+// rows that have it for the first they meet.
+shape_of(count: int, starts: int[], items: int[], order: int[], row_of: int[]) -> Shape {
+    n = count
+    begins_block = basics.alloc(4 * (n + 1))
+    begins = begins_block as int[]
+    mark_block = basics.alloc(4 * n)
+    mark = mark_block as int[]
+    first_block = basics.alloc(4 * n)
+    first = first_block as int[]      // the first row that has this for its first
+    next_block = basics.alloc(4 * n)
+    next = next_block as int[]        // and the next that has the same
+    i = 0
+    while i < n {
+        mark[i] = 0 - 1
+        first[i] = 0 - 1
+        i = i + 1
+    }
+    rows_block = basics.alloc(4)
+    capacity = 1
+    size = 0
+    v = 0
+    while v < n {
+        begins[v] = size
+        if size + n > capacity {
+            larger = 2 * capacity + n
+            made = basics.alloc(4 * larger)
+            memcpy(made, rows_block, 4 * size)
+            basics.free_bytes(rows_block, 4 * capacity)
+            rows_block = made
+            capacity = larger
+        }
+        rows = rows_block as int[]
+        mark[v] = v
+        j = starts[order[v]]
+        while j < starts[order[v] + 1] {
+            c = row_of[items[j]]
+            if c > v && mark[c] != v {
+                mark[c] = v
+                rows[size] = c
+                size = size + 1
+            }
+            j = j + 1
+        }
+        child = first[v]
+        while child >= 0 {
+            j = begins[child]
+            while j < begins[child + 1] {
+                c = rows[j]
+                if mark[c] != v {
+                    mark[c] = v
+                    rows[size] = c
+                    size = size + 1
+                }
+                j = j + 1
+            }
+            child = next[child]
+        }
+        begins[v + 1] = size
+        i = begins[v] + 1
+        while i < size {
+            one = rows[i]
+            j = i - 1
+            while j >= begins[v] && rows[j] > one {
+                rows[j + 1] = rows[j]
+                j = j - 1
+            }
+            rows[j + 1] = one
+            i = i + 1
+        }
+        if size > begins[v] {
+            next[v] = first[rows[begins[v]]]
+            first[rows[begins[v]]] = v
+        }
+        v = v + 1
+    }
+    fit = basics.alloc(4 * math.max_int(size, 1))
+    memcpy(fit, rows_block, 4 * size)
+    basics.free_bytes(rows_block, 4 * capacity)
+    basics.free_bytes(mark_block, 4 * n)
+    basics.free_bytes(first_block, 4 * n)
+    basics.free_bytes(next_block, 4 * n)
+    return Shape { starts: begins_block, rows: fit, size: size }
+}
+
+drop_shape(s: Shape, count: int) {
+    basics.free_bytes(s.starts, 4 * (count + 1))
+    basics.free_bytes(s.rows, 4 * math.max_int(s.size, 1))
+}
+
+number_rows(count: int, order: int[], row_of: int[]) {
+    i = 0
+    while i < count {
+        row_of[order[i]] = i
+        i = i + 1
+    }
+}
+
+// Each row after all of those that lead to it.
+after_children(count: int, s: Shape, order: int[]) {
+    n = count
+    begins = s.starts as int[]
+    rows = s.rows as int[]
+    block = basics.alloc(16 * n)
+    first = block as int[]
+    next = (block + 4 * n) as int[]
+    stack = (block + 8 * n) as int[]
+    old = (block + 12 * n) as int[]
+    i = 0
+    while i < n {
+        old[i] = order[i]
+        first[i] = 0 - 1
+        i = i + 1
+    }
+    // From the last, so that each list ends in its latest child.
+    v = n - 1
+    while v >= 0 {
+        if begins[v + 1] > begins[v] {
+            up = rows[begins[v]]
+            next[v] = first[up]
+            first[up] = v
+        }
+        v = v - 1
+    }
+    placed = 0
+    root = 0
+    while root < n {
+        if begins[root + 1] == begins[root] {
+            stack[0] = root
+            waiting = 1
+            while waiting > 0 {
+                v = stack[waiting - 1]
+                if first[v] >= 0 {
+                    stack[waiting] = first[v]
+                    first[v] = next[first[v]]
+                    waiting = waiting + 1
+                } else {
+                    order[placed] = old[v]
+                    placed = placed + 1
+                    waiting = waiting - 1
+                }
+            }
+        }
+        root = root + 1
+    }
+    basics.free_bytes(block, 16 * n)
+}
+
+// About how long a front takes, in multiplications.
+cost(rows: int, later: int) -> float {
+    w = fours(3 * rows) as float
+    r = fours(3 * later) as float
+    return w * w * w / 3.0 + w * w * r + 0.5 * w * r * r
+}
+
+// And what one front more costs besides, its square's taking over most of it:
+// found by trying, on sheets of 117 to 1,617 vertices.
+taking(later: int) -> float { return 8000.0 + 20.0 * (later as float) * (later as float) }
+
+// `count` rows, those of the vertices `order` lists, changed as said above;
+// the vertices linked to vertex i are items[starts[i]..starts[i + 1]], and
+// all of them are among the rows. `row_of` is filled in, by vertex.
+create(count: int, starts: int[], items: int[], order: int[], row_of: int[]) -> *Fronts {
+    n = count
+    f = basics.alloc(sizeof(Fronts)) as *Fronts
+    f.count = n
+    number_rows(n, order, row_of)
+    s = shape_of(n, starts, items, order, row_of)
+    after_children(n, s, order)
+    drop_shape(s, n)
+    number_rows(n, order, row_of)
+    s = shape_of(n, starts, items, order, row_of)
+    begins = s.starts as int[]
+    rows = s.rows as int[]
+
+    // The fronts: a row at a time, one with those before it where that pays.
+    f.fronts = basics.alloc(math.max_int(n, 1) * sizeof(Front))
+    fronts = f.fronts as Front[]
+    made = 0
+    v = 0
+    while v < n {
+        grown = Front { first: v, rows: 1, later: begins[v + 1] - begins[v], later_start: 0, wide: 0, tall: 0, panel: 0, square: 0, child: 0 - 1, sibling: 0 - 1 }
+        joined = true
+        while made > 0 && joined {
+            before = &fronts[made - 1]
+            last = before.first + before.rows - 1
+            // The one just before leads to this if its first later row is here.
+            joined = begins[last + 1] > begins[last] && rows[begins[last]] < grown.first + grown.rows
+            if joined { joined = cost(before.rows + grown.rows, grown.later) <= cost(before.rows, before.later) + cost(grown.rows, grown.later) + taking(before.later) }
+            if joined {
+                grown.first = before.first
+                grown.rows = grown.rows + before.rows
+                made = made - 1
+            }
+        }
+        fronts[made] = grown
+        made = made + 1
+        v = v + 1
+    }
+    f.front_count = made
+    f.front_of = basics.alloc(4 * math.max_int(n, 1))
+    front_of = f.front_of as int[]
+    i = 0
+    while i < made {
+        one = &fronts[i]
+        v = one.first
+        while v < one.first + one.rows {
+            front_of[v] = i
+            v = v + 1
+        }
+        one.later_start = f.later_count
+        f.later_count = f.later_count + one.later
+        one.wide = fours(3 * one.rows)
+        one.tall = one.wide + fours(3 * one.later)
+        one.panel = f.panel_count
+        f.panel_count = f.panel_count + one.wide * one.tall
+        f.work_count = math.max_int(f.work_count, one.tall)
+        i = i + 1
+    }
+    f.laters = basics.alloc(4 * math.max_int(f.later_count, 1))
+    f.places = basics.alloc(4 * math.max_int(f.later_count, 1))
+    f.ends = basics.alloc(4 * math.max_int(f.later_count, 1))
+    ends = f.ends as int[]
+    laters = f.laters as int[]
+    places = f.places as int[]
+    i = 0
+    while i < made {
+        one = &fronts[i]
+        from = begins[one.first + one.rows - 1]
+        j = 0
+        while j < one.later {
+            laters[one.later_start + j] = rows[from + j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = made - 1
+    while i >= 0 {
+        one = &fronts[i]
+        if one.later > 0 {
+            up = front_of[laters[one.later_start]]
+            one.sibling = fronts[up].child
+            fronts[up].child = i
+            j = 0
+            while j < one.later {
+                places[one.later_start + j] = place_in(f, &fronts[up], laters[one.later_start + j])
+                j = j + 1
+            }
+            j = one.later - 1
+            while j >= 0 {
+                at = one.later_start + j
+                ends[at] = j + 1
+                if j + 1 < one.later && places[at + 1] == places[at] + 3 { ends[at] = ends[at + 1] }
+                j = j - 1
+            }
+        }
+        i = i - 1
+    }
+    drop_shape(s, n)
+    place_squares(f)
+    f.panels = basics.alloc_lines(8 * math.max_int(f.panel_count, 1))
+    f.squares = basics.alloc_lines(8 * math.max_int(f.square_count, 1))
+    f.work = basics.alloc_lines(8 * math.max_int(f.work_count, 1))
+    return f
+}
+
+destroy(f: *Fronts) {
+    n = f.count
+    basics.free_bytes(f.fronts, math.max_int(n, 1) * sizeof(Front))
+    basics.free_bytes(f.front_of, 4 * math.max_int(n, 1))
+    basics.free_bytes(f.laters, 4 * math.max_int(f.later_count, 1))
+    basics.free_bytes(f.places, 4 * math.max_int(f.later_count, 1))
+    basics.free_bytes(f.ends, 4 * math.max_int(f.later_count, 1))
+    basics.free_lines(f.panels, 8 * math.max_int(f.panel_count, 1))
+    basics.free_lines(f.squares, 8 * math.max_int(f.square_count, 1))
+    basics.free_lines(f.work, 8 * math.max_int(f.work_count, 1))
+    basics.free_bytes(f as ptr, sizeof(Fronts))
+}
+
+front_count(f: *Fronts) -> int { return f.front_count }
+number_count(f: *Fronts) -> int { return f.panel_count }
+
+// Where a row is among a front's numbers.
+place_in(f: *Fronts, one: *Front, row: int) -> int {
+    if row < one.first + one.rows { return 3 * (row - one.first) }
+    laters = f.laters as int[]
+    low = 0
+    high = one.later - 1
+    while low < high {
+        middle = (low + high) / 2
+        if laters[one.later_start + middle] < row { low = middle + 1 } else { high = middle }
+    }
+    return one.wide + 3 * low
+}
+
+// A square's place is free again once it is taken over. Each goes in the
+// first gap it fits, so that they stay few and near.
+place_squares(f: *Fronts) {
+    fronts = f.fronts as Front[]
+    // The gaps, from low to high.
+    gaps_block = basics.alloc(8 * (f.front_count + 2))
+    gaps = gaps_block as int[]
+    count = 1
+    gaps[0] = 0
+    gaps[1] = 2147483647
+    i = 0
+    while i < f.front_count {
+        size = square_size(&fronts[i])
+        g = 0
+        while gaps[2 * g + 1] - gaps[2 * g] < size { g = g + 1 }
+        fronts[i].square = gaps[2 * g]
+        gaps[2 * g] = gaps[2 * g] + size
+        f.square_count = math.max_int(f.square_count, gaps[2 * g])
+        child = fronts[i].child
+        while child >= 0 {
+            low = fronts[child].square
+            high = low + square_size(&fronts[child])
+            g = 0
+            while g < count && gaps[2 * g] < low { g = g + 1 }
+            after = g < count && gaps[2 * g] == high
+            before = g > 0 && gaps[2 * g - 1] == low
+            if after && before {
+                gaps[2 * g - 1] = gaps[2 * g + 1]
+                count = count - 1
+                j = 2 * g
+                while j < 2 * count {
+                    gaps[j] = gaps[j + 2]
+                    j = j + 1
+                }
+            } else if after {
+                gaps[2 * g] = low
+            } else if before {
+                gaps[2 * g - 1] = high
+            } else {
+                j = 2 * count - 1
+                while j >= 2 * g {
+                    gaps[j + 2] = gaps[j]
+                    j = j - 1
+                }
+                gaps[2 * g] = low
+                gaps[2 * g + 1] = high
+                count = count + 1
+            }
+            child = fronts[child].sibling
+        }
+        i = i + 1
+    }
+    basics.free_bytes(gaps_block, 8 * (f.front_count + 2))
+}
+
+square_size(one: *Front) -> int { return (one.tall - one.wide) * (one.tall - one.wide) }
+
+// The numbers, float[]: `place_of` says where a block's are.
+numbers(f: *Fronts) -> ptr { return f.panels }
+
+// The first number of the block where rows `a` and `b` meet, and how far one
+// of its columns is from the next. It is the transpose of what the earlier
+// row has at the later's column.
+place_of(f: *Fronts, a: int, b: int) -> (int, int) {
+    low = math.min_int(a, b)
+    fronts = f.fronts as Front[]
+    front_of = f.front_of as int[]
+    one = &fronts[front_of[low]]
+    at = one.panel + 3 * (low - one.first) * one.tall + place_in(f, one, math.max_int(a, b))
+    return at, one.tall
+}
+
+clear(f: *Fronts) {
+    memset(f.panels, 0, 8 * f.panel_count)
+    fronts = f.fronts as Front[]
+    panels = f.panels as float[]
+    i = 0
+    while i < f.front_count {
+        one = &fronts[i]
+        c = 3 * one.rows
+        while c < one.wide {
+            panels[one.panel + c * one.tall + c] = 1.0
+            c = c + 1
+        }
+        i = i + 1
+    }
+}
+
+factor(f: *Fronts) {
+    fronts = f.fronts as Front[]
+    eight = basics.get_simd_width() == 8
+    i = 0
+    while i < f.front_count {
+        one = &fronts[i]
+        memset(f.squares + 8 * one.square, 0, 8 * square_size(one))
+        child = one.child
+        while child >= 0 {
+            c = &fronts[child]
+            if eight {
+                fronts_wide8.take_over(f.squares + 8 * c.square, c.tall - c.wide, c.later, (f.places + 4 * c.later_start) as int[], (f.ends + 4 * c.later_start) as int[], f.panels + 8 * one.panel, one.tall, one.wide, f.squares + 8 * one.square)
+            } else {
+                fronts_wide.take_over(f.squares + 8 * c.square, c.tall - c.wide, c.later, (f.places + 4 * c.later_start) as int[], (f.ends + 4 * c.later_start) as int[], f.panels + 8 * one.panel, one.tall, one.wide, f.squares + 8 * one.square)
+            }
+            child = c.sibling
+        }
+        if eight {
+            fronts_wide8.factor_front(f.panels + 8 * one.panel, one.tall, one.wide, f.squares + 8 * one.square)
+        } else {
+            fronts_wide.factor_front(f.panels + 8 * one.panel, one.tall, one.wide, f.squares + 8 * one.square)
+        }
+        i = i + 1
+    }
+}
+
+// `b`, Vec3[] by rows, becomes the solution.
+solve(f: *Fronts, b: ptr) {
+    fronts = f.fronts as Front[]
+    laters = f.laters as int[]
+    x = b as float[]
+    y = f.work as float[]
+    eight = basics.get_simd_width() == 8
+    i = 0
+    while i < f.front_count {
+        one = &fronts[i]
+        memset(f.work, 0, 8 * one.tall)
+        memcpy(f.work, b + 24 * one.first, 24 * one.rows)
+        if eight { fronts_wide8.forward(f.panels + 8 * one.panel, one.tall, one.wide, f.work) } else { fronts_wide.forward(f.panels + 8 * one.panel, one.tall, one.wide, f.work) }
+        memcpy(b + 24 * one.first, f.work, 24 * one.rows)
+        j = 0
+        while j < one.later {
+            to = 3 * laters[one.later_start + j]
+            from = one.wide + 3 * j
+            x[to] = x[to] + y[from]
+            x[to + 1] = x[to + 1] + y[from + 1]
+            x[to + 2] = x[to + 2] + y[from + 2]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = f.front_count - 1
+    while i >= 0 {
+        one = &fronts[i]
+        memset(f.work, 0, 8 * one.tall)
+        memcpy(f.work, b + 24 * one.first, 24 * one.rows)
+        j = 0
+        while j < one.later {
+            from = 3 * laters[one.later_start + j]
+            to = one.wide + 3 * j
+            y[to] = x[from]
+            y[to + 1] = x[from + 1]
+            y[to + 2] = x[from + 2]
+            j = j + 1
+        }
+        if eight { fronts_wide8.backward(f.panels + 8 * one.panel, one.tall, one.wide, f.work) } else { fronts_wide.backward(f.panels + 8 * one.panel, one.tall, one.wide, f.work) }
+        memcpy(b + 24 * one.first, f.work, 24 * one.rows)
+        i = i - 1
+    }
+}

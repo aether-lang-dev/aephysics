@@ -5001,6 +5001,37 @@ Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
 
+## Cloth (2026-12-22, #508)
+
+bench/cloth.ae: flags of 1.5 m by 1 m held by one edge in a wind of 8 m/s,
+600 steps of 1/60 s at 4 sub-steps, one thread. PhysX's deformable surfaces
+run on a GPU only, so there is nothing of it to time beside. us a step, the
+range of 3 runs:
+
+| vertices | triangles | us a step | made and first stepped, ms |
+|---|---|---|---|
+| 117 | 192 | 146 to 152 | 0.41 to 0.55 |
+| 425 | 768 | 895 to 931 | 1.9 to 2.8 |
+| 1,617 | 3,072 | 5,946 to 6,047 | 11.2 to 11.7 |
+
+Nearly all of it is the factorization of the edges' sums, once a sub-step.
+What was tried for that, each on these flags or on a sheet holding a 1 kg
+ball, in earlier and noisier sessions:
+
+- a solve along a tree of the edges, the rest one by one: 51, 235 and
+  1,361 us, but a sheet held on two sides and loaded kept 200 J of strain it
+  should not have;
+- conjugate gradients with that tree as preconditioner: 70 to 80 rounds a
+  sub-step under a load;
+- an incomplete factorization as preconditioner: pivots below zero on loaded
+  sheets, and 80 rows at 2 sub-steps fail;
+- a full factorization row by row: about 160, 1,230 and 9,400 us;
+- the same by dense fronts, four doubles at a time: the table's.
+
+A 4 kg box hung from a metre of sheet stretches it 7.99 mm for m g L / (E t W)
+= 7.85, and falls asleep on it. A thrown ball and the sheet that catches it
+keep their momentum to 5e-8 N s of 1.27.
+
 ## A character controller (2026-12-22, #506)
 
 bench/character.ae against PhysX 5.13's PxCapsuleController

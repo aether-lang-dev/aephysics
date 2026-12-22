@@ -32,10 +32,11 @@ case, and a test or sample written against Box3D reads the same here:
 11. [Determinism](#determinism)
 12. [Ragdolls](#ragdolls)
 13. [Articulations](#articulations)
-14. [Snapshots, recording and replay](#snapshots-recording-and-replay)
-15. [Debug drawing](#debug-drawing)
-16. [Fitting into a host engine](#fitting-into-a-host-engine)
-17. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
+14. [Cloth](#cloth)
+15. [Snapshots, recording and replay](#snapshots-recording-and-replay)
+16. [Debug drawing](#debug-drawing)
+17. [Fitting into a host engine](#fitting-into-a-host-engine)
+18. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
 
 ## Modules a program imports
 
@@ -48,6 +49,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.dynamics` | creating and destroying worlds, bodies, shapes and joints; every body, shape and joint accessor; the definitions and their defaults |
 | `aephysics.physics_world` | stepping, the world's settings and callbacks, events, queries, explosions, counters, drawing |
 | `aephysics.character` | a character controller: a capsule that walks, climbs steps, rides platforms and pushes |
+| `aephysics.cloth` | cloth: flags, nets, covers and sheets that hang from bodies and rest on them |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -3042,6 +3044,80 @@ link exactly as it swings a body of the same mass, and holds a five-link
 chain by its tip to 1 cm while the chain swings down
 (tests/test_articulation_world.ae). The vehicle is such a callback, so a
 car drives on a link chassis (below).
+
+## Cloth
+
+`aephysics.cloth` is PhysX's deformable surface, on the CPU: a triangle mesh
+whose vertices are particles. It stretches, bends, takes the wind, lies on
+every kind of shape and pushes dynamic bodies back.
+
+```aether
+def = cloth.def()
+def.vertices = vertices            // Vec3[vertex_count], where it is at rest
+def.vertex_count = vertex_count
+def.indices = indices              // int[3 * triangle_count]
+def.triangle_count = triangle_count
+flag = cloth.create(&def)          // null for a mesh it cannot use
+cloth.pin(flag, 0, cloth.place(flag, 0))
+
+while running {
+    cloth.step_in(world, flag, wind, 1.0 / 60.0, 4)   // just before the world
+    physics_world.step(world, 1.0 / 60.0, 4)
+}
+
+cloth.destroy(flag)
+```
+
+The mesh is copied, so the arrays can go after `create`. Its fields, with
+their defaults:
+
+| field | default | meaning |
+|---|---|---|
+| `density` | 0.2 | kg/m²: a light fabric; denim is 0.4 |
+| `stretch` | 5000 | N/m, Young's modulus times the thickness: a metre wide strip loaded with 1 kg/m stretches 0.2% |
+| `bending` | 1e-4 | N m, how stiffly it folds |
+| `internal` | 0.004 | s, damping along the edges: takes out stretching's ringing, not the sheet's swing |
+| `damping` | 0 | 1/s, of all its motion |
+| `drag`, `lift` | 1, 0.4 | the air's force on a triangle, along the flow and across it |
+| `thickness` | 0.01 | m, how far off a shape its particles stay |
+| `friction` | 0.5 | against a shape, the root of its product with the shape's |
+| `filter` | all | the `QueryFilter` of what it meets |
+
+On a triangle of area `A` in a flow of speed `v` that meets it at an angle
+`a` from edge on, the air pushes with `0.5 * 1.225 * A * v^2 * drag * sin a`
+along the flow and `0.5 * 1.225 * A * v^2 * lift * sin a * cos a` across it.
+Still air slows it by the same rule.
+
+**Holding it.** `pin(k, i, at)` holds vertex `i` at a place, and called
+again moves it there over the next step; `unpin(k, i)` lets go.
+`tie(k, i, body, at)` holds it to a point of a body, given in the body's
+frame: a flag to a moving pole, a banner under a crane's hook, a sheet
+between two crates. A dynamic body bears what it pulls with. `untie(k, i)`
+lets go, and so does destroying the body.
+
+**Bodies.** `step_in` steps the cloth just before the world's step of the
+same length, in the world's gravity. What it gives a dynamic body is a force
+and a torque on it for that step, so a ball thrown into a hanging sheet and
+the sheet keep their momentum between them. A body it bears can go to sleep,
+and wakes when its load changes by more than 1 m/s² of its mass, or the
+cloth lets go of it. Shapes that are sensors are passed through.
+`step(k, gravity, wind, dt, substeps)` steps a cloth on its own, meeting
+nothing.
+
+**What it does not do.** Shapes meet its vertices, not the triangles between
+them, so something narrower than its cells can poke through: give it cells
+smaller than what it should hold. It does not meet itself. It is the program's and not the world's: a snapshot or a recording
+of the world does not hold it, though a recording does hold the forces it
+gave.
+
+**Reading it.** `place(k, i)`, `velocity(k, i)`, `mass(k, i)`,
+`particle_count`, `triangle_count`, and `energy(k, gravity)`;
+`set_velocity(k, i, v)` throws it.
+
+**Cost.** All its edges are solved at once and exactly each sub-step, so its
+stretch does not depend on how fine its mesh is or how heavy its load:
+[bench/RESULTS.md](../bench/RESULTS.md#cloth-2026-12-22-508) has times by
+size. Cloths of different worlds can be stepped on different threads.
 
 ## Snapshots, recording and replay
 
