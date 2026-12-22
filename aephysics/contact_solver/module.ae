@@ -1139,11 +1139,41 @@ finish_side(ctx: *StepContext, s: *ContactSide, state: *BodyState, v: Vec3, w: V
     s.angular_impulse = math.vec3_zero()
 }
 
+take_fresh(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact) {
+    if ac.stale == false { return }
+    ac.stale = false
+    refresh_pair(ctx.world, &ac.a, &ac.b)
+    prepare_articulated_masses(ctx, cc, ac, false)
+}
+
+// Whether a contact holds no impulse at all.
+carries_nothing(cc: *ContactConstraint) -> bool {
+    k = 0
+    while k < cc.manifold_count {
+        m = manifold_constraint_at(cc.constraints, k)
+        if m.twist_impulse != 0.0 || m.friction_impulse.x != 0.0 || m.friction_impulse.y != 0.0 || is_zero(m.rolling_impulse) == false { return false }
+        j = 0
+        while j < m.point_count {
+            if constraint_point_at(m, j).normal_impulse != 0.0 { return false }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return true
+}
+
+is_zero(v: Vec3) -> bool { return v.x == 0.0 && v.y == 0.0 && v.z == 0.0 }
+
 // A contact's side kept: a link's impulse gathered on its tree, up the
 // link's path (#271; flushed into every joint and link body once at the
 // pass's end, flush_articulated), a dynamic body's into its state.
 defer_side(ctx: *StepContext, s: *ContactSide, state: *BodyState, v: Vec3, w: Vec3) {
     if s.articulation != NULL_INDEX {
+        // Nothing to pass on: a contact that holds no load, often one still
+        // apart. An impulse of zeros would change no velocity, but the walk
+        // up the path drops those the tree has worked out since the last
+        // (#324).
+        if is_zero(s.impulse) && is_zero(s.angular_impulse) { return }
         wa = dynamics.world_articulation_at(ctx.world, s.articulation)
         if wa.deferred == false {
             articulation.begin_deferred(wa.articulation)
@@ -1206,6 +1236,7 @@ prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, sta
         if (sides_held & 2) != 0 { ac.b = plain_side(0.0, math.mat3_zero()) } else { ac.b = contact_side(w, link_b, cc.inv_mass_b, cc.inv_inertia_b) }
         couple_sides(w, &ac.a, &ac.b)
         prepare_articulated_masses(ctx, cc, ac, true)
+        ac.stale = false
         index = index + 1
     }
 }
@@ -1226,6 +1257,10 @@ prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, sta
 // False, the rest, each sub-step after the first: the coupled ones were
 // taken at this pose after the last sub-step's positions, and the
 // velocities' half between moves no pose (#324).
+//
+// The coupled ones are only marked stale: most are of links side by side,
+// apart, and push nothing until the pose changes again, so each is taken
+// when it is about to push (take_fresh), at the pose it was marked at.
 refresh_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, start: int, count: int, coupled: bool) {
     w = ctx.world
     index = start
@@ -1233,8 +1268,10 @@ refresh_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, sta
         cc = contact_constraint_at(constraints, index)
         ac = dynamics.articulated_contact_at(w, index - base)
         if ac.a.coupled == coupled {
-            refresh_pair(w, &ac.a, &ac.b)
-            prepare_articulated_masses(ctx, cc, ac, false)
+            if coupled { ac.stale = true } else {
+                refresh_pair(w, &ac.a, &ac.b)
+                prepare_articulated_masses(ctx, cc, ac, false)
+            }
         }
         index = index + 1
     }
@@ -1397,6 +1434,8 @@ prepare_articulated_masses(ctx: *StepContext, cc: *ContactConstraint, ac: *Artic
 }
 
 warm_start_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact) {
+    if carries_nothing(cc) { return }
+    take_fresh(ctx, cc, ac)
     sa = &ac.a
     sb = &ac.b
     dummy = dummy_state()
@@ -1453,6 +1492,10 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
     side_velocity(ctx, sb, &v_b, &w_b)
     dq_b = math.widen_quat(state_b.dq)
     dp = math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp))
+    // A contact that holds nothing and whose points all part, or close more
+    // slowly than their gaps, takes no impulse whatever its masses.
+    if carries_nothing(cc) && stays_unloaded(ctx, cc, dp, dq_a, dq_b, v_a, w_a, v_b, w_b, use_bias) { return }
+    take_fresh(ctx, cc, ac)
     softness = cc.softness
     friction = cc.friction
     manifold_index = 0
@@ -1522,6 +1565,9 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
                 if mag_sqr > max_rolling * max_rolling + math.EPSILON {
                     constraint.rolling_impulse = math.mul_sv(max_rolling / math.sqrt_float(mag_sqr), constraint.rolling_impulse)
                 }
+                // Under no load, none: the tolerance above would leave a
+                // contact apart up to 0.0003 N m s (#324).
+                if total_normal_impulse == 0.0 { constraint.rolling_impulse = math.vec3_zero() }
                 rolling = math.sub(constraint.rolling_impulse, old_rolling)
                 twist_pair(sa, sb, rolling, &v_a, &w_a, &v_b, &w_b)
             }
@@ -1554,8 +1600,45 @@ solve_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedCon
     defer_side(ctx, sb, state_b, v_b, w_b)
 }
 
+// Whether solve_articulated would leave every point of a contact that holds
+// nothing at zero: its velocity along the normal and its bias, by the same
+// terms, push neither. The masses are above zero or none.
+stays_unloaded(ctx: *StepContext, cc: *ContactConstraint, dp: Vec3, dq_a: Quat, dq_b: Quat, v_a: Vec3, w_a: Vec3, v_b: Vec3, w_b: Vec3, use_bias: bool) -> bool {
+    k = 0
+    while k < cc.manifold_count {
+        constraint = manifold_constraint_at(cc.constraints, k)
+        normal = constraint.normal
+        j = 0
+        while j < constraint.point_count {
+            cp = constraint_point_at(constraint, j)
+            r_a = cp.r_a
+            r_b = cp.r_b
+            rs_a = math.rotate_vector(dq_a, r_a)
+            rs_b = math.rotate_vector(dq_b, r_b)
+            s = math.dot(math.add(dp, math.sub(rs_b, rs_a)), normal) + cp.base_separation
+            if s > 0.0 {
+                if cc.compliant == false {
+                    if (constraint.turns & dynamics.TURN_A) != 0 { r_a = rs_a }
+                    if (constraint.turns & dynamics.TURN_B) != 0 { r_b = rs_b }
+                    vn = math.dot(math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))), normal)
+                    if vn + s * ctx.inv_h < 0.0 { return false }
+                }
+            } else if cc.compliant || use_bias { return false } else {
+                if (constraint.turns & dynamics.TURN_A) != 0 { r_a = rs_a }
+                if (constraint.turns & dynamics.TURN_B) != 0 { r_b = rs_b }
+                vn = math.dot(math.sub(math.add(v_b, math.cross(w_b, r_b)), math.add(v_a, math.cross(w_a, r_a))), normal)
+                if vn < 0.0 { return false }
+            }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return true
+}
+
 // apply_restitution's pass for a contact on a link.
 restitution_articulated(ctx: *StepContext, cc: *ContactConstraint, ac: *ArticulatedContact) {
+    take_fresh(ctx, cc, ac)
     sa = &ac.a
     sb = &ac.b
     threshold = ctx.restitution_threshold

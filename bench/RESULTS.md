@@ -210,10 +210,8 @@ What it says:
   link took that link's impulse response down and up the tree, where
   PhysX computes a link's response once a sub-step and shares it among
   its contacts. #271 took that, and at the like-for-like budget it is now
-  1.14 to 1.35 times (#324, measured again 2026-12-11; the driven tree at
-  one iteration a pass, as for the tree alone): the deferred impulse
-  passes, the Omega pass and the joint rows' sweep are most of what is
-  left.
+  0.95 to 1.16 times (#324, measured again 2026-12-22, at the end of this
+  file; the driven tree at one iteration a pass, as for the tree alone).
 - The heavy chain needs aephysics's implicit step (the explicit one gains
   energy at a 100 kg tip on 0.1 kg links). PhysX does not hold it at all
   (#315, below): its poses stay bounded only because its joints' speed
@@ -4960,3 +4958,45 @@ An articulation's links, and a world with kinematic or travel speculation,
 whose contacts may reach farther, keep the whole pass. Fewer meshes save more
 than this does: one mesh with a material per triangle has one contact a
 hull where nine meshes have nine.
+
+## Contacts on links that push nothing (2026-12-22, #324)
+
+Most contacts of a tree with itself are of links side by side, apart, within
+the reach of the contacts. Each still took both links' responses again every
+sub-step, and passed impulses of zero up the tree, which dropped the
+velocities the tree had worked out. Now:
+
+- a contact between two links of a tree takes its responses again only when
+  it is about to push;
+- a contact that holds nothing and whose points stay open is left once its
+  velocities are read;
+- an impulse of zero is not passed on;
+- a contact under no load holds no rolling impulse. The limit's tolerance let
+  0.0003 N m s through, enough to stop a 10 g marble spinning 5 mm above the
+  ground (tests/test_articulation_world.ae). This alone changes bits, for
+  links with rolling resistance; every checksum of the articulation bench and
+  the golden trace are the same.
+
+bench/articulation.ae against bench/articulation_physx.cpp at the
+like-for-like budget (4 sub-steps, `4 tgs 1 1`), on every core (throttling
+off), 7 runs taken in turn, ms per step, best (median):
+
+| tree in a world | before | after | PhysX TGS |
+|---|---|---|---|
+| on the ground | 0.150 (0.160) | 0.156 (0.160) | 0.159 (0.168) |
+| colliding with itself | 0.252 (0.264) | 0.196 (0.210) | **0.169** (0.190) |
+| driven and limited, 1 iteration | 0.196 (0.216) | **0.168** (0.172) | 0.177 (0.186) |
+| driven and limited, 4 iterations | 0.260 (0.276) | 0.229 (0.250) | |
+| under 64 boxes | 0.352 (0.372) | 0.312 (0.322) | |
+
+bench/ragdolls.ae, ARTICULATED=1 (figures with rolling resistance), median ms
+per step, before and after:
+
+| scene | 1 worker | 4 |
+|---|---|---|
+| 24 standing apart | 3.893, 3.497 | 1.412, 1.245 |
+| 24 in a heap | 5.310, 4.388 | 5.355, 4.346 |
+
+Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
+their ranges by as much as before (0.10 rad at the worst on flat ground,
+0.25 beside the torus).
