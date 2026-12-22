@@ -73,11 +73,11 @@ exports (
     articulation_mass_matrix, articulation_jacobian, articulation_center_of_mass, articulation_centroidal_momentum_matrix,
     articulation_request_wake, articulation_wake_requested, articulation_clear_wake_request, articulation_settle,
     articulation_state_size, articulation_save_state, articulation_load_state, articulation_state_equal, articulation_state_fits,
-    articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response,
+    articulation_apply_impulse, articulation_apply_world_impulse, articulation_link_response, articulation_cross_response, articulation_cross_response_from_omegas,
     articulation_omega_size, articulation_link_omegas, articulation_response_from_omega,
     articulation_begin_deferred, articulation_apply_deferred_world_impulse, articulation_deferred_link_velocity, articulation_flush_deferred,
-    articulation_update_kinematics, articulation_compute_accelerations, articulation_step,
-    articulation_integrate_velocities, articulation_integrate_velocities_placed, articulation_integrate_positions,
+    articulation_update_kinematics, articulation_compute_accelerations, articulation_compute_inertias, articulation_step,
+    articulation_integrate_velocities, articulation_integrate_velocities_placed, articulation_integrate_positions, articulation_integrate_positions_within,
     articulation_link_transform, articulation_link_com, articulation_link_velocity,
     articulation_kinetic_energy, articulation_potential_energy, articulation_linear_momentum, articulation_angular_momentum,
     spatial_motion_cross, spatial_force_cross, spatial_dot, spatial_apply, plucker_apply_motion, plucker_apply_force_transpose,
@@ -1327,8 +1327,24 @@ articulation_compute_accelerations(a: *Articulation) {
     accelerations(a)
 }
 
+// The articulated inertias at the present poses, for the impulses and the
+// velocities' half of a step under way (articulation_integrate_velocities_placed
+// passes the biases up itself): the algorithm less its bias and forward
+// passes (#478). The accelerations are left as they were.
+articulation_compute_inertias(a: *Articulation) {
+    articulation_update_kinematics(a)
+    inertias(a, false)
+}
+
 // The same on the kinematics as they are.
 accelerations(a: *Articulation) {
+    inertias(a, true)
+    forward_accelerations(a)
+}
+
+// The backward pass: the inertias, what acts on each link at its pose, and
+// with `biases` the bias forces.
+inertias(a: *Articulation, biases: bool) {
     // The rigid inertias and the bias forces: v x* I v less gravity.
     i = 0
     while i < a.count {
@@ -1338,11 +1354,11 @@ accelerations(a: *Articulation) {
         weight = math.mul_sv(link.mass * link.gravity_scale, math.inv_rotate_vector(link.world.q, a.gravity))
         applied = world_force_in_link(link, link.external_force, link.external_torque)
         link.applied = spatial_add(applied, SpatialVector { angular: math.cross(link.com, weight), linear: weight })
-        link.pa = bias_force(link)
+        if biases { link.pa = bias_force(link) }
         if a.drag != null {
             drag = link_drag(a, i)
             drag.force = drag_force(a, link, i)
-            link.pa = spatial_sub(link.pa, drag.force)
+            if biases { link.pa = spatial_sub(link.pa, drag.force) }
         }
         i = i + 1
     }
@@ -1351,7 +1367,6 @@ accelerations(a: *Articulation) {
     while i >= 0 {
         link = articulation_link(a, i)
         ia = link.ia
-        pa = link.pa
         if link.dofs > 0 && link.kind != JOINT_FREE {
             link.u0 = spatial_apply(link.ia, subspace(link, 0))
             link.u1 = spatial_zero()
@@ -1374,16 +1389,14 @@ accelerations(a: *Articulation) {
             ia = spatial_matrix_sub(ia, projection(link))
         }
         link.ia_passed = ia
-        pa = passed_bias(link)
-        if link.parent >= 0 {
-            parent = articulation_link(a, link.parent)
-            parent.ia = spatial_matrix_add(parent.ia, plucker_transform_inertia(link.x_up, ia))
-            parent.pa = spatial_add(parent.pa, plucker_apply_force_transpose(link.x_up, pa))
+        if link.parent >= 0 { articulation_link(a, link.parent).ia = spatial_matrix_add(articulation_link(a, link.parent).ia, plucker_transform_inertia(link.x_up, ia)) }
+        if biases {
+            pa = passed_bias(link)
+            if link.parent >= 0 { articulation_link(a, link.parent).pa = spatial_add(articulation_link(a, link.parent).pa, plucker_apply_force_transpose(link.x_up, pa)) }
         }
         i = i - 1
     }
     if a.count > 0 && articulation_link(a, 0).kind == JOINT_FREE { a.root_factor = spatial_factor(articulation_link(a, 0).ia) }
-    forward_accelerations(a)
 }
 
 // The accelerations again at new velocities, the poses held (the
@@ -1589,7 +1602,8 @@ new_velocities(a: *Articulation, h: float, current: bool, placed: bool) {
     before = a.root_velocity
     floating = is_floating(a)
     implicit = a.implicit && articulation_dof_count(a) > 0
-    if current == false { articulation_update_kinematics(a) }
+    // Placed, the poses are current too, and only impulses moved the velocities.
+    if current == false { if placed { update_velocities(a) } else { articulation_update_kinematics(a) } }
     if implicit == false {
         if placed { bias_accelerations(a, true) } else { accelerations(a) }
     }
@@ -1618,9 +1632,17 @@ update_velocities(a: *Articulation) {
 // The positions from the velocities, the links' poses from them, and the
 // articulated inertias at the new poses, which the impulses of the rest of
 // the sub-step propagate through.
-articulation_integrate_positions(a: *Articulation, h: float) {
+articulation_integrate_positions(a: *Articulation, h: float) { articulation_integrate_positions_within(a, h, true) }
+
+// The same within a step: before its `last` sub-step, whose accelerations a
+// host may read, they are not taken, as the next sub-step's velocities take
+// them anew (#478).
+articulation_integrate_positions_within(a: *Articulation, h: float, last: bool) {
     moved_positions(a, h)
-    articulation_compute_accelerations(a)
+    // The momentum projection left the kinematics at the new poses.
+    if is_floating(a) { update_velocities(a) } else { articulation_update_kinematics(a) }
+    inertias(a, last)
+    if last { forward_accelerations(a) }
 }
 
 // --- momentum (#252 part B) ---------------------------------------------------------------------
@@ -1996,6 +2018,61 @@ articulation_response_from_omega(a: *Articulation, index: int, omega: ptr) -> Li
 // transpose (the tree's mobility is symmetric):
 // cross(b, a) = [lf^T af^T; lt^T at^T] of cross(a, b).
 articulation_cross_response(a: *Articulation, index: int, other: int) -> LinkResponse {
+    return cross_response_by(a, index, other, null)
+}
+
+// The same from the tree's Omegas (articulation_link_omegas at its present
+// pose, all of them, #478): the impulse goes up from link `index` to the
+// two links' nearest common ancestor alone, whose Omega gives its motion
+// with the whole tree above it answering, and the motion comes down to
+// `other`. By test impulses it goes to the root and back, through the
+// root's 6x6 solve.
+articulation_cross_response_from_omegas(a: *Articulation, index: int, other: int, omegas: ptr) -> LinkResponse {
+    return cross_response_by(a, index, other, omegas)
+}
+
+// The nearest link on both links' paths to the root: a parent comes before
+// its children, so the later of the two steps up until they meet.
+common_ancestor(a: *Articulation, i: int, j: int) -> int {
+    while i != j {
+        if i > j { i = articulation_link(a, i).parent } else { j = articulation_link(a, j).parent }
+    }
+    return i
+}
+
+// Link `other`'s motion from a force on link `index`, each in its own
+// frame about its origin, through `ancestor` and its Omega.
+motion_across(a: *Articulation, index: int, other: int, ancestor: int, omega: *SpatialMatrix, force: SpatialVector) -> SpatialVector {
+    f = force
+    i = index
+    while i != ancestor {
+        link = articulation_link(a, i)
+        if link.dofs > 0 {
+            f = spatial_sub(f, force_of(link, joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(f, subspace(link, 0)), spatial_dot(f, subspace(link, 1)), spatial_dot(f, subspace(link, 2)))))))
+        }
+        f = plucker_apply_force_transpose(link.x_up, f)
+        i = link.parent
+    }
+    return motion_down(a, other, ancestor, spatial_apply(omega[0], f))
+}
+
+// A motion of `ancestor` as link `index` below it has it, the joints
+// between giving way.
+motion_down(a: *Articulation, index: int, ancestor: int, m: SpatialVector) -> SpatialVector {
+    if index == ancestor { return m }
+    link = articulation_link(a, index)
+    mv = plucker_apply_motion(link.x_up, motion_down(a, link.parent, ancestor, m))
+    if link.dofs == 0 { return mv }
+    return spatial_sub(mv, motion_of(link, joint_part(link, math.mul_mv(link.d_inv, math.vec3(spatial_dot(link.u0, mv), spatial_dot(link.u1, mv), spatial_dot(link.u2, mv))))))
+}
+
+cross_response_by(a: *Articulation, index: int, other: int, omegas: ptr) -> LinkResponse {
+    ancestor = 0
+    omega = null as *SpatialMatrix
+    if omegas != null {
+        ancestor = common_ancestor(a, index, other)
+        omega = (omegas + ancestor * sizeof(SpatialMatrix)) as *SpatialMatrix
+    }
     link = articulation_link(a, index)
     target = articulation_link(a, other)
     last = index
@@ -2012,8 +2089,14 @@ articulation_cross_response(a: *Articulation, index: int, other: int) -> LinkRes
         force = math.vec3_zero()
         torque = math.vec3_zero()
         if k < 3 { force = unit } else { torque = unit }
-        propagate_impulse(a, index, world_force_in_link(link, force, torque), last, other, false)
-        dv = link_motion_in_world(target, target.delta_v)
+        moved = spatial_zero()
+        if omega != null {
+            moved = motion_across(a, index, other, ancestor, omega, world_force_in_link(link, force, torque))
+        } else {
+            propagate_impulse(a, index, world_force_in_link(link, force, torque), last, other, false)
+            moved = target.delta_v
+        }
+        dv = link_motion_in_world(target, moved)
         if k == 0 { lf.cx = dv.linear; af.cx = dv.angular }
         if k == 1 { lf.cy = dv.linear; af.cy = dv.angular }
         if k == 2 { lf.cz = dv.linear; af.cz = dv.angular }
