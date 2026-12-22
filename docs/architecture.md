@@ -134,7 +134,12 @@ its links' bodies written from it. Contacts that touch a link go to the
 overflow colour and are moved to its tail, so the plain passes run over
 the same contacts as before; the tail is solved against each link's 6x6
 response in the tree, from the tree's Omegas taken once per pose
-(`articulation_link_omegas`, stamped by `articulations_moved`). A
+(`articulation.link_omegas`, in places `place_link_omegas` gives each tree
+for the step). The trees of one island and the contacts on their links are
+a group (`plan_trees`), and the groups are the blocks of stages of their
+own, taken by any worker (#478): no two islands move one body, and a group
+keeps the overflow's order, so the bits do not depend on the workers. The
+joints on links stay with the main thread. A
 contact's impulse is gathered up its link's path and every tree touched
 is flushed once at the end of each pass (#271, PhysX's deferred
 impulses); a joint's goes into the tree at once.

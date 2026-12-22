@@ -139,6 +139,7 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   each link is a body that collides and takes joints to other bodies, and
   a contact or a joint (a custom one too) moves the whole tree through the
   link's response.
+  Trees that do not touch are solved on different worker threads.
   Links may also collide with each other, and joints may close loops
   through a tree, solved with the two links' coupled response. Links take
   their bodies' damping and are held to the world's speeds as bodies are,
