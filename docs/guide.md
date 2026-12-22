@@ -3116,9 +3116,24 @@ smaller than those. A small body fast enough to cross several cells in a step
 can get through a coarse sheet: a 4 cm ball at 8 m/s is caught by 25 cm
 cells, and at 20 m/s is not.
 
-**What it does not do.** It does not meet itself. It is the program's and not the world's: a snapshot or a recording
-of the world does not hold it, though a recording does hold the forces it
-gave.
+**Saving it.** A cloth is the program's and not the world's, so a world
+snapshot does not hold it. Save it beside the snapshot, between two steps:
+
+```aether
+state, size = cloth.save_state(flag)
+// ... later, with the world restored, or loaded into a new one
+ok = cloth.load_state(flag, world, state, size)
+cloth.free_state(state, size)
+```
+
+The cloth loaded into is the same one, for a rewind, or one created from the
+same mesh and settings. Where its vertices are and go, which are pinned, its
+ties and what it touches and bears come back, and it runs on to the same
+bits. The mesh and settings are not in the bytes. `load_state` returns false
+and changes nothing for bytes that are damaged or of another mesh.
+
+**What it does not do.** It does not meet itself. A recording of the world
+does not hold it, though it does hold the forces it gave.
 
 **Reading it.** `place(k, i)`, `velocity(k, i)`, `mass(k, i)`,
 `particle_count`, `triangle_count`, and `energy(k, gravity)`;
