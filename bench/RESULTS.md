@@ -4687,3 +4687,20 @@ The cost is #478. The joint's frame on the body
 (`articulation_set_child_frame`) costs an articulation nothing that shows:
 best of three, the lines of `bench/articulation.ae` read from 2.5% slower
 to 3.6% faster, and one ("tree, driven and limited") 12% faster.
+
+### Its cost, first cuts (#478)
+
+`bench/ragdolls.ae`, ARTICULATED=1, one thread, 60 Hz with four sub-steps,
+ms per step, best of three runs taken in turn:
+
+| scene | before | nothing unread | coupling through the ancestor |
+|---|---|---|---|
+| 24 standing | 4.02 | 3.68 | 3.49 |
+| a heap of 24 | 4.67 | 4.19 | 3.91 |
+
+"Nothing unread": filter joints on links take no responses, and a sub-step
+takes the articulated inertias at its new poses without the accelerations
+but for the step's last, whose a host may read. The same bits. "Through the
+ancestor": a contact between two links of one tree takes their cross
+response from the Omega of their nearest common ancestor, where it sent six
+test impulses to the root and back; the same to 1e-12, so the bits move.
