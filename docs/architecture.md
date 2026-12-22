@@ -54,6 +54,7 @@ the world's bookkeeping is one module, `dynamics`. From the bottom up:
 | | `joint_solver` | joint.c and the nine joint files | each joint kind's prepare, warm start, solve and accessors |
 | | `solver` | solver.c | the Soft Step stages over as many workers as the step's work pays for (#403), each stage timed into the profile (#404); small islands solved whole on one task each, through every sub-step (#410); the continuous sweeps, a fast shape's own part taken once for every surface (#406) |
 | face | `physics_world` | physics_world.c | the step, settings, events, queries, explosions, counters, drawing |
+| | `character` | (PhysX's PxCapsuleController) | a character's move over the world's queries: planes from `collide_mover`, a sweep only where a plane may be met, the climb only when stopped (#506) |
 | tools | `debug_draw` | debug_draw | the host's drawing callbacks and colours |
 | | `snapshot` | world_snapshot.c | a world as bytes and back |
 | | `recording` | recording.c, recording_replay.c | every call recorded, and a player that replays and seeks |

@@ -91,6 +91,11 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   callable from any thread between steps. Rays meet every shape's exact
   surface, the rounded ones' too (a rounded cylinder's in 94 ns against
   PhysX's GJK ray cast's 545, `bench/rounded_rays.ae`).
+- **Character controller** (`aephysics.character`): PhysX's
+  `PxCapsuleController`: a capsule that slides along walls, climbs steps,
+  refuses steep slopes, rides platforms and pushes crates, any way up. A
+  crowd of 1,000 costs 4.6 us a move against PhysX's 11 (#506). See
+  [Character controller](docs/guide.md#character-controller).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
 - **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a

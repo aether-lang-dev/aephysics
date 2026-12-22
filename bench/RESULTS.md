@@ -5001,6 +5001,32 @@ Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
 
+## A character controller (2026-12-22, #506)
+
+bench/character.ae against PhysX 5.13's PxCapsuleController
+(bench/character_physx.cpp): 1,000 walkers on a wavy mesh of 80,000
+triangles with 400 blocks from 0.15 to 2 m, 600 moves each at 3 m/s, on one
+thread. us a move, 3 runs taken in turn, and how far they got of 27 m:
+
+| | aephysics | PhysX | gone, aephysics | gone, PhysX |
+|---|---|---|---|---|
+| without each other | 2.55 to 2.91 | **1.66 to 1.69** | 26.62 m | 26.78 m |
+| as a crowd | **4.62 to 4.64** | 10.5 to 11.4 | 25.96 m | 25.66 m |
+
+PhysX keeps the triangles near each controller from move to move, and each
+of its moves looks at every other controller; ours asks the world's trees
+anew each time. The first version took 6.2 to 6.6 alone and 8.9 to 9.7 in a
+crowd, with the same walkers in the same places. What took the rest off:
+
+- a step that leaves every surface near it on the far side of its plane is
+  not swept: the planes already found prove it clear;
+- a triangle whose plane the capsule stays over is passed by before its
+  distance is solved, in the mover's planes and in shape casts;
+- a segment against a triangle is settled by one end when the rest of the
+  segment lies past it, before the crossing and the three edges are tried
+  (every capsule on a mesh or height field gains);
+- the mover's planes no longer try a triangle's edges against its box.
+
 ## A mesh's vertices moved in place (2026-12-22, #501)
 
 bench/mesh_change.ae: 81 vertices of a grid mesh on a shape moved, against
