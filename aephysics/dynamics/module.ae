@@ -164,7 +164,7 @@ exports (
     assign_wanted_color, recolor_joints, touch_restored_contact, find_contact, contact_kind_for, note_static,
     create_contact, destroy_contact, update_contact, contact_edge_next, invalidate_body_contacts,
     merge_islands, link_contact, unlink_contact, link_joint, unlink_joint, split_island, try_sleep_island,
-    update_pairs, collide, validate_contacts,
+    update_pairs, find_pairs, collide, validate_contacts,
     Softness, JointDef, DistanceJointDef, MotorJointDef, FilterJointDef, ParallelJointDef, PrismaticJointDef, RevoluteJointDef,
     SphericalJointDef, WeldJointDef, WheelJointDef, GearJointDef, GearJoint, GearSide, CustomJointDef, CustomJoint, JointId, JointPair, JointReaction,
     DistanceJoint, MotorJoint, ParallelJoint, PrismaticJoint, RevoluteJoint, SphericalJoint, WeldJoint, WheelJoint,
@@ -9668,8 +9668,16 @@ compound_transform_of(shape_id: int, context: ptr) -> Transform {
     return get_body_transform(w, s.body_id)
 }
 
-// The broad phase's new pairs become contacts.
+// The broad phase's new pairs become contacts, and its trees are rebuilt.
 update_pairs(w: *World) -> int {
+    count = find_pairs(w)
+    broad_phase.rebuild_stale_trees(&w.broad_phase)
+    return count
+}
+
+// The new pairs become contacts; the stale trees are left to the collide
+// pass, which rebuilds them beside the contacts (#486).
+find_pairs(w: *World) -> int {
     visitors = PairVisitors { should_pair: should_pair, compound_tree_of: compound_tree_of, compound_transform: compound_transform_of, context: w as ptr }
     if w.kinematic_report_count < 0 { w.kinematic_report_count = count_kinematic_reporters(w) }
     w.broad_phase.kinematic_reports = w.kinematic_report_count > 0
@@ -9684,7 +9692,7 @@ update_pairs(w: *World) -> int {
     // another thread by a fast body's sweep, so its pairs stay on this one.
     scheduler = w.scheduler as *Scheduler
     if w.has_custom_filter { scheduler = null }
-    count = broad_phase.update_broad_phase_pairs_on(&w.broad_phase, visitors, w.compound_shape_count > 0, scheduler)
+    count = broad_phase.find_broad_phase_pairs(&w.broad_phase, visitors, w.compound_shape_count > 0, scheduler)
     i = 0
     while i < count {
         key = broad_phase.pair_key(&w.broad_phase, i)
@@ -10493,6 +10501,11 @@ collide(w: *World) -> int {
     return touching
 }
 
+rebuild_trees_task(context: ptr) {
+    w = context as *World
+    broad_phase.rebuild_stale_trees(&w.broad_phase)
+}
+
 collide_pass(w: *World) -> int {
     basics.buffer_clear(&w.contact_begin_events)
     touching_count = 0
@@ -10504,7 +10517,10 @@ collide_pass(w: *World) -> int {
     }
     awake = solver_set_at(w, AWAKE_SET)
     contact_count = touching_count + awake.contact_indices.count
-    if contact_count == 0 { return 0 }
+    if contact_count == 0 {
+        broad_phase.rebuild_stale_trees(&w.broad_phase)
+        return 0
+    }
     indices_block = basics.stack_alloc(&w.stack, contact_count * 4)
     indices = indices_block as int[]
     n = 0
@@ -10543,8 +10559,20 @@ collide_pass(w: *World) -> int {
         i = i + 1
     }
     // The contacts in blocks over the workers; each writes its own context.
+    // The stale trees beside them when that is worth a worker: nothing a
+    // contact does reads a tree. The task's worker index only names scratch
+    // of the trees' own, which no contact uses.
     task = CollideTask { w: w, indices: indices_block }
-    parallel.parallel_for(w.scheduler as *Scheduler, collide_range, contact_count, 64, (&task) as ptr)
+    scheduler = w.scheduler as *Scheduler
+    if w.worker_count > 1 && broad_phase.rebuild_is_long(&w.broad_phase) {
+        parallel.begin_round(scheduler)
+        rebuild = parallel.enqueue(scheduler, rebuild_trees_task, w as ptr, w.worker_base + w.worker_count - 1)
+        parallel.parallel_for(scheduler, collide_range, contact_count, 64, (&task) as ptr)
+        parallel.finish(scheduler, rebuild)
+    } else {
+        broad_phase.rebuild_stale_trees(&w.broad_phase)
+        parallel.parallel_for(scheduler, collide_range, contact_count, 64, (&task) as ptr)
+    }
     basics.stack_free(&w.stack, indices_block)
     // The workers' state merged: the changed bits in one set, the counters summed.
     basics.bitset_set_count_and_clear(&w.contact_state, capacity)

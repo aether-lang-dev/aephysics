@@ -4838,3 +4838,34 @@ threshold of 1,000 it went over the workers, and lost 0.016 ms on 24.
 Of the first scene's update the walk goes from 333 us on one worker to 98 on
 4, 70 on 8 and 56 on 24. What is left is the tree's rebuild, about 100 us on
 the stepping thread; the reference runs it beside the narrow phase.
+
+## The stale trees rebuilt beside the contacts (2026-12-22, #486)
+
+After the search for pairs the moved parts of the broad phase's trees are
+rebuilt. That ran on the stepping thread before the contacts, about 100 us
+for 2,424 moving shapes. It is now one task beside the collide pass, as in
+the reference, when the moving trees hold 500 proxies or more; nothing in
+the collide pass reads a tree.
+
+bench/circuit_cars.ae, HZ=120 MESHES=9 STEPS=300 SPEED=60, on every core
+(throttling off), ms per step, median of 7 runs taken in turn, before (the
+search over the workers, above) and after, the same hash in every run:
+
+| cars, parts | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|
+| 24, 100 | 2.116, 2.098 | 1.301, 1.234 | 0.844, 0.726 | 0.602, 0.502 | 0.555, 0.463 |
+| 24, 36 | 0.770, 0.771 | 0.498, 0.489 | 0.381, 0.361 | 0.297, 0.280 | 0.303, 0.274 |
+| 24, 20 | 0.428, 0.486 | 0.336, 0.313 | 0.269, 0.253 | 0.225, 0.222 | 0.243, 0.229 |
+| 8, 36 | 0.283, 0.273 | 0.216, 0.217 | 0.193, 0.182 | 0.173, 0.169 | 0.198, 0.206 |
+
+One worker runs the same work before and after, and the last row is under
+the 500 proxies: both show the measurement's spread.
+
+The four changes since 3ec7652 together (the finalize's blocks, the waits,
+the search and the rebuild; #483, #484, #486), measured the same way:
+
+| cars, parts | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|
+| 24, 100 | 2.023, 1.942 | 1.493, 1.142 | 1.209, 0.675 | 1.224, 0.535 | 1.092, 0.477 |
+| 24, 36 | 0.662, 0.685 | 0.528, 0.448 | 0.453, 0.319 | 0.396, 0.240 | 0.405, 0.251 |
+| 24, 1 | 0.123, 0.125 | 0.118, 0.114 | 0.110, 0.113 | 0.113, 0.112 | 0.112, 0.114 |

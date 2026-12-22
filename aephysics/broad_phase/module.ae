@@ -52,7 +52,7 @@ exports (
     broad_phase_create_proxy, broad_phase_destroy_proxy, broad_phase_move_proxy,
     broad_phase_mark_proxy_moved, broad_phase_mark_proxy_moved_serial, broad_phase_get_shape_index,
     broad_phase_test_overlap, broad_phase_get_aabb,
-    update_broad_phase_pairs, update_broad_phase_pairs_on, PARALLEL_CANDIDATES, pair_key_count, pair_key, pair_key_shape_a, pair_key_shape_b, pair_key_child,
+    update_broad_phase_pairs, find_broad_phase_pairs, rebuild_stale_trees, rebuild_is_long, PARALLEL_CANDIDATES, pair_key_count, pair_key, pair_key_shape_a, pair_key_shape_b, pair_key_child,
     add_pair, remove_pair, has_pair, pair_count,
     validate_broad_phase, validate_no_moved, sort_longs,
     create_aggregate, destroy_aggregate, aggregate_member_count, aggregate_self_collision, aggregate_of_proxy,
@@ -130,6 +130,7 @@ struct BroadPhase {
     moved_capacity: int
     walks: ptr               // PairWalk, WALK_STRIDE bytes each: a worker's own; the first's keys are the update's, sorted
     walk_count: int
+    trees_stale: bool        // the last search's trees wait for rebuild_stale_trees
     last_candidates: long    // the last update's candidates, what the next is expected to have
     seeds: ptr               // int[2 * 2 * CROSS_SEED_COUNT]: node index pairs
     queue: ptr               // int[2 * 2 * CROSS_SEED_COUNT]: the seeding's ring
@@ -236,6 +237,7 @@ create_broad_phase(bp: *BroadPhase, capacity: Capacity) {
     bp.moved_capacity = 0
     bp.walks = null
     bp.walk_count = 0
+    bp.trees_stale = false
     bp.last_candidates = 0 as long
     reserve_walks(bp, 1)
     bp.seeds = basics.alloc(2 * CROSS_PASS_COUNT * CROSS_SEED_COUNT * 4)
@@ -1675,7 +1677,28 @@ quick_sort(keys: long[], low: int, high: int) {
 // static tree's moved flags are cleared, the dynamic and kinematic trees
 // rebuilt where stale. Returns how many keys.
 update_broad_phase_pairs(bp: *BroadPhase, visitors: @keep PairVisitors, has_compounds: bool) -> int {
-    return update_broad_phase_pairs_on(bp, visitors, has_compounds, null)
+    count = find_broad_phase_pairs(bp, visitors, has_compounds, null)
+    rebuild_stale_trees(bp)
+    return count
+}
+
+// The trees the last search left stale, rebuilt: before anything queries or
+// moves them. It reads and writes the trees alone, so a step runs it on a
+// worker beside the narrow phase, which does not read them (#486).
+rebuild_stale_trees(bp: *BroadPhase) {
+    if bp.trees_stale == false { return }
+    dynamic_tree.tree_rebuild(broad_phase_tree(bp, BODY_DYNAMIC), false)
+    dynamic_tree.tree_rebuild(broad_phase_tree(bp, BODY_KINEMATIC), false)
+    dynamic_tree.tree_rebuild(broad_phase_tree(bp, TREE_MEMBER), false)
+    bp.trees_stale = false
+}
+
+// Whether the stale trees are worth a worker: about 40 ns a proxy.
+const REBUILD_TASK_PROXIES = 500
+
+rebuild_is_long(bp: *BroadPhase) -> bool {
+    if bp.trees_stale == false { return false }
+    return broad_phase_tree(bp, BODY_DYNAMIC).proxy_count + broad_phase_tree(bp, BODY_KINEMATIC).proxy_count + broad_phase_tree(bp, TREE_MEMBER).proxy_count >= REBUILD_TASK_PROXIES
 }
 
 // An update's walk cut into items: a seed each (two subtrees of two
@@ -1732,11 +1755,11 @@ walk_items(start: int, end: int, worker: int, context: ptr) {
     }
 }
 
-// The update with its walk over a scheduler's workers (#484; null, the
-// calling thread alone). The visitors are then called from several
+// The update without the trees' rebuild, its walk over a scheduler's workers
+// (#484; null, the calling thread alone). The visitors are then called from several
 // threads at once. The keys come out sorted, so the same whichever worker
 // found them.
-update_broad_phase_pairs_on(bp: *BroadPhase, visitors: @keep PairVisitors, has_compounds: bool, scheduler: *Scheduler) -> int {
+find_broad_phase_pairs(bp: *BroadPhase, visitors: @keep PairVisitors, has_compounds: bool, scheduler: *Scheduler) -> int {
     main_walk = walk_at(bp, 0)
     main_walk.key_count = 0
     static_tree = broad_phase_tree(bp, BODY_STATIC)
@@ -1855,10 +1878,8 @@ update_broad_phase_pairs_on(bp: *BroadPhase, visitors: @keep PairVisitors, has_c
     bp.last_candidates = candidate_total(bp) - before
     dynamic_tree.tree_clear_moved(static_tree)
 
-    // The stale trees, which the reference rebuilds beside the narrow phase.
-    dynamic_tree.tree_rebuild(dynamic_tree_, false)
-    dynamic_tree.tree_rebuild(kinematic_tree, false)
-    dynamic_tree.tree_rebuild(member_tree, false)
+    // The stale trees are the caller's to rebuild (rebuild_stale_trees).
+    bp.trees_stale = true
 
     // Sorted, the contacts come out in an order the trees cannot change;
     // a duplicate would be a bug in the walk, and is dropped.
