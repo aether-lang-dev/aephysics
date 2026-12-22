@@ -131,7 +131,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   found by a ray or by the tyre's shape (a sphere or a cylinder that
   meets a kerb at the tyre's edge).
 - **Ragdolls:** a twelve-bone figure with a person's joint ranges, optional
-  ankles, and pose drive through joint springs or kinematic anchors.
+  ankles, and pose drive through joint springs or kinematic anchors; as
+  bodies and joints, or as one articulation whose joints cannot come apart.
 - **Articulations:** trees of links in joint coordinates (Featherstone's
   articulated-body algorithm, as PhysX's reduced-coordinate ones), with
   an explicit midpoint step or an implicit one for stiff rigs. In a world,

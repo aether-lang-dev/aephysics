@@ -4661,3 +4661,29 @@ the step's end. A body box from the end boxes alone culls it, and the
 part goes through to 6.05 (the check fails); from start to end, the part
 stops at the wall. The golden trace is bit for bit.
 
+## The figure as one articulation (2026-12-21, #475)
+
+`Human.articulated` against the jointed figure. The scene of #453: eight
+figures a drop, 21 heights from 30 to 50 m, 60 Hz with four sub-steps, on a
+grid mesh, bare or with a torus on it. "Gained" is the energy the figures
+gain over their fall, summed over the steps, J/kg.
+
+| ground | figure | lost | drops never asleep | gained | past a limit (rad) |
+|---|---|---|---|---|---|
+| flat | jointed | 53 of 168 | 21 of 21 | 420 | 0.53 |
+| flat | articulated | 0 | 0 | 0.0003 | 0.18 |
+| torus | jointed | 2 | 1 | 113 | 0.52 |
+| torus | articulated | 0 | 0 | 0.008 | 0.24 |
+
+Its cost, one thread, ms per step, best of three:
+
+| bench | jointed | articulated |
+|---|---|---|
+| ragdolls.ae, 24 standing | 0.451 | 4.381 |
+| ragdolls.ae, HEAP=1 | 0.502 | 5.025 |
+| human.ae, the rain | 4.113 | 32.69 |
+
+The cost is #478. The joint's frame on the body
+(`articulation_set_child_frame`) costs an articulation nothing that shows:
+best of three, the lines of `bench/articulation.ae` read from 2.5% slower
+to 3.6% faster, and one ("tree, driven and limited") 12% faster.

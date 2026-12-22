@@ -2225,6 +2225,28 @@ human.destroy_human(&figure)
   few steps by up to half a radian at four sub-steps (eight halve it), and
   settles back within a few degrees.
 - Every flag off, the figure is built and steps as before, bit for bit.
+- **As one articulation.** `figure.articulated = true` before creation makes
+  the figure one articulation (#475) in place of bodies and joints: the same
+  bones, masses, ranges, springs and friction, and joints that cannot come
+  apart. Dropped 168 times from 30 to 50 m onto a flat grid mesh at 60 Hz
+  with four sub-steps, 53 jointed figures fall through the ground and none of
+  the articulated ones; all of those come to rest and sleep.
+  - It costs 8 to 10 times a jointed figure's step, about 0.18 ms for twelve
+    bones, on the main thread (#478). Use it for the few figures that are
+    seen closely or fall hard, not for a crowd.
+  - Each bone's body is where the jointed figure's is, so code that reads
+    bodies is the same. A bone has no `joint_id`: its joint is link
+    `bone.link_index` of `human_articulation(&figure)`, with the
+    articulation's setters.
+  - A velocity or pose set on a bone's body is overwritten, as on any
+    link's. `human_set_pose` and `human_set_bone_velocities` give the whole
+    figure an animation's pose and motion, on either kind of figure.
+    `human_set_velocity` also ends its turning and its joints' rates.
+  - A foot or a hand caught between the ground and the figure's weight
+    passes its range for a few steps on landing, by up to 0.8 radian over
+    falls of 1 to 6.5 m at four sub-steps (#477). The other joints pass
+    theirs by under 0.05 in a fall from a metre, and by at most 0.24 in the
+    falls from 30 to 50 m.
 - **Pose drive.** Every joint has a spring toward a target
   (`human_set_joint_spring_hertz`, `human_set_joint_damping_ratio`) and a
   motor whose torque limit is the joint's friction
@@ -2265,7 +2287,8 @@ articulation.articulation_step(a, 1.0 / 60.0, 4)
 angle = articulation.articulation_get_joint_position(a, 0)
 ```
 
-A link's frame is its joint's frame on the child side. Its mass, centre of
+A link's frame is its joint's frame on the child side (a body may keep its
+own: `articulation_set_child_frame`, below). Its mass, centre of
 mass and inertia are given in that frame, and its joint frame is given in
 its parent's frame. The joints are revolute, prismatic, spherical and
 fixed. A floating articulation's first link is free: its pose and
@@ -2712,6 +2735,14 @@ dynamics.create_hull_shape(torso, &shape_def, box)
 physics_world.step(world_id, 1.0 / 60.0, 4)
 dynamics.remove_articulation(world_id, index)
 ```
+
+A link's body has the joint's frame unless the joint is given a frame on
+the body, PhysX's `setChildPose`:
+`articulation_set_child_frame(a, link, frame)`, before the articulation is
+added. The body then keeps the frame its shapes were made in, and
+`articulation_body_transform` is its pose. After setting joints or the root
+of an articulation in a world, `dynamics.articulation_place_bodies` moves
+the bodies there at once; otherwise they follow in the next step.
 
 The articulation steps inside the world's sub-steps: its velocities after
 the bodies' velocities, its poses after theirs, and the links' bodies
