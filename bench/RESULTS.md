@@ -5000,3 +5000,15 @@ per step, before and after:
 Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
+
+## A height field changed in place (2026-12-22, #497)
+
+bench/height_field_change.ae: a crater of 17 x 17 grid points cut into a
+field on a shape, against the field built and its shape made again, ms,
+median of 3:
+
+| field | a change | the first (copies the field) | made again |
+|---|---|---|---|
+| 257 x 257 | 0.015 | 0.050 | 2.9 |
+| 1025 x 1025 | 0.015 | 0.90 | 47 |
+| 2049 x 2049 | 0.014 | 3.4 | 178 |

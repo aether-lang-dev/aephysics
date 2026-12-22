@@ -955,6 +955,23 @@ material and rest offset can change (`shape_set_density`, `shape_set_filter`, `s
 (`shape_set_sphere`, `shape_set_capsule`, `shape_set_cylinder`,
 `shape_set_hull`, `shape_set_mesh`). `destroy_shape(shape, update_body_mass)` removes one.
 
+A height field changes in place, for craters, ruts and digging:
+
+```aether
+// 17 x 17 grid points from grid line (100, 40), their heights row by row;
+// null for the materials keeps them (HEIGHT_FIELD_HOLE makes a hole).
+dynamics.shape_change_height_field(ground, 100, 40, 17, 17, heights, null)
+```
+
+The shape holds its own copy from its first change on, so the block it was
+made from, and the shapes and worlds that share it, stay as they are. A
+change costs what its rectangle does (0.015 ms here, on a field of any
+size), the first also a copy of the field. The contacts over it meet the new
+ground on the next step and what sleeps on it wakes; nothing else on the
+field is touched. The heights are held to the range the field was made with.
+A vehicle asleep on its springs has no contact with the ground: wake it
+with `body_set_awake`.
+
 ### Convex decomposition
 
 A closed triangle mesh can move (see [Shapes](#shapes)), but it touches
@@ -3535,6 +3552,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   field pair is recycled only within a linear slop, the overlap the solver
   allows. PhysX keeps no manifold for these: its persistent-manifold table
   sends mesh against mesh to the same contactMeshMesh, sampled every step.
+- **Height fields changed in place (#497).** Box3D has none. PhysX's
+  `modifySamples` writes the block every shape shares and leaves each shape,
+  and whatever rests there, to the caller. `shape_change_height_field` gives
+  the shape its own field, wakes what sleeps on the changed ground, and
+  leaves the same field, bit for bit, as one made from the new heights.
 - **Rolling resistance by its law.** `rolling_resistance` is the tangent of
   the slope a ball just stands on, whatever its mass and radius. Box3D's
   limit has a tolerance of 0.0003 N m s, so a ball of 100 g never rolls on
