@@ -1,0 +1,348 @@
+// aephysics.character -- a character controller (#506, PhysX's PxController):
+// the program asks for a displacement and a capsule goes there, sliding
+// along walls, climbing steps, refusing steep slopes, riding what it stands
+// on and pushing what it may.
+//
+// PhysX sweeps the capsule and turns the rest of the move at each hit, up,
+// then sideways, then down, with the step height added and taken back every
+// time. Here the capsule moves against every surface it touches at once, by
+// planes (Box3D's mover, collide_mover), and climbs only when something
+// stopped it, so level ground costs no climb and a fine mesh no more turns
+// than a coarse one.
+//
+// A Character is a plain struct its program holds: copied, it is saved. It
+// is not part of the world. Characters may move on several threads at once,
+// but not while the world steps, nor while one pushes bodies.
+import aephysics.math
+import aephysics.basics
+import aephysics.shape
+import aephysics.distance
+import aephysics.manifold
+import aephysics.mesh
+import aephysics.dynamics
+import aephysics.physics_world
+
+exports (
+    Character, CharacterMove, character, move,
+    HIT_SIDES, HIT_ABOVE, HIT_BELOW
+)
+
+// What a move met.
+const HIT_SIDES = 1
+const HIT_ABOVE = 2
+const HIT_BELOW = 4
+
+const MAX_PLANES = 64
+const SLIDE_PASSES = 6
+const PLANE_PASSES = 24
+const SMALL = 1.0e-5
+
+struct Character {
+    // Where it is: the capsule's middle.
+    position: Vec3
+    up: Vec3                // unit
+    radius: float
+    half_height: float      // from the middle to either cap's centre
+    // The highest step it climbs, and how far it follows the ground down.
+    step_height: float
+    step_down: float
+    // The cosine of the steepest slope it stands on and walks up.
+    least_ground: float
+    // The gap it keeps from every surface: above twice the linear slop.
+    skin: float
+    // The force it pushes dynamic bodies with, N; 0 pushes none.
+    push_force: float
+    filter: QueryFilter
+    // The body that stands for it in the world, if any: never met.
+    body: BodyId
+    // What it stands on: kept from one move to the next.
+    grounded: bool
+    ground: ShapeId
+    ground_normal: Vec3
+    ground_point: Vec3      // in the ground's body's frame
+    ground_place: Vec3      // the same point in the world, at the last move
+    ground_turn: Quat       // the body's rotation then
+    ground_velocity: Vec3   // what the ground gave the last move, m/s
+}
+
+struct CharacterMove {
+    hits: int               // HIT_ flags
+    moved: Vec3             // from where it was, the ground's own motion in
+    passes: int             // slides taken, for diagnostics
+}
+
+character(position: Vec3, radius: float, half_height: float) -> Character {
+    return Character { position: position, up: math.vec3_axis_y(), radius: radius, half_height: half_height, step_height: 0.35, step_down: 0.35,
+                       least_ground: 0.7071, skin: 0.02, push_force: 0.0, filter: shape.default_query_filter(), body: dynamics.null_body_id(),
+                       grounded: false, ground: dynamics.null_shape_id(), ground_normal: math.vec3_axis_y(), ground_point: math.vec3_zero(),
+                       ground_place: math.vec3_zero(), ground_turn: math.quat_identity(), ground_velocity: math.vec3_zero() }
+}
+
+// --- what the capsule meets ------------------------------------------------------------------
+
+struct Touch {
+    normal: Vec3
+    way: Vec3               // the way out: the normal, or upright, or level
+    offset: float           // dot(normal, delta) stays over it
+    pushed: float
+    walkable: bool
+    shape_id: ShapeId
+    point: Vec3
+}
+
+// One move's own memory.
+struct Work {
+    world: WorldId
+    c: *Character
+    touches: ptr            // Touch[MAX_PLANES]
+    count: int
+    reach: float
+    hits: int
+    passes: int
+}
+
+own_shape(c: *Character, id: ShapeId) -> bool {
+    if c.body.index1 == 0 { return false }
+    owner = dynamics.shape_get_body(id)
+    return owner.index1 == c.body.index1 && owner.generation == c.body.generation
+}
+
+touch_visitor(id: ShapeId, planes: PlaneResult[], count: int, context: ptr) -> bool {
+    k = context as *Work
+    c = k.c
+    if own_shape(c, id) { return true }
+    touches = k.touches as Touch[]
+    i = 0
+    while i < count && k.count < MAX_PLANES {
+        n = planes[i].plane.normal
+        rise = math.dot(n, c.up)
+        t = Touch { normal: n, way: n, offset: planes[i].plane.offset - k.reach + c.skin, pushed: 0.0, walkable: rise >= c.least_ground, shape_id: id, point: planes[i].point }
+        if t.walkable {
+            // Ground lifts it and takes none of its way.
+            t.way = math.mul_sv(1.0 / rise, c.up)
+        } else if rise > 0.0 {
+            // Too steep to climb: a wall.
+            level = math.sub(n, math.mul_sv(rise, c.up))
+            t.way = math.mul_sv(1.0 / math.length_squared(level), level)
+        }
+        touches[k.count] = t
+        k.count = k.count + 1
+        i = i + 1
+    }
+    return true
+}
+
+find_touches(k: *Work, p: Vec3) {
+    c = k.c
+    axis = math.mul_sv(c.half_height, c.up)
+    k.count = 0
+    k.reach = 2.0 * c.skin
+    physics_world.collide_mover(k.world, p, Capsule { center1: math.neg(axis), center2: axis, radius: c.radius + k.reach }, c.filter, touch_visitor, k as ptr)
+}
+
+// The move that comes nearest to `wanted` and enters no surface touched.
+fit(k: *Work, wanted: Vec3) -> Vec3 {
+    touches = k.touches as Touch[]
+    delta = wanted
+    pass = 0
+    while pass < PLANE_PASSES {
+        most = 0.0
+        i = 0
+        while i < k.count {
+            short = touches[i].offset - math.dot(touches[i].normal, delta)
+            before = touches[i].pushed
+            after = math.max_float(before + short, 0.0)
+            touches[i].pushed = after
+            delta = math.mul_add(delta, after - before, touches[i].way)
+            most = math.max_float(most, math.abs_float(after - before))
+            i = i + 1
+        }
+        if most < SMALL { break }
+        pass = pass + 1
+    }
+    return delta
+}
+
+struct Hit {
+    fraction: float
+    normal: Vec3
+    point: Vec3
+    shape_id: ShapeId
+    c: *Character
+}
+
+cast_visitor(id: ShapeId, point: Vec3, normal: Vec3, fraction: float, material: long, triangle: int, child: int, context: ptr) -> float {
+    h = context as *Hit
+    // What it is in already is the planes' to push it out of.
+    if fraction <= 0.0 || own_shape(h.c, id) { return 0.0 - 1.0 }
+    if fraction < h.fraction {
+        h.fraction = fraction
+        h.normal = normal
+        h.point = point
+        h.shape_id = id
+    }
+    return h.fraction
+}
+
+// How far the capsule goes along `way`, and what stops it (fraction 1: nothing).
+sweep(k: *Work, p: Vec3, way: Vec3) -> Hit {
+    c = k.c
+    h = Hit { fraction: 1.0, normal: math.vec3_zero(), point: math.vec3_zero(), shape_id: dynamics.null_shape_id(), c: c }
+    axis = math.mul_sv(c.half_height, c.up)
+    ends = [math.neg(axis), axis]
+    physics_world.cast_shape(k.world, p, distance.shape_proxy(ends, 2, c.radius), way, c.filter, cast_visitor, (&h) as ptr)
+    return h
+}
+
+// The capsule carried by `wanted`, along what it meets.
+slide(k: *Work, from: Vec3, wanted: Vec3) -> Vec3 {
+    c = k.c
+    p = from
+    target = math.add(from, wanted)
+    pass = 0
+    while pass < SLIDE_PASSES {
+        find_touches(k, p)
+        delta = fit(k, math.sub(target, p))
+        touches = k.touches as Touch[]
+        i = 0
+        while i < k.count {
+            if touches[i].pushed > SMALL {
+                if touches[i].walkable == false {
+                    if math.dot(touches[i].normal, c.up) < 0.0 - 0.5 { k.hits = k.hits | HIT_ABOVE } else { k.hits = k.hits | HIT_SIDES }
+                }
+            }
+            i = i + 1
+        }
+        k.passes = k.passes + 1
+        pass = pass + 1
+        if math.length_squared(delta) < SMALL * SMALL { break }
+        h = sweep(k, p, delta)
+        p = math.mul_add(p, h.fraction, delta)
+        // What it slid along is behind it: the rest is asked of new planes.
+        if h.fraction >= 1.0 {
+            target = p
+            break
+        }
+        target = math.add(p, math.sub(target, p))
+    }
+    return p
+}
+
+// --- the ground ------------------------------------------------------------------------------
+
+// Whether what the capsule's round end met is ground to stand on. On an edge
+// its normal leans whatever the ground: the surface just inside is asked.
+is_ground(k: *Work, h: Hit) -> bool {
+    c = k.c
+    if math.dot(h.normal, c.up) >= c.least_ground { return true }
+    level = math.sub(h.normal, math.mul_sv(math.dot(h.normal, c.up), c.up))
+    if math.length_squared(level) < 1.0e-8 { return false }
+    inside = math.mul_add(h.point, 0.0 - 0.01, math.normalize(level))
+    ray = physics_world.cast_ray_closest(k.world, math.mul_add(inside, 0.02, c.up), math.mul_sv(0.0 - 0.04, c.up), c.filter)
+    return ray.hit && math.dot(ray.normal, c.up) >= c.least_ground
+}
+
+// Down by at most `depth` onto ground, `skin` over it. Nothing there, or
+// nothing to stand on, and it stays where it is.
+struct Landing {
+    found: bool
+    position: Vec3
+    hit: Hit
+}
+
+land(k: *Work, p: Vec3, depth: float) -> Landing {
+    c = k.c
+    total = depth + c.skin
+    h = sweep(k, p, math.mul_sv(0.0 - total, c.up))
+    out = Landing { found: false, position: p, hit: h }
+    if h.fraction >= 1.0 || is_ground(k, h) == false { return out }
+    out.found = true
+    // A cast stops a slop deep.
+    out.position = math.mul_add(p, c.skin + math.LINEAR_SLOP - h.fraction * total, c.up)
+    return out
+}
+
+stand(k: *Work, l: Landing) {
+    c = k.c
+    c.position = l.position
+    c.grounded = true
+    c.ground = l.hit.shape_id
+    c.ground_normal = l.hit.normal
+    t = dynamics.body_get_transform(dynamics.shape_get_body(c.ground))
+    c.ground_place = l.hit.point
+    c.ground_point = math.inv_transform_point(t, l.hit.point)
+    c.ground_turn = t.q
+}
+
+// --- the move --------------------------------------------------------------------------------
+
+// The character carried by `displacement` in `dt` seconds, its own gravity
+// and jumps in it.
+move(world: WorldId, c: *Character, displacement: Vec3, dt: float) -> CharacterMove {
+    start = c.position
+    block = basics.alloc(MAX_PLANES * sizeof(Touch))
+    k = Work { world: world, c: c, touches: block, count: 0, reach: 0.0, hits: 0, passes: 0 }
+    ride(&k, dt)
+
+    rise = math.dot(displacement, c.up)
+    level = math.sub(displacement, math.mul_sv(rise, c.up))
+    was_grounded = c.grounded && rise <= 0.0
+    c.grounded = false
+    from = c.position
+    if was_grounded {
+        c.position = slide(&k, from, level)
+        climb(&k, from, level)
+        l = land(&k, c.position, c.step_down)
+        if l.found { stand(&k, l) } else { c.position = slide(&k, c.position, math.mul_sv(rise, c.up)) }
+    } else {
+        c.position = slide(&k, from, displacement)
+        if rise <= 0.0 {
+            l = land(&k, c.position, c.skin)
+            if l.found { stand(&k, l) }
+        }
+    }
+    if c.grounded { k.hits = k.hits | HIT_BELOW }
+    basics.free_bytes(block, MAX_PLANES * sizeof(Touch))
+    return CharacterMove { hits: k.hits, moved: math.sub(c.position, start), passes: k.passes }
+}
+
+// Stopped short of the way it was to go, over a step: up, along and down
+// again, kept when it lands on ground farther on.
+climb(k: *Work, from: Vec3, level: Vec3) {
+    c = k.c
+    wanted = math.length(level)
+    if wanted < SMALL || c.step_height <= 0.0 { return }
+    way = math.mul_sv(1.0 / wanted, level)
+    gone = math.dot(math.sub(c.position, from), way)
+    if gone > wanted - 1.0e-4 { return }
+    flat = c.position
+    hits = k.hits
+    up = math.mul_sv(c.step_height, c.up)
+    h = sweep(k, from, up)
+    raised = math.mul_add(from, math.max_float(h.fraction * c.step_height - c.skin, 0.0), c.up)
+    over = slide(k, raised, level)
+    height = math.dot(math.sub(over, from), c.up)
+    l = land(k, over, height + c.step_down)
+    k.hits = hits
+    // The round foot rolls on up an edge it is raised to: no higher than a step.
+    if l.found && math.dot(math.sub(l.position, from), c.up) > c.step_height { l.found = false }
+    if l.found && math.dot(math.sub(l.position, from), way) > gone + 1.0e-4 { c.position = l.position } else { c.position = flat }
+}
+
+// Carried by what it stands on: by where the point under it went.
+ride(k: *Work, dt: float) {
+    c = k.c
+    c.ground_velocity = math.vec3_zero()
+    if c.grounded == false { return }
+    if dynamics.shape_is_valid(c.ground) == false {
+        c.grounded = false
+        return
+    }
+    body = dynamics.shape_get_body(c.ground)
+    if dynamics.body_get_type(body) == dynamics.BODY_STATIC { return }
+    now = dynamics.body_get_world_point(body, c.ground_point)
+    carried = math.sub(now, c.ground_place)
+    if math.length_squared(carried) < SMALL * SMALL { return }
+    c.position = slide(k, c.position, carried)
+    if dt > 0.0 { c.ground_velocity = math.mul_sv(1.0 / dt, carried) }
+}
