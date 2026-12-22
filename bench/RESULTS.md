@@ -4749,7 +4749,9 @@ shapes, fewer past that, down to one.
 
 bench/circuit_cars.ae with WORKERS, HZ=120 CARS=24 PARTS=100 MESHES=9
 STEPS=300 SPEED=60 (2,424 moving shapes, 21,816 contacts), ms per step, best
-of 12 runs taken in turn, the same hash in every run:
+of 12 runs taken in turn, the same hash in every run. These
+were taken on the slow cores alone (see the next section, which has the step
+on every core, 0.83 to 0.70 ms on 24 threads):
 
 | threads | step before | step after | finalize before | finalize after |
 |---|---|---|---|---|
@@ -4764,3 +4766,47 @@ the measurement. Small worlds do not change: 3 cars of 13 shapes 0.136 and
 0.134 ms on 4 threads, 0.133 and 0.138 on 24; 10 cars of 5 shapes 0.154 and
 0.155, 0.155 and 0.157. Blocks of 16 shapes were tried and cost those 3 cars
 about 5 us a step, a worker woken for 9 us of work.
+
+## Workers short of cores (2026-12-21, #480)
+
+A world stepped on several threads got much slower than on one when the
+program had more busy threads than cores. Two waits gave their core up too
+soon. A helper between two solver stages yielded after a dozen pauses, and
+got its core back milliseconds later; the step waits for every helper to
+report back, so it waited too. The stepping thread yielded in that wait,
+and lost its own core as well. Both now keep their core for up to 50 us of a
+wait before they yield (parallel.wait_turn). Changing either one alone did
+not help.
+
+Being short of cores is easier than it looks: Windows holds a hidden
+program (power throttling) to the slow cores, eight of the 24 hardware
+threads here. bench/circuit_cars.ae, HZ=120 CARS=24 MESHES=9 STEPS=300
+SPEED=60, BUSY threads of the program's own that never rest; ms per step,
+median of 5 runs taken in turn (3 at PARTS=100), before and after (with the
+finalize's blocks above), one hash for a scene in every run. On every core
+(throttling switched off for the bench's process):
+
+| parts a car | busy threads | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|---|
+| 1 | 0 | 0.117, 0.113 | 0.104, 0.103 | 0.104, 0.103 | 0.106, 0.105 | 0.106, 0.106 |
+| 1 | 8 | 0.138, 0.130 | 0.136, 0.121 | 0.121, 0.122 | 0.125, 0.126 | 0.138, 0.133 |
+| 1 | 16 | 0.145, 0.155 | 0.176, 0.138 | 0.258, 0.137 | 0.156, 0.144 | 0.151, 0.136 |
+| 100 | 0 | 1.560, 1.541 | 1.082, 1.051 | 0.910, 0.803 | 0.830, 0.695 | 0.826, 0.700 |
+| 100 | 8 | 1.609, 1.583 | 1.212, 1.145 | 1.063, 0.946 | 0.961, 0.830 | 0.935, 0.773 |
+
+As Windows runs a hidden program, on the slow cores:
+
+| parts a car | busy threads | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|---|
+| 1 | 0 | 0.180, 0.180 | 0.162, 0.158 | 0.165, 0.166 | 0.185, 0.179 | 0.181, 0.175 |
+| 1 | 8 | 0.260, 0.278 | 0.623, 0.330 | 0.908, 0.292 | 1.045, 0.291 | 1.658, 0.277 |
+| 1 | 16 | 0.437, 0.437 | 3.607, 0.395 | 3.542, 0.426 | 6.468, 0.639 | 5.959, 0.544 |
+| 100 | 0 | 2.764, 2.774 | 2.231, 1.909 | 2.029, 1.693 | 1.899, 1.597 | 1.812, 1.665 |
+| 100 | 8 | 3.026, 3.020 | 2.515, 2.190 | 2.393, 1.851 | 2.409, 1.880 | 2.348, 1.943 |
+
+Bounds of 10, 50, 100, 200 and 1000 us were tried on the slow cores: 10 left
+24 workers up to five times slower, 50 to 1000 were alike.
+
+The cost is on one processor: the process held to a single one with 2 or
+more workers takes about 0.1 ms a step more (0.12 to 0.22 at 1 part). Held
+to 2 or 4 cores, with up to 24 workers, it is level.
