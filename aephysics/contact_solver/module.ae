@@ -30,7 +30,7 @@ exports (
     MIN_FRICTION_WEIGHT,
     default_step_context, compliant_softness, compliant_manifold_softness, contact_constraint_at, manifold_constraint_at, constraint_point_at, state_at, sim_at, dummy_state, note_restitution,
     prepare_contact, prepare_contacts, prepare_contacts_range, warm_start_contacts, solve_contacts, apply_restitution, store_impulses,
-    prepare_articulated_contacts, refresh_articulated_contacts, warm_start_articulated_contacts, solve_articulated_contacts, apply_articulated_restitution,
+    gather_articulated_contacts, prepare_articulated_contacts, refresh_articulated_contacts, warm_start_articulated_contacts, solve_articulated_contacts, apply_articulated_restitution,
     plain_side, contact_side, refresh_side, side_mass, push_side, twist_side, finish_side, defer_side, flush_side, side_velocity,
     couple_sides, refresh_pair, push_pair, twist_pair, other_mass, pair_mass, pair_turn,
     color_constraint_counts, count_color_constraints
@@ -1026,7 +1026,7 @@ refresh_pair(w: *World, sa: *ContactSide, sb: *ContactSide) {
 
 // A link's response at its tree's present pose, from the tree's Omegas,
 // taken for all its links at the first contact or joint on the tree since
-// the trees last moved (#271; dynamics.articulations_moved): one O(links)
+// its tree last moved (#271; WorldArticulation.omega_ready): one O(links)
 // pass a tree a pose, shared by every contact and joint on it, where each
 // side took six test impulses along its link's path.
 link_side_response(w: *World, index: int, link: int) -> articulation.LinkResponse {
@@ -1040,26 +1040,21 @@ link_side_response(w: *World, index: int, link: int) -> articulation.LinkRespons
     return slot.response
 }
 
-// The tree's Omegas at its present pose, taken when they are not.
+// The tree's Omegas at its present pose, taken when they are not, in its
+// own places (dynamics.place_link_omegas).
 tree_omegas(w: *World, wa: *dynamics.WorldArticulation) -> ptr {
-    a = wa.articulation
-    stride = w.link_omegas.stride
-    if wa.omega_stamp != w.omega_stamp {
-        wa.omega_stamp = w.omega_stamp
-        wa.omega_at = w.link_omegas.count
-        end = wa.omega_at + articulation.link_count(a)
-        basics.buffer_reserve(&w.link_omegas, end)
-        w.link_omegas.count = end
-        articulation.link_omegas(a, w.link_omegas.data + wa.omega_at * stride)
-        basics.buffer_reserve(&w.link_responses, end)
-        k = w.link_responses.count
+    omegas = w.link_omegas.data + wa.omega_at * w.link_omegas.stride
+    if wa.omega_ready == false {
+        wa.omega_ready = true
+        articulation.link_omegas(wa.articulation, omegas)
+        k = wa.omega_at
+        end = k + wa.count
         while k < end {
             ((w.link_responses.data + k * sizeof(dynamics.LinkResponseSlot)) as *dynamics.LinkResponseSlot).ready = false
             k = k + 1
         }
-        w.link_responses.count = end
     }
-    return w.link_omegas.data + wa.omega_at * stride
+    return omegas
 }
 
 // The side's velocities changed by an impulse p and an angular impulse t
@@ -1162,10 +1157,10 @@ defer_side(ctx: *StepContext, s: *ContactSide, state: *BodyState, v: Vec3, w: Ve
     s.angular_impulse = math.vec3_zero()
 }
 
-// The overflow's contacts on links given their sides and their masses by
-// the sides' responses, after prepare_contacts made them as plain bodies'.
-// Returns where they start: `count` when there are none.
-prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) -> int {
+// The overflow's contacts on links moved to its end, after prepare_contacts
+// made them as plain bodies', and room for their sides. Returns where they
+// start: `count` when there are none.
+gather_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) -> int {
     w = ctx.world
     basics.buffer_clear(&w.articulated_contacts)
     if w.articulations.count == 0 { return count }
@@ -1184,13 +1179,23 @@ prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) ->
             index = index + 1
         }
     }
-    index = end
-    while index < count {
+    basics.buffer_reserve(&w.articulated_contacts, count - end)
+    w.articulated_contacts.count = count - end
+    return end
+}
+
+// The contacts on links [start, end) given their sides and their masses by
+// the sides' responses; `base` is where the overflow's start, so the k-th
+// from it is the world's k-th ArticulatedContact.
+prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, start: int, end: int) {
+    w = ctx.world
+    index = start
+    while index < end {
         cc = contact_constraint_at(constraints, index)
         c = cc.contact
         link_a = dynamics.body_link(w, c.edge_a.body_id)
         link_b = dynamics.body_link(w, c.edge_b.body_id)
-        ac = dynamics.articulated_contact_at(w, basics.buffer_push(&w.articulated_contacts))
+        ac = dynamics.articulated_contact_at(w, index - base)
         // A side dominance holds (#337) is a still body's, a link's too.
         // A side the contact modify callback scaled to nothing too (#367):
         // a link's response is its tree's, which the scales leave, so a
@@ -1202,7 +1207,6 @@ prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) ->
         prepare_articulated_masses(ctx, cc, ac, true)
         index = index + 1
     }
-    return end
 }
 
 // Each sub-step, the sides' responses and the masses taken again at the
@@ -1221,12 +1225,12 @@ prepare_articulated_contacts(ctx: *StepContext, constraints: ptr, count: int) ->
 // False, the rest, each sub-step after the first: the coupled ones were
 // taken at this pose after the last sub-step's positions, and the
 // velocities' half between moves no pose (#324).
-refresh_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int, coupled: bool) {
+refresh_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, start: int, count: int, coupled: bool) {
     w = ctx.world
     index = start
     while index < count {
         cc = contact_constraint_at(constraints, index)
-        ac = dynamics.articulated_contact_at(w, index - start)
+        ac = dynamics.articulated_contact_at(w, index - base)
         if ac.a.coupled == coupled {
             refresh_pair(w, &ac.a, &ac.b)
             prepare_articulated_masses(ctx, cc, ac, false)
@@ -1260,21 +1264,21 @@ on_link(w: *World, cc: *ContactConstraint) -> bool {
     return dynamics.body_link(w, c.edge_a.body_id).articulation != NULL_INDEX || dynamics.body_link(w, c.edge_b.body_id).articulation != NULL_INDEX
 }
 
-// The passes over the constraints [start, count) that prepare_articulated_contacts moved to the end.
-warm_start_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int) {
+// The passes over the constraints [start, count) that gather_articulated_contacts moved to the end.
+warm_start_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, start: int, count: int) {
     index = start
     while index < count {
-        warm_start_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - start))
+        warm_start_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - base))
         index = index + 1
     }
-    flush_articulated(ctx, count - start)
+    flush_articulated(ctx, start - base, count - base)
 }
 
 // The impulses each tree gathered in the pass through all its joints and
 // onto its links' bodies, once per tree (#271).
-flush_articulated(ctx: *StepContext, contacts: int) {
-    k = 0
-    while k < contacts {
+flush_articulated(ctx: *StepContext, first: int, end: int) {
+    k = first
+    while k < end {
         ac = dynamics.articulated_contact_at(ctx.world, k)
         flush_side(ctx, &ac.a)
         flush_side(ctx, &ac.b)
@@ -1291,24 +1295,24 @@ flush_side(ctx: *StepContext, s: *ContactSide) {
     wa.deferred = false
 }
 
-solve_articulated_contacts(ctx: *StepContext, constraints: ptr, start: int, count: int, use_bias: bool) {
+solve_articulated_contacts(ctx: *StepContext, constraints: ptr, base: int, start: int, count: int, use_bias: bool) {
     index = start
     while index < count {
-        solve_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - start), use_bias)
+        solve_articulated(ctx, contact_constraint_at(constraints, index), dynamics.articulated_contact_at(ctx.world, index - base), use_bias)
         index = index + 1
     }
-    flush_articulated(ctx, count - start)
+    flush_articulated(ctx, start - base, count - base)
 }
 
-apply_articulated_restitution(ctx: *StepContext, constraints: ptr, start: int, count: int) {
+apply_articulated_restitution(ctx: *StepContext, constraints: ptr, base: int, start: int, count: int) {
     propagate = ctx.world.enable_restitution_propagation
     index = start
     while index < count {
         cc = contact_constraint_at(constraints, index)
-        if propagate || cc.restitution != 0.0 { restitution_articulated(ctx, cc, dynamics.articulated_contact_at(ctx.world, index - start)) }
+        if propagate || cc.restitution != 0.0 { restitution_articulated(ctx, cc, dynamics.articulated_contact_at(ctx.world, index - base)) }
         index = index + 1
     }
-    flush_articulated(ctx, count - start)
+    flush_articulated(ctx, start - base, count - base)
 }
 
 // With `loads`, the points' load stiffness too, which is taken once a step.

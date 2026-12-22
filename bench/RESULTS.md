@@ -4869,3 +4869,30 @@ the search and the rebuild; #483, #484, #486), measured the same way:
 | 24, 100 | 2.023, 1.942 | 1.493, 1.142 | 1.209, 0.675 | 1.224, 0.535 | 1.092, 0.477 |
 | 24, 36 | 0.662, 0.685 | 0.528, 0.448 | 0.453, 0.319 | 0.396, 0.240 | 0.405, 0.251 |
 | 24, 1 | 0.123, 0.125 | 0.118, 0.114 | 0.110, 0.113 | 0.113, 0.112 | 0.112, 0.114 |
+
+## Articulations on the workers (2026-12-22, #478)
+
+A step's articulations, with the contacts on their links, were solved by the
+stepping thread alone. The trees of one island and those contacts are now one
+block, and the blocks are the stages' as the colours' are, taken by any
+worker. Within a block the order is the one the stepping thread had, so the
+bits are the same. Joints on links stay on the stepping thread. A tree with
+a link the host made static or disabled is not held in one island; in a
+world with one, all the trees are one block.
+
+bench/ragdolls.ae, ARTICULATED=1 STEPS=300, figures standing apart and
+falling limp, on every core (throttling off, other programs running), ms per
+step, median of 5 runs taken in turn, before and after, the same hash for a
+scene in every run:
+
+| figures | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|
+| 1 | 0.224, 0.225 | 0.236, 0.229 | 0.236, 0.216 | 0.235, 0.233 | 0.230, 0.245 |
+| 2 | 0.346, 0.355 | 0.398, 0.276 | 0.393, 0.281 | 0.385, 0.286 | 0.453, 0.305 |
+| 6 | 1.122, 1.108 | 1.186, 0.764 | 1.397, 0.593 | 1.411, 0.400 | 1.377, 0.470 |
+| 24 | 5.045, 4.794 | 4.862, 2.711 | 4.810, 1.691 | 4.464, 1.258 | 4.833, 1.190 |
+| 96 | 18.487, 18.438 | 16.796, 8.500 | 18.578, 5.594 | 20.638, 5.423 | 25.232, 5.503 |
+
+A heap gains nothing: its figures all touch, so they are one island and one
+block. HEAP=1 with 24 figures, median of 9: 4.474, 4.308 on one worker,
+4.541, 4.490 on 4 and 5.505, 5.381 on 24.
