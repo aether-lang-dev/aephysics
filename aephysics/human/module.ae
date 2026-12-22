@@ -37,6 +37,7 @@ import aephysics.material
 import aephysics.shape
 import aephysics.dynamics
 import aephysics.joint_solver
+import aephysics.articulation
 
 exports (
     BONE_PELVIS, BONE_SPINE_01, BONE_SPINE_03, BONE_NECK, BONE_THIGH_L, BONE_CALF_L, BONE_THIGH_R, BONE_CALF_R,
@@ -52,7 +53,8 @@ exports (
     human_fit_bone, human_fit_hinge_axis, human_has_bone, human_bone_far_end,
     create_human, destroy_human, human_set_velocity, human_apply_angular_impulse, human_set_joint_friction_torque,
     human_set_joint_spring_hertz, human_set_joint_damping_ratio, human_align_spring, human_release_align_spring, human_create_motor_anchors,
-    human_create_parallel_anchors, human_destroy_anchors, human_has_anchors, human_set_anchor_target, human_set_bullet
+    human_create_parallel_anchors, human_destroy_anchors, human_has_anchors, human_set_anchor_target, human_set_bullet,
+    human_articulation, human_set_pose, human_set_bone_velocities
 )
 
 extern sin(x: float) -> float
@@ -156,6 +158,7 @@ struct HumanBone {
     cone_axis: Vec3                // the cone's centre in local_frame_a
     swing_minor_limit: float       // an elliptical cone's half angle across cone_major_axis; 0 for a circle
     cone_major_axis: Vec3          // in local_frame_a
+    link_index: int                // its link in an articulated figure's articulation; -1 in a jointed one
 }
 
 // The ragdoll: a heap block of bones and filter joints (create allocates,
@@ -163,7 +166,11 @@ struct HumanBone {
 // reference's figure of BONE_COUNT: `ankles` the feet (bone_count
 // ANKLED_BONE_COUNT); `head`, `clavicles`, `hands` and `spine_02` those
 // bones (bone_count MAX_BONE_COUNT, the ones not asked for left without a
-// body); `twist` makes the elbows and knees twisting hinges.
+// body); `twist` makes the elbows and knees twisting hinges. `articulated`
+// makes the figure one articulation (#475) in place of bodies and joints:
+// the same bones, masses and ranges, its joints unable to come apart; its
+// bones have no joint_id, and their joints are the articulation's
+// (human_articulation).
 struct Human {
     bones: ptr                     // HumanBone[bone_count]
     filter_joints: ptr             // JointId[MAX_FILTER_JOINT_COUNT]
@@ -177,6 +184,11 @@ struct Human {
     hands: bool
     spine_02: bool
     twist: bool
+    articulated: bool
+    world_id: WorldId
+    articulation_index: int        // the world's index of an articulated figure's articulation; -1 for none
+    spring_hertz: float
+    spring_damping_ratio: float
 }
 
 bone_at(h: *Human, index: int) -> *HumanBone { return (h.bones + index * sizeof(HumanBone)) as *HumanBone }
@@ -1155,18 +1167,42 @@ point_foot(spec: *BoneSpec, axis: Vec3, toe: Vec3, head: Vec3) {
 
 // --- building one ----------------------------------------------------------------------------
 
-// A bone's body and shapes: the body at its frame placed by `placement`,
-// the capsule (and a calf's foot) with its material; the joint data on the bone.
-place_bone(h: *Human, world_id: WorldId, index: int, placement: Transform, spec: *BoneSpec, user_data: ptr, group_index: int, foot_on_calf: bool) {
+// A bone's joint data from its spec.
+set_bone(h: *Human, index: int, spec: *BoneSpec) {
     bone = bone_at(h, index)
     bone.parent_index = spec.parent
     bone.reference_frame = spec.reference
+    bone.joint_kind = spec.joint_kind
+    bone.local_frame_a = spec.frame_a
+    bone.local_frame_b = spec.frame_b
+    bone.swing_limit = spec.swing_degrees * math.DEG_TO_RAD
+    bone.twist_limit = Vec2 { x: spec.lower_degrees * math.DEG_TO_RAD, y: spec.upper_degrees * math.DEG_TO_RAD }
+    bone.cone_axis = spec.cone_axis
+    bone.swing_minor_limit = spec.swing_minor_degrees * math.DEG_TO_RAD
+    bone.cone_major_axis = spec.cone_major_axis
+    bone.joint_friction = spec.joint_friction
+}
+
+// A bone's body at its frame placed by `placement`; an articulated
+// figure's is its link's, made already (make_tree).
+place_body(h: *Human, world_id: WorldId, index: int, placement: Transform, user_data: @keep ptr) {
+    bone = bone_at(h, index)
+    if h.articulated {
+        dynamics.body_set_user_data(bone.body_id, user_data)
+        return
+    }
     bdef = dynamics.default_body_def()
     bdef.kind = dynamics.BODY_DYNAMIC
     bdef.user_data = user_data
-    bdef.rotation = math.mul_quat(placement.q, spec.reference.q)
-    bdef.position = math.transform_point(placement, spec.reference.p)
+    bdef.rotation = math.mul_quat(placement.q, bone.reference_frame.q)
+    bdef.position = math.transform_point(placement, bone.reference_frame.p)
     bone.body_id = dynamics.create_body(world_id, &bdef)
+}
+
+// A bone's body and shapes: the capsule (and a calf's foot) with its material.
+place_bone(h: *Human, world_id: WorldId, index: int, placement: Transform, spec: *BoneSpec, user_data: @keep ptr, group_index: int, foot_on_calf: bool) {
+    place_body(h, world_id, index, placement, user_data)
+    bone = bone_at(h, index)
     sdef = dynamics.default_shape_def()
     sdef.density = sdef.density * spec.density
     sdef.filter.group_index = spec.group * group_index
@@ -1188,15 +1224,6 @@ place_bone(h: *Human, world_id: WorldId, index: int, placement: Transform, spec:
         fdef.base_material.rolling_resistance = 0.1
         bone.foot_shape_id = dynamics.create_capsule_shape(bone.body_id, &fdef, spec.foot)
     }
-    bone.joint_kind = spec.joint_kind
-    bone.local_frame_a = spec.frame_a
-    bone.local_frame_b = spec.frame_b
-    bone.swing_limit = spec.swing_degrees * math.DEG_TO_RAD
-    bone.twist_limit = Vec2 { x: spec.lower_degrees * math.DEG_TO_RAD, y: spec.upper_degrees * math.DEG_TO_RAD }
-    bone.cone_axis = spec.cone_axis
-    bone.swing_minor_limit = spec.swing_minor_degrees * math.DEG_TO_RAD
-    bone.cone_major_axis = spec.cone_major_axis
-    bone.joint_friction = spec.joint_friction
 }
 
 // A calf's capsule with its ankle end, the one farther from the knee,
@@ -1228,23 +1255,10 @@ short_of_ankle(c: Capsule) -> Capsule {
 // ANKLE_DORSAL_DEGREES back (a centre tipped toward x by half their
 // difference), ANKLE_SIDE_DEGREES across, and its twist is the sole's roll.
 // The foot rests in the calf's frame, so both frames are one at rest.
-place_foot(h: *Human, world_id: WorldId, index: int, calf_index: int, placement: Transform, spec: *BoneSpec, user_data: ptr, group_index: int) {
+set_foot(h: *Human, index: int, calf_index: int, spec: *BoneSpec) {
     bone = bone_at(h, index)
     bone.parent_index = calf_index
     bone.reference_frame = spec.reference
-    bdef = dynamics.default_body_def()
-    bdef.kind = dynamics.BODY_DYNAMIC
-    bdef.user_data = user_data
-    bdef.rotation = math.mul_quat(placement.q, spec.reference.q)
-    bdef.position = math.transform_point(placement, spec.reference.p)
-    bone.body_id = dynamics.create_body(world_id, &bdef)
-    fdef = dynamics.default_shape_def()
-    fdef.density = fdef.density * FOOT_DENSITY
-    fdef.filter.group_index = spec.group * group_index
-    fdef.base_material.friction = spec.foot_friction
-    fdef.base_material.rolling_resistance = 0.1
-    bone.shape_id = dynamics.create_capsule_shape(bone.body_id, &fdef, spec.foot)
-    bone.foot_shape_id = bone.shape_id
     ankle = spec.capsule.center1
     if math.length(spec.capsule.center2) > math.length(ankle) { ankle = spec.capsule.center2 }
     z = math.normalize(math.sub(foot_toe(spec), ankle))
@@ -1264,15 +1278,28 @@ place_foot(h: *Human, world_id: WorldId, index: int, calf_index: int, placement:
     bone.joint_friction = ANKLE_FRICTION
 }
 
+// The foot's body and its capsule.
+place_foot(h: *Human, world_id: WorldId, index: int, placement: Transform, spec: *BoneSpec, user_data: @keep ptr, group_index: int) {
+    place_body(h, world_id, index, placement, user_data)
+    bone = bone_at(h, index)
+    fdef = dynamics.default_shape_def()
+    fdef.density = fdef.density * FOOT_DENSITY
+    fdef.filter.group_index = spec.group * group_index
+    fdef.base_material.friction = spec.foot_friction
+    fdef.base_material.rolling_resistance = 0.1
+    bone.shape_id = dynamics.create_capsule_shape(bone.body_id, &fdef, spec.foot)
+    bone.foot_shape_id = bone.shape_id
+}
+
 // The reference's figure standing at `position`.
-create_human(h: *Human, world_id: WorldId, position: Vec3, friction_torque: float, hertz: float, damping_ratio: float, group_index: int, user_data: ptr) {
+create_human(h: *Human, world_id: WorldId, position: Vec3, friction_torque: float, hertz: float, damping_ratio: float, group_index: int, user_data: @keep ptr) {
     shape = human_reference_shape()
     create_human_shaped(h, world_id, Transform { p: position, q: math.quat_identity() }, shape, friction_torque, hertz, damping_ratio, group_index, user_data)
     destroy_shape(shape)
 }
 
 // A figure of a shape, its space put in the world by `placement`.
-create_human_shaped(h: *Human, world_id: WorldId, placement: Transform, shape: ptr, friction_torque: float, hertz: float, damping_ratio: float, group_index: int, user_data: ptr) {
+create_human_shaped(h: *Human, world_id: WorldId, placement: Transform, shape: ptr, friction_torque: float, hertz: float, damping_ratio: float, group_index: int, user_data: @keep ptr) {
     // A figure is made whole or not at all: refused inputs leave it
     // unspawned. One already spawned is not made over (its bodies would
     // be lost to it): it is destroyed first.
@@ -1301,6 +1328,7 @@ create_human_shaped(h: *Human, world_id: WorldId, placement: Transform, shape: p
         bone.cone_major_axis = math.vec3_zero()
         bone.joint_friction = 1.0
         bone.parent_index = 0 - 1
+        bone.link_index = 0 - 1
         i = i + 1
     }
     filters = h.filter_joints as JointId[]
@@ -1310,33 +1338,19 @@ create_human_shaped(h: *Human, world_id: WorldId, placement: Transform, shape: p
         i = i + 1
     }
     h.friction_torque = friction_torque
+    h.spring_hertz = hertz
+    h.spring_damping_ratio = damping_ratio
+    h.world_id = world_id
+    h.articulation_index = 0 - 1
     specs = shape as BoneSpec[]
     i = 0
-    while i < BONE_COUNT {
-        spec = specs[i]
-        spec.capsule = given_up_capsule(h, i, spec.capsule)
-        place_bone(h, world_id, i, placement, &spec, user_data, group_index, h.ankles == false)
+    while i < h.bone_count {
+        if asks_for_bone(h, i) && i != BONE_FOOT_L && i != BONE_FOOT_R { set_bone(h, i, spec_at(shape, i)) }
         i = i + 1
     }
     if h.ankles {
-        place_foot(h, world_id, BONE_FOOT_L, BONE_CALF_L, placement, spec_at(shape, BONE_CALF_L), user_data, group_index)
-        place_foot(h, world_id, BONE_FOOT_R, BONE_CALF_R, placement, spec_at(shape, BONE_CALF_R), user_data, group_index)
-    }
-    i = BONE_HEAD
-    while i < MAX_BONE_COUNT {
-        if asks_for_bone(h, i) { place_bone(h, world_id, i, placement, spec_at(shape, i), user_data, group_index, true) }
-        i = i + 1
-    }
-    // A bone the world refused (a full world, a shape spec out of range)
-    // would leave a figure missing a limb that every later call reaches
-    // for: what was made is taken down and the figure stays unspawned.
-    i = 0
-    while i < h.bone_count {
-        if asks_for_bone(h, i) && dynamics.body_is_valid(bone_at(h, i).body_id) == false {
-            take_down(h)
-            return
-        }
-        i = i + 1
+        set_foot(h, BONE_FOOT_L, BONE_CALF_L, spec_at(shape, BONE_CALF_L))
+        set_foot(h, BONE_FOOT_R, BONE_CALF_R, spec_at(shape, BONE_CALF_R))
     }
     // The extra bones between the reference's: the upper arms hang from
     // the clavicles, the chest rides spine_02 (the two sharing the chest
@@ -1359,11 +1373,42 @@ create_human_shaped(h: *Human, world_id: WorldId, placement: Transform, shape: p
         twisting_hinge(h, shape, BONE_CALF_R, KNEE_TWIST_DEGREES)
     }
 
+    if h.articulated && make_tree(h, world_id, placement) == false {
+        take_down(h)
+        return
+    }
+    i = 0
+    while i < BONE_COUNT {
+        spec = specs[i]
+        spec.capsule = given_up_capsule(h, i, spec.capsule)
+        place_bone(h, world_id, i, placement, &spec, user_data, group_index, h.ankles == false)
+        i = i + 1
+    }
+    if h.ankles {
+        place_foot(h, world_id, BONE_FOOT_L, placement, spec_at(shape, BONE_CALF_L), user_data, group_index)
+        place_foot(h, world_id, BONE_FOOT_R, placement, spec_at(shape, BONE_CALF_R), user_data, group_index)
+    }
+    i = BONE_HEAD
+    while i < MAX_BONE_COUNT {
+        if asks_for_bone(h, i) { place_bone(h, world_id, i, placement, spec_at(shape, i), user_data, group_index, true) }
+        i = i + 1
+    }
+    // A bone the world refused (a full world, a shape spec out of range)
+    // would leave a figure missing a limb that every later call reaches
+    // for: what was made is taken down and the figure stays unspawned.
+    i = 0
+    while i < h.bone_count {
+        if asks_for_bone(h, i) && dynamics.body_is_valid(bone_at(h, i).body_id) == false {
+            take_down(h)
+            return
+        }
+        i = i + 1
+    }
     // The joints: a spring toward the reference pose when asked, the
     // motor's torque limit as friction, the limits as the rig allows.
     i = 1
     while i < h.bone_count {
-        if asks_for_bone(h, i) { make_joint(h, world_id, i, hertz, damping_ratio, friction_torque) }
+        if asks_for_bone(h, i) && h.articulated == false { make_joint(h, world_id, i, hertz, damping_ratio, friction_torque) }
         i = i + 1
     }
     // The thighs pass each other and the head the shoulders; with the
@@ -1506,6 +1551,215 @@ make_joint(h: *Human, world_id: WorldId, i: int, hertz: float, damping_ratio: fl
     }
 }
 
+// The figure as one articulation in the world (#475): the pelvis its
+// floating root, every other bone a link on its parent by its joint, the
+// joint's frame on the bone the link's child frame, so a bone's body is
+// where a jointed figure's is and its shapes give it the same mass. The
+// joints have the jointed figure's ranges, its spring as a drive of the
+// same frequency and its friction as a drive's; the bones collide with
+// each other as a jointed figure's do. The world owns the articulation.
+// False when the world refused it.
+make_tree(h: *Human, world_id: WorldId, placement: Transform) -> bool {
+    a = articulation.create_articulation(h.bone_count, true)
+    unit = Matrix3 { cx: math.vec3_axis_x(), cy: math.vec3_axis_y(), cz: math.vec3_axis_z() }
+    root = bone_at(h, BONE_PELVIS)
+    root.link_index = articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_z(), math.mul_transforms(placement, root.reference_frame), 1.0, math.vec3_zero(), unit)
+    // A parent's link comes before its child's: the bones past the twelve
+    // sit between the reference's, so the slots are gone over until no
+    // bone is left whose parent has its link.
+    added = true
+    while added {
+        added = false
+        i = 1
+        while i < h.bone_count {
+            bone = bone_at(h, i)
+            if asks_for_bone(h, i) && bone.link_index < 0 && bone_at(h, bone.parent_index).link_index >= 0 {
+                add_bone_link(h, a, i, placement)
+                added = true
+            }
+            i = i + 1
+        }
+    }
+    h.articulation_index = dynamics.add_owned_articulation(world_id, a)
+    if h.articulation_index < 0 {
+        articulation.destroy_articulation(a)
+        return false
+    }
+    dynamics.articulation_set_self_collision(world_id, h.articulation_index, true)
+    i = 0
+    while i < h.bone_count {
+        bone = bone_at(h, i)
+        if bone.link_index >= 0 { bone.body_id = dynamics.articulation_link_body(world_id, h.articulation_index, bone.link_index) }
+        i = i + 1
+    }
+    return true
+}
+
+add_bone_link(h: *Human, a: *Articulation, index: int, placement: Transform) {
+    bone = bone_at(h, index)
+    parent = bone_at(h, bone.parent_index)
+    bone.local_frame_a.q = math.normalize_quat(bone.local_frame_a.q)
+    bone.local_frame_b.q = math.normalize_quat(bone.local_frame_b.q)
+    // The pelvis's joint frame is its body's.
+    frame = bone.local_frame_a
+    if bone.parent_index != BONE_PELVIS { frame = math.inv_mul_transforms(parent.local_frame_b, bone.local_frame_a) }
+    kind = articulation.JOINT_SPHERICAL
+    if bone.joint_kind == dynamics.JOINT_REVOLUTE { kind = articulation.JOINT_REVOLUTE }
+    unit = Matrix3 { cx: math.vec3_axis_x(), cy: math.vec3_axis_y(), cz: math.vec3_axis_z() }
+    link = articulation.add_link(a, parent.link_index, kind, math.vec3_axis_z(), frame, 1.0, math.vec3_zero(), unit)
+    bone.link_index = link
+    articulation.set_child_frame(a, link, bone.local_frame_b)
+    rest = joint_rotation(bone, math.mul_transforms(placement, parent.reference_frame), math.mul_transforms(placement, bone.reference_frame))
+    // A shape's ranges as a joint takes them (create_revolute_joint,
+    // create_spherical_joint): in order, short of a half turn, and a cone to
+    // a right angle about the parent's z or 0.8 pi about a centre off it.
+    most = 0.99 * math.PI
+    lower = math.clamp_float(math.min_float(bone.twist_limit.x, bone.twist_limit.y), 0.0 - most, most)
+    upper = math.clamp_float(math.max_float(bone.twist_limit.x, bone.twist_limit.y), 0.0 - most, most)
+    if kind == articulation.JOINT_REVOLUTE {
+        articulation.set_joint_position(a, link, math.get_twist_angle(rest))
+        articulation.set_joint_limits(a, link, lower, upper)
+    } else {
+        widest = 0.8 * math.PI
+        if math.length(math.sub(math.normalize(bone.cone_axis), math.vec3_axis_z())) < 0.000001 { widest = 0.5 * math.PI }
+        articulation.set_joint_rotation(a, link, rest)
+        articulation.set_spherical_limits(a, link, math.clamp_float(bone.swing_limit, 0.0, widest), lower, upper)
+        articulation.set_cone_axis(a, link, bone.cone_axis)
+        articulation.set_cone_ellipse(a, link, math.clamp_float(bone.swing_minor_limit, 0.0, widest), bone.cone_major_axis)
+        if h.twist && is_hinge_bone(index) { articulation.lock_cone_minor(a, link, true) }
+    }
+    set_link_spring(h, a, link)
+    friction = bone.joint_friction * h.friction_torque
+    articulation.set_joint_friction(a, link, friction, friction, 0.0)
+}
+
+// A joint's rotation between its frames, the bones at these poses.
+joint_rotation(bone: *HumanBone, parent_pose: Transform, pose: Transform) -> Quat {
+    q = math.inv_mul_quat(math.mul_quat(parent_pose.q, bone.local_frame_a.q), math.mul_quat(pose.q, bone.local_frame_b.q))
+    return math.normalize_quat(q)
+}
+
+// The figure's spring on a link's joint: a joint spring of `hertz` and
+// `damping_ratio` is the acceleration w^2 and 2 z w give, whatever the load.
+set_link_spring(h: *Human, a: *Articulation, link: int) {
+    w = 2.0 * math.PI * h.spring_hertz
+    articulation.set_joint_drive(a, link, w * w, 2.0 * h.spring_damping_ratio * w, math.MAX_FLOAT, true)
+    articulation.enable_joint_drive(a, link, h.spring_hertz > 0.0)
+}
+
+set_link_springs(h: *Human) {
+    a = human_articulation(h)
+    if a == null { return }
+    link = 1
+    while link < a.count {
+        set_link_spring(h, a, link)
+        link = link + 1
+    }
+}
+
+// An articulated figure's articulation, for what the joints' setters do on
+// a jointed one: a joint's limits, drive, target, friction and impulses, by
+// its bone's link_index. Null for a jointed figure.
+human_articulation(h: *Human) -> *Articulation {
+    if h.is_spawned == false || h.articulated == false { return null }
+    return dynamics.world_articulation(h.world_id, h.articulation_index)
+}
+
+// The figure put in a pose, still: `poses` a Transform for each bone slot
+// (bone_count), its body's in the world (as body_get_transform reads it; a
+// slot without a bone is not read). A jointed figure's bodies take the
+// poses as given; an articulated one takes the pelvis's and every joint's
+// rotation, so its bones meet at the joints whatever the poses' lengths.
+human_set_pose(h: *Human, poses: ptr) {
+    if h.is_spawned == false || poses == null { return }
+    pose = poses as Transform[]
+    i = 0
+    while i < h.bone_count {
+        if human_has_bone(h, i) && math.is_valid_world_transform(pose[i]) == false { return }
+        i = i + 1
+    }
+    a = human_articulation(h)
+    if a != null { articulation.set_root_pose(a, pose[BONE_PELVIS]) }
+    i = 0
+    while i < h.bone_count {
+        bone = bone_at(h, i)
+        if human_has_bone(h, i) && a == null {
+            dynamics.body_set_transform(bone.body_id, pose[i].p, pose[i].q)
+            dynamics.body_set_angular_velocity(bone.body_id, math.vec3_zero())
+        } else if human_has_bone(h, i) && i != BONE_PELVIS {
+            q = joint_rotation(bone, pose[bone.parent_index], pose[i])
+            if bone.joint_kind == dynamics.JOINT_REVOLUTE {
+                articulation.set_joint_position(a, bone.link_index, math.get_twist_angle(q))
+            } else {
+                articulation.set_joint_rotation(a, bone.link_index, q)
+            }
+        }
+        i = i + 1
+    }
+    human_set_velocity(h, math.vec3_zero())
+}
+
+// The angular velocity an articulated figure's bone takes of the one asked
+// for it: all of it, but on a hinge its parent's and the part about the axis.
+spin_given(h: *Human, index: int, angular: ptr) -> Vec3 {
+    asked = (angular as Vec3[])[index]
+    bone = bone_at(h, index)
+    if index == BONE_PELVIS || bone.joint_kind != dynamics.JOINT_REVOLUTE { return asked }
+    above = spin_given(h, bone.parent_index, angular)
+    axis = math.rotate_vector(math.mul_quat(dynamics.body_get_rotation(bone.body_id), bone.local_frame_b.q), math.vec3_axis_z())
+    return math.mul_add(above, math.dot(axis, math.sub(asked, above)), axis)
+}
+
+// The figure set moving as its animation was: `linear` (at each bone's
+// centre of mass) and `angular`, a Vec3 for each bone slot in the world. An
+// articulated figure takes the pelvis's whole and every other bone's
+// angular velocity through its joint, so no joint is pulled apart; a
+// hinge takes the part about its axis.
+human_set_bone_velocities(h: *Human, linear: ptr, angular: ptr) {
+    if h.is_spawned == false || linear == null || angular == null { return }
+    v = linear as Vec3[]
+    w = angular as Vec3[]
+    i = 0
+    while i < h.bone_count {
+        if human_has_bone(h, i) && (math.is_valid_vec3(v[i]) == false || math.is_valid_vec3(w[i]) == false) { return }
+        i = i + 1
+    }
+    a = human_articulation(h)
+    if a == null {
+        i = 0
+        while i < h.bone_count {
+            if human_has_bone(h, i) {
+                dynamics.body_set_linear_velocity(bone_at(h, i).body_id, v[i])
+                dynamics.body_set_angular_velocity(bone_at(h, i).body_id, w[i])
+            }
+            i = i + 1
+        }
+        return
+    }
+    pelvis = bone_at(h, BONE_PELVIS).body_id
+    root = articulation.get_root_pose(a)
+    lever = math.sub(root.p, dynamics.body_get_world_center(pelvis))
+    origin = math.add(v[BONE_PELVIS], math.cross(w[BONE_PELVIS], lever))
+    articulation.set_root_velocity(a, SpatialVector { angular: math.inv_rotate_vector(root.q, w[BONE_PELVIS]), linear: math.inv_rotate_vector(root.q, origin) })
+    i = 1
+    while i < h.bone_count {
+        bone = bone_at(h, i)
+        if human_has_bone(h, i) {
+            q = math.mul_quat(dynamics.body_get_rotation(bone.body_id), bone.local_frame_b.q)
+            // Against what the parent has: a hinge above gives up what is
+            // not about its axis, and the bone below makes that up.
+            rate = math.inv_rotate_vector(q, math.sub(w[i], spin_given(h, bone.parent_index, angular)))
+            if bone.joint_kind == dynamics.JOINT_REVOLUTE {
+                articulation.set_joint_velocity(a, bone.link_index, rate.z)
+            } else {
+                articulation.set_joint_angular_velocity(a, bone.link_index, rate)
+            }
+        }
+        i = i + 1
+    }
+    dynamics.articulation_place_bodies(h.world_id, h.articulation_index)
+}
+
 // The elbows and knees, the hinges a twisting figure turns into twisting hinges.
 is_hinge_bone(index: int) -> bool {
     return index == BONE_LOWER_ARM_L || index == BONE_LOWER_ARM_R || index == BONE_CALF_L || index == BONE_CALF_R
@@ -1543,10 +1797,13 @@ take_down(h: *Human) {
         if dynamics.joint_is_valid(bone.anchor_joint_id) { dynamics.destroy_joint(bone.anchor_joint_id, false) }
         i = i + 1
     }
+    // An articulated figure's bones go with its articulation.
+    if h.articulated && h.articulation_index >= 0 { dynamics.remove_articulation(h.world_id, h.articulation_index) }
+    h.articulation_index = 0 - 1
     i = 0
     while i < h.bone_count {
         bone = bone_at(h, i)
-        if dynamics.body_is_valid(bone.body_id) { dynamics.destroy_body(bone.body_id) }
+        if h.articulated == false && dynamics.body_is_valid(bone.body_id) { dynamics.destroy_body(bone.body_id) }
         if dynamics.body_is_valid(bone.anchor_id) { dynamics.destroy_body(bone.anchor_id) }
         i = i + 1
     }
@@ -1558,8 +1815,21 @@ take_down(h: *Human) {
     h.is_spawned = false
 }
 
+// Every bone moved at `velocity`; an articulated figure's turning and its
+// joints' rates end, which a jointed one's bones keep.
 human_set_velocity(h: *Human, velocity: Vec3) {
-    if h.is_spawned == false { return }
+    if h.is_spawned == false || math.is_valid_vec3(velocity) == false { return }
+    a = human_articulation(h)
+    if a != null {
+        articulation.set_root_velocity(a, SpatialVector { angular: math.vec3_zero(), linear: math.inv_rotate_vector(articulation.get_root_pose(a).q, velocity) })
+        link = 1
+        while link < a.count {
+            articulation.set_joint_angular_velocity(a, link, math.vec3_zero())
+            link = link + 1
+        }
+        dynamics.articulation_place_bodies(h.world_id, h.articulation_index)
+        return
+    }
     i = 0
     while i < h.bone_count {
         bone = bone_at(h, i)
@@ -1577,10 +1847,13 @@ human_apply_angular_impulse(h: *Human, impulse: Vec3) {
 human_set_joint_friction_torque(h: *Human, torque: float) {
     if h.is_spawned == false || valid_nonnegative(torque) == false { return }
     h.friction_torque = torque
+    a = human_articulation(h)
     i = 1
     while i < h.bone_count {
         bone = bone_at(h, i)
-        if human_has_bone(h, i) && bone.joint_kind == dynamics.JOINT_REVOLUTE {
+        if a != null && human_has_bone(h, i) {
+            articulation.set_joint_friction(a, bone.link_index, bone.joint_friction * torque, bone.joint_friction * torque, 0.0)
+        } else if human_has_bone(h, i) && bone.joint_kind == dynamics.JOINT_REVOLUTE {
             joint_solver.revolute_joint_set_max_motor_torque(bone.joint_id, bone.joint_friction * torque)
         } else if human_has_bone(h, i) {
             joint_solver.spherical_joint_set_max_motor_torque(bone.joint_id, bone.joint_friction * torque)
@@ -1590,9 +1863,11 @@ human_set_joint_friction_torque(h: *Human, torque: float) {
 }
 
 human_set_joint_spring_hertz(h: *Human, hertz: float) {
-    if h.is_spawned == false { return }
+    if h.is_spawned == false || valid_nonnegative(hertz) == false { return }
+    h.spring_hertz = hertz
+    set_link_springs(h)
     i = 1
-    while i < h.bone_count {
+    while i < h.bone_count && h.articulated == false {
         bone = bone_at(h, i)
         if human_has_bone(h, i) && bone.joint_kind == dynamics.JOINT_REVOLUTE {
             joint_solver.revolute_joint_set_spring_hertz(bone.joint_id, hertz)
@@ -1604,9 +1879,11 @@ human_set_joint_spring_hertz(h: *Human, hertz: float) {
 }
 
 human_set_joint_damping_ratio(h: *Human, damping_ratio: float) {
-    if h.is_spawned == false { return }
+    if h.is_spawned == false || valid_nonnegative(damping_ratio) == false { return }
+    h.spring_damping_ratio = damping_ratio
+    set_link_springs(h)
     i = 1
-    while i < h.bone_count {
+    while i < h.bone_count && h.articulated == false {
         bone = bone_at(h, i)
         if human_has_bone(h, i) && bone.joint_kind == dynamics.JOINT_REVOLUTE {
             joint_solver.revolute_joint_set_spring_damping_ratio(bone.joint_id, damping_ratio)

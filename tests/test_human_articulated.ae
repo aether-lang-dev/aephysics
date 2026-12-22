@@ -1,0 +1,549 @@
+// The figure as one articulation (#475, Human.articulated): with every set
+// of flags its bones stand where the jointed figure's do, with the same
+// masses and ranges; it falls, comes to rest inside its ranges and sleeps;
+// dropped from 30 to 50 m onto meshes, where the jointed figure's limbs are
+// driven through the ground, none is lost and none stays awake (#453); a
+// pose and velocities given to it are its bones' at once; the setters, the
+// align spring, the anchors and the kick act on it as on a jointed one; a
+// saved world goes on to the same bits and a recording replays.
+import std.string
+import aephysics.math
+import aephysics.basics
+import aephysics.manifold
+import aephysics.mesh
+import aephysics.shape
+import aephysics.dynamics
+import aephysics.joint_solver
+import aephysics.articulation
+import aephysics.human
+import aephysics.physics_world
+import aephysics.snapshot
+import aephysics.recording
+
+extern exit(code: int)
+extern acos(x: float) -> float
+
+const FLAG_SETS = 64
+const STEP = 0.016666666666666666
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("human_articulated: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+flat_world() -> WorldId {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    ground = dynamics.create_body(world_id, &gdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_mesh_shape(ground, &sdef, g_grid, math.vec3_one())
+    return world_id
+}
+
+var g_grid: ptr = null
+var g_torus: ptr = null
+
+figure(flags: int, articulated: bool) -> *Human {
+    h = basics.alloc(sizeof(Human)) as *Human
+    h.ankles = (flags & 1) != 0
+    h.head = (flags & 2) != 0
+    h.clavicles = (flags & 4) != 0
+    h.hands = (flags & 8) != 0
+    h.spine_02 = (flags & 16) != 0
+    h.twist = (flags & 32) != 0
+    h.articulated = articulated
+    return h
+}
+
+drop_figure(h: *Human) {
+    human.destroy_human(h)
+    basics.free_bytes(h as ptr, sizeof(Human))
+}
+
+body_of(h: *Human, index: int) -> BodyId { return human.bone_at(h, index).body_id }
+
+steps(world_id: WorldId, count: int) {
+    s = 0
+    while s < count {
+        physics_world.step(world_id, STEP, 4)
+        s = s + 1
+    }
+}
+
+// How far past its range any joint is, rad, the feet and the hands apart
+// (light, and caught between the ground and the figure's weight: #477), and
+// how far apart any joint's ends, m.
+var g_past = 0.0
+var g_light = 0.0
+var g_apart = 0.0
+
+measure(h: *Human) {
+    i = 1
+    while i < h.bone_count {
+        if human.human_has_bone(h, i) {
+            bone = human.bone_at(h, i)
+            a = math.mul_transforms(dynamics.body_get_transform(body_of(h, bone.parent_index)), bone.local_frame_a)
+            b = math.mul_transforms(dynamics.body_get_transform(bone.body_id), bone.local_frame_b)
+            g_apart = math.max_float(g_apart, math.length(math.sub(a.p, b.p)))
+            q = math.inv_mul_quat(a.q, b.q)
+            past = 0.0
+            if bone.joint_kind == dynamics.JOINT_REVOLUTE {
+                angle = math.get_twist_angle(q)
+                past = math.max_float(bone.twist_limit.x - angle, angle - bone.twist_limit.y)
+            } else {
+                c = math.dot(math.rotate_vector(q, math.vec3_axis_z()), math.normalize(bone.cone_axis))
+                past = acos(math.clamp_float(c, 0.0 - 1.0, 1.0)) - bone.swing_limit
+            }
+            if i == human.BONE_FOOT_L || i == human.BONE_FOOT_R || i == human.BONE_HAND_L || i == human.BONE_HAND_R {
+                g_light = math.max_float(g_light, past)
+            } else {
+                g_past = math.max_float(g_past, past)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Every joint of the articulation held as the jointed figure's joint is.
+same_ranges(a: *Human, b: *Human) -> bool {
+    tree = human.human_articulation(b)
+    i = 1
+    while i < a.bone_count {
+        if human.human_has_bone(a, i) {
+            joint = human.bone_at(a, i).joint_id
+            link = human.bone_at(b, i).link_index
+            lower = articulation.get_joint_lower_limit(tree, link)
+            upper = articulation.get_joint_upper_limit(tree, link)
+            if human.bone_at(a, i).joint_kind == dynamics.JOINT_REVOLUTE {
+                if lower != joint_solver.revolute_joint_get_lower_limit(joint) || upper != joint_solver.revolute_joint_get_upper_limit(joint) { return false }
+            } else {
+                if lower != joint_solver.spherical_joint_get_lower_twist_limit(joint) || upper != joint_solver.spherical_joint_get_upper_twist_limit(joint) { return false }
+                if articulation.get_joint_cone_limit(tree, link) != joint_solver.spherical_joint_get_cone_limit(joint) { return false }
+                if math.abs_float(articulation.get_cone_minor_limit(tree, link) - joint_solver.spherical_joint_get_cone_minor_angle(joint)) > 0.000001 { return false }
+                if articulation.is_cone_minor_locked(tree, link) != joint_solver.spherical_joint_is_cone_minor_locked(joint) { return false }
+                if math.length(math.sub(articulation.get_cone_axis(tree, link), joint_solver.spherical_joint_get_cone_axis(joint))) > 0.000001 { return false }
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+test_built_alike() {
+    world_a = flat_world()
+    world_b = flat_world()
+    n = 0
+    while n < FLAG_SETS {
+        a = figure(n, false)
+        b = figure(n, true)
+        at = math.vec3(3.0, 5.0, 0.0)
+        human.create_human(a, world_a, at, 5.0, 1.0, 0.7, 1, null)
+        human.create_human(b, world_b, at, 5.0, 1.0, 0.7, 1, null)
+        far = 0.0
+        turned = 0.0
+        mass = 0.0
+        jointed = 0
+        i = 0
+        while i < a.bone_count {
+            if human.human_has_bone(a, i) && human.human_has_bone(b, i) {
+                p = body_of(a, i)
+                q = body_of(b, i)
+                far = math.max_float(far, math.length(math.sub(dynamics.body_get_position(p), dynamics.body_get_position(q))))
+                turned = math.max_float(turned, 1.0 - math.abs_float(math.dot_quat(math.normalize_quat(dynamics.body_get_rotation(p)), math.normalize_quat(dynamics.body_get_rotation(q)))))
+                mass = math.max_float(mass, math.abs_float(dynamics.body_get_mass(p) - dynamics.body_get_mass(q)))
+                far = math.max_float(far, math.length(math.sub(human.human_bone_far_end(a, i), human.human_bone_far_end(b, i))))
+                if dynamics.joint_is_valid(human.bone_at(b, i).joint_id) { jointed = jointed + 1 }
+            }
+            i = i + 1
+        }
+        ensure("built ${n}: spawned with the same bones", a.is_spawned && b.is_spawned && a.bone_count == b.bone_count && human.human_articulation(b).count == physics_world.get_counters(world_b).body_count - 1)
+        ensure("built ${n}: the bones where the jointed figure's are (${far} m, ${turned})", far < 0.00001 && turned < 0.000000000001)
+        ensure("built ${n}: of the same masses (${mass} kg)", mass < 0.000001)
+        ensure("built ${n}: no joint but the filters", jointed == 0 && physics_world.get_counters(world_b).joint_count == b.filter_joint_count)
+        ensure("built ${n}: with the same ranges", same_ranges(a, b))
+        ensure("built ${n}: its limbs meet each other", dynamics.articulation_self_collision(world_b, b.articulation_index))
+        g_past = 0.0
+        g_light = 0.0
+        g_apart = 0.0
+        measure(b)
+        ensure("built ${n}: inside its ranges at rest (${g_past} and ${g_light} rad, ${g_apart} m)", g_past < 0.001 && g_light < 0.001 && g_apart < 0.00001)
+        drop_figure(a)
+        drop_figure(b)
+        ensure("built ${n}: destroyed, nothing left but the ground", physics_world.get_counters(world_b).body_count == 1 && physics_world.get_counters(world_b).joint_count == 0)
+        n = n + 1
+    }
+    dynamics.destroy_world(world_a)
+    dynamics.destroy_world(world_b)
+}
+
+// From a metre up onto flat ground, with the flags none, all, and all but
+// the twist.
+test_fall_and_sleep() {
+    n = 0
+    while n < 3 {
+        flags = 0
+        if n == 1 { flags = 31 }
+        if n == 2 { flags = 63 }
+        world_id = flat_world()
+        h = figure(flags, true)
+        human.create_human(h, world_id, math.vec3(0.5, 1.0, 0.3), 5.0, 1.0, 0.7, 1, null)
+        g_past = 0.0
+        g_light = 0.0
+        g_apart = 0.0
+        slept = 0
+        s = 0
+        while s < 900 && slept == 0 {
+            physics_world.step(world_id, STEP, 4)
+            measure(h)
+            s = s + 1
+            if physics_world.get_awake_body_count(world_id) == 0 { slept = s }
+        }
+        ensure("fall ${flags}: it slept (step ${slept})", slept > 0)
+        ensure("fall ${flags}: inside its ranges all the way (${g_past} rad)", g_past < 0.05)
+        ensure("fall ${flags}: its feet and hands past theirs for the landing alone (${g_light} rad)", g_light < 0.8)
+        g_light = 0.0
+        measure(h)
+        ensure("fall ${flags}: and inside them at rest (${g_light} rad)", g_light < 0.02)
+        ensure("fall ${flags}: its joints closed (${g_apart} m)", g_apart < 0.00001)
+        lowest = 100.0
+        highest = 0.0 - 100.0
+        i = 0
+        while i < h.bone_count {
+            if human.human_has_bone(h, i) {
+                y = dynamics.body_get_world_center(body_of(h, i)).y
+                lowest = math.min_float(lowest, y)
+                highest = math.max_float(highest, y)
+            }
+            i = i + 1
+        }
+        ensure("fall ${flags}: it lies on the ground (${lowest}, ${highest})", lowest > 0.0 && highest < 0.8)
+        drop_figure(h)
+        dynamics.destroy_world(world_id)
+        n = n + 1
+    }
+}
+
+// Box3D's human sample, higher: figures on a grid mesh with a torus on it.
+test_high_drops() {
+    height = 30.0
+    while height <= 50.0 {
+        world_id = flat_world()
+        gdef = dynamics.default_body_def()
+        ground = dynamics.create_body(world_id, &gdef)
+        sdef = dynamics.default_shape_def()
+        dynamics.create_mesh_shape(ground, &sdef, g_torus, math.vec3_one())
+        a = figure(0, true)
+        b = figure(0, true)
+        human.create_human(a, world_id, math.vec3(0.0, height, 0.0), 5.0, 1.0, 0.7, 1, null)
+        human.create_human(b, world_id, math.vec3(0.75, height, 0.0), 5.0, 1.0, 0.7, 2, null)
+        slept = false
+        s = 0
+        while s < 1500 && slept == false {
+            physics_world.step(world_id, STEP, 4)
+            s = s + 1
+            slept = physics_world.get_awake_body_count(world_id) == 0
+        }
+        lowest = 100.0
+        i = 0
+        while i < human.BONE_COUNT {
+            lowest = math.min_float(lowest, math.min_float(dynamics.body_get_world_center(body_of(a, i)).y, dynamics.body_get_world_center(body_of(b, i)).y))
+            i = i + 1
+        }
+        ensure("drop ${height}: no bone through the ground (${lowest})", lowest > 0.0)
+        ensure("drop ${height}: both sleep", slept)
+        drop_figure(a)
+        drop_figure(b)
+        dynamics.destroy_world(world_id)
+        height = height + 5.0
+    }
+}
+
+// A jointed figure's pose and motion in its fall, given to an articulated
+// one: the handover from an animation.
+test_pose_and_velocities() {
+    world_a = flat_world()
+    world_b = flat_world()
+    a = figure(63, false)
+    b = figure(63, true)
+    human.create_human(a, world_a, math.vec3(0.0, 3.0, 0.0), 5.0, 1.0, 0.7, 1, null)
+    human.create_human(b, world_b, math.vec3(5.0, 3.0, 5.0), 5.0, 1.0, 0.7, 1, null)
+    human.human_apply_angular_impulse(a, math.vec3(8.0, 5.0, 12.0))
+    steps(world_a, 30)
+    poses = basics.alloc(a.bone_count * sizeof(Transform)) as Transform[]
+    linear = basics.alloc(a.bone_count * sizeof(Vec3)) as Vec3[]
+    angular = basics.alloc(a.bone_count * sizeof(Vec3)) as Vec3[]
+    i = 0
+    while i < a.bone_count {
+        if human.human_has_bone(a, i) {
+            poses[i] = dynamics.body_get_transform(body_of(a, i))
+            linear[i] = dynamics.body_get_linear_velocity(body_of(a, i))
+            angular[i] = dynamics.body_get_angular_velocity(body_of(a, i))
+        }
+        i = i + 1
+    }
+    human.human_set_pose(b, poses as ptr)
+    human.human_set_bone_velocities(b, linear as ptr, angular as ptr)
+    far = 0.0
+    slip = 0.0
+    spin = 0.0
+    i = 0
+    while i < a.bone_count {
+        if human.human_has_bone(a, i) {
+            far = math.max_float(far, math.length(math.sub(poses[i].p, dynamics.body_get_position(body_of(b, i)))))
+            slip = math.max_float(slip, math.length(math.sub(linear[i], dynamics.body_get_linear_velocity(body_of(b, i)))))
+            spin = math.max_float(spin, math.length(math.sub(angular[i], dynamics.body_get_angular_velocity(body_of(b, i)))))
+        }
+        i = i + 1
+    }
+    ensure("pose: the bones are there at once (${far} m)", far < 0.01)
+    ensure("velocities: and move so (${slip} m/s, ${spin} rad/s)", slip < 0.3 && spin < 0.001)
+    // The next step carries it on from there.
+    v = dynamics.body_get_linear_velocity(body_of(b, human.BONE_PELVIS))
+    pelvis = dynamics.body_get_world_center(body_of(b, human.BONE_PELVIS))
+    steps(world_b, 1)
+    moved = math.sub(dynamics.body_get_world_center(body_of(b, human.BONE_PELVIS)), pelvis)
+    ensure("velocities: the step moves it by them (${math.length(math.sub(moved, math.mul_sv(STEP, v)))} m)", math.length(math.sub(moved, math.mul_sv(STEP, v))) < 0.02)
+    human.human_set_velocity(b, math.vec3(1.0, 2.0, 0.0))
+    worst = 0.0
+    i = 0
+    while i < b.bone_count {
+        if human.human_has_bone(b, i) { worst = math.max_float(worst, math.length(math.sub(dynamics.body_get_linear_velocity(body_of(b, i)), math.vec3(1.0, 2.0, 0.0)))) }
+        i = i + 1
+    }
+    ensure("velocity: every bone's (${worst} m/s)", worst < 0.00001)
+    basics.free_bytes(poses as ptr, a.bone_count * sizeof(Transform))
+    basics.free_bytes(linear as ptr, a.bone_count * sizeof(Vec3))
+    basics.free_bytes(angular as ptr, a.bone_count * sizeof(Vec3))
+    drop_figure(a)
+    drop_figure(b)
+    dynamics.destroy_world(world_a)
+    dynamics.destroy_world(world_b)
+}
+
+// The same with hinges, whose bones take only what turns about the hinge.
+test_hinge_velocities() {
+    world_id = flat_world()
+    h = figure(1, true)
+    human.create_human(h, world_id, math.vec3(0.0, 3.0, 0.0), 5.0, 1.0, 0.7, 1, null)
+    linear = basics.alloc(h.bone_count * sizeof(Vec3)) as Vec3[]
+    angular = basics.alloc(h.bone_count * sizeof(Vec3)) as Vec3[]
+    turn = math.vec3(0.3, 1.0, 0.0 - 0.5)
+    i = 0
+    while i < h.bone_count {
+        angular[i] = turn
+        linear[i] = math.vec3(1.0, 0.0, 0.0)
+        i = i + 1
+    }
+    human.human_set_bone_velocities(h, linear as ptr, angular as ptr)
+    worst = 0.0
+    i = 0
+    while i < h.bone_count {
+        worst = math.max_float(worst, math.length(math.sub(dynamics.body_get_angular_velocity(body_of(h, i)), turn)))
+        i = i + 1
+    }
+    ensure("hinges: a figure turning as one turns as one (${worst})", worst < 0.00001)
+    // The forearm asked for a turn no elbow gives: it keeps the hinge's part.
+    angular[human.BONE_LOWER_ARM_L] = math.vec3_zero()
+    human.human_set_bone_velocities(h, linear as ptr, angular as ptr)
+    bone = human.bone_at(h, human.BONE_LOWER_ARM_L)
+    axis = math.rotate_vector(math.mul_quat(dynamics.body_get_rotation(bone.body_id), bone.local_frame_b.q), math.vec3_axis_z())
+    want = math.mul_add(turn, 0.0 - math.dot(axis, turn), axis)
+    got = dynamics.body_get_angular_velocity(bone.body_id)
+    // The calf asked the same, and the foot below it still turns as asked.
+    angular[human.BONE_CALF_L] = math.vec3_zero()
+    human.human_set_bone_velocities(h, linear as ptr, angular as ptr)
+    foot = math.length(math.sub(turn, dynamics.body_get_angular_velocity(body_of(h, human.BONE_FOOT_L))))
+    ensure("hinges: the foot below a knee makes up what the knee gives up (${foot})", foot < 0.00001)
+    ensure("hinges: the forearm gives up what is about the elbow (${math.length(math.sub(want, got))})", math.length(math.sub(want, got)) < 0.00001)
+    basics.free_bytes(linear as ptr, h.bone_count * sizeof(Vec3))
+    basics.free_bytes(angular as ptr, h.bone_count * sizeof(Vec3))
+    drop_figure(h)
+    dynamics.destroy_world(world_id)
+}
+
+test_setters() {
+    world_id = flat_world()
+    h = figure(63, true)
+    human.create_human(h, world_id, math.vec3(0.0, 2.0, 0.0), 5.0, 0.0, 0.7, 1, h as ptr)
+    ensure("setters: the bodies carry the user data", dynamics.body_get_user_data(body_of(h, human.BONE_HAND_L)) == (h as ptr))
+    // Held by the pelvis with no spring and no friction an arm swings; a
+    // stiff spring holds it.
+    human.human_align_spring(h, world_id, dynamics.null_body_id(), 0.0, 0.0)
+    human.human_set_joint_friction_torque(h, 50.0)
+    ensure("setters: the friction torque is kept", h.friction_torque == 50.0)
+    human.human_set_joint_spring_hertz(h, 4.0)
+    human.human_set_joint_damping_ratio(h, 1.0)
+    ensure("setters: the spring is kept", h.spring_hertz == 4.0 && h.spring_damping_ratio == 1.0)
+    human.human_set_bullet(h, true)
+    ensure("setters: every bone a bullet", dynamics.body_is_bullet(body_of(h, human.BONE_CALF_R)) && dynamics.body_is_bullet(body_of(h, human.BONE_HEAD)))
+    human.human_set_joint_spring_hertz(h, 0.0 - 1.0)
+    human.human_set_joint_friction_torque(h, 0.0 - 1.0)
+    ensure("setters: bad values refused", h.spring_hertz == 4.0 && h.friction_torque == 50.0)
+    human.human_apply_angular_impulse(h, math.vec3(0.0, 0.0, 3.0))
+    ensure("kick: the spine spins", math.length(dynamics.body_get_angular_velocity(body_of(h, human.BONE_SPINE_01))) > 0.1)
+    drop_figure(h)
+    dynamics.destroy_world(world_id)
+}
+
+// How far an elbow bent a radian comes back in half a second with no
+// gravity: with a spring of 2 hertz, and with none.
+elbow_after(hertz: float, friction: float) -> float {
+    world_id = flat_world()
+    dynamics.world_set_gravity(dynamics.get_world(world_id.index1 - 1), math.vec3_zero())
+    h = figure(0, true)
+    human.create_human(h, world_id, math.vec3(0.0, 3.0, 0.0), 0.0, 0.0, 1.0, 1, null)
+    human.human_set_joint_spring_hertz(h, hertz)
+    human.human_set_joint_friction_torque(h, friction)
+    a = human.human_articulation(h)
+    elbow = human.bone_at(h, human.BONE_LOWER_ARM_L)
+    middle = 0.5 * (elbow.twist_limit.x + elbow.twist_limit.y)
+    articulation.set_joint_position(a, elbow.link_index, middle)
+    dynamics.articulation_place_bodies(world_id, h.articulation_index)
+    steps(world_id, 30)
+    left = math.abs_float(articulation.get_joint_position(a, elbow.link_index)) / math.abs_float(middle)
+    drop_figure(h)
+    dynamics.destroy_world(world_id)
+    return left
+}
+
+test_spring_and_friction() {
+    sprung = elbow_after(2.0, 0.0)
+    loose = elbow_after(0.0, 0.0)
+    held = elbow_after(2.0, 1000.0)
+    ensure("spring: critically damped at 2 Hz half a second brings an elbow home (${sprung})", sprung < 0.05)
+    ensure("spring: none, and it stays (${loose})", math.abs_float(loose - 1.0) < 0.001)
+    ensure("friction: enough of it holds the spring (${held})", held > 0.9)
+}
+
+test_align_and_anchors() {
+    world_id = flat_world()
+    gdef = dynamics.default_body_def()
+    post = dynamics.create_body(world_id, &gdef)
+    h = figure(0, true)
+    human.create_human(h, world_id, math.vec3(0.0, 0.05, 0.0), 5.0, 1.0, 0.7, 1, null)
+    human.human_align_spring(h, world_id, post, 25.0, 1.0)
+    pelvis = human.bone_at(h, human.BONE_PELVIS)
+    ensure("align: the pelvis got its joint", dynamics.joint_is_valid(pelvis.joint_id))
+    steps(world_id, 240)
+    frame_b = dynamics.joint_get_local_frame_b(pelvis.joint_id)
+    up = math.rotate_vector(dynamics.body_get_rotation(pelvis.body_id), math.rotate_vector(frame_b.q, math.vec3_axis_z()))
+    ensure("align: the pelvis stays upright (${up.y})", up.y > 0.95)
+    human.human_release_align_spring(h)
+    ensure("align: let go", dynamics.joint_is_valid(pelvis.joint_id) == false)
+    drop_figure(h)
+
+    // Motor anchors led two metres along x over two seconds.
+    h = figure(0, true)
+    human.create_human(h, world_id, math.vec3(0.0, 1.0, 0.0), 5.0, 0.0, 0.7, 1, null)
+    human.human_create_motor_anchors(h, world_id)
+    rest = basics.alloc(h.bone_count * sizeof(Transform)) as Transform[]
+    i = 0
+    while i < h.bone_count {
+        rest[i] = dynamics.body_get_transform(body_of(h, i))
+        i = i + 1
+    }
+    k = 1
+    while k <= 120 {
+        i = 0
+        while i < h.bone_count {
+            target = rest[i]
+            target.p.x = target.p.x + 2.0 * (k as float) / 120.0
+            human.human_set_anchor_target(h, i, target, STEP)
+            i = i + 1
+        }
+        steps(world_id, 1)
+        k = k + 1
+    }
+    worst = 0.0
+    i = 0
+    while i < h.bone_count {
+        worst = math.max_float(worst, math.length(math.sub(dynamics.body_get_position(body_of(h, i)), math.add(rest[i].p, math.vec3(2.0, 0.0, 0.0)))))
+        i = i + 1
+    }
+    ensure("anchors: every bone follows its own (${worst} m)", worst < 0.2)
+    human.human_destroy_anchors(h)
+    human.human_create_parallel_anchors(h, world_id)
+    y = dynamics.body_get_position(body_of(h, human.BONE_PELVIS)).y
+    steps(world_id, 20)
+    turned = 0.0
+    i = 0
+    while i < h.bone_count {
+        turned = math.max_float(turned, 1.0 - math.abs_float(math.dot_quat(rest[i].q, dynamics.body_get_rotation(body_of(h, i)))))
+        i = i + 1
+    }
+    ensure("anchors: parallel ones let it fall in its pose (${turned})", dynamics.body_get_position(body_of(h, human.BONE_PELVIS)).y < y - 0.3 && turned < 0.02)
+    basics.free_bytes(rest as ptr, h.bone_count * sizeof(Transform))
+    // Destroyed with its anchors still on it.
+    drop_figure(h)
+    ensure("anchors: destroyed with the figure", physics_world.get_counters(world_id).body_count == 2 && physics_world.get_counters(world_id).joint_count == 0)
+    // A figure whose world went first: the articulation went with it.
+    h = figure(0, true)
+    human.create_human(h, world_id, math.vec3(0.0, 1.0, 0.0), 5.0, 0.0, 0.7, 1, null)
+    dynamics.destroy_world(world_id)
+    ensure("world gone: no articulation left to reach", human.human_articulation(h) == null)
+    human.human_set_velocity(h, math.vec3(0.0, 1.0, 0.0))
+    drop_figure(h)
+}
+
+test_saved_and_recorded() {
+    world_id = flat_world()
+    h = figure(63, true)
+    human.create_human(h, world_id, math.vec3(0.5, 1.0, 0.3), 5.0, 1.0, 0.7, 1, null)
+    steps(world_id, 40)
+    block, size = snapshot.save_world(world_id)
+    wdef = dynamics.default_world_def()
+    copy = snapshot.load_world(&wdef, block, size)
+    ensure("saved: loads", dynamics.world_is_valid(copy))
+    steps(world_id, 60)
+    steps(copy, 60)
+    same = dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1)) == dynamics.hash_world_state(dynamics.get_world(copy.index1 - 1))
+    ensure("saved: both go on to the same bits", same)
+    snapshot.free_snapshot(block, size)
+    dynamics.destroy_world(copy)
+    drop_figure(h)
+
+    r = recording.create_recording()
+    ensure("recorded: started", recording.start_recording(world_id, r))
+    h = figure(63, true)
+    human.create_human(h, world_id, math.vec3(0.5, 1.0, 0.3), 5.0, 1.0, 0.7, 1, null)
+    steps(world_id, 20)
+    human.human_set_velocity(h, math.vec3(1.0, 2.0, 0.0))
+    steps(world_id, 20)
+    human.human_set_joint_spring_hertz(h, 3.0)
+    human.human_create_motor_anchors(h, world_id)
+    steps(world_id, 20)
+    drop_figure(h)
+    steps(world_id, 2)
+    recording.stop_recording(world_id)
+    ensure("recorded: replays without diverging", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 1))
+    recording.destroy_recording(r)
+    dynamics.destroy_world(world_id)
+}
+
+main() {
+    g_grid = mesh.create_grid_mesh(8, 8, 15.0 / 8.0, 0, true)
+    g_torus = mesh.create_torus_mesh(16, 16, 0.25 * 15.0, 1.0)
+    test_built_alike()
+    test_fall_and_sleep()
+    test_high_drops()
+    test_pose_and_velocities()
+    test_hinge_velocities()
+    test_setters()
+    test_spring_and_friction()
+    test_align_and_anchors()
+    test_saved_and_recorded()
+    mesh.destroy_mesh(g_grid)
+    mesh.destroy_mesh(g_torus)
+    if failures > 0 {
+        println("human_articulated: ${failures} of ${checks} checks FAILED")
+        exit(1)
+    }
+    println("human_articulated: ok (${checks} checks)")
+}
