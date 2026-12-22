@@ -494,6 +494,15 @@ at 64 m/s passes it (it was thrown up at 14.8 m/s). A border or
 ridge touched between two vertices is met square to it as well. At the surface's own
 corner the normal leans past both borders as before.
 
+A contact that does not touch yet holds a shape to the plane across the gap as
+it is now. Before an edge lying across a fast body's way that plane leans back
+at it like a wall. So where such a contact with a mesh, height field or
+triangle source leans and would press within the step, the shape is taken along
+its way past the triangle, and the contact is let go if the path clears it by
+more than the plane says (#511): a car's floor 15 mm over the start of a strip
+of road passes it (it was thrown up at 17.9 m/s). An edge that is in the way is
+met as before.
+
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
 material }` in the definition's `cylinders` and `cylinder_count`, the
 cylinder given as a cylinder shape takes it (its caps' centres and its
