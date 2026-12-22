@@ -1228,6 +1228,15 @@ pass that pushes out of overlaps, `velocity_iterations` times in the relax
 pass. The rest of the world keeps its one pass. A change moves the body's
 contacts and joints at once. A body asking for 1 and 1 is the reference's,
 bit for bit. Set the light side (the figure's bones, not the car):
+the heavy side's count repeats its own contacts alone, and what they push
+the light body with goes no further.
+
+An articulation has one count, the most any of its links' bodies asks
+(#477). Each pass goes over the joints on its links, its contacts and its
+joint rows together, as PhysX's articulation iterations do, and the rows
+take `articulation_set_joint_iterations` iterations in each pass (4 by
+default). A 400 kg box dropped on an arm of three 1 kg links pushes them
+51 mm down with one pass and 28 mm with eight.
 
 ```aether
 b = 0
@@ -2235,9 +2244,13 @@ human.destroy_human(&figure)
   apart. Dropped 168 times from 30 to 50 m onto a flat grid mesh at 60 Hz
   with four sub-steps, 53 jointed figures fall through the ground and none of
   the articulated ones; all of those come to rest and sleep.
-  - It costs 8 to 10 times a jointed figure's step, about 0.18 ms for twelve
-    bones, on the main thread (#478). Use it for the few figures that are
-    seen closely or fall hard, not for a crowd.
+  - It costs about 9 times a jointed figure's step, about 0.17 ms for twelve
+    bones. Figures that do not touch are solved on different worker threads,
+    a heap of them on one (#478). Use it for the figures that are seen
+    closely or fall hard.
+  - Its contacts and joints take two passes together a sub-step, with one
+    iteration of the joints' rows in each (`TREE_PASSES`, #477).
+    `body_set_solver_iterations` on every bone changes the passes.
   - Each bone's body is where the jointed figure's is, so code that reads
     bodies is the same. A bone has no `joint_id`: its joint is link
     `bone.link_index` of `human_articulation(&figure)`, with the
@@ -2247,8 +2260,8 @@ human.destroy_human(&figure)
     figure an animation's pose and motion, on either kind of figure.
     `human_set_velocity` also ends its turning and its joints' rates.
   - A foot or a hand caught between the ground and the figure's weight
-    passes its range for a few steps on landing, by up to 0.8 radian over
-    falls of 1 to 6.5 m at four sub-steps (#477). The other joints pass
+    passes its range for a few steps on landing, by up to 0.52 radian over
+    falls of 1 to 6.5 m at four sub-steps (0.45 with four passes, #477). The other joints pass
     theirs by under 0.05 in a fall from a metre, and by at most 0.24 in the
     falls from 30 to 50 m.
 - **Pose drive.** Every joint has a spring toward a target

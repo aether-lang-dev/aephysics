@@ -1934,8 +1934,10 @@ tree_block(sc: *SolverContext, kind: int, index: int) {
         return
     }
     if kind == TREES_WARM_START { contact_solver.warm_start_articulated_contacts(ctx, constraints, base, start, end) }
-    else if kind == TREES_SOLVE { contact_solver.solve_articulated_contacts(ctx, constraints, base, start, end, true) }
-    else if kind == TREES_RELAX { contact_solver.solve_articulated_contacts(ctx, constraints, base, start, end, false) }
+    else if kind == TREES_SOLVE || kind == TREES_RELAX {
+        if ctx.tree_pass == 0 { contact_solver.solve_articulated_contacts(ctx, constraints, base, start, end, kind == TREES_SOLVE) }
+        else { contact_solver.solve_articulated_contacts_again(ctx, constraints, base, start, end, kind == TREES_SOLVE, ctx.tree_pass) }
+    }
     i = group.tree_start
     while i < group.tree_end {
         wa = dynamics.world_articulation_at(w, trees[i])
@@ -1952,7 +1954,9 @@ tree_block(sc: *SolverContext, kind: int, index: int) {
             // A floating tree's momentum projection moved its links'
             // velocities too: the relax pass must see them.
             dynamics.write_articulation_velocities(w, wa)
-        } else { joint_rows(w, wa, h, kind) }
+        } else if kind == TREES_WARM_START || (kind == TREES_SOLVE && wa.position_passes > ctx.tree_pass) || (kind == TREES_RELAX && wa.velocity_passes > ctx.tree_pass) {
+            joint_rows(w, wa, h, kind)
+        }
         i = i + 1
     }
     if kind == TREES_VELOCITIES && ctx.sub_step_index > 0 {
@@ -2024,6 +2028,51 @@ tree_stage(sc: *SolverContext, kind: int, sync: int) -> int {
     index = sc.tree_stage + kind
     execute_main_stage(stage_at(sc.stages, index), sc, sync_bits(sync, index))
     return sync + 1
+}
+
+// The passes of a solve over the groups (#477): the first over everything,
+// each further one over what asks for it, the joints on links first as in
+// the first pass. A pass's impulses reach a tree's contacts and its joint
+// rows in turn, where the rows' own iterations leave the contacts be.
+solve_trees(sc: *SolverContext, kind: int, sync: int, passes: int) -> int {
+    ctx = sc.ctx
+    pass = 0
+    while pass < passes {
+        ctx.tree_pass = pass   // before the stage starts the workers
+        if pass > 0 { joint_solver.solve_articulated_joints_again(ctx, dynamics.graph_color(ctx.world, dynamics.OVERFLOW_INDEX), kind == TREES_SOLVE, pass) }
+        sync = tree_stage(sc, kind, sync)
+        pass = pass + 1
+    }
+    ctx.tree_pass = 0
+    return sync
+}
+
+// The most passes a tree, or a body in a contact or joint with one, asks.
+tree_passes(ctx: *StepContext, plan: *TreePlan, overflow: *GraphColor, linked: int, use_bias: bool) -> int {
+    w = ctx.world
+    if plan.group_count == 0 { return 1 }
+    most = 1
+    trees = plan.trees as int[]
+    i = 0
+    while i < group_at(plan.groups, plan.group_count - 1).tree_end {
+        wa = dynamics.world_articulation_at(w, trees[i])
+        if use_bias { most = math.max_int(most, wa.position_passes) } else { most = math.max_int(most, wa.velocity_passes) }
+        i = i + 1
+    }
+    i = linked
+    while i < overflow.contact_constraint_count {
+        c = contact_solver.contact_constraint_at(overflow.contact_constraints, i).contact
+        most = math.max_int(most, dynamics.link_pair_passes(w, c.edge_a.body_id, c.edge_b.body_id, use_bias))
+        i = i + 1
+    }
+    if w.articulated_joints.count == 0 { return most }
+    i = 0
+    while i < overflow.joint_sims.count {
+        sim = dynamics.joint_sim_at(&overflow.joint_sims, i)
+        if dynamics.joint_on_link(w, sim) { most = math.max_int(most, dynamics.link_pair_passes(w, sim.body_id_a, sim.body_id_b, use_bias)) }
+        i = i + 1
+    }
+    return most
 }
 
 // --- per-body solver iterations (#383) ---------------------------------------------------------------------
@@ -2135,6 +2184,8 @@ orchestrate(sc: *SolverContext) {
     iterated = overflow_iterations(w, overflow, linked)
     position_passes = iterated & 255
     velocity_passes = (iterated >> 8) & 255
+    tree_position_passes = tree_passes(ctx, sc.trees, overflow, linked, true)
+    tree_velocity_passes = tree_passes(ctx, sc.trees, overflow, linked, false)
     profile.prepare_constraints = profile.prepare_constraints + lap(&ticks)
 
     sub = 0
@@ -2164,7 +2215,7 @@ orchestrate(sc: *SolverContext) {
         joint_solver.solve_overflow_joints(ctx, overflow, true, &tc0.joint_state_bits)
         contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, true)
         if position_passes > 1 { solve_overflow_again(ctx, overflow, linked, position_passes, true) }
-        tree_sync = tree_stage(sc, TREES_SOLVE, tree_sync)
+        tree_sync = solve_trees(sc, TREES_SOLVE, tree_sync, tree_position_passes)
         c = 0
         while c < active {
             execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(graph_sync, iteration_stage))
@@ -2184,7 +2235,7 @@ orchestrate(sc: *SolverContext) {
         joint_solver.solve_overflow_joints(ctx, overflow, false, &tc0.joint_state_bits)
         contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, false)
         if velocity_passes > 1 { solve_overflow_again(ctx, overflow, linked, velocity_passes, false) }
-        tree_sync = tree_stage(sc, TREES_RELAX, tree_sync)
+        tree_sync = solve_trees(sc, TREES_RELAX, tree_sync, tree_velocity_passes)
         c = 0
         while c < active {
             execute_main_stage(stage_at(stages, iteration_stage), sc, sync_bits(graph_sync, iteration_stage))
