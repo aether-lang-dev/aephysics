@@ -4937,3 +4937,26 @@ of 11):
 
 The heap, with many contacts a figure, costs 6% more: two passes over the
 contacts are more than the three iterations of the rows saved.
+
+## Shapes in a mesh's box with no triangle near (2026-12-22, #489)
+
+A hull inside the box of a mesh that spans the track has a contact with it,
+and 24 cars of 101 hulls over nine such meshes have 21,816. The mesh's
+cache already knew that no triangle was near (#388, #406), but the collide
+pass read both bodies, composed their relative pose and kept it before
+asking. On a fixed, unrotated mesh it now asks first: two box tests.
+
+bench/circuit_cars.ae, HZ=120 MESHES=9 STEPS=300 SPEED=60, on every core
+(throttling off), ms per step, median of 9 runs taken in turn, before and
+after, the same hash for a scene in every run:
+
+| cars, parts | contacts | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|---|
+| 24, 100 | 21,816 | 1.909, 1.728 | 1.008, 0.891 | 0.607, 0.545 | 0.457, 0.417 | 0.410, 0.404 |
+| 24, 36 | 7,992 | 0.702, 0.616 | 0.421, 0.375 | 0.318, 0.272 | 0.256, 0.237 | 0.247, 0.238 |
+| 8, 36 | 2,664 | 0.267, 0.237 | 0.201, 0.181 | 0.160, 0.149 | 0.153, 0.149 | 0.182, 0.178 |
+
+An articulation's links, and a world with kinematic or travel speculation,
+whose contacts may reach farther, keep the whole pass. Fewer meshes save more
+than this does: one mesh with a material per triangle has one contact a
+hull where nine meshes have nine.
