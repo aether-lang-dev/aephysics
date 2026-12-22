@@ -3527,6 +3527,13 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   field pair is recycled only within a linear slop, the overlap the solver
   allows. PhysX keeps no manifold for these: its persistent-manifold table
   sends mesh against mesh to the same contactMeshMesh, sampled every step.
+- **Rolling resistance by its law.** `rolling_resistance` is the tangent of
+  the slope a ball just stands on, whatever its mass and radius. Box3D's
+  limit has a tolerance of 0.0003 N m s, so a ball of 100 g never rolls on
+  any slope once it has some, and between a ball and a box its lever is a
+  quarter of the box's inner radius when that is larger, so a thick floor
+  held a ball harder than a thin one. Here the limit has no tolerance and
+  the lever is the round shape's; two boxes keep Box3D's quarter.
 - **A material changed under a body at rest.** Box3D's recycled contact
   keeps the friction, restitution, rolling resistance and belt speed it was
   made with, so a new material waits until the body moves: a belt switched
