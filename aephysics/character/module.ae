@@ -23,7 +23,7 @@ import aephysics.dynamics
 import aephysics.physics_world
 
 exports (
-    Character, CharacterMove, character, move,
+    Character, CharacterMove, character, move, add_body, follow,
     HIT_SIDES, HIT_ABOVE, HIT_BELOW
 )
 
@@ -33,6 +33,7 @@ const HIT_ABOVE = 2
 const HIT_BELOW = 4
 
 const MAX_PLANES = 64
+const MAX_PUSHES = 16
 const SLIDE_PASSES = 6
 const PLANE_PASSES = 24
 const SMALL = 1.0e-5
@@ -68,6 +69,7 @@ struct Character {
 struct CharacterMove {
     hits: int               // HIT_ flags
     moved: Vec3             // from where it was, the ground's own motion in
+    turned: Quat            // how the ground turned under it: for its facing
     passes: int             // slides taken, for diagnostics
 }
 
@@ -86,7 +88,12 @@ struct Touch {
     offset: float           // dot(normal, delta) stays over it
     pushed: float
     walkable: bool
+}
+
+// A shape the character walks into, by the plane most in its way.
+struct Push {
     shape_id: ShapeId
+    normal: Vec3
     point: Vec3
 }
 
@@ -99,6 +106,12 @@ struct Work {
     reach: float
     hits: int
     passes: int
+    dt: float
+    pushes: bool            // the next touches found are pushed
+    wanted: Vec3
+    found: ptr              // Push[MAX_PUSHES]
+    push_count: int
+    turned: Quat
 }
 
 own_shape(c: *Character, id: ShapeId) -> bool {
@@ -112,11 +125,23 @@ touch_visitor(id: ShapeId, planes: PlaneResult[], count: int, context: ptr) -> b
     c = k.c
     if own_shape(c, id) { return true }
     touches = k.touches as Touch[]
+    most = 0.0
     i = 0
     while i < count && k.count < MAX_PLANES {
         n = planes[i].plane.normal
+        gap = k.reach - planes[i].plane.offset
+        // In the way of its next step, and past what it slides along.
+        if k.pushes && gap + math.dot(n, k.wanted) < c.skin && math.dot(n, k.wanted) < most && k.push_count < MAX_PUSHES {
+            most = math.dot(n, k.wanted)
+            found = k.found as Push[]
+            found[k.push_count] = Push { shape_id: id, normal: n, point: planes[i].point }
+        }
+        if gap > 2.0 * c.skin {
+            i = i + 1
+            continue
+        }
         rise = math.dot(n, c.up)
-        t = Touch { normal: n, way: n, offset: planes[i].plane.offset - k.reach + c.skin, pushed: 0.0, walkable: rise >= c.least_ground, shape_id: id, point: planes[i].point }
+        t = Touch { normal: n, way: n, offset: c.skin - gap, pushed: 0.0, walkable: rise >= c.least_ground }
         if t.walkable {
             // Ground lifts it and takes none of its way.
             t.way = math.mul_sv(1.0 / rise, c.up)
@@ -129,6 +154,7 @@ touch_visitor(id: ShapeId, planes: PlaneResult[], count: int, context: ptr) -> b
         k.count = k.count + 1
         i = i + 1
     }
+    if most < 0.0 { k.push_count = k.push_count + 1 }
     return true
 }
 
@@ -137,6 +163,7 @@ find_touches(k: *Work, p: Vec3) {
     axis = math.mul_sv(c.half_height, c.up)
     k.count = 0
     k.reach = 2.0 * c.skin
+    if k.pushes { k.reach = k.reach + math.length(k.wanted) }
     physics_world.collide_mover(k.world, p, Capsule { center1: math.neg(axis), center2: axis, radius: c.radius + k.reach }, c.filter, touch_visitor, k as ptr)
 }
 
@@ -213,6 +240,16 @@ slide(k: *Work, from: Vec3, wanted: Vec3) -> Vec3 {
             }
             i = i + 1
         }
+        // Once a move, and after the query: a push changes the world.
+        if k.pushes {
+            k.pushes = false
+            found = k.found as Push[]
+            i = 0
+            while i < k.push_count {
+                push(k, found[i])
+                i = i + 1
+            }
+        }
         k.passes = k.passes + 1
         pass = pass + 1
         if math.length_squared(delta) < SMALL * SMALL { break }
@@ -226,6 +263,18 @@ slide(k: *Work, from: Vec3, wanted: Vec3) -> Vec3 {
         target = math.add(p, math.sub(target, p))
     }
     return p
+}
+
+// A dynamic body in its way pushed: towards the speed it walks into it with,
+// by no more than its force gives in the time.
+push(k: *Work, p: Push) {
+    body = dynamics.shape_get_body(p.shape_id)
+    if dynamics.body_get_type(body) != dynamics.BODY_DYNAMIC { return }
+    along = math.neg(p.normal)
+    speed = math.dot(k.wanted, along) / k.dt - math.dot(dynamics.body_get_world_point_velocity(body, p.point), along)
+    if speed <= 0.0 { return }
+    impulse = math.min_float(speed * dynamics.body_get_mass(body), k.c.push_force * k.dt)
+    dynamics.body_apply_linear_impulse(body, math.mul_sv(impulse, along), p.point, true)
 }
 
 // --- the ground ------------------------------------------------------------------------------
@@ -280,8 +329,9 @@ stand(k: *Work, l: Landing) {
 // and jumps in it.
 move(world: WorldId, c: *Character, displacement: Vec3, dt: float) -> CharacterMove {
     start = c.position
-    block = basics.alloc(MAX_PLANES * sizeof(Touch))
-    k = Work { world: world, c: c, touches: block, count: 0, reach: 0.0, hits: 0, passes: 0 }
+    bytes = MAX_PLANES * sizeof(Touch) + MAX_PUSHES * sizeof(Push)
+    block = basics.alloc(bytes)
+    k = Work { world: world, c: c, touches: block, count: 0, reach: 0.0, hits: 0, passes: 0, dt: dt, pushes: false, wanted: displacement, found: block + MAX_PLANES * sizeof(Touch), push_count: 0, turned: math.quat_identity() }
     ride(&k, dt)
 
     rise = math.dot(displacement, c.up)
@@ -289,6 +339,7 @@ move(world: WorldId, c: *Character, displacement: Vec3, dt: float) -> CharacterM
     was_grounded = c.grounded && rise <= 0.0
     c.grounded = false
     from = c.position
+    k.pushes = c.push_force > 0.0 && dt > 0.0
     if was_grounded {
         c.position = slide(&k, from, level)
         climb(&k, from, level)
@@ -302,8 +353,8 @@ move(world: WorldId, c: *Character, displacement: Vec3, dt: float) -> CharacterM
         }
     }
     if c.grounded { k.hits = k.hits | HIT_BELOW }
-    basics.free_bytes(block, MAX_PLANES * sizeof(Touch))
-    return CharacterMove { hits: k.hits, moved: math.sub(c.position, start), passes: k.passes }
+    basics.free_bytes(block, bytes)
+    return CharacterMove { hits: k.hits, moved: math.sub(c.position, start), turned: k.turned, passes: k.passes }
 }
 
 // Stopped short of the way it was to go, over a step: up, along and down
@@ -344,9 +395,32 @@ ride(k: *Work, dt: float) {
     }
     body = dynamics.shape_get_body(c.ground)
     if dynamics.body_get_type(body) == dynamics.BODY_STATIC { return }
-    now = dynamics.body_get_world_point(body, c.ground_point)
+    t = dynamics.body_get_transform(body)
+    k.turned = math.mul_quat(t.q, math.conjugate(c.ground_turn))
+    now = math.transform_point(t, c.ground_point)
     carried = math.sub(now, c.ground_place)
     if math.length_squared(carried) < SMALL * SMALL { return }
     c.position = slide(k, c.position, carried)
     if dt > 0.0 { c.ground_velocity = math.mul_sv(1.0 / dt, carried) }
+}
+
+// --- in the world ----------------------------------------------------------------------------
+
+// A kinematic body that stands for it, for the world and other characters
+// to meet: `follow` it after each move.
+add_body(world: WorldId, c: *Character) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_KINEMATIC
+    bdef.position = c.position
+    c.body = dynamics.create_body(world, &bdef)
+    sdef = dynamics.default_shape_def()
+    axis = math.mul_sv(c.half_height, c.up)
+    dynamics.create_capsule_shape(c.body, &sdef, Capsule { center1: math.neg(axis), center2: axis, radius: c.radius })
+    return c.body
+}
+
+// Its body sent where it is, to arrive with the next step of `dt`.
+follow(c: *Character, dt: float) {
+    if c.body.index1 == 0 { return }
+    dynamics.body_set_target_transform(c.body, Transform { p: c.position, q: math.quat_identity() }, dt, true)
 }
