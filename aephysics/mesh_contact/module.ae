@@ -667,10 +667,43 @@ surface_triangle(mesh_shape: *Shape, triangle_index: int) -> Triangle {
     return height_field.get_height_field_triangle(mesh_shape.height_field, triangle_index)
 }
 
+// A contact's triangle: read already, or past what is kept.
+triangle_at(near: Triangle[], mesh_shape: *Shape, index: int, triangle_index: int) -> Triangle {
+    if index < MAX_NEAR { return near[index] }
+    return surface_triangle(mesh_shape, triangle_index)
+}
+
 // A lean of the normal along the surface this small is left (a sine).
 const LEAN_TOLERANCE = 0.01
 const MAX_RING = 32
 const MAX_NEAR = 64
+
+// Whether a manifold leans past the corner along an edge of its triangle
+// that it touches between its ends: its deepest point on the edge, and every point off the corner, by the slop.
+// `away` runs to the corner (in the mesh's frame) from the edge's other end.
+touched_between(m: *LocalManifold, relative: Matrix3, offset: Vec3, corner: Vec3, away: Vec3) -> bool {
+    along = math.mul_mv(relative, away)
+    from = math.add(math.mul_mv(relative, corner), offset)
+    length_sq = math.length_squared(along)
+    lean = math.dot(m.normal, along)
+    if lean <= 0.0 || lean * lean <= LEAN_TOLERANCE * LEAN_TOLERANCE * length_sq { return false }
+    slop_sq = math.LINEAR_SLOP * math.LINEAR_SLOP
+    deepest = math.MAX_FLOAT
+    apart = 0.0
+    i = 0
+    while i < m.point_count {
+        p = manifold.point(m, i)
+        on_triangle = math.sub(math.mul_sub(p.point, p.separation, m.normal), from)
+        back = 0.0 - math.dot(on_triangle, along)
+        if back <= 0.0 || back * back < slop_sq * length_sq { return false }
+        if p.separation < deepest {
+            deepest = p.separation
+            apart = math.length_squared(on_triangle) * length_sq - back * back
+        }
+        i = i + 1
+    }
+    return apart < slop_sq * length_sq
+}
 
 // A manifold's normal held to the surface around the vertex it presses on
 // (#498). The triangle alone allows a normal at its corner to lean past it,
@@ -686,8 +719,9 @@ const MAX_NEAR = 64
 // over them: that much is allowed. The points
 // stay, their separations taken along the new normal: measured from the
 // vertex's plane they would read too deep where the surface curves away.
+// Answers how many of the contact's triangles are read (`ready` for the next).
 // Inside a flat area flat_feature does the same from the edges' flags.
-hold_to_surface(m: *LocalManifold, cache: *MeshContactCache, mesh_shape: *Shape, triangle: Triangle, relative: Matrix3, ready: bool) {
+hold_to_surface(m: *LocalManifold, cache: *MeshContactCache, mesh_shape: *Shape, triangle: Triangle, relative: Matrix3, offset: Vec3, ready: int) -> int {
     // The vertex farthest along the normal, in the mesh's frame.
     normal = math.mul_mv(math.transpose(relative), m.normal)
     d1 = math.dot(normal, triangle.v1)
@@ -695,32 +729,59 @@ hold_to_surface(m: *LocalManifold, cache: *MeshContactCache, mesh_shape: *Shape,
     d3 = math.dot(normal, triangle.v3)
     corner = triangle.v1
     vertex = triangle.i1
+    high = d1
     if d2 > d1 && d2 >= d3 {
         corner = triangle.v2
         vertex = triangle.i2
+        high = d2
     } else if d3 > d1 {
         corner = triangle.v3
         vertex = triangle.i3
+        high = d3
     }
     up = math.make_normal_from_points(triangle.v1, triangle.v2, triangle.v3)
     // The contact's triangles, read once for all its manifolds.
     near = near_triangles() as Triangle[]
-    i = 0
-    while ready == false && i < cache.count && i < MAX_NEAR {
-        near[i] = surface_triangle(mesh_shape, ((cache.triangles + i * sizeof(TriangleCache)) as *TriangleCache).triangle_index)
-        i = i + 1
+    read = ready
+    while read < cache.count && read < MAX_NEAR {
+        near[read] = surface_triangle(mesh_shape, ((cache.triangles + read * sizeof(TriangleCache)) as *TriangleCache).triangle_index)
+        read = read + 1
     }
+    // Touched between an edge's ends, the edge runs on past the vertex, and
+    // the triangle beyond may lie out of the contact's reach.
     ring = ring_edges() as Vec3[]
     count = 0
+    away = math.vec3_zero()
+    if (triangle.flags & FLAT_EDGE1) != FLAT_EDGE1 && (vertex == triangle.i1 || vertex == triangle.i2) {
+        away = math.sub(corner, triangle.v1)
+        if vertex == triangle.i1 { away = math.sub(corner, triangle.v2) }
+        if touched_between(m, relative, offset, corner, away) { ring[count] = math.normalize(away); count = count + 1 }
+    }
+    if (triangle.flags & FLAT_EDGE2) != FLAT_EDGE2 && (vertex == triangle.i2 || vertex == triangle.i3) {
+        away = math.sub(corner, triangle.v2)
+        if vertex == triangle.i2 { away = math.sub(corner, triangle.v3) }
+        if touched_between(m, relative, offset, corner, away) { ring[count] = math.normalize(away); count = count + 1 }
+    }
+    if (triangle.flags & FLAT_EDGE3) != FLAT_EDGE3 && (vertex == triangle.i3 || vertex == triangle.i1) {
+        away = math.sub(corner, triangle.v3)
+        if vertex == triangle.i3 { away = math.sub(corner, triangle.v1) }
+        if touched_between(m, relative, offset, corner, away) { ring[count] = math.normalize(away); count = count + 1 }
+    }
+    high = high + 0.0001
+    // Most lean over nothing: a look at the vertex's edges tells.
+    over = count > 0
+    i = 0
+    while i < cache.count && i < MAX_NEAR && over == false {
+        if near[i].i1 == vertex || near[i].i2 == vertex || near[i].i3 == vertex {
+            over = math.dot(normal, near[i].v1) > high || math.dot(normal, near[i].v2) > high || math.dot(normal, near[i].v3) > high
+        }
+        i = i + 1
+    }
+    if over == false && cache.count <= MAX_NEAR { return read }
     leans = false
     i = 0
     while i < cache.count && count + 2 <= MAX_RING {
-        other = triangle
-        if i < MAX_NEAR {
-            other = near[i]
-        } else {
-            other = surface_triangle(mesh_shape, ((cache.triangles + i * sizeof(TriangleCache)) as *TriangleCache).triangle_index)
-        }
+        other = triangle_at(near, mesh_shape, i, ((cache.triangles + i * sizeof(TriangleCache)) as *TriangleCache).triangle_index)
         if (other.i1 == vertex || other.i2 == vertex || other.i3 == vertex) &&
            math.dot(up, math.make_normal_from_points(other.v1, other.v2, other.v3)) > triangle_manifold.FLAT_COS {
             if other.i1 != vertex { ring[count] = math.normalize(math.sub(other.v1, corner)); count = count + 1 }
@@ -754,7 +815,7 @@ hold_to_surface(m: *LocalManifold, cache: *MeshContactCache, mesh_shape: *Shape,
         held = math.mul_sv(1.0 / length, held)
         tries = tries + 1
     }
-    if leans == false { return }
+    if leans == false { return read }
     shrink = math.dot(normal, held)
     m.normal = math.mul_mv(relative, held)
     i = 0
@@ -764,6 +825,7 @@ hold_to_surface(m: *LocalManifold, cache: *MeshContactCache, mesh_shape: *Shape,
         manifold.set_manifold_point(m, i, p)
         i = i + 1
     }
+    return read
 }
 
 // The clusters of a convex shape (a sphere, capsule, hull or cylinder, with its
@@ -796,7 +858,8 @@ compute_mesh_manifolds(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Trans
     // From the mesh's frame into the convex shape's.
     transform_a_to_b = math.inv_mul_transforms(xf_b, xf_a)
     relative = math.make_matrix_from_quat(transform_a_to_b.q)
-    near_ready = false
+    near = near_triangles() as Triangle[]
+    near_ready = 0
     linear_slop = math.LINEAR_SLOP
 
     point_capacity_total = MAX_POINTS_PER_TRIANGLE * triangle_count
@@ -812,7 +875,11 @@ compute_mesh_manifolds(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Trans
     while index < triangle_count && total_point_count + 3 < point_capacity_total {
         tc = (cache.triangles + index * sizeof(TriangleCache)) as *TriangleCache
         triangle_index = tc.triangle_index
-        triangle = surface_triangle(mesh_shape, triangle_index)
+        if index >= near_ready && index < MAX_NEAR {
+            near[index] = surface_triangle(mesh_shape, triangle_index)
+            near_ready = index + 1
+        }
+        triangle = triangle_at(near, mesh_shape, index, triangle_index)
         // Its edges along another static surface's (#412).
         seam = 0
         if mesh_shape.seams != null {
@@ -859,9 +926,8 @@ compute_mesh_manifolds(cache: *MeshContactCache, mesh_shape: *Shape, xf_a: Trans
 
         // At a border the normal is held to the surface that runs on (#498).
         if m.point_count > 0 && m.feature != FEATURE_TRIANGLE_FACE && (triangle.flags & ALL_FLAT_EDGES) != ALL_FLAT_EDGES &&
-           kind_b != KIND_SPHERE && kind_b != KIND_CAPSULE {
-            hold_to_surface(m, cache, mesh_shape, triangle, relative, near_ready)
-            near_ready = true
+           kind_b != KIND_SPHERE {
+            near_ready = hold_to_surface(m, cache, mesh_shape, triangle, relative, transform_a_to_b.p, near_ready)
         }
         point_count = m.point_count
         if point_count > 0 {

@@ -483,11 +483,12 @@ again while the static surfaces stay as they are.
 `physics_world.enable_mesh_seams(world_id, flag)` turns it on or off on a
 live world; kinematic and moving meshes are never matched.
 
-A hull or rounded shape that presses on a vertex of a mesh, height field or
+A hull, capsule or rounded shape that presses on a vertex of a mesh, height field or
 triangle source is met by the surface around that vertex, not by one triangle
 alone (#498). Where a border runs straight on through a vertex, the normal
 stays square to it, so a car's floor sliding along the edge of a lower verge
-at 64 m/s passes it (it was thrown up at 14.8 m/s). At the surface's own
+at 64 m/s passes it (it was thrown up at 14.8 m/s). A border or
+ridge touched between two vertices is met square to it as well. At the surface's own
 corner the normal leans past both borders as before.
 
 **A compound's cylinders (#306).** `CompoundCylinderDef { cylinder,
