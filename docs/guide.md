@@ -3093,7 +3093,10 @@ again moves it there over the next step; `unpin(k, i)` lets go.
 `tie(k, i, body, at)` holds it to a point of a body, given in the body's
 frame: a flag to a moving pole, a banner under a crane's hook, a sheet
 between two crates. A dynamic body bears what it pulls with. `untie(k, i)`
-lets go, and so does destroying the body.
+lets go, and so does destroying the body. `tie_force(k, i)` is what a tie
+pulled its vertex with over the last step, in N, and
+`set_tie_strength(k, i, most)` lets it break by more than `most`: a net torn
+off its posts. `is_tied(k, i)` tells.
 
 **Bodies.** `step_in` steps the cloth just before the world's step of the
 same length, in the world's gravity. What it gives a dynamic body is a force
