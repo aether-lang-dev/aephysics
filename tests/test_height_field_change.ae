@@ -1,0 +1,386 @@
+// A height field changed in place (#497, PhysX's modifySamples): the field
+// after a change is the one made from the new heights, bit for bit, for
+// rectangles anywhere, over its borders and its holes. In a world, a crater
+// under a sleeping crate wakes it and it falls in, while a crate farther off
+// sleeps on; the caller's block and another shape's stay as they were; a
+// hole lets a crate through and a filled one holds it; ground raised into a
+// room a hovering ball's contact had proven empty meets the ball; a
+// recording of it all replays, and a snapshot goes on as the world did; a
+// contact whose box reaches a wall raised ahead of its ball asks again.
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.shape
+import aephysics.height_field
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.recording
+import aephysics.snapshot
+
+extern exit(code: int)
+extern sin(x: float) -> float
+extern memcmp(a: ptr, b: ptr, size: int) -> int
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("height_field_change: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const NX = 41
+const NZ = 33
+const CELLS = 1280           // (NX - 1) * (NZ - 1)
+
+var g_seed: long = 12345
+
+random(n: int) -> int {
+    g_seed = (g_seed * 1103515245 + 12345) & 0x7fffffff
+    return ((g_seed >> 8) % (n as long)) as int
+}
+
+new_field(heights: ptr, materials: ptr) -> *HeightFieldData {
+    def = height_field.height_field_def()
+    def.heights = heights
+    def.material_indices = materials
+    def.scale = math.vec3(0.5, 1.0, 0.5)
+    def.count_x = NX
+    def.count_z = NZ
+    def.global_minimum_height = 0.0 - 4.0
+    def.global_maximum_height = 4.0
+    return height_field.create_height_field(&def)
+}
+
+// --- the field alone ------------------------------------------------------------------------
+
+test_same_as_new() {
+    heights_block = basics.alloc(NX * NZ * 8)
+    heights = heights_block as float[]
+    materials_block = basics.alloc(CELLS * 4)
+    materials = materials_block as int[]
+    i = 0
+    while i < NX * NZ {
+        heights[i] = 0.5 * sin(0.3 * (i as float))
+        i = i + 1
+    }
+    i = 0
+    while i < CELLS {
+        materials[i] = random(3)
+        if random(12) == 0 { materials[i] = height_field.HEIGHT_FIELD_HOLE }
+        i = i + 1
+    }
+    field = new_field(heights_block, materials_block)
+    patch_block = basics.alloc(20 * 20 * 8)
+    patch = patch_block as float[]
+    cells_block = basics.alloc(20 * 20 * 4)
+    cells = cells_block as int[]
+    wrong = 0
+    unbounded = 0
+    n = 0
+    while n < 200 {
+        count_x = 1 + random(12)
+        count_z = 1 + random(12)
+        first_x = random(NX + 10) - 8
+        first_z = random(NZ + 10) - 8
+        with_heights = random(5) != 0
+        with_cells = random(2) == 0
+        k = 0
+        while k < count_x * count_z {
+            // Now and then past the field's range, and held to it.
+            patch[k] = 0.01 * ((random(900) - 450) as float)
+            if random(3) == 0 { patch[k] = 0.0 }
+            cells[k] = random(3)
+            if random(6) == 0 { cells[k] = height_field.HEIGHT_FIELD_HOLE }
+            k = k + 1
+        }
+        z = 0
+        while z < count_z {
+            x = 0
+            while x < count_x {
+                fx = first_x + x
+                fz = first_z + z
+                if with_heights && fx >= 0 && fx < NX && fz >= 0 && fz < NZ { heights[fz * NX + fx] = patch[z * count_x + x] }
+                if with_cells && x < count_x - 1 && z < count_z - 1 && fx >= 0 && fx < NX - 1 && fz >= 0 && fz < NZ - 1 {
+                    materials[fz * (NX - 1) + fx] = cells[z * (count_x - 1) + x]
+                }
+                x = x + 1
+            }
+            z = z + 1
+        }
+        given_heights = null as ptr
+        if with_heights { given_heights = patch_block }
+        given_cells = null as ptr
+        if with_cells { given_cells = cells_block }
+        height_field.change_height_field(field, first_x, first_z, count_x, count_z, given_heights, given_cells)
+        fresh = new_field(heights_block, materials_block)
+        // The bounds only grow, and the hash is a new field's alone.
+        if field.aabb.lower.y > fresh.aabb.lower.y || field.aabb.upper.y < fresh.aabb.upper.y { unbounded = unbounded + 1 }
+        fresh.aabb = field.aabb
+        fresh.hash = field.hash
+        if memcmp(field as ptr, fresh as ptr, field.byte_count) != 0 { wrong = wrong + 1 }
+        height_field.destroy_height_field(fresh)
+        n = n + 1
+    }
+    ensure("200 changes, each the field made anew, bit for bit (${wrong} differ)", wrong == 0)
+    ensure("and inside its bounds (${unbounded} not)", unbounded == 0)
+    // Refused whole.
+    copy = height_field.copy_height_field(field)
+    zero = 0.0
+    patch[0] = 1.0
+    patch[1] = zero / zero
+    change = height_field.change_height_field(field, 3, 3, 2, 1, patch_block, null)
+    ensure("a height that is not a number is refused", change.ok == false && memcmp(field as ptr, copy as ptr, field.byte_count) == 0)
+    change = height_field.change_height_field(field, NX, 3, 2, 1, cells_block, null)
+    ensure("so is a rectangle off the field", change.ok == false && memcmp(field as ptr, copy as ptr, field.byte_count) == 0)
+    height_field.destroy_height_field(copy)
+    height_field.destroy_height_field(field)
+    basics.free_bytes(heights_block, NX * NZ * 8)
+    basics.free_bytes(materials_block, CELLS * 4)
+    basics.free_bytes(patch_block, 20 * 20 * 8)
+    basics.free_bytes(cells_block, 20 * 20 * 4)
+}
+
+// --- in a world -----------------------------------------------------------------------------
+
+struct Scene {
+    world_id: WorldId
+    ground: ShapeId
+    twin: ShapeId
+    near: BodyId
+    far: BodyId
+    ball: BodyId
+    ball_shape: ShapeId
+}
+
+var g_field: ptr = null
+var g_cube: ptr = null
+
+// A flat field 20 x 16 m, and its twin 100 m off on the same block. On the
+// first a crate at (5, 5), another at (15, 12), a ball without gravity 1.2 m
+// over (5, 12).
+scene() -> Scene {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    sdef = dynamics.default_shape_def()
+    gdef = dynamics.default_body_def()
+    ground = dynamics.create_height_field_shape(dynamics.create_body(world_id, &gdef), &sdef, g_field)
+    gdef.position = math.vec3(100.0, 0.0, 0.0)
+    twin = dynamics.create_height_field_shape(dynamics.create_body(world_id, &gdef), &sdef, g_field)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(5.1, 0.51, 5.1)
+    near = dynamics.create_body(world_id, &bdef)
+    dynamics.create_hull_shape(near, &sdef, g_cube)
+    bdef.position = math.vec3(15.1, 0.51, 12.1)
+    far = dynamics.create_body(world_id, &bdef)
+    dynamics.create_hull_shape(far, &sdef, g_cube)
+    bdef.position = math.vec3(5.1, 1.2, 12.1)
+    bdef.gravity_scale = 0.0
+    bdef.enable_sleep = false
+    ball = dynamics.create_body(world_id, &bdef)
+    ball_shape = dynamics.create_sphere_shape(ball, &sdef, manifold.sphere(math.vec3_zero(), 0.5))
+    return Scene { world_id: world_id, ground: ground, twin: twin, near: near, far: far, ball: ball, ball_shape: ball_shape }
+}
+
+run(world_id: WorldId, steps: int) {
+    i = 0
+    while i < steps {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        i = i + 1
+    }
+}
+
+// The square of ground 5 m across round (x, z) set to one height.
+set_square(s: Scene, x: float, z: float, height: float) -> bool {
+    block = basics.alloc(11 * 11 * 8)
+    heights = block as float[]
+    i = 0
+    while i < 121 {
+        heights[i] = height
+        i = i + 1
+    }
+    done = dynamics.shape_change_height_field(s.ground, (2.0 * x) as int - 5, (2.0 * z) as int - 5, 11, 11, block, null)
+    basics.free_bytes(block, 11 * 11 * 8)
+    return done
+}
+
+set_holes(s: Scene, x: float, z: float, material: int) -> bool {
+    block = basics.alloc(10 * 10 * 4)
+    cells = block as int[]
+    i = 0
+    while i < 100 {
+        cells[i] = material
+        i = i + 1
+    }
+    done = dynamics.shape_change_height_field(s.ground, (2.0 * x) as int - 5, (2.0 * z) as int - 5, 11, 11, null, block)
+    basics.free_bytes(block, 10 * 10 * 4)
+    return done
+}
+
+height_of(id: BodyId) -> float { return dynamics.body_get_position(id).y }
+state_hash(world_id: WorldId) -> long { return dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1)) }
+
+test_world() {
+    original = height_field.copy_height_field(g_field)
+    s = scene()
+    r = recording.create_recording()
+    ensure("recording starts", recording.start_recording(s.world_id, r))
+    run(s.world_id, 120)
+    ensure("both crates sleep", dynamics.body_is_awake(s.near) == false && dynamics.body_is_awake(s.far) == false)
+    far_height = height_of(s.far)
+
+    ensure("a crater 1 m deep is dug", set_square(s, 5.0, 5.0, 0.0 - 1.0))
+    ensure("the crate over it wakes", dynamics.body_is_awake(s.near))
+    ensure("the crate 10 m off does not", dynamics.body_is_awake(s.far) == false)
+    run(s.world_id, 120)
+    ensure("the crate lies in the crater (${height_of(s.near)})", math.abs_float(height_of(s.near) + 0.5) < 0.02)
+    ensure("and sleeps again", dynamics.body_is_awake(s.near) == false)
+    ensure("the far crate never moved", height_of(s.far) == far_height)
+    ray = physics_world.cast_ray_closest(s.world_id, math.vec3(6.3, 3.0, 6.3), math.vec3(0.0, 0.0 - 10.0, 0.0), shape.default_query_filter())
+    ensure("a ray meets the crater's floor (${ray.point.y})", ray.hit && math.abs_float(ray.point.y + 1.0) < 0.001)
+    ray = physics_world.cast_ray_closest(s.world_id, math.vec3(106.3, 3.0, 6.3), math.vec3(0.0, 0.0 - 10.0, 0.0), shape.default_query_filter())
+    ensure("the twin on the same block is still flat (${ray.point.y})", ray.hit && math.abs_float(ray.point.y) < 0.001)
+    ensure("the caller's block is as it was", memcmp(g_field, original as ptr, original.byte_count) == 0)
+
+    // The ball hovered 0.7 m clear of the ground all this while.
+    ensure("the ball hovers", math.abs_float(height_of(s.ball) - 1.2) < 1e-9)
+    set_square(s, 5.0, 12.0, 0.9)
+    run(s.world_id, 60)
+    ensure("ground raised to 0.9 m pushes the ball out (${height_of(s.ball)})", height_of(s.ball) > 1.38)
+
+    // A snapshot of the changed world goes on as the world does.
+    block, bytes = snapshot.save_world(s.world_id)
+    wdef = dynamics.default_world_def()
+    other = snapshot.load_world(&wdef, block, bytes)
+    snapshot.free_snapshot(block, bytes)
+    loaded = Scene { world_id: other, ground: ShapeId { index1: s.ground.index1, world0: other.index1 - 1, generation: s.ground.generation },
+                     twin: s.twin, near: s.near, far: s.far, ball: s.ball, ball_shape: s.ball_shape }
+
+    set_holes(s, 15.0, 12.0, height_field.HEIGHT_FIELD_HOLE)
+    set_holes(loaded, 15.0, 12.0, height_field.HEIGHT_FIELD_HOLE)
+    same = true
+    i = 0
+    while i < 30 {
+        run(s.world_id, 1)
+        run(other, 1)
+        same = same && state_hash(s.world_id) == state_hash(other)
+        i = i + 1
+    }
+    ensure("a loaded snapshot takes the next change alike", same)
+    ensure("the far crate falls through a hole (${height_of(s.far)})", height_of(s.far) < far_height - 0.5)
+    dynamics.body_set_transform(s.far, math.vec3(15.1, 1.0, 12.1), math.quat_identity())
+    dynamics.body_set_linear_velocity(s.far, math.vec3_zero())
+    set_holes(s, 15.0, 12.0, 0)
+    run(s.world_id, 120)
+    ensure("filled, the ground holds it (${height_of(s.far)})", math.abs_float(height_of(s.far) - 0.5) < 0.02)
+
+    ensure("a ball is no field", dynamics.shape_change_height_field(s.ball_shape, 0, 0, 2, 2, null, null) == false)
+    ensure("off the field, nothing", set_square(s, 200.0, 5.0, 1.0) == false)
+    recording.stop_recording(s.world_id)
+    ensure("the recording replays", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 1))
+    ensure("and on four workers", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 4))
+    recording.destroy_recording(r)
+    dynamics.destroy_world(other)
+    dynamics.destroy_shape(s.ground, true)
+    dynamics.destroy_world(s.world_id)
+    height_field.destroy_height_field(original)
+}
+
+// A 5 cm ball without gravity drifts towards x = 10, where a wall rises when
+// it is `gap` away: whether its contact, which holds the triangles of a box
+// wider than the ball's own, has let go of a box that reaches the wall.
+// g_reached counts the boxes that did.
+var g_reached = 0
+
+lets_go(gap: float, start: float) -> bool {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&wdef)
+    sdef = dynamics.default_shape_def()
+    gdef = dynamics.default_body_def()
+    ground = dynamics.create_height_field_shape(dynamics.create_body(world_id, &gdef), &sdef, g_field)
+    // A post in the far corner, or the ball is over the flat field's box and
+    // has no contact with it.
+    post = [3.0, 3.0, 3.0, 3.0]
+    dynamics.shape_change_height_field(ground, 0, 0, 2, 2, post, null)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(start, 0.2, 6.1)
+    ball = dynamics.create_body(world_id, &bdef)
+    dynamics.create_sphere_shape(ball, &sdef, manifold.sphere(math.vec3_zero(), 0.05))
+    dynamics.body_set_linear_velocity(ball, math.vec3(0.3, 0.0, 0.0))
+    while dynamics.body_get_position(ball).x + 0.05 < 10.0 - gap { run(world_id, 1) }
+    w = dynamics.get_world(world_id.index1 - 1)
+    key = dynamics.body_at(w, ball.index1 - 1).head_contact_key
+    if key < 0 {
+        ensure("the ball has its contact with the ground", false)
+        return false
+    }
+    cache = dynamics.mesh_cache_of(dynamics.contact_at(w, key >> 1))
+    reached = cache.query_bounds.lower.x <= cache.query_bounds.upper.x && cache.query_bounds.upper.x >= 10.0
+    block = basics.alloc(8 * 11 * 8)
+    heights = block as float[]
+    i = 0
+    while i < 88 {
+        heights[i] = 3.0
+        i = i + 1
+    }
+    // From grid line 21: the slope up to it starts at x = 10.
+    dynamics.shape_change_height_field(ground, 21, 7, 8, 11, block, null)
+    basics.free_bytes(block, 8 * 11 * 8)
+    let_go = true
+    if reached {
+        g_reached = g_reached + 1
+        let_go = cache.query_bounds.lower.x > cache.query_bounds.upper.x
+    }
+    dynamics.destroy_world(world_id)
+    return let_go
+}
+
+test_ahead() {
+    // Out of the ball's own fat box (26 mm ahead of it), from starts 1 cm
+    // apart, to rise at any point of the box its contact asked for.
+    g_reached = 0
+    let_go = true
+    k = 0
+    while k < 28 {
+        let_go = lets_go(0.027 + 0.003 * ((k % 4) as float), 9.8 - 0.01 * ((k / 4) as float)) && let_go
+        k = k + 1
+    }
+    ensure("some contacts' boxes reached the wall (${g_reached})", g_reached > 0)
+    ensure("and every one of those asks the ground again", let_go)
+}
+
+main() {
+    g_cube = hull.make_box_hull(0.5, 0.5, 0.5) as ptr
+    flat = basics.alloc(NX * NZ * 8)
+    i = 0
+    heights = flat as float[]
+    while i < NX * NZ {
+        heights[i] = 0.0
+        i = i + 1
+    }
+    g_field = new_field(flat, null) as ptr
+    basics.free_bytes(flat, NX * NZ * 8)
+    // Once for the scratch the engine keeps, then counted.
+    test_same_as_new()
+    test_world()
+    test_ahead()
+    before = basics.alloc_count()
+    test_same_as_new()
+    test_world()
+    test_ahead()
+    ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
+    hull.destroy_hull(g_cube)
+    height_field.destroy_height_field(g_field)
+    if failures > 0 {
+        println("height_field_change: ${failures} of ${checks} checks failed")
+        exit(1)
+    }
+    println("height_field_change: ${checks} checks passed")
+}
