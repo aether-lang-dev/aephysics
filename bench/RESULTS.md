@@ -4704,3 +4704,36 @@ but for the step's last, whose a host may read. The same bits. "Through the
 ancestor": a contact between two links of one tree takes their cross
 response from the Omega of their nearest common ancestor, where it sent six
 test impulses to the root and back; the same to 1e-12, so the bits move.
+
+## Rays from many threads (2026-12-21, #480)
+
+A query counts how deep its thread is in a tree's or a mesh's traversal,
+so that a query from inside a visitor takes stacks of its own. The 64
+slots' counts lay side by side, sixteen to a cache line, and every ray
+writes its count twice a tree: threads casting rays at once kept taking
+the line from each other. Each count now has 64 bytes to itself.
+
+bench/ray_threads.ae: 20,000 closest-hit rays over a slab, a wave mesh, 400
+kerbs and 2,000 boxes, nanoseconds a ray by the wall clock, the best of 200
+passes, two runs of each, on 16 cores (24 hardware threads) of two speeds.
+The hits' fractions sum to the same at every count, before and after.
+
+| threads | before | after |
+|---|---|---|
+| 1 | 893, 891 | 909, 912 |
+| 2 | 530, 508 | 456, 469 |
+| 4 | 270, 272 | 231, 233 |
+| 8 | 171, 168 | 128, 136 |
+| 16 | 149, 152 | 131, 129 |
+| 24 | 137, 141 | 115, 117 |
+
+One thread alone is 2% slower. Rays 40 m across (LONG=1, one run, best of
+60): 740 to 669 ns at 4 threads, 478 to 406 at 8, 324 to 266 at 24.
+
+What is left past 8 threads is the processor: 16 separate processes, one
+thread each and nothing shared, take 1,930 ns a ray (the median), and 16
+threads in one world 2,021 to 2,092.
+
+The world's own step does not change (bench/circuit_cars.ae, CARS=24
+PARTS=36 MESHES=9, best ms before and after: 1.018 and 1.019 on one
+thread, 0.776 and 0.764 on 4, 0.686 and 0.678 on 8, 0.688 and 0.695 on 24).
