@@ -4737,3 +4737,30 @@ threads in one world 2,021 to 2,092.
 The world's own step does not change (bench/circuit_cars.ae, CARS=24
 PARTS=36 MESHES=9, best ms before and after: 1.018 and 1.019 on one
 thread, 0.776 and 0.764 on 4, 0.686 and 0.678 on 8, 0.688 and 0.695 on 24).
+
+## Bodies of many shapes finalized over every worker (2026-12-21, #480)
+
+After the sub-steps the finalize moves each awake body, sweeps the fast ones
+and updates their shapes' bounds, in blocks of bodies spread over the
+workers. A block was 16 bodies whatever they carried, so 24 cars of 101
+shapes made two blocks and used two workers at most. A block now holds about
+64 shapes: 16 bodies while the world's moving bodies average up to four
+shapes, fewer past that, down to one.
+
+bench/circuit_cars.ae with WORKERS, HZ=120 CARS=24 PARTS=100 MESHES=9
+STEPS=300 SPEED=60 (2,424 moving shapes, 21,816 contacts), ms per step, best
+of 12 runs taken in turn, the same hash in every run:
+
+| threads | step before | step after | finalize before | finalize after |
+|---|---|---|---|---|
+| 1 | 2.89 | 2.81 | 0.47 | 0.45 |
+| 2 | 2.17 | 2.09 | 0.36 | 0.30 |
+| 4 | 1.84 | 1.71 | 0.35 | 0.25 |
+| 8 | 1.71 | 1.47 | 0.34 | 0.17 |
+| 24 | 1.61 | 1.40 | 0.34 | 0.16 |
+
+One thread runs the same work before and after, so its 3% is the spread of
+the measurement. Small worlds do not change: 3 cars of 13 shapes 0.136 and
+0.134 ms on 4 threads, 0.133 and 0.138 on 24; 10 cars of 5 shapes 0.154 and
+0.155, 0.155 and 0.157. Blocks of 16 shapes were tried and cost those 3 cars
+about 5 us a step, a worker woken for 9 us of work.
