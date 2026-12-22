@@ -1077,8 +1077,12 @@ floor.base_material.contact_hertz = 5.0          // a soft mat
 floor.base_material.contact_damping_ratio = 0.5
 ```
 
-Change one at run time with `dynamics.shape_set_surface_material`; the
-contacts it touches take the new spring on the next step.
+Change one at run time with `dynamics.shape_set_surface_material`, or one of
+a mesh's with `shape_set_mesh_material`; the shape's contacts take the whole
+new material on the next step, under a body at rest too. No setter wakes a
+body: under one asleep, call `body_set_awake` (a belt switched on under a
+sleeping crate carries it once it is awake). A set walks the contacts of the
+shape's body, so set a track's materials when they change, not every step.
 
 A compliant contact is a spring the way a joint's is: soft in every solver
 pass, so its velocity is kept and it can rebound, and its push is the
@@ -3523,6 +3527,11 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   field pair is recycled only within a linear slop, the overlap the solver
   allows. PhysX keeps no manifold for these: its persistent-manifold table
   sends mesh against mesh to the same contactMeshMesh, sampled every step.
+- **A material changed under a body at rest.** Box3D's recycled contact
+  keeps the friction, restitution, rolling resistance and belt speed it was
+  made with, so a new material waits until the body moves: a belt switched
+  on under a crate never starts it. Here a material setter, and a new
+  mixing callback, have the contacts mix again on the next step.
 - **Retiring a sleeping island (#424).** Neither Box3D nor PhysX turns
   resting bodies into static geometry. `retire_island` makes a complete
   sleeping island one static compound of its pieces' shapes where they
