@@ -1989,7 +1989,9 @@ a custom filter callback, whose search calls it on the stepping thread alone.
 (A fast body's sweep may call it from any of the step's threads.)
 
 Queries may run on any number of threads at once, but not while that world
-steps. Each thread takes one of 64 scratch slots the first time it queries,
+steps. That holds while the world is recorded too: each query is added to
+the recording under a lock, and only their order depends on the threads.
+Each thread takes one of 64 scratch slots the first time it queries,
 and gives it back when it exits.
 
 Long work a host runs beside its steps, such as a planner, goes on the
@@ -3552,6 +3554,14 @@ it changes results, so Box3D's own scenes give Box3D's checksums.
   field pair is recycled only within a linear slop, the overlap the solver
   allows. PhysX keeps no manifold for these: its persistent-manifold table
   sends mesh against mesh to the same contactMeshMesh, sampled every step.
+- **Mesh contacts asked again before a wall (#503).** Box3D recycles a
+  touching contact until its bodies moved 5 cm, but its points reach 2 cm,
+  and a mesh is many surfaces in one contact: a slow ball sliding along a
+  mesh's ground went up to 5 cm into a wall of the same mesh. Once what a
+  pair moved since its last collide and what it moves in the coming step
+  pass 2 cm, a mesh contact is recycled only while the shape can reach no
+  triangle in the step that leans more than 24 degrees off its manifolds
+  and that it is in front of. A compound's contact is recycled over 2 cm.
 - **Height fields changed in place (#497).** Box3D has none. PhysX's
   `modifySamples` writes the block every shape shares and leaves each shape,
   and whatever rests there, to the caller. `shape_change_height_field` gives
