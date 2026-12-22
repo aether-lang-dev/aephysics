@@ -31,6 +31,7 @@ import aephysics.basics
 import aephysics.manifold
 import aephysics.fronts
 import aephysics.shape
+import aephysics.distance
 import aephysics.dynamics
 import aephysics.parallel
 import aephysics.physics_world
@@ -124,7 +125,7 @@ struct Cloth {
     // The step before's, to go on from: each particle's first, or -1.
     old_touches: ptr        // Touch[old_capacity]
     old_capacity: int
-    old_first: ptr          // int[count]
+    old_first: ptr          // int[count + triangle_count]: by key, the first of them
     hard: float             // stiffer than any edge: what does not move, N/m
     // The edges' sums: the rows of the free vertices, in the order they are
     // eliminated.
@@ -195,7 +196,12 @@ struct Tie {
 
 // A plane a particle may meet.
 struct Touch {
+    key: int                // the particle, or the count of them and the triangle
     particle: int
+    // On a triangle, two more, and how the point is made of the three.
+    second: int
+    third: int
+    share: Vec3
     partner: int
     normal: Vec3
     offset: float           // of the plane as the step begins, the thickness in
@@ -380,7 +386,7 @@ destroy(k: *Cloth) {
     basics.free_bytes(k.old_partners, k.old_partner_capacity * sizeof(Partner))
     basics.free_bytes(k.touches, k.touch_capacity * sizeof(Touch))
     basics.free_bytes(k.old_touches, k.old_capacity * sizeof(Touch))
-    basics.free_bytes(k.old_first, 4 * k.count)
+    basics.free_bytes(k.old_first, 4 * (k.count + k.triangle_count))
     basics.free_bytes(k.ties, k.tie_capacity * sizeof(Tie))
     basics.free_bytes(k.tied_to, 4 * k.count)
     drop_sums(k)
@@ -653,7 +659,7 @@ keep_touches(k: *Cloth) {
     k.touches = block
     k.touch_capacity = capacity
     if k.old_first == null {
-        k.old_first = basics.alloc(4 * k.count)
+        k.old_first = basics.alloc(4 * (k.count + k.triangle_count))
         edges = k.edges as Edge[]
         e = 0
         while e < k.edge_count {
@@ -664,27 +670,27 @@ keep_touches(k: *Cloth) {
     first = k.old_first as int[]
     old = k.old_touches as Touch[]
     i = 0
-    while i < k.count {
+    while i < k.count + k.triangle_count {
         first[i] = 0 - 1
         i = i + 1
     }
     i = 0
     while i < k.touch_count {
-        old[i].next = first[old[i].particle]
-        first[old[i].particle] = i
+        old[i].next = first[old[i].key]
+        first[old[i].key] = i
         i = i + 1
     }
     k.touch_count = 0
 }
 
-// The step before's touch of the particle with the same body the same way, to
+// The step before's touch of the particle or triangle with the same body the same way, to
 // be found once, or null.
-carried(k: *Cloth, particle: int, body: int, normal: Vec3) -> ptr {
+carried(k: *Cloth, key: int, body: int, normal: Vec3) -> ptr {
     first = k.old_first as int[]
     old = k.old_touches as Touch[]
     best = 0 - 1
     most = 0.9
-    i = first[particle]
+    i = first[key]
     while i >= 0 {
         if old[i].body == body && math.dot(old[i].normal, normal) > most {
             most = math.dot(old[i].normal, normal)
@@ -745,7 +751,7 @@ find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float) {
             k.touches = block
             k.touch_capacity = capacity
             touches = k.touches as Touch[]
-            touches[k.touch_count] = Touch { particle: i, partner: partner, normal: math.vec3_axis_y(), offset: 0.0, lever: lever,
+            touches[k.touch_count] = Touch { key: i, particle: i, second: 0 - 1, third: 0 - 1, share: math.vec3(1.0, 0.0, 0.0), partner: partner, normal: math.vec3_axis_y(), offset: 0.0, lever: lever,
                                              v: math.add(b.v, math.cross(b.w, lever)), friction: 0.0,
                                              force: math.vec3_zero(), behind: 0.0, beside: 0.0, deep: 0.0, slip: math.vec3_zero(), at: math.vec3_zero(),
                                              pressed: 0.0, slid: 0.0, tied: true, anchor: anchor, tie: n, body: 0, next: 0 - 1 }
@@ -755,6 +761,8 @@ find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float) {
     }
     planes_block = basics.alloc(PLANES * sizeof(PlaneResult))
     planes = planes_block as PlaneResult[]
+    gaps_block = basics.alloc(8 * k.count)
+    gaps = gaps_block as float[]
     shapes = k.shapes as ShapeId[]
     n = 0
     while n < k.shape_count {
@@ -768,9 +776,11 @@ find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float) {
         friction = math.sqrt_float(k.friction * dynamics.shape_get_friction(id))
         i = 0
         far = (math.length(b.v) + math.length(b.w) * dynamics.body_get_max_reach(body)) * dt
-        if far_apart(bounds, box, far) { i = k.count }
+        near = !far_apart(bounds, box, far)
+        if near == false { i = k.count }
         while i < k.count {
             p = &particles[i]
+            gaps[i] = FAR
             if p.inv_mass > 0.0 && (k.tie_count == 0 || tied_to[i] != body.index1) {
                 // As far as they may close on each other.
                 close = math.length(math.sub(p.v, b.v)) * dt + fall + k.thickness
@@ -784,13 +794,14 @@ find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float) {
                         normal = planes[j].plane.normal
                         // Of the particle's distance: reach less how deep in it the plane is.
                         gap = reach - planes[j].plane.offset
+                        gaps[i] = math.min_float(gaps[i], gap)
                         at = math.mul_sub(p.x, gap, normal)
                         lever = math.sub(at, b.center)
                         block, capacity = room(k.touches, k.touch_count, k.touch_capacity, sizeof(Touch))
                         k.touches = block
                         k.touch_capacity = capacity
                         touches = k.touches as Touch[]
-                        touches[k.touch_count] = Touch { particle: i, partner: partner, normal: normal, offset: math.dot(normal, at) + k.thickness, lever: lever,
+                        touches[k.touch_count] = Touch { key: i, particle: i, second: 0 - 1, third: 0 - 1, share: math.vec3(1.0, 0.0, 0.0), partner: partner, normal: normal, offset: math.dot(normal, at) + k.thickness, lever: lever,
                                                          v: math.add(b.v, math.cross(b.w, lever)), friction: friction,
                                                          force: math.vec3_zero(), behind: 0.0, beside: 0.0, deep: 0.0, slip: math.vec3_zero(), at: math.vec3_zero(),
                                                          pressed: 0.0, slid: 0.0, tied: false, anchor: math.vec3_zero(), tie: 0 - 1, body: body.index1, next: 0 - 1 }
@@ -807,9 +818,130 @@ find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float) {
             }
             i = i + 1
         }
+        if near && shape.is_convex(s.geometry.kind) { find_triangles(k, partner, body, s, bounds, friction, gaps, fall, dt) }
         n = n + 1
     }
+    basics.free_bytes(gaps_block, 8 * k.count)
     basics.free_bytes(planes_block, PLANES * sizeof(PlaneResult))
+}
+
+const FAR = 1.0e30
+
+// The planes between the shape, a convex one, and the triangles it comes
+// nearer to than to their vertices: a ball in the middle of a cell, a corner,
+// an edge across.
+find_triangles(k: *Cloth, partner: int, body: BodyId, s: *WorldShape, bounds: AABB, friction: float, gaps: float[], fall: float, dt: float) {
+    particles = k.particles as Particle[]
+    indices = k.indices as int[]
+    tied_to = k.tied_to as int[]
+    partners = k.partners as Partner[]
+    b = partners[partner]
+    corners_block = basics.alloc(3 * sizeof(Vec3))
+    corners = corners_block as Vec3[]
+    began = k.touch_count
+    proxy = shape.make_shape_proxy(&s.geometry)
+    m = 0
+    while m < k.triangle_count {
+        i = indices[3 * m]
+        i2 = indices[3 * m + 1]
+        i3 = indices[3 * m + 2]
+        p = &particles[i]
+        q = &particles[i2]
+        r = &particles[i3]
+        free = p.inv_mass + q.inv_mass + r.inv_mass > 0.0
+        if free && k.tie_count > 0 { free = tied_to[i] != body.index1 && tied_to[i2] != body.index1 && tied_to[i3] != body.index1 }
+        if free {
+            low = math.min_vec3(p.x, math.min_vec3(q.x, r.x))
+            high = math.max_vec3(p.x, math.max_vec3(q.x, r.x))
+            fast = math.max_float(math.length(math.sub(p.v, b.v)), math.max_float(math.length(math.sub(q.v, b.v)), math.length(math.sub(r.v, b.v))))
+            reach = fast * dt + fall + 2.0 * k.thickness
+            span = reach + math.length(b.v) * dt
+            if high.x > bounds.lower.x - span && low.x < bounds.upper.x + span && high.y > bounds.lower.y - span && low.y < bounds.upper.y + span && high.z > bounds.lower.z - span && low.z < bounds.upper.z + span {
+                corners[0] = math.vec3_zero()
+                corners[1] = math.sub(q.x, p.x)
+                corners[2] = math.sub(r.x, p.x)
+                input = DistanceInput { proxy_a: distance.shape_proxy(corners_block, 3, 0.0), proxy_b: distance.shape_proxy(proxy.points, proxy.count, 0.0),
+                                        transform: Transform { p: math.sub(b.place.p, p.x), q: b.place.q }, use_radii: false }
+                cache = distance.empty_cache()
+                found = distance.shape_distance(&input, &cache, null, 0)
+                gap = found.distance - proxy.radius
+                nearest = math.min_float(gaps[i], math.min_float(gaps[i2], gaps[i3]))
+                // As near a vertex says it already, as of a face on a face.
+                // One that is there stays longer: it holds the vertices off.
+                nearer = 0.1 * k.thickness
+                if met(k, k.count + m, body.index1) { nearer = 0.0 }
+                if found.distance > 0.0 && gap < reach && gap < nearest - nearer {
+                    // Where the slide of the step takes it: a push the way it
+                    // was as the step began drove a rolling ball on.
+                    share = shares_of(found.point_a, corners[1], corners[2])
+                    goes = math.sub(b.v, math.add(math.mul_sv(share.x, p.v), math.add(math.mul_sv(share.y, q.v), math.mul_sv(share.z, r.v))))
+                    goes = math.mul_sv(dt, math.mul_sub(goes, math.dot(goes, found.normal), found.normal))
+                    input.transform.p = math.add(input.transform.p, goes)
+                    cache = distance.empty_cache()
+                    then = distance.shape_distance(&input, &cache, null, 0)
+                    if then.distance > 0.0 && math.dot(then.normal, found.normal) > 0.7 {
+                        found = then
+                        found.point_b = math.sub(found.point_b, goes)
+                        share = shares_of(found.point_a, corners[1], corners[2])
+                    }
+                    normal = math.neg(found.normal)
+                    at = math.add(p.x, math.mul_add(found.point_b, proxy.radius, normal))
+                    lever = math.sub(at, b.center)
+                    block, capacity = room(k.touches, k.touch_count, k.touch_capacity, sizeof(Touch))
+                    k.touches = block
+                    k.touch_capacity = capacity
+                    touches = k.touches as Touch[]
+                    // Two triangles meet it with the edge between them; and
+                    // where only held vertices are, nothing gives.
+                    twice = share.x * p.inv_mass + share.y * q.inv_mass + share.z * r.inv_mass <= 0.0
+                    j = began
+                    while j < k.touch_count && share.x * share.y * share.z < 1.0e-9 {
+                        o = &touches[j]
+                        if o.share.x * o.share.y * o.share.z < 1.0e-9 && math.distance_squared(o.at, at) < 1.0e-12 { twice = true }
+                        j = j + 1
+                    }
+                    if twice == false {
+                        touches[k.touch_count] = Touch { key: k.count + m, particle: i, second: i2, third: i3, share: share, partner: partner, normal: normal,
+                                                         offset: math.dot(normal, at) + k.thickness, lever: lever,
+                                                         v: math.add(b.v, math.cross(b.w, lever)), friction: friction,
+                                                         force: math.vec3_zero(), behind: 0.0, beside: 0.0, deep: 0.0, slip: math.vec3_zero(), at: at,
+                                                         pressed: 0.0, slid: 0.0, tied: false, anchor: math.vec3_zero(), tie: 0 - 1, body: body.index1, next: 0 - 1 }
+                        last = carried(k, k.count + m, body.index1, normal)
+                        if last != null {
+                            was = last as *Touch
+                            touches[k.touch_count].pressed = was.pressed
+                            touches[k.touch_count].slid = was.slid
+                        }
+                        k.touch_count = k.touch_count + 1
+                    }
+                }
+            }
+        }
+        m = m + 1
+    }
+    basics.free_bytes(corners_block, 3 * sizeof(Vec3))
+}
+
+// Whether the triangle touched the body in the step before.
+met(k: *Cloth, key: int, body: int) -> bool {
+    first = k.old_first as int[]
+    old = k.old_touches as Touch[]
+    i = first[key]
+    while i >= 0 {
+        if old[i].body == body && old[i].pressed > 0.0 { return true }
+        i = old[i].next
+    }
+    return false
+}
+
+// How `at`, on the triangle of 0, a and b, is made of the three.
+shares_of(at: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    n = math.cross(a, b)
+    area = math.length_squared(n)
+    if area <= 0.0 { return math.vec3(1.0, 0.0, 0.0) }
+    y = math.clamp_float(math.dot(math.cross(at, b), n) / area, 0.0, 1.0)
+    z = math.clamp_float(math.dot(math.cross(a, at), n) / area, 0.0, 1.0 - y)
+    return math.vec3(1.0 - y - z, y, z)
 }
 
 // `push`, a force times h squared, taken by the body the other way.
@@ -830,9 +962,38 @@ yields(b: *Partner, lever: Vec3, way: Vec3) -> float {
     return b.inv_mass + math.dot(spun, math.mul_mv(b.inv_inertia, spun))
 }
 
+// Where a touch is on the sheet.
+struct Spot {
+    x: Vec3
+    before: Vec3
+    inv_mass: float
+}
+
+spot(t: *Touch, particles: Particle[]) -> Spot {
+    p = &particles[t.particle]
+    if t.second < 0 { return Spot { x: p.x, before: p.before, inv_mass: p.inv_mass } }
+    q = &particles[t.second]
+    r = &particles[t.third]
+    s = t.share
+    return Spot { x: math.add(math.mul_sv(s.x, p.x), math.add(math.mul_sv(s.y, q.x), math.mul_sv(s.z, r.x))),
+                  before: math.add(math.mul_sv(s.x, p.before), math.add(math.mul_sv(s.y, q.before), math.mul_sv(s.z, r.before))),
+                  inv_mass: s.x * s.x * p.inv_mass + s.y * s.y * q.inv_mass + s.z * s.z * r.inv_mass }
+}
+
+// A push on the sheet there, a force times h squared.
+shove(t: *Touch, particles: Particle[], push: Vec3) {
+    p = &particles[t.particle]
+    p.x = math.mul_add(p.x, t.share.x * p.inv_mass, push)
+    if t.second < 0 { return }
+    q = &particles[t.second]
+    r = &particles[t.third]
+    q.x = math.mul_add(q.x, t.share.y * q.inv_mass, push)
+    r.x = math.mul_add(r.x, t.share.z * r.inv_mass, push)
+}
+
 // How deep the particle is in the plane and how far it slid in the sub-step,
 // `late` seconds into the step.
-look(t: *Touch, p: *Particle, b: *Partner, late: float, h: float) {
+look(t: *Touch, p: *Spot, b: *Partner, late: float, h: float) {
     moved = math.mul_sv(late, t.v)
     slip = math.sub(math.sub(p.x, p.before), math.mul_sv(h, t.v))
     if b.inv_mass > 0.0 {
@@ -873,8 +1034,9 @@ press(k: *Cloth, late: float, h: float) {
     while i < k.touch_count {
         t = &touches[i]
         b = &partners[t.partner]
-        look(t, &particles[t.particle], b, late, h)
-        t.at = particles[t.particle].x
+        p = spot(t, particles)
+        look(t, &p, b, late, h)
+        t.at = p.x
         t.force = math.vec3_zero()
         t.behind = 0.0
         // One that pressed is held to it, and let go when that would pull.
@@ -921,7 +1083,8 @@ pressed(k: *Cloth, h: float) {
     while i < k.touch_count {
         t = &touches[i]
         if t.behind > 0.0 {
-            went = math.sub(particles[t.particle].x, t.at)
+            p = spot(t, particles)
+            went = math.sub(p.x, t.at)
             up = math.dot(went, t.normal)
             slid = math.add(t.slip, math.mul_sub(went, up, t.normal))
             t.force = math.mul_sub(math.mul_sv(t.behind * (t.deep - up), t.normal), t.beside, slid)
@@ -942,9 +1105,9 @@ solve_touches(k: *Cloth, late: float, h: float) {
     i = 0
     while i < k.touch_count {
         t = &touches[i]
-        p = &particles[t.particle]
+        p = spot(t, particles)
         b = &partners[t.partner]
-        look(t, p, b, late, h)
+        look(t, &p, b, late, h)
         w = p.inv_mass
         if b.inv_mass > 0.0 { w = w + yields(b, t.lever, t.normal) }
         held = math.dot(t.force, t.normal)
@@ -977,7 +1140,7 @@ solve_touches(k: *Cloth, late: float, h: float) {
                 change = math.add(change, math.sub(all, hold))
             }
         }
-        p.x = math.mul_add(p.x, p.inv_mass, change)
+        shove(t, particles, change)
         give(b, t.lever, change, h)
         t.pressed = math.max_float(push, 0.0) / (h * h)
         if t.tied { ties[t.tie].pull = math.add(ties[t.tie].pull, math.add(t.force, change)) }
@@ -1267,6 +1430,34 @@ add_block(numbers: float[], at: int, apart: int, by: float, n: Vec3, along: floa
     numbers[at + 2 * apart + 2] = numbers[at + 2 * apart + 2] + by * aside + c * n.z * n.z
 }
 
+// A touch on a triangle: on each vertex by its share, and between each two,
+// which an edge has a block for.
+add_shared(k: *Cloth, t: *Touch, numbers: float[], pull: Vec3) {
+    f = k.sums as *Fronts
+    row_of = k.sums_row as int[]
+    diagonal = k.sums_diagonal as int[]
+    pulls = k.pulls as Vec3[]
+    rows = [row_of[t.particle], row_of[t.second], row_of[t.third]]
+    shares = [t.share.x, t.share.y, t.share.z]
+    i = 0
+    while i < 3 {
+        a = rows[i]
+        if a >= 0 && shares[i] > 0.0 {
+            add_block(numbers, diagonal[2 * a], diagonal[2 * a + 1], shares[i] * shares[i], t.normal, t.behind, t.beside)
+            pulls[a] = math.mul_add(pulls[a], shares[i], pull)
+            j = i + 1
+            while j < 3 {
+                if rows[j] >= 0 && shares[j] > 0.0 {
+                    at, apart = fronts.place_of(f, a, rows[j])
+                    add_block(numbers, at, apart, shares[i] * shares[j], t.normal, t.behind, t.beside)
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
 // All the edges, and the touches with them, by one Newton step solved exactly
 // (block Cholesky). An edge under tension also holds its direction, by its
 // tension over its length.
@@ -1325,9 +1516,13 @@ solve_edges(k: *Cloth, h: float) {
     while i < k.touch_count {
         t = &touches[i]
         if t.behind > 0.0 {
-            a = row_of[t.particle]
-            add_block(numbers, diagonal[2 * a], diagonal[2 * a + 1], 1.0, t.normal, t.behind, t.beside)
-            pulls[a] = math.add(pulls[a], touch_pull(t))
+            if t.second < 0 {
+                a = row_of[t.particle]
+                add_block(numbers, diagonal[2 * a], diagonal[2 * a + 1], 1.0, t.normal, t.behind, t.beside)
+                pulls[a] = math.add(pulls[a], touch_pull(t))
+            } else {
+                add_shared(k, t, numbers, touch_pull(t))
+            }
         }
         i = i + 1
     }
