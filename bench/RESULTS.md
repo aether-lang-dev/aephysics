@@ -4715,24 +4715,24 @@ the line from each other. Each count now has 64 bytes to itself.
 
 bench/ray_threads.ae: 20,000 closest-hit rays over a slab, a wave mesh, 400
 kerbs and 2,000 boxes, nanoseconds a ray by the wall clock, the best of 200
-passes, two runs of each, on 16 cores (24 hardware threads) of two speeds.
-The hits' fractions sum to the same at every count, before and after.
+passes, the median of three runs of each taken in turn, on every core of an
+i7-13700K (24 hardware threads, Windows' power throttling switched off for
+the bench). The hits' fractions sum to the same at every count, before and
+after.
 
 | threads | before | after |
 |---|---|---|
-| 1 | 893, 891 | 909, 912 |
-| 2 | 530, 508 | 456, 469 |
-| 4 | 270, 272 | 231, 233 |
-| 8 | 171, 168 | 128, 136 |
-| 16 | 149, 152 | 131, 129 |
-| 24 | 137, 141 | 115, 117 |
+| 1 | 562 | 571 |
+| 2 | 328 | 310 |
+| 4 | 178 | 156 |
+| 8 | 114 | 89 |
+| 16 | 74 | 57 |
+| 24 | 56 | 43 |
 
-One thread alone is 2% slower. Rays 40 m across (LONG=1, one run, best of
-60): 740 to 669 ns at 4 threads, 478 to 406 at 8, 324 to 266 at 24.
-
-What is left past 8 threads is the processor: 16 separate processes, one
-thread each and nothing shared, take 1,930 ns a ray (the median), and 16
-threads in one world 2,021 to 2,092.
+One thread alone is 2% slower. The first table here was taken where Windows
+puts a hidden program, on the eight slow cores: 270 to 232 ns at 4 threads,
+170 to 132 at 8, 139 to 116 at 24, and with rays 40 m across (LONG=1) 740 to
+669, 478 to 406 and 324 to 266.
 
 The world's own step does not change (bench/circuit_cars.ae, CARS=24
 PARTS=36 MESHES=9, best ms before and after: 1.018 and 1.019 on one
@@ -4810,3 +4810,31 @@ Bounds of 10, 50, 100, 200 and 1000 us were tried on the slow cores: 10 left
 The cost is on one processor: the process held to a single one with 2 or
 more workers takes about 0.1 ms a step more (0.12 to 0.22 at 1 part). Held
 to 2 or 4 cores, with up to 24 workers, it is level.
+
+## New pairs found over the workers (2026-12-22, #484)
+
+The broad phase looked for new pairs on the stepping thread alone. Its walk
+was already cut into pairs of subtrees and moved sibling pairs; these are now
+the items of one parallel_for, each worker with its own stacks, batch and
+keys, joined and sorted at the end, so the contacts come out in the same
+order on any number of workers. A world with a custom filter keeps the
+search on the stepping thread, as does an update expecting under 2,000
+candidates.
+
+bench/circuit_cars.ae, HZ=120 MESHES=9 STEPS=300 SPEED=60, on every core
+(throttling off), ms per step, median of 5 runs taken in turn (7 in the last
+two rows), the same hash for a scene in every run:
+
+| cars, parts | candidates | 1 worker | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|---|
+| 24, 100 | 22,706 | 1.739, 1.782 | 1.343, 1.067 | 1.057, 0.791 | 0.919, 0.606 | 0.923, 0.580 |
+| 24, 36 | 8,865 | 0.673, 0.663 | 0.546, 0.512 | 0.448, 0.365 | 0.386, 0.301 | 0.408, 0.293 |
+| 8, 36 | 2,955 | | | 0.189, 0.168 | 0.183, 0.164 | 0.199, 0.188 |
+| 4, 36 | 1,477 | | | 0.152, 0.145 | 0.143, 0.143 | 0.159, 0.162 |
+
+The last row stays on one thread, and shows the measurement's spread. With a
+threshold of 1,000 it went over the workers, and lost 0.016 ms on 24.
+
+Of the first scene's update the walk goes from 333 us on one worker to 98 on
+4, 70 on 8 and 56 on 24. What is left is the tree's rebuild, about 100 us on
+the stepping thread; the reference runs it beside the narrow phase.

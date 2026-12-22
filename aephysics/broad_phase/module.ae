@@ -42,6 +42,7 @@ import std.string
 import aephysics.math
 import aephysics.basics
 import aephysics.dynamic_tree
+import aephysics.parallel
 
 exports (
     BroadPhase, PairVisitors, Capacity,
@@ -51,7 +52,7 @@ exports (
     broad_phase_create_proxy, broad_phase_destroy_proxy, broad_phase_move_proxy,
     broad_phase_mark_proxy_moved, broad_phase_mark_proxy_moved_serial, broad_phase_get_shape_index,
     broad_phase_test_overlap, broad_phase_get_aabb,
-    update_broad_phase_pairs, pair_key_count, pair_key, pair_key_shape_a, pair_key_shape_b, pair_key_child,
+    update_broad_phase_pairs, update_broad_phase_pairs_on, PARALLEL_CANDIDATES, pair_key_count, pair_key, pair_key_shape_a, pair_key_shape_b, pair_key_child,
     add_pair, remove_pair, has_pair, pair_count,
     validate_broad_phase, validate_no_moved, sort_longs,
     create_aggregate, destroy_aggregate, aggregate_member_count, aggregate_self_collision, aggregate_of_proxy,
@@ -97,21 +98,41 @@ struct Capacity {
     dynamic_body_count: int
 }
 
+// What one worker of an update's walk writes (#484): its stacks, its batch
+// of candidates and the keys it found. The trees, the pair set and the
+// shapes are only read while the workers walk.
+struct PairWalk {
+    keys: ptr                // long[key_capacity]
+    key_count: int
+    key_capacity: int
+    stack: ptr               // int[STACK_SIZE]: the proxy-against-subtree walk
+    pair_stack: ptr          // int[2 * STACK_SIZE]: the subtree-against-subtree walk
+    candidates: ptr          // int[2 * CANDIDATE_BATCH]: the batch's shape pairs, the smaller first
+    candidate_keys: ptr      // long[CANDIDATE_BATCH]: their keys
+    candidate_hashes: ptr    // int[CANDIDATE_BATCH]: and the keys' hashes
+    batch_count: int         // candidates waiting in the batch
+    candidate_total: long    // candidates asked of the pair set, all updates
+}
+
+// A walk's bytes, so that no two workers write one cache line.
+const WALK_STRIDE = 128
+// An update runs on the workers when the last one's candidates and its own
+// moved sibling pairs come to this many: 1,500 lost 0.016 ms to waking 24 workers (#484).
+const PARALLEL_CANDIDATES = 2000
+// The moved sibling pairs a worker takes at a time (the reference's 64);
+// the seeds go one at a time.
+const SIBLINGS_PER_ITEM = 64
+
 struct BroadPhase {
     trees: ptr               // DynamicTree[BODY_TYPE_COUNT]
     pair_set: HashSet        // the pairs that have a contact
     moved_siblings: ptr      // int[]: the dynamic tree's sibling pairs a moved node touched
     moved_capacity: int
-    pair_keys: ptr           // long[]: the keys the last update found, sorted
-    pair_key_count: int
-    pair_key_capacity: int
-    stack: ptr               // int[STACK_SIZE]: the proxy-against-subtree walk
-    pair_stack: ptr          // int[2 * STACK_SIZE]: the subtree-against-subtree walk
+    walks: ptr               // PairWalk, WALK_STRIDE bytes each: a worker's own; the first's keys are the update's, sorted
+    walk_count: int
+    last_candidates: long    // the last update's candidates, what the next is expected to have
     seeds: ptr               // int[2 * 2 * CROSS_SEED_COUNT]: node index pairs
     queue: ptr               // int[2 * 2 * CROSS_SEED_COUNT]: the seeding's ring
-    candidates: ptr          // int[2 * CANDIDATE_BATCH]: the batch's shape pairs, the smaller first
-    candidate_keys: ptr      // long[CANDIDATE_BATCH]: their keys
-    candidate_hashes: ptr    // int[CANDIDATE_BATCH]: and the keys' hashes
 
     // Aggregates (#397).
     aggregates: ptr          // Aggregate[]
@@ -136,7 +157,6 @@ struct BroadPhase {
     kinematic_reports: bool
     report_keys: ptr         // int[report_key_count], proxy keys
     report_key_count: int
-    candidate_total: long    // candidates asked of the pair set, all updates
     found: ptr               // int[]: an aggregate query's hits
     found_capacity: int
     found_count: int
@@ -214,16 +234,12 @@ create_broad_phase(bp: *BroadPhase, capacity: Capacity) {
     bp.pair_set = basics.set_create(math.max_int(32, 2 * capacity.contact_count))
     bp.moved_siblings = null
     bp.moved_capacity = 0
-    bp.pair_keys = null
-    bp.pair_key_count = 0
-    bp.pair_key_capacity = 0
-    bp.stack = basics.alloc(STACK_SIZE * 4)
-    bp.pair_stack = basics.alloc(2 * STACK_SIZE * 4)
+    bp.walks = null
+    bp.walk_count = 0
+    bp.last_candidates = 0 as long
+    reserve_walks(bp, 1)
     bp.seeds = basics.alloc(2 * CROSS_PASS_COUNT * CROSS_SEED_COUNT * 4)
     bp.queue = basics.alloc(4 * CROSS_SEED_COUNT * 4)
-    bp.candidates = basics.alloc(2 * CANDIDATE_BATCH * 4)
-    bp.candidate_keys = basics.alloc(CANDIDATE_BATCH * 8)
-    bp.candidate_hashes = basics.alloc(CANDIDATE_BATCH * 4)
     made = dynamic_tree.tree_create(16)
     copy_tree(broad_phase_tree(bp, TREE_MEMBER), made)
     made = dynamic_tree.tree_create(16)
@@ -243,7 +259,6 @@ create_broad_phase(bp: *BroadPhase, capacity: Capacity) {
     bp.record_map = basics.map_create(16)
     bp.stamp = 0
     bp.pending_reset = false
-    bp.candidate_total = 0 as long
     bp.found = null
     bp.found_capacity = 0
     bp.found_count = 0
@@ -256,6 +271,47 @@ create_broad_phase(bp: *BroadPhase, capacity: Capacity) {
     bp.inside_capacity = 0
     bp.scratch_bits = null
     bp.scratch_words = 0
+}
+
+walk_at(bp: *BroadPhase, index: int) -> *PairWalk { return (bp.walks + index * WALK_STRIDE) as *PairWalk }
+
+// Walks for this many workers, those there kept.
+reserve_walks(bp: *BroadPhase, count: int) {
+    if count <= bp.walk_count { return }
+    block = basics.alloc(count * WALK_STRIDE)
+    memset(block, 0, count * WALK_STRIDE)
+    if bp.walks != null {
+        memcpy(block, bp.walks, bp.walk_count * WALK_STRIDE)
+        basics.free_bytes(bp.walks, bp.walk_count * WALK_STRIDE)
+    }
+    first = bp.walk_count
+    bp.walks = block
+    bp.walk_count = count
+    i = first
+    while i < count {
+        walk = walk_at(bp, i)
+        walk.stack = basics.alloc(STACK_SIZE * 4)
+        walk.pair_stack = basics.alloc(2 * STACK_SIZE * 4)
+        walk.candidates = basics.alloc(2 * CANDIDATE_BATCH * 4)
+        walk.candidate_keys = basics.alloc(CANDIDATE_BATCH * 8)
+        walk.candidate_hashes = basics.alloc(CANDIDATE_BATCH * 4)
+        i = i + 1
+    }
+}
+
+free_walks(bp: *BroadPhase) {
+    i = 0
+    while i < bp.walk_count {
+        walk = walk_at(bp, i)
+        basics.free_bytes(walk.keys, walk.key_capacity * 8)
+        basics.free_bytes(walk.stack, STACK_SIZE * 4)
+        basics.free_bytes(walk.pair_stack, 2 * STACK_SIZE * 4)
+        basics.free_bytes(walk.candidates, 2 * CANDIDATE_BATCH * 4)
+        basics.free_bytes(walk.candidate_keys, CANDIDATE_BATCH * 8)
+        basics.free_bytes(walk.candidate_hashes, CANDIDATE_BATCH * 4)
+        i = i + 1
+    }
+    basics.free_bytes(bp.walks, bp.walk_count * WALK_STRIDE)
 }
 
 copy_tree(dst: *DynamicTree, src: @keep DynamicTree) {
@@ -298,14 +354,9 @@ destroy_broad_phase(bp: *BroadPhase) {
     basics.free_bytes(bp.scratch_bits, bp.scratch_words * 8)
     basics.set_destroy(&bp.pair_set)
     basics.free_bytes(bp.moved_siblings, bp.moved_capacity * 4)
-    basics.free_bytes(bp.pair_keys, bp.pair_key_capacity * 8)
-    basics.free_bytes(bp.stack, STACK_SIZE * 4)
-    basics.free_bytes(bp.pair_stack, 2 * STACK_SIZE * 4)
+    free_walks(bp)
     basics.free_bytes(bp.seeds, 2 * CROSS_PASS_COUNT * CROSS_SEED_COUNT * 4)
     basics.free_bytes(bp.queue, 4 * CROSS_SEED_COUNT * 4)
-    basics.free_bytes(bp.candidates, 2 * CANDIDATE_BATCH * 4)
-    basics.free_bytes(bp.candidate_keys, CANDIDATE_BATCH * 8)
-    basics.free_bytes(bp.candidate_hashes, CANDIDATE_BATCH * 4)
     memset(bp as ptr, 0, sizeof(BroadPhase))
 }
 
@@ -548,7 +599,15 @@ aggregate_pair_count(bp: *BroadPhase) -> int { return basics.map_count(&bp.recor
 
 // How many candidates the updates have asked the pair set about: the
 // broad phase's own work, which aggregates cut where shapes keep moving.
-candidate_total(bp: *BroadPhase) -> long { return bp.candidate_total }
+candidate_total(bp: *BroadPhase) -> long {
+    total = 0 as long
+    i = 0
+    while i < bp.walk_count {
+        total = total + walk_at(bp, i).candidate_total
+        i = i + 1
+    }
+    return total
+}
 
 // The bytes the aggregates hold: their slots, members and bitsets, the
 // members' maps, the records and their bits, the aggregate tree and the
@@ -1266,10 +1325,10 @@ remove_pair(bp: *BroadPhase, key: long) -> bool { return basics.set_remove(&bp.p
 has_pair(bp: *BroadPhase, key: long) -> bool { return basics.set_contains(&bp.pair_set, key) }
 pair_count(bp: *BroadPhase) -> int { return basics.set_count(&bp.pair_set) }
 
-pair_key_count(bp: *BroadPhase) -> int { return bp.pair_key_count }
+pair_key_count(bp: *BroadPhase) -> int { return walk_at(bp, 0).key_count }
 
 pair_key(bp: *BroadPhase, index: int) -> long {
-    keys = bp.pair_keys as long[]
+    keys = walk_at(bp, 0).keys as long[]
     return keys[index]
 }
 
@@ -1277,37 +1336,43 @@ pair_key_shape_a(key: long) -> int { return (basics.lsr(key, 64 - basics.SHAPE_P
 pair_key_shape_b(key: long) -> int { return (basics.lsr(key, 64 - 2 * basics.SHAPE_POWER) as int) & (basics.MAX_SHAPES - 1) }
 pair_key_child(key: long) -> int { return (key as int) & (basics.MAX_CHILD_SHAPES - 1) }
 
-push_key(bp: *BroadPhase, key: long) {
-    if bp.pair_key_count == bp.pair_key_capacity {
-        grown = math.max_int(64, 2 * bp.pair_key_capacity)
-        block = basics.alloc(grown * 8)
-        if bp.pair_keys != null {
-            memcpy(block, bp.pair_keys, bp.pair_key_count * 8)
-            basics.free_bytes(bp.pair_keys, bp.pair_key_capacity * 8)
-        }
-        bp.pair_keys = block
-        bp.pair_key_capacity = grown
+// Room for `extra` more keys.
+reserve_keys(walk: *PairWalk, extra: int) {
+    needed = walk.key_count + extra
+    if needed <= walk.key_capacity { return }
+    grown = math.max_int(needed, math.max_int(64, 2 * walk.key_capacity))
+    block = basics.alloc(grown * 8)
+    if walk.keys != null {
+        memcpy(block, walk.keys, walk.key_count * 8)
+        basics.free_bytes(walk.keys, walk.key_capacity * 8)
     }
-    keys = bp.pair_keys as long[]
-    keys[bp.pair_key_count] = key
-    bp.pair_key_count = bp.pair_key_count + 1
+    walk.keys = block
+    walk.key_capacity = grown
+}
+
+push_key(walk: *PairWalk, key: long) {
+    if walk.key_count == walk.key_capacity { reserve_keys(walk, 1) }
+    keys = walk.keys as long[]
+    keys[walk.key_count] = key
+    walk.key_count = walk.key_count + 1
 }
 
 // --- candidates ------------------------------------------------------------------------------------
 
-// The update's visitors and the walk's stack of subtree pairs.
+// The update's visitors, the worker's walk and its stack of subtree pairs.
 struct PairContext {
     bp: *BroadPhase
+    walk: *PairWalk
     visitors: PairVisitors
     check_compounds: bool    // only the static cross pass can meet a compound
     stack_count: int
-    batch_count: int         // candidates waiting in bp.candidates
 }
 
 // One of the two is a compound: the pair becomes one per child whose box
 // the other shape's box (pulled into the compound's frame) overlaps.
 struct CompoundContext {
     bp: *BroadPhase
+    walk: *PairWalk
     compound_shape: int
     other_shape: int
 }
@@ -1315,7 +1380,7 @@ struct CompoundContext {
 compound_child_visitor(proxy: int, user_data: long, context: ptr) -> bool {
     ctx = context as *CompoundContext
     key = basics.shape_pair_key(ctx.compound_shape, ctx.other_shape, user_data as int)
-    if has_pair(ctx.bp, key) == false { push_key(ctx.bp, key) }
+    if has_pair(ctx.bp, key) == false { push_key(ctx.walk, key) }
     return true
 }
 
@@ -1327,12 +1392,13 @@ emit_compound_pairs(ctx: *PairContext, compound_shape: int, other_shape: int, ot
     compound_transform = visitors.compound_transform(compound_shape, visitors.context)
     other_box = math.aabb_widen(broad_phase_get_aabb(bp, other_key))
     local_box = math.aabb_transform(math.invert_transform(compound_transform), other_box)
-    child_ctx = CompoundContext { bp: bp, compound_shape: compound_shape, other_shape: other_shape }
-    start = bp.pair_key_count
+    child_ctx = CompoundContext { bp: bp, walk: ctx.walk, compound_shape: compound_shape, other_shape: other_shape }
+    walk = ctx.walk
+    start = walk.key_count
     dynamic_tree.tree_query(compound_tree, local_box, dynamic_tree.default_mask_bits(), false, compound_child_visitor, (&child_ctx) as ptr)
     // The gauntlet is a property of the pair, so it runs once for every child.
-    if bp.pair_key_count > start && visitors.should_pair(compound_shape, other_shape, visitors.context) == false {
-        bp.pair_key_count = start
+    if walk.key_count > start && visitors.should_pair(compound_shape, other_shape, visitors.context) == false {
+        walk.key_count = start
     }
 }
 
@@ -1340,7 +1406,7 @@ emit_compound_pairs(ctx: *PairContext, compound_shape: int, other_shape: int, ot
 // visitor's gauntlet, then kept as a key. The proxies' keys are known
 // (the compound expansion needs the other shape's box).
 add_candidate_pair(ctx: *PairContext, shape_a: int, shape_b: int, key_a: int, key_b: int) {
-    bp = ctx.bp
+    walk = ctx.walk
     visitors = ctx.visitors
     if ctx.check_compounds {
         if visitors.compound_tree_of(shape_a, visitors.context) != null {
@@ -1352,11 +1418,11 @@ add_candidate_pair(ctx: *PairContext, shape_a: int, shape_b: int, key_a: int, ke
             return
         }
     }
-    batch = bp.candidates as int[]
-    n = ctx.batch_count
+    batch = walk.candidates as int[]
+    n = walk.batch_count
     batch[2 * n] = math.min_int(shape_a, shape_b)
     batch[2 * n + 1] = math.max_int(shape_a, shape_b)
-    ctx.batch_count = n + 1
+    walk.batch_count = n + 1
     if n + 1 == CANDIDATE_BATCH { flush_candidates(ctx) }
 }
 
@@ -1368,12 +1434,13 @@ add_candidate_pair(ctx: *PairContext, shape_a: int, shape_b: int, key_a: int, ke
 flush_candidates(ctx: *PairContext) {
     bp = ctx.bp
     visitors = ctx.visitors
-    n = ctx.batch_count
-    ctx.batch_count = 0
-    bp.candidate_total = bp.candidate_total + (n as long)
-    batch = bp.candidates as int[]
-    keys = bp.candidate_keys as long[]
-    hashes = bp.candidate_hashes as int[]
+    walk = ctx.walk
+    n = walk.batch_count
+    walk.batch_count = 0
+    walk.candidate_total = walk.candidate_total + (n as long)
+    batch = walk.candidates as int[]
+    keys = walk.candidate_keys as long[]
+    hashes = walk.candidate_hashes as int[]
     i = 0
     while i < n {
         keys[i] = basics.shape_pair_key(batch[2 * i], batch[2 * i + 1], 0)
@@ -1384,7 +1451,7 @@ flush_candidates(ctx: *PairContext) {
     i = 0
     while i < n {
         if basics.set_contains_hashed(&bp.pair_set, keys[i], hashes[i]) == false {
-            if visitors.should_pair(batch[2 * i], batch[2 * i + 1], visitors.context) { push_key(bp, keys[i]) }
+            if visitors.should_pair(batch[2 * i], batch[2 * i + 1], visitors.context) { push_key(walk, keys[i]) }
         }
         i = i + 1
     }
@@ -1406,7 +1473,7 @@ collide_proxy_and_subtree(ctx: *PairContext, leaf: DynamicTreeNode, leaf_key: in
     // read from the node in hand, not the proxy array (one miss fewer a
     // candidate; the reference's nodes hold the shape index the same way).
     shape_id = leaf.height
-    stack = ctx.bp.stack as int[]
+    stack = ctx.walk.stack as int[]
     stack_count = 1
     stack[0] = pair
     while stack_count > 0 {
@@ -1464,7 +1531,7 @@ visit_pair(ctx: *PairContext, tree_a: *DynamicTree, kind_a: int, tree_b: *Dynami
     } else if leaf_b {
         collide_proxy_and_subtree(ctx, node_b, proxy_key(dynamic_tree.proxy_id_of(node_b.flag_index), kind_b), tree_a, kind_a, dynamic_tree.left_child(node_a.flag_index))
     } else if ctx.stack_count < STACK_SIZE {
-        stack = ctx.bp.pair_stack as int[]
+        stack = ctx.walk.pair_stack as int[]
         stack[2 * ctx.stack_count] = dynamic_tree.left_child(node_a.flag_index)
         stack[2 * ctx.stack_count + 1] = dynamic_tree.left_child(node_b.flag_index)
         ctx.stack_count = ctx.stack_count + 1
@@ -1475,7 +1542,7 @@ visit_pair(ctx: *PairContext, tree_a: *DynamicTree, kind_a: int, tree_b: *Dynami
 // only across the two, never within one, so a moved node's two children
 // give no duplicates (Real-Time Collision Detection 6.3.2).
 collide_cross_pairs(ctx: *PairContext, tree_a: *DynamicTree, kind_a: int, tree_b: *DynamicTree, kind_b: int, subtree_a: int, subtree_b: int) {
-    stack = ctx.bp.pair_stack as int[]
+    stack = ctx.walk.pair_stack as int[]
     ctx.stack_count = 0
     visit_pair(ctx, tree_a, kind_a, tree_b, kind_b, subtree_a, subtree_b)
     while ctx.stack_count > 0 {
@@ -1607,8 +1674,71 @@ quick_sort(keys: long[], low: int, high: int) {
 // shapes and a compound child). Nothing is found when nothing moved. The
 // static tree's moved flags are cleared, the dynamic and kinematic trees
 // rebuilt where stale. Returns how many keys.
-update_broad_phase_pairs(bp: *BroadPhase, visitors: PairVisitors, has_compounds: bool) -> int {
-    bp.pair_key_count = 0
+update_broad_phase_pairs(bp: *BroadPhase, visitors: @keep PairVisitors, has_compounds: bool) -> int {
+    return update_broad_phase_pairs_on(bp, visitors, has_compounds, null)
+}
+
+// An update's walk cut into items: a seed each (two subtrees of two
+// trees), then the dynamic tree's moved sibling pairs, SIBLINGS_PER_ITEM an
+// item. The ends are where each cross pass's seeds end.
+struct WalkTask {
+    bp: *BroadPhase
+    visitors: PairVisitors
+    has_compounds: bool
+    static_end: int
+    kinematic_end: int
+    member_dynamic_end: int
+    seed_count: int
+    sibling_count: int
+}
+
+walk_items(start: int, end: int, worker: int, context: ptr) {
+    task = context as *WalkTask
+    bp = task.bp
+    static_tree = broad_phase_tree(bp, BODY_STATIC)
+    kinematic_tree = broad_phase_tree(bp, BODY_KINEMATIC)
+    dynamic_tree_ = broad_phase_tree(bp, BODY_DYNAMIC)
+    member_tree = broad_phase_tree(bp, TREE_MEMBER)
+    seeds = bp.seeds as int[]
+    siblings = bp.moved_siblings as int[]
+    ctx = PairContext { bp: bp, walk: walk_at(bp, worker), visitors: task.visitors, check_compounds: false, stack_count: 0 }
+    item = start
+    while item < end {
+        if item >= task.seed_count {
+            // The dynamic tree against itself.
+            i = (item - task.seed_count) * SIBLINGS_PER_ITEM
+            last = math.min_int(i + SIBLINGS_PER_ITEM, task.sibling_count)
+            while i < last {
+                collide_cross_pairs(&ctx, dynamic_tree_, BODY_DYNAMIC, dynamic_tree_, BODY_DYNAMIC, siblings[i], siblings[i] + 1)
+                i = i + 1
+            }
+            item = item + 1
+            continue
+        }
+        a = seeds[2 * item]
+        b = seeds[2 * item + 1]
+        if item < task.static_end {
+            ctx.check_compounds = task.has_compounds
+            collide_cross_pairs(&ctx, dynamic_tree_, BODY_DYNAMIC, static_tree, BODY_STATIC, a, b)
+            ctx.check_compounds = false
+        } else if item < task.kinematic_end {
+            collide_cross_pairs(&ctx, dynamic_tree_, BODY_DYNAMIC, kinematic_tree, BODY_KINEMATIC, a, b)
+        } else if item < task.member_dynamic_end {
+            collide_cross_pairs(&ctx, member_tree, TREE_MEMBER, dynamic_tree_, BODY_DYNAMIC, a, b)
+        } else {
+            collide_cross_pairs(&ctx, member_tree, TREE_MEMBER, kinematic_tree, BODY_KINEMATIC, a, b)
+        }
+        item = item + 1
+    }
+}
+
+// The update with its walk over a scheduler's workers (#484; null, the
+// calling thread alone). The visitors are then called from several
+// threads at once. The keys come out sorted, so the same whichever worker
+// found them.
+update_broad_phase_pairs_on(bp: *BroadPhase, visitors: @keep PairVisitors, has_compounds: bool, scheduler: *Scheduler) -> int {
+    main_walk = walk_at(bp, 0)
+    main_walk.key_count = 0
     static_tree = broad_phase_tree(bp, BODY_STATIC)
     kinematic_tree = broad_phase_tree(bp, BODY_KINEMATIC)
     dynamic_tree_ = broad_phase_tree(bp, BODY_DYNAMIC)
@@ -1639,37 +1769,36 @@ update_broad_phase_pairs(bp: *BroadPhase, visitors: PairVisitors, has_compounds:
     member_dynamic_count = gather_cross_seeds(bp, member_tree, dynamic_tree_, seeds, member_base)
     member_kinematic_count = gather_cross_seeds(bp, member_tree, kinematic_tree, seeds, member_base + member_dynamic_count)
 
-    ctx = PairContext { bp: bp, visitors: visitors, check_compounds: has_compounds, stack_count: 0, batch_count: 0 }
-    i = 0
-    while i < static_seed_count {
-        collide_cross_pairs(&ctx, dynamic_tree_, BODY_DYNAMIC, static_tree, BODY_STATIC, seeds[2 * i], seeds[2 * i + 1])
-        i = i + 1
+    before = candidate_total(bp)
+    seed_total = member_base + member_dynamic_count + member_kinematic_count
+    task = WalkTask { bp: bp, visitors: visitors, has_compounds: has_compounds, static_end: static_seed_count, kinematic_end: member_base,
+                      member_dynamic_end: member_base + member_dynamic_count, seed_count: seed_total, sibling_count: dynamic_move_count }
+    item_count = seed_total + (dynamic_move_count + SIBLINGS_PER_ITEM - 1) / SIBLINGS_PER_ITEM
+    walk_count = 1
+    if scheduler != null && bp.last_candidates + (dynamic_move_count as long) >= (PARALLEL_CANDIDATES as long) { walk_count = parallel.scheduler_worker_count(scheduler) }
+    if walk_count > 1 {
+        reserve_walks(bp, walk_count)
+        main_walk = walk_at(bp, 0)
+        parallel.parallel_for(scheduler, walk_items, item_count, 1, (&task) as ptr)
+    } else {
+        walk_items(0, item_count, 0, (&task) as ptr)
     }
-    ctx.check_compounds = false
-    i = 0
-    while i < kinematic_seed_count {
-        k = static_seed_count + i
-        collide_cross_pairs(&ctx, dynamic_tree_, BODY_DYNAMIC, kinematic_tree, BODY_KINEMATIC, seeds[2 * k], seeds[2 * k + 1])
-        i = i + 1
-    }
-    // The dynamic tree against itself.
-    i = 0
-    while i < dynamic_move_count {
-        collide_cross_pairs(&ctx, dynamic_tree_, BODY_DYNAMIC, dynamic_tree_, BODY_DYNAMIC, siblings[i], siblings[i] + 1)
-        i = i + 1
-    }
-    i = 0
-    while i < member_dynamic_count + member_kinematic_count {
-        k = member_base + i
-        other_tree = dynamic_tree_
-        other_kind = BODY_DYNAMIC
-        if i >= member_dynamic_count {
-            other_tree = kinematic_tree
-            other_kind = BODY_KINEMATIC
+    ctx = PairContext { bp: bp, walk: main_walk, visitors: visitors, check_compounds: false, stack_count: 0 }
+    // The other workers' last batches and their keys, after the first's.
+    i = 1
+    while i < walk_count {
+        other = walk_at(bp, i)
+        ctx.walk = other
+        flush_candidates(&ctx)
+        if other.key_count > 0 {
+            reserve_keys(main_walk, other.key_count)
+            memcpy(main_walk.keys + main_walk.key_count * 8, other.keys, other.key_count * 8)
+            main_walk.key_count = main_walk.key_count + other.key_count
+            other.key_count = 0
         }
-        collide_cross_pairs(&ctx, member_tree, TREE_MEMBER, other_tree, other_kind, seeds[2 * k], seeds[2 * k + 1])
         i = i + 1
     }
+    ctx.walk = main_walk
     // Kinematic touch reports (#440). With few kinematic proxies asking,
     // each is looked up in the static tree (compounds expanded) and the
     // kinematic tree, a pair a candidate when either side moved, as the
@@ -1723,6 +1852,7 @@ update_broad_phase_pairs(bp: *BroadPhase, visitors: PairVisitors, has_compounds:
     ctx.check_compounds = has_compounds
     update_aggregates(&ctx)
     flush_candidates(&ctx)
+    bp.last_candidates = candidate_total(bp) - before
     dynamic_tree.tree_clear_moved(static_tree)
 
     // The stale trees, which the reference rebuilds beside the narrow phase.
@@ -1732,18 +1862,18 @@ update_broad_phase_pairs(bp: *BroadPhase, visitors: PairVisitors, has_compounds:
 
     // Sorted, the contacts come out in an order the trees cannot change;
     // a duplicate would be a bug in the walk, and is dropped.
-    keys = bp.pair_keys as long[]
-    sort_longs(keys, bp.pair_key_count)
+    keys = main_walk.keys as long[]
+    sort_longs(keys, main_walk.key_count)
     kept = 0
     i = 0
-    while i < bp.pair_key_count {
+    while i < main_walk.key_count {
         if i == 0 || keys[i] != keys[i - 1] {
             keys[kept] = keys[i]
             kept = kept + 1
         }
         i = i + 1
     }
-    bp.pair_key_count = kept
+    main_walk.key_count = kept
     return kept
 }
 
