@@ -5001,6 +5001,21 @@ Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
 
+## Many cloths over a world's workers (2026-12-22, #508)
+
+bench/cloth.ae: 64 flags of 247 vertices each by `cloth.step_all`, 200 steps
+at 4 sub-steps, on a machine about half busy with other work. ms a step, 3
+runs:
+
+| workers | ms a step | against one |
+|---|---|---|
+| 1 | 29.1 to 33.5 | |
+| 2 | 15.1 to 17.3 | 1.9 to 2.1x |
+| 4 | 8.0 to 9.0 | 3.6 to 3.8x |
+| 8 | 4.7 to 5.4 | 6.2x |
+
+Each cloth is one task, so a single large one gains nothing.
+
 ## Cloth (2026-12-22, #508)
 
 bench/cloth.ae: flags of 1.5 m by 1 m held by one edge in a wind of 8 m/s,

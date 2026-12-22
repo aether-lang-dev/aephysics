@@ -3117,7 +3117,17 @@ gave.
 **Cost.** All its edges are solved at once and exactly each sub-step, so its
 stretch does not depend on how fine its mesh is or how heavy its load:
 [bench/RESULTS.md](../bench/RESULTS.md#cloth-2026-12-22-508) has times by
-size. Cloths of different worlds can be stepped on different threads.
+size. A world's cloths are stepped side by side on its workers by one call,
+6.2 times as fast on eight workers as on one:
+
+```aether
+// cloths: ptr[count], each a cloth or null, none twice
+cloth.step_all(world, cloths, count, wind, 1.0 / 60.0, 4)
+physics_world.step(world, 1.0 / 60.0, 4)
+```
+
+The bodies get their pushes afterwards in the list's order, so the result is
+the same at any worker count.
 
 ## Snapshots, recording and replay
 
