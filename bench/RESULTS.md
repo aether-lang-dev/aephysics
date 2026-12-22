@@ -4896,3 +4896,44 @@ scene in every run:
 A heap gains nothing: its figures all touch, so they are one island and one
 block. HEAP=1 with 24 figures, median of 9: 4.474, 4.308 on one worker,
 4.541, 4.490 on 4 and 5.505, 5.381 on 24.
+
+## An articulation's passes over its contacts and joints together (2026-12-22, #477)
+
+A contact on a link was solved once a pass whatever its articulation asked;
+only the joints' rows were iterated. `body_set_solver_iterations` on any link
+now gives its tree that many passes over the joints on its links, its
+contacts and its joints' rows together, as PhysX's articulation iterations.
+One pass, the default, is as before bit for bit.
+
+An articulated figure with ankles, 146 kg on feet of 1.9 kg, dropped from 1
+to 6.5 m (12 drops, 60 Hz, 4 sub-steps, one thread): how far a foot passes
+its range on landing, and the first 150 steps' mean time, taken together
+in one run:
+
+| passes, iterations of the rows in each | mean of the drops' worst | worst | us per step |
+|---|---|---|---|
+| 1, 4 (before) | 0.56 rad | 0.80 | 169 |
+| 1, 1 | 0.55 | 0.77 | 117 |
+| 2, 1 (the figure's now) | 0.42 | 0.51 | 130 |
+| 4, 1 | 0.38 | 0.45 | 180 |
+| 4, 4 | 0.37 | 0.45 | 284 |
+| 8, 1 | 0.37 | 0.44 | 222 |
+| 16, 1 | 0.38 | 0.43 | 372 |
+
+The jointed figure's feet pass theirs by 0.20 on average, 0.27 at the worst.
+Of the 168 drops from 30 to 50 m (#453) none is lost and all sleep at any of
+1, 2, 3 or 4 passes; the most any joint passes its range goes from 0.18 to
+0.10 rad on flat ground and from 0.24 to 0.25 beside the torus.
+
+bench/ragdolls.ae, ARTICULATED=1 STEPS=300, on every core (throttling off),
+ms per step, before and after, runs taken in turn (median of 7, the heap's
+of 11):
+
+| scene | 1 worker | 4 | 24 |
+|---|---|---|---|
+| 1 figure | 0.185, 0.168 | 0.212, 0.179 | 0.205, 0.190 |
+| 24 standing apart | 4.570, 4.008 | 1.621, 1.365 | 1.379, 1.172 |
+| 24 in a heap | 5.033, 5.334 | 4.512, 4.767 | |
+
+The heap, with many contacts a figure, costs 6% more: two passes over the
+contacts are more than the three iterations of the rows saved.
