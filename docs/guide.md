@@ -2360,6 +2360,12 @@ articulation.articulation_set_joint_armature(a, elbow, math.vec3(0.02, 0.0, 0.0)
   the child's; its twist range holds the turn about the child's z, each
   row along its angle's own gradient (the twist's is the child's z only
   while the joint is not swung, #329).
+- **Cone shapes** are the spherical joint's (#475):
+  `articulation_set_cone_axis` tilts the cone's centre off the frame's z
+  (the twist is read from there too), `articulation_set_cone_ellipse`
+  narrows it across its major axis, and `articulation_lock_cone_minor`
+  holds the child's z in the plane of the two, for an elbow that bends and
+  turns but never bends sideways.
 - **Drives** are PhysX's implicit springs: the impulse that, with the rate
   it leaves, meets `k (target - q) + c (target rate - rate)`, so a drive a
   thousand times stiffer than the step could follow explicitly lands on
