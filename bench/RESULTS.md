@@ -5001,6 +5001,21 @@ Of 168 drops from 30 to 50 m none is lost and all sleep, and the joints pass
 their ranges by as much as before (0.10 rad at the worst on flat ground,
 0.25 beside the torus).
 
+## Shapes against a cloth's triangles (2026-12-22, #508)
+
+bench/cloth.ae: covers of 1.6 m dropped on nine crates of 0.3 m, 300 steps at
+4 sub-steps, one thread held to one fast core at high priority. us a step of
+the cloth and the world, 3 runs taken in turn:
+
+| vertices | vertices alone meet shapes | triangles too | |
+|---|---|---|---|
+| 289 | 553 to 560 | 819 to 835 | 1.49x |
+| 1,089 | 3,559 to 3,646 | 4,323 to 4,547 | 1.24x |
+
+(Left to Windows, which moved the runs between fast and slow cores, the same
+program took 600 or 1,450 us.) With it a ball, a box on its corner and a thin
+rod are caught by cells wider than they are, where they fell through.
+
 ## Many cloths over a world's workers (2026-12-22, #508)
 
 bench/cloth.ae: 64 flags of 247 vertices each by `cloth.step_all`, 200 steps
@@ -5045,7 +5060,8 @@ ball, in earlier and noisier sessions:
 
 A 4 kg box hung from a metre of sheet stretches it 7.99 mm for m g L / (E t W)
 = 7.85, and falls asleep on it. A thrown ball and the sheet that catches it
-keep their momentum to 5e-8 N s of 1.27.
+keep their momentum to 8e-7 N s of 1.27, the rounding of the body's single
+precision velocity.
 
 ## A character controller (2026-12-22, #506)
 

@@ -3107,9 +3107,16 @@ cloth lets go of it. Shapes that are sensors are passed through.
 `step(k, gravity, wind, dt, substeps)` steps a cloth on its own, meeting
 nothing.
 
-**What it does not do.** Shapes meet its vertices, not the triangles between
-them, so something narrower than its cells can poke through: give it cells
-smaller than what it should hold. It does not meet itself. It is the program's and not the world's: a snapshot or a recording
+**What it touches.** Its vertices stay `thickness` off every kind of shape.
+Its triangles meet the convex ones (all but meshes, height fields, compounds
+and triangle sources) from half of that on, so a ball, a box's corner or a
+thin rod narrower than a cell is caught between vertices. A mesh's or height
+field's own peaks can still poke through between them: give the sheet cells
+smaller than those. A small body fast enough to cross several cells in a step
+can get through a coarse sheet: a 4 cm ball at 8 m/s is caught by 25 cm
+cells, and at 20 m/s is not.
+
+**What it does not do.** It does not meet itself. It is the program's and not the world's: a snapshot or a recording
 of the world does not hold it, though a recording does hold the forces it
 gave.
 
@@ -3121,7 +3128,7 @@ gave.
 stretch does not depend on how fine its mesh is or how heavy its load:
 [bench/RESULTS.md](../bench/RESULTS.md#cloth-2026-12-22-508) has times by
 size. A world's cloths are stepped side by side on its workers by one call,
-6.2 times as fast on eight workers as on one:
+about 6 times as fast on eight workers as on one:
 
 ```aether
 // cloths: ptr[count], each a cloth or null, none twice
