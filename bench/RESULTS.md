@@ -5005,15 +5005,20 @@ their ranges by as much as before (0.10 rad at the worst on flat ground,
 
 bench/cloth.ae: covers of 1.6 m dropped on nine crates of 0.3 m, 300 steps at
 4 sub-steps, one thread held to one fast core at high priority. us a step of
-the cloth and the world, 3 runs taken in turn:
+the cloth and the world, median and range of 5 runs taken in turn:
 
-| vertices | vertices alone meet shapes | triangles too | |
+| vertices | vertices alone meet shapes | triangles too, first version | now |
 |---|---|---|---|
-| 289 | 553 to 560 | 819 to 835 | 1.49x |
-| 1,089 | 3,559 to 3,646 | 4,323 to 4,547 | 1.24x |
+| 289 | 582 (577 to 611) | 912 (825 to 1,013) | 753 (749 to 832), 1.29x |
+| 1,089 | 3,783 (3,637 to 3,994) | 4,889 (4,535 to 5,284) | 4,152 (4,083 to 4,512), 1.10x |
 
-(Left to Windows, which moved the runs between fast and slow cores, the same
-program took 600 or 1,450 us.) With it a ball, a box on its corner and a thin
+What took the rest off, with the same result to the bit: a triangle out of
+reach of the fastest vertex is passed by first, and the nearest point is not
+looked for where the triangle's whole plane is no nearer than its vertices, as
+on a crate's face. (Left to Windows, which moved the runs between fast and
+slow cores, one program took 600 or 1,450 us.)
+
+With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
 ## Many cloths over a world's workers (2026-12-22, #508)
