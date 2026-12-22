@@ -1,0 +1,579 @@
+// A mesh's vertices moved in place (#501, PhysX's refitBVH): after each of
+// 200 random moves every triangle has the flags and every ray the answer of
+// a mesh made from the new vertices, and every box of the tree is the tight
+// one round its triangles. In a world, a crater under a sleeping crate wakes
+// it and it falls in, while a crate farther off sleeps on; the caller's mesh
+// and another shape's stay as they were; ground raised into a room a
+// hovering ball's contact had proven empty meets the ball; a scaled, a
+// mirrored and a kinematic mesh change where they stand; a recording of it
+// all replays and a snapshot goes on as the world did.
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.shape
+import aephysics.mesh
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.recording
+import aephysics.snapshot
+
+extern exit(code: int)
+extern memcmp(a: ptr, b: ptr, size: int) -> int
+extern memcpy(dst: ptr, src: ptr, size: int) -> ptr
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("mesh_change: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+const NX = 40                // cells, half a metre each
+const NZ = 32
+const COLUMNS = 41
+const VERTICES = 1353        // (NX + 1) * (NZ + 1)
+const TRIANGLES = 2560
+
+var g_seed: long = 12345
+
+random(n: int) -> int {
+    g_seed = (g_seed * 1103515245 + 12345) & 0x7fffffff
+    return ((g_seed >> 8) % (n as long)) as int
+}
+
+// The grid from its vertices, corner at the origin, facing up. A few cells
+// are left out, so there are borders inside.
+new_grid(vertices: ptr, holes: bool, identify: bool) -> *MeshData {
+    block = basics.alloc(TRIANGLES * 12)
+    indices = block as int[]
+    n = 0
+    z = 0
+    while z < NZ {
+        x = 0
+        while x < NX {
+            if holes == false || (x * 7 + z * 13) % 97 != 0 {
+                a = z * COLUMNS + x
+                indices[n] = a
+                indices[n + 1] = a + COLUMNS
+                indices[n + 2] = a + COLUMNS + 1
+                indices[n + 3] = a
+                indices[n + 4] = a + COLUMNS + 1
+                indices[n + 5] = a + 1
+                n = n + 6
+            }
+            x = x + 1
+        }
+        z = z + 1
+    }
+    def = mesh.mesh_def()
+    def.vertices = vertices
+    def.vertex_count = VERTICES
+    def.indices = block
+    def.triangle_count = n / 3
+    def.identify_edges = identify
+    made = mesh.create_mesh(&def, null, 0)
+    basics.free_bytes(block, TRIANGLES * 12)
+    return made
+}
+
+flat_vertices() -> ptr {
+    block = basics.alloc(VERTICES * sizeof(Vec3))
+    v = block as Vec3[]
+    i = 0
+    while i < VERTICES {
+        v[i] = math.vec3(0.5 * ((i % COLUMNS) as float), 0.0, 0.5 * ((i / COLUMNS) as float))
+        i = i + 1
+    }
+    return block
+}
+
+// --- the mesh alone -------------------------------------------------------------------------
+
+// The flags of the triangle on these vertices, in the order they are kept.
+flags_of(m: *MeshData, by_first: int[], next: int[], t: MeshTriangle) -> int {
+    triangles = mesh.mesh_triangles(m)
+    flags = mesh.mesh_flags(m)
+    i = by_first[t.index1] - 1
+    while i >= 0 {
+        u = triangles[i]
+        if u.index2 == t.index2 && u.index3 == t.index3 { return flags[i] }
+        i = next[i] - 1
+    }
+    return 0 - 1
+}
+
+different_flags(m: *MeshData, fresh: *MeshData) -> int {
+    first_block = basics.alloc(VERTICES * 4)
+    next_block = basics.alloc(TRIANGLES * 4)
+    first = first_block as int[]
+    next = next_block as int[]
+    theirs = mesh.mesh_triangles(fresh)
+    i = 0
+    while i < fresh.triangle_count {
+        at = theirs[i].index1
+        next[i] = first[at]
+        first[at] = i + 1
+        i = i + 1
+    }
+    triangles = mesh.mesh_triangles(m)
+    flags = mesh.mesh_flags(m)
+    wrong = 0
+    i = 0
+    while i < m.triangle_count {
+        if flags_of(fresh, first, next, triangles[i]) != flags[i] { wrong = wrong + 1 }
+        i = i + 1
+    }
+    basics.free_bytes(first_block, VERTICES * 4)
+    basics.free_bytes(next_block, TRIANGLES * 4)
+    return wrong
+}
+
+same(a: Vec3f, b: Vec3) -> bool {
+    c = math.narrow3(b)
+    return a.x == c.x && a.y == c.y && a.z == c.z
+}
+
+is_leaf(n: MeshNode) -> bool { return (n.axis_offset & 3) == mesh.LEAF_NODE }
+under(n: MeshNode) -> int { return n.axis_offset >> 2 }
+
+// Nodes whose box is not the tight one round the triangles under them.
+loose_nodes(m: *MeshData) -> int {
+    nodes = mesh.mesh_nodes(m)
+    triangles = mesh.mesh_triangles(m)
+    vertices = mesh.mesh_vertices(m)
+    loose = 0
+    i = 0
+    while i < m.node_count {
+        n = nodes[i]
+        // Down the right side of the tree to the last leaf under it.
+        last = i
+        while is_leaf(nodes[last]) == false { last = last + under(nodes[last]) }
+        first = i
+        while is_leaf(nodes[first]) == false { first = first + 1 }
+        box = math.aabb_empty()
+        k = nodes[first].triangle_offset
+        while k < nodes[last].triangle_offset + under(nodes[last]) {
+            t = triangles[k]
+            box = math.aabb_add_point(box, math.widen3(vertices[t.index1]))
+            box = math.aabb_add_point(box, math.widen3(vertices[t.index2]))
+            box = math.aabb_add_point(box, math.widen3(vertices[t.index3]))
+            k = k + 1
+        }
+        if same(n.lower, box.lower) == false || same(n.upper, box.upper) == false { loose = loose + 1 }
+        i = i + 1
+    }
+    return loose
+}
+
+test_same_as_new(identify: bool) {
+    vertices_block = flat_vertices()
+    vertices = vertices_block as Vec3[]
+    i = 0
+    while i < VERTICES {
+        vertices[i].y = 0.01 * (random(60) as float)
+        i = i + 1
+    }
+    m = new_grid(vertices_block, true, identify)
+    indices_block = basics.alloc(64 * 4)
+    indices = indices_block as int[]
+    places_block = basics.alloc(64 * sizeof(Vec3))
+    places = places_block as Vec3[]
+    wrong = 0
+    loose = 0
+    refused = 0
+    missed = 0
+    n = 0
+    while n < 200 {
+        count = 1 + random(64)
+        spread = 1 + random(20)
+        from = random(VERTICES - 1)
+        k = 0
+        while k < count {
+            // A patch of neighbours, or vertices anywhere; some given twice.
+            at = random(VERTICES)
+            if n % 3 != 0 { at = math.min_int(from + random(spread) + COLUMNS * random(spread), VERTICES - 1) }
+            indices[k] = at
+            p = math.vec3(0.5 * ((at % COLUMNS) as float), 0.0, 0.5 * ((at / COLUMNS) as float))
+            places[k] = math.add(p, math.vec3(0.01 * ((random(20) - 10) as float), 0.01 * ((random(300) - 100) as float), 0.01 * ((random(20) - 10) as float)))
+            if random(3) == 0 { places[k].y = 0.0 }
+            vertices[at] = places[k]
+            k = k + 1
+        }
+        change = mesh.move_mesh_vertices(m, indices_block, places_block, count)
+        if change.ok == false { refused = refused + 1 }
+        fresh = new_grid(vertices_block, true, identify)
+        if m.triangle_count != fresh.triangle_count || memcmp(mesh.mesh_vertices(m) as ptr, mesh.mesh_vertices(fresh) as ptr, VERTICES * sizeof(Vec3f)) != 0 { wrong = wrong + 1 }
+        wrong = wrong + different_flags(m, fresh)
+        loose = loose + loose_nodes(m)
+        if same(math.narrow3(m.bounds.lower), fresh.bounds.lower) == false || same(math.narrow3(m.bounds.upper), fresh.bounds.upper) == false { loose = loose + 1 }
+        if math.abs_float(m.surface_area - fresh.surface_area) > 1e-6 * fresh.surface_area { wrong = wrong + 1 }
+        k = 0
+        while k < 40 {
+            from_point = math.vec3(0.01 * (random(2000) as float), 4.0, 0.01 * (random(1600) as float))
+            way = math.vec3(0.01 * ((random(400) - 200) as float), 0.0 - 8.0, 0.01 * ((random(400) - 200) as float))
+            ours = mesh.ray_cast_mesh(mesh.mesh(m, math.vec3_one()), from_point, way, 1.0)
+            theirs = mesh.ray_cast_mesh(mesh.mesh(fresh, math.vec3_one()), from_point, way, 1.0)
+            if ours.hit != theirs.hit || (ours.hit && ours.fraction != theirs.fraction) { missed = missed + 1 }
+            k = k + 1
+        }
+        mesh.destroy_mesh(fresh)
+        n = n + 1
+    }
+    ensure("200 moves taken (${refused} not)", refused == 0)
+    ensure("each the vertices, flags and area of the mesh made anew, flags ${identify} (${wrong} differ)", wrong == 0)
+    ensure("8000 rays meet what they meet there (${missed} not)", missed == 0)
+    ensure("and every box is tight (${loose} not)", loose == 0)
+
+    // Refused whole.
+    copy = mesh.copy_mesh(m)
+    zero = 0.0
+    indices[0] = 100
+    places[0] = math.vec3(25.0, 3.0, 1.0)
+    indices[1] = VERTICES
+    places[1] = math.vec3_zero()
+    ensure("an index off the mesh is refused", mesh.move_mesh_vertices(m, indices_block, places_block, 2).ok == false)
+    indices[1] = 0 - 1
+    ensure("so is one below 0", mesh.move_mesh_vertices(m, indices_block, places_block, 2).ok == false)
+    indices[1] = 101
+    places[1] = math.vec3(0.0, zero / zero, 0.0)
+    ensure("and a place that is not a number", mesh.move_mesh_vertices(m, indices_block, places_block, 2).ok == false)
+    held = mesh.mesh_triangles(m)[0]
+    indices[0] = held.index1
+    indices[1] = held.index2
+    indices[2] = held.index1
+    places[0] = math.vec3(9.0, 9.0, 9.0)
+    places[1] = math.vec3(1.0, 1.0, 1.0)
+    places[2] = places[1]
+    ensure("and a triangle left without area", mesh.move_mesh_vertices(m, indices_block, places_block, 3).ok == false)
+    ensure("with the mesh as it was", memcmp(m as ptr, copy as ptr, m.byte_count) == 0)
+    mesh.destroy_mesh(copy)
+    mesh.destroy_mesh(m)
+    basics.free_bytes(vertices_block, VERTICES * sizeof(Vec3))
+    basics.free_bytes(indices_block, 64 * 4)
+    basics.free_bytes(places_block, 64 * sizeof(Vec3))
+}
+
+// --- in a world -----------------------------------------------------------------------------
+
+struct Scene {
+    world_id: WorldId
+    ground: ShapeId
+    twin: ShapeId
+    near: BodyId
+    far: BodyId
+    ball: BodyId
+    ball_shape: ShapeId
+}
+
+var g_grid: ptr = null
+var g_cube: ptr = null
+
+crate(world_id: WorldId, p: Vec3) -> BodyId {
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = p
+    body = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(body, &sdef, g_cube)
+    return body
+}
+
+ground_shape(world_id: WorldId, kind: int, p: Vec3, scale: Vec3) -> ShapeId {
+    gdef = dynamics.default_body_def()
+    gdef.kind = kind
+    gdef.position = p
+    sdef = dynamics.default_shape_def()
+    return dynamics.create_mesh_shape(dynamics.create_body(world_id, &gdef), &sdef, g_grid as *MeshData, scale)
+}
+
+// A flat grid 20 x 16 m, and its twin 100 m off on the same mesh. On the
+// first a crate at (5, 5), another at (15, 12), a ball without gravity 1.2 m
+// over (5, 12).
+scene() -> Scene {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    ground = ground_shape(world_id, dynamics.BODY_STATIC, math.vec3_zero(), math.vec3_one())
+    twin = ground_shape(world_id, dynamics.BODY_STATIC, math.vec3(100.0, 0.0, 0.0), math.vec3_one())
+    near = crate(world_id, math.vec3(5.1, 0.51, 5.1))
+    far = crate(world_id, math.vec3(15.1, 0.51, 12.1))
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.vec3(5.1, 1.2, 12.1)
+    bdef.gravity_scale = 0.0
+    bdef.enable_sleep = false
+    ball = dynamics.create_body(world_id, &bdef)
+    sdef = dynamics.default_shape_def()
+    ball_shape = dynamics.create_sphere_shape(ball, &sdef, manifold.sphere(math.vec3_zero(), 0.5))
+    return Scene { world_id: world_id, ground: ground, twin: twin, near: near, far: far, ball: ball, ball_shape: ball_shape }
+}
+
+run(world_id: WorldId, steps: int) {
+    i = 0
+    while i < steps {
+        physics_world.step(world_id, 1.0 / 60.0, 4)
+        i = i + 1
+    }
+}
+
+// The square of ground 5 m across round (x, z), in the mesh's own frame,
+// moved to one height.
+set_square(ground: ShapeId, x: float, z: float, height: float) -> bool {
+    indices_block = basics.alloc(121 * 4)
+    indices = indices_block as int[]
+    places_block = basics.alloc(121 * sizeof(Vec3))
+    places = places_block as Vec3[]
+    i = 0
+    while i < 121 {
+        column = (2.0 * x) as int - 5 + i % 11
+        row = (2.0 * z) as int - 5 + i / 11
+        indices[i] = row * COLUMNS + column
+        places[i] = math.vec3(0.5 * (column as float), height, 0.5 * (row as float))
+        i = i + 1
+    }
+    done = dynamics.shape_move_mesh_vertices(ground, indices_block, places_block, 121)
+    basics.free_bytes(indices_block, 121 * 4)
+    basics.free_bytes(places_block, 121 * sizeof(Vec3))
+    return done
+}
+
+height_of(id: BodyId) -> float { return dynamics.body_get_position(id).y }
+state_hash(world_id: WorldId) -> long { return dynamics.hash_world_state(dynamics.get_world(world_id.index1 - 1)) }
+
+ray_down(world_id: WorldId, x: float, z: float) -> float {
+    ray = physics_world.cast_ray_closest(world_id, math.vec3(x, 3.0, z), math.vec3(0.0, 0.0 - 10.0, 0.0), shape.default_query_filter())
+    if ray.hit == false { return 0.0 - 99.0 }
+    return ray.point.y
+}
+
+test_world() {
+    original = mesh.copy_mesh(g_grid as *MeshData)
+    s = scene()
+    r = recording.create_recording()
+    ensure("recording starts", recording.start_recording(s.world_id, r))
+    run(s.world_id, 120)
+    ensure("both crates sleep", dynamics.body_is_awake(s.near) == false && dynamics.body_is_awake(s.far) == false)
+    far_height = height_of(s.far)
+
+    ensure("a crater 1 m deep is dug", set_square(s.ground, 5.0, 5.0, 0.0 - 1.0))
+    ensure("the crate over it wakes", dynamics.body_is_awake(s.near))
+    ensure("the crate 10 m off does not", dynamics.body_is_awake(s.far) == false)
+    run(s.world_id, 120)
+    ensure("the crate lies in the crater (${height_of(s.near)})", math.abs_float(height_of(s.near) + 0.5) < 0.02)
+    ensure("and sleeps again", dynamics.body_is_awake(s.near) == false)
+    ensure("the far crate never moved", height_of(s.far) == far_height)
+    ensure("a ray meets the crater's floor", math.abs_float(ray_down(s.world_id, 6.3, 6.3) + 1.0) < 0.001)
+    ensure("the twin on the same mesh is still flat", math.abs_float(ray_down(s.world_id, 106.3, 6.3)) < 0.001)
+    ensure("the caller's mesh is as it was", memcmp(g_grid, original as ptr, original.byte_count) == 0)
+
+    // The ball hovered 0.7 m clear of the ground all this while.
+    ensure("the ball hovers", math.abs_float(height_of(s.ball) - 1.2) < 1e-9)
+    set_square(s.ground, 5.0, 12.0, 0.9)
+    run(s.world_id, 60)
+    ensure("ground raised to 0.9 m pushes the ball out (${height_of(s.ball)})", height_of(s.ball) > 1.38)
+
+    // A snapshot of the changed world goes on as the world does.
+    block, bytes = snapshot.save_world(s.world_id)
+    wdef = dynamics.default_world_def()
+    other = snapshot.load_world(&wdef, block, bytes)
+    snapshot.free_snapshot(block, bytes)
+    if dynamics.world_is_valid(other) == false {
+        println("mesh_change: FAIL the changed world's snapshot loads")
+        exit(1)
+    }
+    loaded = ShapeId { index1: s.ground.index1, world0: other.index1 - 1, generation: s.ground.generation }
+    set_square(s.ground, 15.0, 12.0, 0.0 - 0.5)
+    set_square(loaded, 15.0, 12.0, 0.0 - 0.5)
+    alike = true
+    i = 0
+    while i < 60 {
+        run(s.world_id, 1)
+        run(other, 1)
+        alike = alike && state_hash(s.world_id) == state_hash(other)
+        i = i + 1
+    }
+    ensure("a loaded snapshot takes the next change alike", alike)
+    ensure("the far crate sinks with its ground (${height_of(s.far)})", math.abs_float(height_of(s.far)) < 0.02)
+
+    // Its own changed mesh at another scale, then the caller's again.
+    own = dynamics.shape_get_mesh_data(s.ground)
+    dynamics.shape_set_mesh(s.ground, own, math.vec3(1.0, 0.5, 1.0))
+    ensure("the shape keeps its own mesh at another scale", dynamics.shape_get_mesh_data(s.ground) == own && math.abs_float(ray_down(s.world_id, 6.3, 6.3) + 0.5) < 0.001)
+    set_square(s.ground, 5.0, 5.0, 0.0 - 0.8)
+    ensure("and moves it on (${ray_down(s.world_id, 6.3, 6.3)})", dynamics.shape_get_mesh_data(s.ground) == own && math.abs_float(ray_down(s.world_id, 6.3, 6.3) + 0.4) < 0.001)
+    dynamics.shape_set_mesh(s.ground, g_grid as *MeshData, math.vec3_one())
+    ensure("the caller's mesh set again is flat", math.abs_float(ray_down(s.world_id, 6.3, 6.3)) < 0.001)
+    set_square(s.ground, 5.0, 5.0, 0.0 - 1.0)
+    run(s.world_id, 30)
+
+    ensure("a ball is no mesh", set_square(s.ball_shape, 5.0, 5.0, 1.0) == false)
+    recording.stop_recording(s.world_id)
+    ensure("the recording replays", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 1))
+    ensure("and on four workers", recording.validate_replay(recording.recording_data(r), recording.recording_size(r), 4))
+    recording.destroy_recording(r)
+    dynamics.destroy_world(other)
+    dynamics.destroy_shape(s.ground, true)
+    dynamics.destroy_world(s.world_id)
+    mesh.destroy_mesh(original)
+}
+
+// A crate asleep on the grid at a scale, on a static or kinematic body: the
+// ground under it lowered to `height` of the mesh's own, and where it lies.
+lowered(kind: int, scale: Vec3, height: float) -> float {
+    wdef = dynamics.default_world_def()
+    world_id = dynamics.create_world(&wdef)
+    ground = ground_shape(world_id, kind, math.vec3(30.0, 2.0, 0.0), scale)
+    box = crate(world_id, math.vec3(30.0 + 5.1 * scale.x, 2.51, 5.1 * scale.z))
+    run(world_id, 120)
+    asleep = dynamics.body_is_awake(box) == false
+    set_square(ground, 5.0, 5.0, height)
+    woke = dynamics.body_is_awake(box)
+    run(world_id, 120)
+    y = height_of(box)
+    dynamics.destroy_world(world_id)
+    if asleep == false || woke == false { return 0.0 - 99.0 }
+    return y
+}
+
+test_scales() {
+    y = lowered(dynamics.BODY_STATIC, math.vec3(3.0, 2.0, 1.0), 0.0 - 0.5)
+    ensure("a scaled mesh lowers its ground by its scale (${y})", math.abs_float(y - 1.5) < 0.02)
+    y = lowered(dynamics.BODY_STATIC, math.vec3(0.0 - 1.0, 1.0, 1.0), 0.0 - 0.5)
+    ensure("and a mirrored one on its own side (${y})", math.abs_float(y - 2.0) < 0.02)
+    y = lowered(dynamics.BODY_KINEMATIC, math.vec3_one(), 0.0 - 0.5)
+    ensure("and a kinematic one (${y})", math.abs_float(y - 2.0) < 0.02)
+}
+
+// A 25 cm ball without gravity crosses the grid at `speed`, its middle at
+// `height`,
+// towards x = 10, where a wall 3 m high rises when it is `gap` away, out of
+// its box: how far its front gets past the wall's foot. Its contact had
+// proven the way ahead empty (#388) for up to 32 steps. `turned`, all of it
+// stands half a turn round, where rooms are kept in the mesh's own frame. g_kept counts the
+// contacts whose held box or room met the change and that kept it.
+past_wall(gap: float, start: float, height: float, speed: float, turned: bool) -> float {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world_id = dynamics.create_world(&wdef)
+    turn = math.quat_identity()
+    if turned { turn = math.make_quat_from_axis_angle(math.vec3_axis_y(), math.PI) }
+    gdef = dynamics.default_body_def()
+    gdef.rotation = turn
+    sdef = dynamics.default_shape_def()
+    ground = dynamics.create_mesh_shape(dynamics.create_body(world_id, &gdef), &sdef, g_grid as *MeshData, math.vec3_one())
+    // The mesh's box is then deep enough for the ball to have its contact.
+    set_square(ground, 15.0, 3.0, 2.0)
+    bdef = dynamics.default_body_def()
+    bdef.kind = dynamics.BODY_DYNAMIC
+    bdef.position = math.rotate_vector(turn, math.vec3(start, height, 11.1))
+    ball = dynamics.create_body(world_id, &bdef)
+    dynamics.create_sphere_shape(ball, &sdef, manifold.sphere(math.vec3_zero(), 0.25))
+    dynamics.body_set_linear_velocity(ball, math.rotate_vector(turn, math.vec3(speed, 0.0, 0.0)))
+    while math.inv_rotate_vector(turn, dynamics.body_get_position(ball)).x + 0.25 < 10.0 - gap { run(world_id, 1) }
+    w = dynamics.get_world(world_id.index1 - 1)
+    key = dynamics.body_at(w, ball.index1 - 1).head_contact_key
+    if key < 0 {
+        ensure("the ball has its contact with the ground", false)
+        return 0.0
+    }
+    cache = dynamics.mesh_cache_of(dynamics.contact_at(w, key >> 1))
+    room = cache.room
+    held = cache.query_bounds
+    if turned && held.lower.x <= held.upper.x { held = math.aabb_transform(math.invert_transform(Transform { p: math.vec3_zero(), q: turn }), held) }
+    // The triangles on the vertices moved start at x = 9.5.
+    if room.lower.x <= room.upper.x && (room.upper.x as float) > 10.0 { g_roomed = g_roomed + 1 }
+    reached = held.lower.x <= held.upper.x && held.upper.x >= 9.5
+    if reached {
+        g_held = g_held + 1
+        // The held box alone: the room covers it when there is one.
+        cache.room = math.aabbf_empty()
+    }
+    // The column at x = 10 is the wall's foot, the next its top, 2 cm on.
+    indices_block = basics.alloc(22 * 4)
+    indices = indices_block as int[]
+    places_block = basics.alloc(22 * sizeof(Vec3))
+    places = places_block as Vec3[]
+    i = 0
+    while i < 11 {
+        row = 17 + i
+        indices[2 * i] = row * COLUMNS + 20
+        places[2 * i] = math.vec3(10.0, 0.0, 0.5 * (row as float))
+        indices[2 * i + 1] = row * COLUMNS + 21
+        places[2 * i + 1] = math.vec3(10.02, 3.0, 0.5 * (row as float))
+        i = i + 1
+    }
+    dynamics.shape_move_mesh_vertices(ground, indices_block, places_block, 22)
+    if reached && cache.query_bounds.lower.x <= cache.query_bounds.upper.x { g_kept = g_kept + 1 }
+    basics.free_bytes(indices_block, 22 * 4)
+    basics.free_bytes(places_block, 22 * sizeof(Vec3))
+    most = 0.0 - 1.0
+    i = 0
+    while i < 90 {
+        run(world_id, 1)
+        most = math.max_float(most, math.inv_rotate_vector(turn, dynamics.body_get_position(ball)).x + 0.25 - 10.0)
+        i = i + 1
+    }
+    dynamics.destroy_world(world_id)
+    return most
+}
+var g_roomed = 0
+var g_held = 0
+var g_kept = 0
+
+test_room(turned: bool) {
+    g_roomed = 0
+    g_held = 0
+    g_kept = 0
+    most = 0.0 - 1.0
+    k = 0
+    while k < 48 {
+        most = math.max_float(most, past_wall(0.5 + 0.0125 * (k as float), 6.6 + 0.007 * ((k % 7) as float), 0.5, 3.0, turned))
+        k = k + 1
+    }
+    // 5 cm over the ground a contact holds triangles and no room. Its held
+    // box reaches 2 cm past the ball's own only just after it was asked for:
+    // starts 2 mm apart, to meet the change in between.
+    k = 0
+    while k < 50 {
+        most = math.max_float(most, past_wall(0.57 + 0.004 * ((k % 5) as float), 6.6 + 0.002 * (k as float), 0.3, 0.6, turned))
+        k = k + 1
+    }
+    ensure("some contacts had the wall's place proven empty (${g_roomed})", g_roomed > 0)
+    ensure("some held triangles of a box that met the change (${g_held}), and all let go (${g_kept} not)", g_held > 0 && g_kept == 0)
+    println("mesh_change: walls raised ahead of 98 balls, turned ${turned}: ${g_roomed} places proven empty, ${g_held} in held boxes, ${1000.0 * most} mm past at most")
+    // A step of 5 cm, less the 2 cm a contact looks ahead, to a wall 3 mm
+    // back at the ball's height.
+    ensure("and every ball stops at the wall (${1000.0 * most} mm past)", most < 0.035)
+}
+
+main() {
+    g_cube = hull.make_box_hull(0.5, 0.5, 0.5) as ptr
+    flat = flat_vertices()
+    g_grid = new_grid(flat, false, true) as ptr
+    basics.free_bytes(flat, VERTICES * sizeof(Vec3))
+    // Once for the scratch the engine keeps, then counted.
+    round = 0
+    before = 0
+    while round < 2 {
+        before = basics.alloc_count()
+        test_same_as_new(true)
+        test_same_as_new(false)
+        test_world()
+        test_scales()
+        test_room(false)
+        test_room(true)
+        round = round + 1
+    }
+    ensure("every allocation freed (${basics.alloc_count() - before})", basics.alloc_count() == before)
+    hull.destroy_hull(g_cube)
+    mesh.destroy_mesh(g_grid as *MeshData)
+    if failures > 0 {
+        println("mesh_change: ${failures} of ${checks} checks failed")
+        exit(1)
+    }
+    println("mesh_change: ${checks} checks passed")
+}
