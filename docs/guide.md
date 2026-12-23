@@ -3267,7 +3267,12 @@ be awake together, and cost so. A car that
 comes along a row digs into it and ploughs on: at 30 m/s and 25 degrees it
 leaves at 7 to 8 m/s, with a square nose or a rounded one, where a rigid wall
 leaves it more than 20. Finer cells and steps say the same. So foam is for
-where cars come head on, and a smooth wall for where they come along it.
+cars are to be stopped, and a smooth wall for where they are to go on.
+
+Two cells of depth do for a barrier. Units of 7 x 2 x 2 cells of 0.525 m, in
+place of 11 x 3 x 3 of 0.35, leave a car at the same speeds within 0.4 m/s at
+30 to 50 degrees and 15 to 30 m/s, for a fifth of the time: five of them, struck
+at 40 degrees, take 0.7 ms a step on one worker with 4 sub-steps.
 
 **Fast bodies.** What touches a solid is found once a step, and again within
 the step each time a body has gone a quarter of a cell past it. So how a step

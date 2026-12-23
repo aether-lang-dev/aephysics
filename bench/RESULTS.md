@@ -5021,6 +5021,28 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## A foam barrier for less (2026-12-23, #515)
+
+600 kg, rounded nose, along five units 1.05 m deep, steps of 1/120 s, friction
+0.39 in all, single runs on a busy PC. Speeds along and off the wall after 1 s,
+how far the nose gets, and the mean of the first second, us a step:
+
+| cells of a unit | sub-steps | 40 degrees, 30 m/s: along, off, m/s | nose in, m | 1 worker | 2 workers |
+|---|---|---|---|---|---|
+| 11 x 3 x 3 of 0.35 m | 8 | 5.5, 5.1 | 1.07 | 6,181 | 3,404 |
+| 11 x 3 x 3 of 0.35 m | 4 | 5.7, 5.4 | 1.03 | 3,154 | 1,723 |
+| 7 x 2 x 2 of 0.525 m | 8 | 5.1, 4.7 | 1.14 | 1,216 | 760 |
+| 7 x 2 x 2 of 0.525 m | 4 | 5.6, 4.8 | 1.08 | **672** | **422** |
+
+How stiff it is, with the last of these; `young` goes up with `gives`:
+
+| gives, Pa | 40 degrees, 24 m/s: nose in, m | 40 degrees, 30 m/s | 50 degrees, 30 m/s | 25 degrees, 55 m/s |
+|---|---|---|---|---|
+| 30,000 | 0.93 | 1.08 | 1.05 | 1.21 |
+| 60,000 | 0.64 | 0.78 | 0.77 | 0.96 |
+| 100,000 | 0.48 | 0.58 | 0.58 | 0.79 |
+| 150,000 | 0.40 | 0.46 | 0.49 | 0.68 |
+
 ## A mesh carried by a solid (2026-12-23, #515)
 
 `soft.carry`, 50,000 points in 11 x 3 x 3 cells, one thread, the least of 40
