@@ -33,10 +33,11 @@ case, and a test or sample written against Box3D reads the same here:
 12. [Ragdolls](#ragdolls)
 13. [Articulations](#articulations)
 14. [Cloth](#cloth)
-15. [Snapshots, recording and replay](#snapshots-recording-and-replay)
-16. [Debug drawing](#debug-drawing)
-17. [Fitting into a host engine](#fitting-into-a-host-engine)
-18. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
+15. [Soft solids](#soft-solids)
+16. [Snapshots, recording and replay](#snapshots-recording-and-replay)
+17. [Debug drawing](#debug-drawing)
+18. [Fitting into a host engine](#fitting-into-a-host-engine)
+19. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
 
 ## Modules a program imports
 
@@ -50,6 +51,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.physics_world` | stepping, the world's settings and callbacks, events, queries, explosions, counters, drawing |
 | `aephysics.character` | a character controller: a capsule that walks, climbs steps, rides platforms and pushes |
 | `aephysics.cloth` | cloth: flags, nets, covers and sheets that hang from bodies and rest on them |
+| `aephysics.soft` | soft solids: cushions, foam blocks, anything of cube cells |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -3195,6 +3197,58 @@ about twice as fast as one, and more add little
 ([times](../bench/RESULTS.md#one-cloth-over-a-worlds-workers-2026-12-23-508)).
 In `step_all` each cloth stays with one worker, so step a cloth that is far
 larger than the others by itself.
+
+## Soft solids
+
+`aephysics.soft` is PhysX's deformable volume, on the CPU: a solid of cube
+cells side by side, any set of them.
+
+```aether
+// cells: int[3 * count], which cubes of a grid there are, by x, y and z
+def = soft.def()
+def.cells = cells
+def.cell_count = count
+def.edge = 0.1                       // of a cube, m
+def.at = math.transform(place, turn) // where the grid's corner is
+block = soft.create(&def)            // null for a definition it cannot use
+
+while running {
+    cloth.step_in(world, block, math.vec3_zero(), 1.0 / 60.0, 4)
+    physics_world.step(world, 1.0 / 60.0, 4)
+}
+cloth.destroy(block)
+```
+
+What `create` gives is a cloth: its cells weigh and hold, its skin of
+triangles meets the shapes. So the calls of [Cloth](#cloth) are its calls:
+`step_in`, `step_all`, `pin`, `tie`, `place`, `is_awake`, `save_state`. Its
+vertices are the cells' corners, numbered along x, then y, then z.
+
+| `SoftDef` | default | |
+|---|---|---|
+| `density` | 100 | kg/m³ |
+| `young` | 1e5 | Pa, Young's modulus: 1 kg on each cm² presses it by its whole height at 1e5, so soft foam is 1e4 to 1e5, rubber 1e6 and more |
+| `poisson` | 0.3 | how much it bulges when pressed: 0 a sponge, to 0.499 rubber |
+| `internal` | 0.01 | s, damping of its strain |
+| `damping` | 0 | 1/s, of all its motion |
+| `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
+
+A bar one cell thick already bends as a beam does, so a few cells are enough.
+All cells and the bodies on them are solved at once in each sub-step: a
+solid's stiffness does not depend on iterations, and a load presses it by
+what it weighs. Crushed flat or to a point, it comes back.
+
+**What it does not do.** It is elastic: it gives back most of a blow and
+keeps no dent. Two solids do not meet each other, nor does one meet itself.
+One turned wholly inside out can stay tangled. Up to eight bodies are solved
+for with a solid; with more on it at once, the others sink in a little.
+What it touches, and what is too small or too fast for it, is as for a
+[cloth](#cloth).
+
+**Cost.** It grows faster than the number of cells, most with thickness:
+0.6 ms a step for 8 x 3 x 3 cells, 13 ms for 8 x 8 x 8, and under 1 us asleep
+([times](../bench/RESULTS.md#soft-solids-2026-12-23-515)). `step_all` steps
+several side by side on the world's workers.
 
 ## Snapshots, recording and replay
 

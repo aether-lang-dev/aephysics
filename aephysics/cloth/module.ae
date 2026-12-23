@@ -38,6 +38,7 @@ import aephysics.basics
 import aephysics.manifold
 import aephysics.triangle_manifold
 import aephysics.fronts
+import aephysics.cells
 import aephysics.shape
 import aephysics.distance
 import aephysics.dynamics
@@ -76,6 +77,9 @@ struct ClothDef {
     // Slower than this everywhere for half a second, m/s, it falls asleep; 0
     // for one that never does.
     sleep: float
+    // A solid's cells, or null: `aephysics.soft` makes them, and the triangles
+    // are its skin, which may then weigh and hold nothing.
+    solid: *Cells
 }
 
 struct Particle {
@@ -109,6 +113,13 @@ struct Fold {
 }
 
 struct Cloth {
+    cells: ptr              // int[8 * cell_count], a solid's
+    cell_count: int
+    cell_edge: float
+    young: float
+    stiff: ptr              // Matrix3[64], of any of them
+    turns: ptr              // Quat[cell_count], how each is turned, about: the next is looked for from it
+    sums_cells: ptr         // int[72 * cell_count]: where each pair of its corners goes
     sleep: float
     still: float            // s, how long it has been slower than that
     asleep: bool
@@ -219,6 +230,9 @@ struct Partner {
     inv_mass: float         // 0 unless dynamic
     inv_inertia: Matrix3
     count: int              // how many particles press on it in this sub-step
+    joined: int             // which of the bodies solved for with the sheet, or -1
+    went: Vec3              // and how far that solve moves it and turns it
+    went_turn: Vec3
     gains: Vec3             // the acceleration the world gives it, by the step before
     pushed: Vec3            // all the impulse the cloth gives it, N s
     turned: Vec3            // and N m s, about its centre
@@ -272,7 +286,7 @@ struct Touch {
 }
 
 def() -> ClothDef {
-    return ClothDef { apart: 0.0, sleep: 0.05, vertices: null, vertex_count: 0, indices: null, triangle_count: 0, density: 0.2, stretch: 5000.0, bending: 1.0e-4, internal: 0.004, damping: 0.0, drag: 1.0, lift: 0.4, thickness: 0.01, friction: 0.5, filter: shape.default_query_filter() }
+    return ClothDef { solid: null, apart: 0.0, sleep: 0.05, vertices: null, vertex_count: 0, indices: null, triangle_count: 0, density: 0.2, stretch: 5000.0, bending: 1.0e-4, internal: 0.004, damping: 0.0, drag: 1.0, lift: 0.4, thickness: 0.01, friction: 0.5, filter: shape.default_query_filter() }
 }
 
 // The cotangent of the angle at `p` between `q` and `r`.
@@ -296,7 +310,8 @@ struct HalfEdge {
 // mesh is copied.
 create(d: *ClothDef) -> *Cloth {
     if d.vertices == null || d.indices == null || d.vertex_count < 3 || d.triangle_count < 1 { return null }
-    if d.density <= 0.0 || d.stretch <= 0.0 || d.bending < 0.0 || d.damping < 0.0 || d.internal < 0.0 || d.thickness <= 0.0 || d.friction < 0.0 || d.apart < 0.0 || d.sleep < 0.0 { return null }
+    if d.density < 0.0 || d.stretch < 0.0 || (d.solid == null && (d.density == 0.0 || d.stretch == 0.0)) { return null }
+    if d.bending < 0.0 || d.damping < 0.0 || d.internal < 0.0 || d.thickness <= 0.0 || d.friction < 0.0 || d.apart < 0.0 || d.sleep < 0.0 { return null }
     places = d.vertices as Vec3[]
     given = d.indices as int[]
     i = 0
@@ -390,6 +405,7 @@ create(d: *ClothDef) -> *Cloth {
     }
     basics.free_bytes(heads_block, 4 * k.count)
     basics.free_bytes(halves_block, 3 * k.triangle_count * sizeof(HalfEdge))
+    if d.solid != null { fill(k, d.solid) }
     i = 0
     while i < k.count {
         // A vertex of no triangle stays where it is.
@@ -404,6 +420,32 @@ create(d: *ClothDef) -> *Cloth {
     }
     if k.apart > 0.0 { plant(k) }
     return k
+}
+
+// The cells of a solid, and what each corner has of their mass.
+fill(k: *Cloth, all: *Cells) {
+    k.cell_count = all.count
+    k.cell_edge = all.edge
+    k.young = all.young
+    k.cells = basics.alloc(32 * all.count)
+    memcpy(k.cells, all.corners, 32 * all.count)
+    k.stiff = basics.alloc(64 * sizeof(Matrix3))
+    cells.stiffness(k.stiff, all)
+    k.turns = basics.alloc(all.count * sizeof(Quat))
+    turns = k.turns as Quat[]
+    corners = k.cells as int[]
+    particles = k.particles as Particle[]
+    share = 0.125 * all.density * all.edge * all.edge * all.edge
+    i = 0
+    while i < all.count {
+        turns[i] = math.quat_identity()
+        j = 0
+        while j < 8 {
+            particles[corners[8 * i + j]].mass = particles[corners[8 * i + j]].mass + share
+            j = j + 1
+        }
+        i = i + 1
+    }
 }
 
 add_fold(k: *Cloth, places: Vec3[], a: int, b: int, c: int, d: int, areas: float, bending: float) {
@@ -451,6 +493,9 @@ destroy(k: *Cloth) {
     basics.free_bytes(k.old_meets, k.old_meet_capacity * sizeof(Meet))
     basics.free_bytes(k.meet_last, 4 * k.count)
     drop_sums(k)
+    basics.free_bytes(k.cells, 32 * k.cell_count)
+    basics.free_bytes(k.turns, k.cell_count * sizeof(Quat))
+    if k.stiff != null { basics.free_bytes(k.stiff, 64 * sizeof(Matrix3)) }
     basics.free_bytes(k.order, 4 * k.count)
     basics.free_bytes(k.row_of, 4 * k.count)
     basics.free_bytes(k.parent, 4 * k.count)
@@ -675,7 +720,7 @@ partner_of(k: *Cloth, body: BodyId, gravity: Vec3, dt: float) -> int {
     list = k.partners as Partner[]
     now = dynamics.body_get_transform(body)
     p = Partner { body: body, place: now, center: dynamics.body_get_world_center(body), v: math.vec3_zero(), w: math.vec3_zero(), asleep: false, bore_push: math.vec3_zero(), bore_turn: math.vec3_zero(), inv_mass: 0.0,
-                  inv_inertia: math.mat3_zero(), count: 0, gains: math.vec3_zero(), pushed: math.vec3_zero(), turned: math.vec3_zero(), leaves: math.vec3_zero(), more_v: math.vec3_zero(), more_w: math.vec3_zero(), more_x: math.vec3_zero(), more_turn: math.vec3_zero() }
+                  inv_inertia: math.mat3_zero(), count: 0, joined: 0 - 1, went: math.vec3_zero(), went_turn: math.vec3_zero(), gains: math.vec3_zero(), pushed: math.vec3_zero(), turned: math.vec3_zero(), leaves: math.vec3_zero(), more_v: math.vec3_zero(), more_w: math.vec3_zero(), more_x: math.vec3_zero(), more_turn: math.vec3_zero() }
     kind = dynamics.body_get_type(body)
     if kind != dynamics.BODY_STATIC && dynamics.body_is_awake(body) {
         p.v = dynamics.body_get_linear_velocity(body)
@@ -736,6 +781,7 @@ keep_touches(k: *Cloth) {
             k.hard = math.max_float(k.hard, HARD * edges[e].stiffness)
             e = e + 1
         }
+        k.hard = math.max_float(k.hard, HARD * k.young * k.cell_edge)
     }
     first = k.old_first as int[]
     old = k.old_touches as Touch[]
@@ -851,12 +897,23 @@ find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float) {
         far = (math.length(b.v) + math.length(b.w) * dynamics.body_get_max_reach(body)) * dt
         near = !far_apart(bounds, box, far)
         if near == false { i = k.count }
+        // A solid's vertex may be taken along by the others within the step:
+        // a struck face came back at a box it had just gone as fast as, and
+        // was let 20 mm into it.
+        rush = 0.0
+        if near && k.cell_count > 0 {
+            while i < k.count {
+                rush = math.max_float(rush, math.length(math.sub(particles[i].v, b.v)) * dt)
+                i = i + 1
+            }
+            i = 0
+        }
         while i < k.count {
             p = &particles[i]
             gaps[i] = FAR
             if p.inv_mass > 0.0 && (k.tie_count == 0 || tied_to[i] != body.index1) {
                 // As far as they may close on each other.
-                close = math.length(math.sub(p.v, b.v)) * dt + fall + k.thickness
+                close = math.max_float(math.length(math.sub(p.v, b.v)) * dt, rush) + fall + k.thickness
                 reach = close + k.thickness
                 span = reach + math.length(b.v) * dt
                 if p.x.x > bounds.lower.x - span && p.x.x < bounds.upper.x + span && p.x.y > bounds.lower.y - span && p.x.y < bounds.upper.y + span && p.x.z > bounds.lower.z - span && p.x.z < bounds.upper.z + span {
@@ -1170,6 +1227,23 @@ press(k: *Cloth, late: float, h: float) {
         }
         i = i + 1
     }
+    // A solid is as stiff as what lies on it is heavy: shares of a mass, which
+    // add up to less than it where they are off its middle, let a box sink in
+    // by what it fell in the sub-step, every sub-step. Its bodies are solved
+    // for with it instead (`join_bodies`).
+    joined = 0
+    i = 0
+    while i < k.partner_count {
+        b = &partners[i]
+        b.joined = 0 - 1
+        b.went = math.vec3_zero()
+        b.went_turn = math.vec3_zero()
+        if k.cell_count > 0 && k.apart <= 0.0 && b.inv_mass > 0.0 && b.count > 1 && joined < JOINED {
+            b.joined = joined
+            joined = joined + 1
+        }
+        i = i + 1
+    }
     i = 0
     while i < k.touch_count {
         t = &touches[i]
@@ -1177,7 +1251,7 @@ press(k: *Cloth, late: float, h: float) {
             b = &partners[t.partner]
             t.behind = k.hard * h * h
             across = t.behind
-            if b.inv_mass > 0.0 {
+            if b.inv_mass > 0.0 && b.joined < 0 {
                 t.behind = 1.0 / ((b.count as float) * yields(b, t.lever, t.normal))
                 far = math.length(t.slip)
                 across = t.behind
@@ -1208,11 +1282,11 @@ pressed(k: *Cloth, h: float) {
         t = &touches[i]
         if t.behind > 0.0 {
             p = spot(t, particles)
-            went = math.sub(p.x, t.at)
+            b = &partners[t.partner]
+            went = math.sub(math.sub(p.x, t.at), math.add(b.went, math.cross(b.went_turn, t.lever)))
             up = math.dot(went, t.normal)
             slid = math.add(t.slip, math.mul_sub(went, up, t.normal))
             t.force = math.mul_sub(math.mul_sv(t.behind * (t.deep - up), t.normal), t.beside, slid)
-            b = &partners[t.partner]
             give(b, t.lever, t.force, h)
         }
         i = i + 1
@@ -1698,6 +1772,8 @@ drop_sums(k: *Cloth) {
     if k.sums == null { return }
     basics.free_bytes(k.tree_edges, 4 * (fronts.subtrees(k.sums as *Fronts) + 2))
     basics.free_bytes(k.by_tree, 4 * math.max_int(k.edge_count, 1))
+    basics.free_bytes(k.sums_cells, 288 * k.cell_count)
+    k.sums_cells = null
     fronts.destroy(k.sums as *Fronts)
     basics.free_bytes(k.sums_order, 4 * k.count)
     basics.free_bytes(k.sums_row, 4 * k.count)
@@ -1713,6 +1789,11 @@ lay_out_sums(k: *Cloth) {
     particles = k.particles as Particle[]
     edges = k.edges as Edge[]
     links = edge_links(k)
+    if k.cell_count > 0 {
+        basics.free_bytes(links.starts, 4 * (n + 1))
+        basics.free_bytes(links.items, 4 * links.count)
+        links = cell_links(k)
+    }
     k.sums_order = basics.alloc(4 * n)
     k.sums_row = basics.alloc(4 * n)
     k.sums_diagonal = basics.alloc(8 * n)
@@ -1763,6 +1844,7 @@ lay_out_sums(k: *Cloth) {
         i = i + 1
     }
     sort_by_tree(k, f)
+    if k.cell_count > 0 { place_cells(k, f) }
 }
 
 // The edges by the subtree of the matrix that both ends' rows are in (or the
@@ -1946,8 +2028,11 @@ solve_edges(k: *Cloth, h: float) {
         i = i + 1
     }
     context = Pulling { k: k, h: h }
-    if crew { parallel.parallel_for(k.crew, pull_trees, trees, 1, (&context) as ptr) } else { pull_trees(0, trees, 0, (&context) as ptr) }
-    pull_edges(k, tree_edges[trees], k.edge_count, h)
+    if k.stretch > 0.0 {
+        if crew { parallel.parallel_for(k.crew, pull_trees, trees, 1, (&context) as ptr) } else { pull_trees(0, trees, 0, (&context) as ptr) }
+        pull_edges(k, tree_edges[trees], k.edge_count, h)
+    }
+    if k.cell_count > 0 { pull_cells(k, h) }
     touches = k.touches as Touch[]
     i = 0
     while i < k.touch_count {
@@ -1967,6 +2052,7 @@ solve_edges(k: *Cloth, h: float) {
     if crew { fronts.factor_with(f, k.crew) } else { fronts.factor(f) }
     solve_sums(k, f, k.pulls)
     if k.meet_count > 0 { join_meets(k, f) }
+    join_bodies(k, f)
     i = 0
     while i < k.edge_count {
         e = &edges[i]
@@ -1986,6 +2072,427 @@ solve_edges(k: *Cloth, h: float) {
         p.x = math.add(p.x, pulls[i])
         i = i + 1
     }
+}
+
+// --- a solid's bodies -----------------------------------------------------------------------
+
+// As many bodies are solved for with a solid; more on it have shares behind
+// their touches, as on a sheet.
+const JOINED = 8
+
+// How a touch holds what moves by `way` there.
+held_by(t: *Touch, way: Vec3) -> Vec3 {
+    up = math.dot(way, t.normal)
+    return math.mul_add(math.mul_sv(t.beside, math.mul_sub(way, up, t.normal)), t.behind * up, t.normal)
+}
+
+// What a touch's point moves by when its body moves or turns by one, about
+// axis `way` of six.
+moved_by(t: *Touch, way: int) -> Vec3 {
+    if way == 0 { return math.vec3(1.0, 0.0, 0.0) }
+    if way == 1 { return math.vec3(0.0, 1.0, 0.0) }
+    if way == 2 { return math.vec3(0.0, 0.0, 1.0) }
+    if way == 3 { return math.cross(math.vec3(1.0, 0.0, 0.0), t.lever) }
+    if way == 4 { return math.cross(math.vec3(0.0, 1.0, 0.0), t.lever) }
+    return math.cross(math.vec3(0.0, 0.0, 1.0), t.lever)
+}
+
+// `push` times its share for each vertex of the touch.
+spread(k: *Cloth, t: *Touch, rows: Vec3[], push: Vec3) {
+    row_of = k.sums_row as int[]
+    a = row_of[t.particle]
+    if a >= 0 { rows[a] = math.mul_add(rows[a], t.share.x, push) }
+    if t.second < 0 { return }
+    b = row_of[t.second]
+    c = row_of[t.third]
+    if b >= 0 { rows[b] = math.mul_add(rows[b], t.share.y, push) }
+    if c >= 0 { rows[c] = math.mul_add(rows[c], t.share.z, push) }
+}
+
+// How far the touch's point goes in `rows`.
+gone(k: *Cloth, t: *Touch, rows: Vec3[]) -> Vec3 {
+    row_of = k.sums_row as int[]
+    sum = math.vec3_zero()
+    a = row_of[t.particle]
+    if a >= 0 { sum = math.mul_sv(t.share.x, rows[a]) }
+    if t.second < 0 { return sum }
+    b = row_of[t.second]
+    c = row_of[t.third]
+    if b >= 0 { sum = math.mul_add(sum, t.share.y, rows[b]) }
+    if c >= 0 { sum = math.mul_add(sum, t.share.z, rows[c]) }
+    return sum
+}
+
+// The answer in `pulls` is with every body where it is. How the solid goes
+// with each of a body's six motions is a solve each, and what the bodies move
+// by is then a small dense system: their masses, and what the touches hold
+// them by with the solid giving way.
+join_bodies(k: *Cloth, f: *Fronts) {
+    partners = k.partners as Partner[]
+    n = 0
+    i = 0
+    while i < k.partner_count {
+        if partners[i].joined >= 0 { n = n + 6 }
+        i = i + 1
+    }
+    if n == 0 { return }
+    touches = k.touches as Touch[]
+    size = k.sums_count * sizeof(Vec3)
+    ways_block = basics.alloc_lines(n * size)
+    // Row by row, the right side last.
+    wide = n + 1
+    dense_block = basics.alloc(8 * n * wide)
+    dense = dense_block as float[]
+    i = 0
+    while i < k.touch_count {
+        t = &touches[i]
+        at = partners[t.partner].joined
+        if t.behind > 0.0 && at >= 0 {
+            way = 0
+            while way < 6 {
+                spread(k, t, (ways_block + (6 * at + way) * size) as Vec3[], held_by(t, moved_by(t, way)))
+                way = way + 1
+            }
+        }
+        i = i + 1
+    }
+    c = 0
+    while c < n {
+        solve_sums(k, f, ways_block + c * size)
+        c = c + 1
+    }
+    // What the touches push the bodies with, for each motion and as it is.
+    i = 0
+    while i < k.touch_count {
+        t = &touches[i]
+        at = partners[t.partner].joined
+        if t.behind > 0.0 && at >= 0 {
+            c = 0
+            while c <= n {
+                push = math.vec3_zero()
+                if c < n {
+                    push = math.mul_sv(0.0 - 1.0, held_by(t, gone(k, t, (ways_block + c * size) as Vec3[])))
+                    if c / 6 == at { push = math.add(push, held_by(t, moved_by(t, c % 6))) }
+                } else {
+                    push = math.sub(held_by(t, gone(k, t, k.pulls as Vec3[])), touch_pull(t))
+                }
+                turn = math.cross(t.lever, push)
+                row = 6 * at * wide + c
+                dense[row] = dense[row] + push.x
+                dense[row + wide] = dense[row + wide] + push.y
+                dense[row + 2 * wide] = dense[row + 2 * wide] + push.z
+                dense[row + 3 * wide] = dense[row + 3 * wide] + turn.x
+                dense[row + 4 * wide] = dense[row + 4 * wide] + turn.y
+                dense[row + 5 * wide] = dense[row + 5 * wide] + turn.z
+                c = c + 1
+            }
+        }
+        i = i + 1
+    }
+    // By the inverse of its mass, which may be 0 about an axis.
+    i = 0
+    while i < k.partner_count {
+        b = &partners[i]
+        if b.joined >= 0 {
+            c = 0
+            while c <= n {
+                row = 6 * b.joined * wide + c
+                push = math.mul_sv(b.inv_mass, math.vec3(dense[row], dense[row + wide], dense[row + 2 * wide]))
+                turn = math.mul_mv(b.inv_inertia, math.vec3(dense[row + 3 * wide], dense[row + 4 * wide], dense[row + 5 * wide]))
+                dense[row] = push.x
+                dense[row + wide] = push.y
+                dense[row + 2 * wide] = push.z
+                dense[row + 3 * wide] = turn.x
+                dense[row + 4 * wide] = turn.y
+                dense[row + 5 * wide] = turn.z
+                c = c + 1
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        dense[i * wide + i] = dense[i * wide + i] + 1.0
+        i = i + 1
+    }
+    eliminate(dense, n, wide)
+    x = k.pulls as Vec3[]
+    c = 0
+    while c < n {
+        by = dense[c * wide + n]
+        rows = (ways_block + c * size) as Vec3[]
+        i = 0
+        while i < k.sums_count {
+            x[i] = math.mul_add(x[i], by, rows[i])
+            i = i + 1
+        }
+        c = c + 1
+    }
+    i = 0
+    while i < k.partner_count {
+        b = &partners[i]
+        if b.joined >= 0 {
+            row = 6 * b.joined * wide + n
+            b.went = math.vec3(dense[row], dense[row + wide], dense[row + 2 * wide])
+            b.went_turn = math.vec3(dense[row + 3 * wide], dense[row + 4 * wide], dense[row + 5 * wide])
+        }
+        i = i + 1
+    }
+    basics.free_lines(ways_block, n * size)
+    basics.free_bytes(dense_block, 8 * n * wide)
+}
+
+// n equations, `wide` numbers a row with the right side last, which the answer
+// takes the place of: Gauss and Jordan's elimination, by the largest left.
+eliminate(m: float[], n: int, wide: int) {
+    c = 0
+    while c < n {
+        best = c
+        i = c + 1
+        while i < n {
+            if math.abs_float(m[i * wide + c]) > math.abs_float(m[best * wide + c]) { best = i }
+            i = i + 1
+        }
+        j = c
+        while j < wide {
+            other = m[best * wide + j]
+            m[best * wide + j] = m[c * wide + j]
+            m[c * wide + j] = other
+            j = j + 1
+        }
+        over = 1.0 / m[c * wide + c]
+        j = c
+        while j < wide {
+            m[c * wide + j] = m[c * wide + j] * over
+            j = j + 1
+        }
+        i = 0
+        while i < n {
+            by = m[i * wide + c]
+            if i != c && by != 0.0 {
+                j = c
+                while j < wide {
+                    m[i * wide + j] = m[i * wide + j] - by * m[c * wide + j]
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+        c = c + 1
+    }
+}
+
+// --- a solid's cells ------------------------------------------------------------------------
+
+// The corners' neighbours, all of every cell they are in, once each.
+cell_links(k: *Cloth) -> Links {
+    n = k.count
+    particles = k.particles as Particle[]
+    corners = k.cells as int[]
+    starts_block = basics.alloc(4 * (n + 1))
+    starts = starts_block as int[]
+    // Which cells a vertex is in, at most eight.
+    of_block = basics.alloc(32 * n)
+    of = of_block as int[]
+    counts_block = basics.alloc(4 * n)
+    counts = counts_block as int[]
+    seen_block = basics.alloc(4 * n)
+    seen = seen_block as int[]
+    items_block = basics.alloc(4 * 26 * n)
+    items = items_block as int[]
+    i = 0
+    while i < 8 * k.cell_count {
+        v = corners[i]
+        of[8 * v + counts[v]] = i / 8
+        counts[v] = counts[v] + 1
+        i = i + 1
+    }
+    count = 0
+    i = 0
+    while i < n {
+        starts[i] = count
+        seen[i] = i + 1
+        j = 0
+        while j < counts[i] && particles[i].inv_mass > 0.0 {
+            c = 0
+            while c < 8 {
+                v = corners[8 * of[8 * i + j] + c]
+                if seen[v] != i + 1 && particles[v].inv_mass > 0.0 {
+                    items[count] = v
+                    count = count + 1
+                }
+                seen[v] = i + 1
+                c = c + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    starts[n] = count
+    basics.free_bytes(of_block, 32 * n)
+    basics.free_bytes(counts_block, 4 * n)
+    basics.free_bytes(seen_block, 4 * n)
+    return Links { starts: starts_block, items: items_block, count: 26 * n }
+}
+
+// Where each pair of a cell's corners goes in the sums, the one that is solved
+// for first in the column: a cell's 36 pairs, a before or at b.
+place_cells(k: *Cloth, f: *Fronts) {
+    k.sums_cells = basics.alloc(288 * k.cell_count)
+    places = k.sums_cells as int[]
+    corners = k.cells as int[]
+    row_of = k.sums_row as int[]
+    i = 0
+    n = 0
+    while i < k.cell_count {
+        a = 0
+        while a < 8 {
+            b = a
+            while b < 8 {
+                one = row_of[corners[8 * i + a]]
+                two = row_of[corners[8 * i + b]]
+                places[n] = 0 - 1
+                if one >= 0 && two >= 0 {
+                    at, apart = fronts.place_of(f, one, two)
+                    places[n] = at
+                    places[n + 1] = apart
+                }
+                n = n + 2
+                b = b + 1
+            }
+            a = a + 1
+        }
+        i = i + 1
+    }
+}
+
+// The cells' part of the sums. What a cell is strained by is asked for as it
+// is turned when the sub-step begins, so that what holds it together acts
+// about where it is and costs it no spin. (Turned as it would be at the end,
+// half of 20 rad/s was gone in a second.) What it moves by from there on it is
+// strained by too, at a rate that it also resists, but for its own turning:
+// from where it began that looks like shrinking, by half the angle squared,
+// and it would be held blown up against it, with a fifth more energy.
+pull_cells(k: *Cloth, h: float) {
+    particles = k.particles as Particle[]
+    corners = k.cells as int[]
+    turns = k.turns as Quat[]
+    stiff = k.stiff as Matrix3[]
+    places = k.sums_cells as int[]
+    row_of = k.sums_row as int[]
+    pulls = k.pulls as Vec3[]
+    numbers = fronts.numbers(k.sums as *Fronts) as float[]
+    late = k.internal / h
+    all = h * h * (1.0 + late)
+    n = 0
+    i = 0
+    while i < k.cell_count {
+        was = Corners {}
+        now = Corners {}
+        j = 0
+        while j < 8 {
+            was.x[j] = particles[corners[8 * i + j]].before
+            now.x[j] = particles[corners[8 * i + j]].x
+            j = j + 1
+        }
+        turn = cells.turned(cells.spread_of(&was, k.cell_edge), turns[i])
+        off = bent(&was, turn, k.cell_edge)
+        next = cells.turned(cells.spread_of(&now, k.cell_edge), turn)
+        turns[i] = next
+        j = 0
+        while j < 8 {
+            at = math.mul_sv(k.cell_edge, cells.corner(j))
+            went = math.inv_rotate_vector(turn, math.sub(math.sub(now.x[j], was.x[j]), math.rotate_vector(next, at)))
+            off.x[j] = math.mul_add(off.x[j], 1.0 + late, math.add(went, at))
+            j = j + 1
+        }
+        r = math.make_matrix_from_quat(turn)
+        back = math.transpose(r)
+        a = 0
+        while a < 8 {
+            row_a = row_of[corners[8 * i + a]]
+            pull = math.vec3_zero()
+            b = 0
+            while b < 8 {
+                block = stiff[8 * a + b]
+                pull = math.add(pull, math.mul_mv(block, off.x[b]))
+                if b >= a {
+                    if places[n] >= 0 {
+                        turned = math.mul_mm(math.mul_mm(r, block), back)
+                        // What a column holds is of the corner solved for first.
+                        if row_a > row_of[corners[8 * i + b]] { turned = math.transpose(turned) }
+                        add_matrix(numbers, places[n], places[n + 1], turned, all)
+                    }
+                    n = n + 2
+                }
+                b = b + 1
+            }
+            if row_a >= 0 { pulls[row_a] = math.mul_sub(pulls[row_a], h * h, math.mul_mv(r, pull)) }
+            a = a + 1
+        }
+        i = i + 1
+    }
+}
+
+// How far each corner is from where the cell's shape has it, turned back.
+bent(at: *Corners, turn: Quat, edge: float) -> Corners {
+    middle = math.vec3_zero()
+    j = 0
+    while j < 8 {
+        middle = math.mul_add(middle, 0.125, at.x[j])
+        j = j + 1
+    }
+    off = Corners {}
+    j = 0
+    while j < 8 {
+        off.x[j] = math.mul_sub(math.inv_rotate_vector(turn, math.sub(at.x[j], middle)), edge, cells.corner(j))
+        j = j + 1
+    }
+    return off
+}
+
+// `m` is what the column's corner a is held by for b's moves: K[a][b], whose
+// rows go in the columns, as the matrix is symmetric.
+add_matrix(numbers: float[], at: int, apart: int, m: Matrix3, by: float) {
+    numbers[at] = numbers[at] + by * m.cx.x
+    numbers[at + 1] = numbers[at + 1] + by * m.cy.x
+    numbers[at + 2] = numbers[at + 2] + by * m.cz.x
+    numbers[at + apart] = numbers[at + apart] + by * m.cx.y
+    numbers[at + apart + 1] = numbers[at + apart + 1] + by * m.cy.y
+    numbers[at + apart + 2] = numbers[at + apart + 2] + by * m.cz.y
+    numbers[at + 2 * apart] = numbers[at + 2 * apart] + by * m.cx.z
+    numbers[at + 2 * apart + 1] = numbers[at + 2 * apart + 1] + by * m.cy.z
+    numbers[at + 2 * apart + 2] = numbers[at + 2 * apart + 2] + by * m.cz.z
+}
+
+// J in the cells' strain.
+cells_energy(k: *Cloth) -> float {
+    particles = k.particles as Particle[]
+    corners = k.cells as int[]
+    turns = k.turns as Quat[]
+    stiff = k.stiff as Matrix3[]
+    sum = 0.0
+    i = 0
+    while i < k.cell_count {
+        now = Corners {}
+        j = 0
+        while j < 8 {
+            now.x[j] = particles[corners[8 * i + j]].x
+            j = j + 1
+        }
+        off = bent(&now, cells.turned(cells.spread_of(&now, k.cell_edge), turns[i]), k.cell_edge)
+        a = 0
+        while a < 8 {
+            b = 0
+            while b < 8 {
+                sum = sum + 0.5 * math.dot(off.x[a], math.mul_mv(stiff[8 * a + b], off.x[b]))
+                b = b + 1
+            }
+            a = a + 1
+        }
+        i = i + 1
+    }
+    return sum
 }
 
 // --- the matrix ------------------------------------------------------------------------------
@@ -3435,7 +3942,7 @@ join_meets(k: *Cloth, f: *Fronts) {
 }
 
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 4
+const STATE_VERSION = 5
 
 struct State {
     magic: int
@@ -3447,6 +3954,7 @@ struct State {
     touch_count: int
     partner_count: int
     meet_count: int
+    cell_count: int
     still: float
     asleep: bool
     slept_gravity: Vec3
@@ -3457,11 +3965,13 @@ struct State {
 }
 
 state_size(s: *State) -> int {
-    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet)
+    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.cell_count * sizeof(Quat)
 }
 
 made_of(k: *Cloth) -> long {
-    return basics.hash_bytes(k.rest, k.count * sizeof(Vec3)) ^ (basics.hash_bytes(k.indices, 12 * k.triangle_count) * 31)
+    made = basics.hash_bytes(k.rest, k.count * sizeof(Vec3)) ^ (basics.hash_bytes(k.indices, 12 * k.triangle_count) * 31)
+    if k.cell_count > 0 { made = made ^ (basics.hash_bytes(k.cells, 32 * k.cell_count) * 17) }
+    return made
 }
 
 // The cloth's motion between two steps as bytes, for `load_state`: where its
@@ -3469,7 +3979,7 @@ made_of(k: *Cloth) -> long {
 // bears, itself too. Free them with `free_state`.
 save_state(k: *Cloth) -> (ptr, int) {
     head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: k.count, triangle_count: k.triangle_count, edge_count: k.edge_count,
-                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count,
+                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, cell_count: k.cell_count,
                    still: k.still, asleep: k.asleep, slept_gravity: k.slept_gravity, slept_wind: k.slept_wind, slept_by: k.slept_by, made: made_of(k), sum: 0 }
     size = state_size(&head)
     data = basics.alloc(size)
@@ -3480,6 +3990,7 @@ save_state(k: *Cloth) -> (ptr, int) {
     at = put(data, at, k.touches, k.touch_count * sizeof(Touch))
     at = put(data, at, k.partners, k.partner_count * sizeof(Partner))
     at = put(data, at, k.meets, k.meet_count * sizeof(Meet))
+    at = put(data, at, k.turns, k.cell_count * sizeof(Quat))
     memcpy(data, (&head) as ptr, sizeof(State))
     (data as *State).sum = sum_of(data, size)
     return data, size
@@ -3508,7 +4019,7 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     if k == null || data == null || size < sizeof(State) || physics_world.is_valid(world) == false { return false }
     s = data as *State
     if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
-    if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count { return false }
+    if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count || s.cell_count != k.cell_count { return false }
     if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.meet_count < 0 || s.meet_count > size || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
     if s.tie_count > k.count || state_size(s) != size || s.made != made_of(k) { return false }
     if sum_of(data, size) != s.sum { return false }
@@ -3545,6 +4056,8 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
         k.pair_count = 0
         link_meets(k)
     }
+    at = at + s.meet_count * sizeof(Meet)
+    if k.cell_count > 0 { memcpy(k.turns, data + at, k.cell_count * sizeof(Quat)) }
     basics.free_bytes(k.tied_to, 4 * k.count)
     k.tied_to = null
     if k.tie_count > 0 { k.tied_to = basics.alloc(4 * k.count) }
@@ -3592,6 +4105,7 @@ energy(k: *Cloth, gravity: Vec3) -> float {
         sum = sum + 0.5 * over * over * edges[i].stiffness
         i = i + 1
     }
+    sum = sum + cells_energy(k)
     folds = k.folds as Fold[]
     i = 0
     while i < k.fold_count {
