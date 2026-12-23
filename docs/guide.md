@@ -3263,8 +3263,11 @@ both to a light body between them, a plate of 20 kg for units of a ton. Give
 its shape `filter.mask_bits` of 0, so that it meets nothing: a plate that a car
 jams against a wall throws the car off. The seam gives by up to 3 cm in a blow
 at 30 m/s with 4 sub-steps, and by less with more. All that are joined tend to
-be awake together, and cost so. A sharp corner digs into foam and ploughs
-through it: a box of a car at 30 m/s and 25 degrees leaves a row at 7 m/s.
+be awake together, and cost so. A car that
+comes along a row digs into it and ploughs on: at 30 m/s and 25 degrees it
+leaves at 7 to 8 m/s, with a square nose or a rounded one, where a rigid wall
+leaves it more than 20. Finer cells and steps say the same. So foam is for
+where cars come head on, and a smooth wall for where they come along it.
 
 **Fast bodies.** What touches a solid is found once a step, and again within
 the step each time a body has gone a quarter of a cell past it. So how a step
