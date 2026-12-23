@@ -3091,6 +3091,7 @@ their defaults:
 | `thickness` | 0.01 | m, how far off a shape its particles stay |
 | `friction` | 0.5 | against a shape, the root of its product with the shape's |
 | `filter` | all | the `QueryFilter` of what it meets |
+| `apart` | 0 | m, how far apart its own layers stay; 0 is a cloth that passes through itself |
 
 On a triangle of area `A` in a flow of speed `v` that meets it at an angle
 `a` from edge on, the air pushes with `0.5 * 1.225 * A * v^2 * drag * sin a`
@@ -3141,8 +3142,20 @@ ties and what it touches and bears come back, and it runs on to the same
 bits. The mesh and settings are not in the bytes. `load_state` returns false
 and changes nothing for bytes that are damaged or of another mesh.
 
-**What it does not do.** It does not meet itself. A recording of the world
-does not hold it, though it does hold the forces it gave.
+**Against itself.** With `apart` set, its layers meet: it folds, lies in a
+heap, and one part slides on another by `friction`. Several sheets that
+should meet each other go into one cloth, as separate parts of its mesh.
+Parts within twice `apart` of each other in the mesh as given count as
+neighbours and never push each other, so lay layers out farther apart than
+that, and keep `apart` below half a cell. 1 to 2 cm suits cells of 5 to 10.
+A layer thrown at 50 m/s stays on its side. Pressed layers can keep a vertex
+or two stirring by a tenth of a millimetre a sub-step; a `damping` of 1
+quiets them. It costs: a heap takes 4 times what the same sheet takes without
+it at 170 to 440 vertices, and 8 times at 1,700 (58 ms a step), so leave it
+off where a cloth hangs free, and keep the mesh coarse where it does not.
+
+**What it does not do.** Two cloths do not meet each other. A recording of
+the world does not hold them, though it does hold the forces they gave.
 
 **Reading it.** `place(k, i)`, `velocity(k, i)`, `mass(k, i)`,
 `particle_count`, `triangle_count`, and `energy(k, gravity)`;

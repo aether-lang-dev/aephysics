@@ -5068,6 +5068,34 @@ A 4 kg box hung from a metre of sheet stretches it 7.99 mm for m g L / (E t W)
 keep their momentum to 8e-7 N s of 1.27, the rounding of the body's single
 precision velocity.
 
+### Against itself (2026-12-23)
+
+A square metre let fall from its edge on the floor into a heap, 240 steps at
+4 sub-steps, one thread, one core; us a step, the range of 3 runs. Its layers
+1 cm apart, and passing through each other:
+
+| vertices | through itself | layers apart | |
+|---|---|---|---|
+| 169 | 339 to 375 | 1,258 to 1,460 | 3.7 to 3.9x |
+| 441 | 1,143 to 1,469 | 4,993 to 6,059 | 3.9 to 4.9x |
+| 1,681 | 6,764 to 8,066 | 58,379 to 72,683 | 7.9 to 9.0x |
+
+In 36 heaps of 169 vertices, `apart` 5, 10 and 20 mm, no edge went through a
+triangle at any of 60 looks. What was tried on them:
+
+- a pass after the solve that puts layers back apart: a heap of 1 J got 0.8 J
+  from it a sub-step, so the layers are held in the solve;
+- pairs found once a step with a fixed margin: 7 of 30 heaps crossed, by
+  vertices that a fold set moving within the step. Now each vertex has a box
+  for the step, and leaving it has the pairs looked for again;
+- contacts 20 times as stiff as the vertices are heavy: the edges, 100 times,
+  pulled layers through;
+- rounds stopped at 1% of the first remainder: momentum off by 30%, and
+  at 0.3% friction still about 15% too strong. Moving all as one is now solved apart, which
+  keeps momentum to round-off, and the rounds go to 0.1%;
+- the nearest points of the two wherever they are, not only where each is over
+  the other: twice the time, and no calmer.
+
 ## A character controller (2026-12-22, #506)
 
 bench/character.ae against PhysX 5.13's PxCapsuleController
