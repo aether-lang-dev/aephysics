@@ -3120,6 +3120,22 @@ cloth lets go of it. Shapes that are sensors are passed through.
 `step(k, gravity, wind, dt, substeps)` steps a cloth on its own, meeting
 nothing.
 
+**What it pushed.** A cloth raises no contact events. After `step_in` or
+`step_all`, `push_count(k)` is in how many places it pushed dynamic bodies in
+that step, 0 where it slept, and `push(k, i)` is one of them: the body and
+shape, the point in the world, the normal from the cloth to the body, the
+impulse on the body in N s, and how fast the two closed there when the step
+began. Add them up for a sound, or press a dent in at each.
+
+```aether
+i = 0
+while i < cloth.push_count(k) {
+    hit = cloth.push(k, i)
+    // hit.body, hit.shape, hit.point, hit.normal, hit.impulse, hit.speed
+    i = i + 1
+}
+```
+
 **Sleep.** Once all of it has been slower than `sleep` for half a second, and
 nothing awake is near, a cloth stops, and `step_in` and `step_all` only look
 whether it should go on: about 1 us a step instead of 0.9 ms for a cover of
