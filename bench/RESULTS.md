@@ -5021,6 +5021,31 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## One cloth over a world's workers (2026-12-23, #508)
+
+bench/cloth.ae: a flag for 100 steps, and a square metre fallen in a heap on
+the floor with its layers 1 cm apart for 240, `cloth.step_in` at 4 sub-steps,
+on 8 cores of a machine 60 to 70% busy with other work. ms a step, the median
+and range of 3 runs in turn with the version before, on one worker:
+
+| cloth | before | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| flag, 425 vertices | 0.91 (0.86 to 1.07) | 1.01 (0.83 to 1.35) | 0.75 (0.68 to 0.86) | 0.82 (0.82 to 0.86) | 0.93 (0.91 to 1.36) |
+| flag, 1,617 | 7.3 (5.7 to 7.8) | 7.1 (6.3 to 9.1) | 5.0 (3.9 to 5.3) | 3.6 (3.5 to 4.1) | 3.9 (3.8 to 5.7) |
+| flag, 3,577 | 25.6 (24.5 to 25.9) | 22.7 (21.5 to 35.3) | 15.5 (11.3 to 18.2) | 11.3 (10.0 to 12.7) | 10.9 (8.8 to 15.5) |
+| heap, 441 | 6.0 (5.9 to 6.4) | 6.1 (5.6 to 8.0) | 5.0 (4.0 to 5.5) | 3.8 (3.8 to 4.7) | 4.1 (4.0 to 5.0) |
+| heap, 1,681 | 81.1 (77.7 to 82.3) | 69.1 (53.1 to 72.9) | 39.9 (35.7 to 45.5) | 31.2 (29.3 to 32.6) | 25.9 (25.5 to 26.7) |
+
+Every worker count ends on the same bits. Against the version before, a
+flag's bits differ by round-off, as its edges are added up in another order:
+nothing in the first 3 steps, 1e-13 m after 10, and flapping grows it from
+there.
+
+Four workers are enough. The last fronts of the factorization come one after
+the other, and are the largest. In the heap the search for pairs and their
+weighing go 5 to 6 times as fast on 8 workers; what is left is the rounds of
+conjugate gradients, 20 to a solve, each a solve too short to share well.
+
 ## Many cloths over a world's workers (2026-12-22, #508)
 
 bench/cloth.ae: 64 flags of 247 vertices each by `cloth.step_all`, 200 steps
@@ -5034,7 +5059,7 @@ runs:
 | 4 | 8.0 to 9.0 | 3.6 to 3.8x |
 | 8 | 4.7 to 5.4 | 6.2x |
 
-Each cloth is one task, so a single large one gains nothing.
+Each cloth is one task here; `step_in` shares a single large one (above).
 
 ## Cloth (2026-12-22, #508)
 

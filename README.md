@@ -101,7 +101,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   under load stretches by its stiffness and not by its mesh or its
   iterations; it lies on every kind of shape, is tied to bodies, bears them
   and lets them sleep; its state saves beside a snapshot and runs on to the
-  same bits; if asked to, its own layers meet, in folds and heaps (#508).
+  same bits; if asked to, its own layers meet, in folds and heaps; the
+  world's workers share a large one (#508).
   See [Cloth](docs/guide.md#cloth).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
