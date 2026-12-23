@@ -3267,7 +3267,7 @@ be awake together, and cost so. A car that
 comes along a row digs into it and ploughs on: at 30 m/s and 25 degrees it
 leaves at 7 to 8 m/s, with a square nose or a rounded one, where a rigid wall
 leaves it more than 20. Finer cells and steps say the same. So foam is for
-cars are to be stopped, and a smooth wall for where they are to go on.
+where cars are to be stopped, and a smooth wall for where they are to go on.
 
 Two cells of depth do for a barrier. Units of 7 x 2 x 2 cells of 0.525 m, in
 place of 11 x 3 x 3 of 0.35, leave a car at the same speeds within 0.7 m/s at
@@ -3279,7 +3279,9 @@ the step each time a body has gone a quarter of a cell past it. So how a step
 is parted hardly changes the outcome; how long a sub-step is still does: a car
 at 30 m/s comes back off the barrier above at 1.4 m/s with 4 sub-steps of
 1/480 s, and at 3.2 with 16 of 1/1920 s. `step_all` takes a number of
-sub-steps of its own, which may be more than the world's.
+sub-steps of its own, which may be more than the world's. What a body is found
+deep in already, a crumpled fold for one, lets it out at up to 3 m/s, as a
+contact of the world does.
 
 **What is drawn.** A finer mesh goes with the cells: bind it once, and ask for
 where it is when the solid has moved.

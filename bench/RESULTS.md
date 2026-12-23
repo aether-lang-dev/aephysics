@@ -5021,6 +5021,25 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## A touch found deep in a solid let out by degrees (2026-12-23, #520)
+
+A corner first met 5 cm deep in a crumpled fold was taken out of it in one
+sub-step, the whole depth as a speed: a throw, and a harder one the finer the
+sub-steps. Now the depth it is found with goes at 3 m/s, as in the world's
+contacts. 600 kg, foam units of 11 x 3 x 3 cells of 0.35 m, no friction, the
+highest its centre comes, m, from 0.32:
+
+| | before | now |
+|---|---|---|
+| square nose, 30 m/s, 25 degrees, units on the floor, 32 sub-steps | 0.57 | **0.33** |
+| the same, 4 sub-steps | 0.37 | 0.37 |
+| rounded, 45 m/s head on, steps of 1/2880 s, 4 sub-steps | 2.14 | **0.32** |
+| rounded, 60 m/s head on, the same | 1.35 | **0.32** |
+| rounded, 60 m/s head on, 1/120 s, 4 sub-steps | 0.35 | 0.35 |
+
+The seams of joined blocks are as they were (0.62 mm at 8 sub-steps), and so
+is the time.
+
 ## A foam barrier for less (2026-12-23, #515)
 
 600 kg, rounded nose, along five units 1.05 m deep, steps of 1/120 s, friction
