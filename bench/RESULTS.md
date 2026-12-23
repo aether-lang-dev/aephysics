@@ -5021,6 +5021,20 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## A cloth asleep (2026-12-23, #508)
+
+bench/cloth.ae: covers of 1.6 m dropped on nine crates of 0.3 m, one thread,
+the machine busy with other work. us a step of `step_in`, the range of 3 runs:
+
+| vertices | awake (the first 300 steps) | asleep | asleep after |
+|---|---|---|---|
+| 289 | 819 to 877 | 0.86 to 0.95 | 11.8 s |
+| 1,089 | 4,608 to 4,819 | 2.2 to 2.5 | 11.7 s |
+
+Before, a cover at rest cost what a falling one does. The sheet's own
+swinging decides when it sleeps: its hanging sides take 11 s to be slower
+than 5 cm/s without `damping`.
+
 ## One cloth over a world's workers (2026-12-23, #508)
 
 bench/cloth.ae: a flag for 100 steps, and a square metre fallen in a heap on
