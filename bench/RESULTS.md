@@ -5021,6 +5021,92 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids that meet themselves (2026-12-23, #533)
+
+A C of 34 cells of 0.1 m, density 300, young 1e5: two arms on a neck of one
+cell, a slot of 100 mm. The slot's outer corners, one over the other, mm at the
+least and after 2 s, by the load on the upper arm:
+
+| load | before | now |
+|---|---|---|
+| none | -200, -200 | **-4.5, -2.8** |
+| 5 kg | -200, -200 | **-3.4, -3.2** |
+| 20 kg | -202, -200 | **-4.2, 0.2** |
+| 60 kg | -204, -200 | **-5.5, 0.0** |
+
+(The arms are bent, so corners a little past each other are no overlap.) With
+200 kg they come 35 mm past at the least, and 2 mm in the end.
+
+A block awake on the floor, that has nothing to fold, steps of 1/120 s at 4
+sub-steps, one worker, us a step, median of 3 runs:
+
+| vertices | off | on |
+|---|---|---|
+| 72 | 194 | **287** |
+| 144 | 650 | **837** |
+| 729 | 12454 | **14075** |
+
+With every vertex tried at every face, and before edges were looked for in these
+runs, it took 369, 1370 and 25819. Now boxes are compared first. The boxes leave every place as it was to the last digit printed. For 200 units
+flush in a row that meet each other they gain nothing beyond the noise.
+
+## Bodies on joints at soft solids (2026-12-23, #532)
+
+A car of 505 kg with two wheels of 20 kg welded to its front, wheels first into
+foam 1.14 m deep before concrete. How far a wheel comes off its weld, mm:
+
+| speed | steps a second | sub-steps | before | left where the world has it | now, moved as one |
+|---|---|---|---|---|---|
+| 55.6 m/s | 120 | 4 | 63 | 16 | **16** |
+| 55.6 m/s | 120 | 16 | 227 | 29 | **27** |
+| 55.6 m/s | 480 | 4 | 194 | 50 | **53** |
+| 55.6 m/s | 1920 | 4 | 90 | 36 | **36** |
+| 15 m/s | 120 | 4 | 113 | 8 | **8** |
+| 15 m/s | 480 | 4 | 139 | 31 | **29** |
+| 15 m/s | 1920 | 4 | 49 | 18 | **18** |
+
+Leaving a body with joints alone is not enough. Five joined blocks scraped by a
+car at 30 m/s, wheels welded to the car and a bolt to each plate, from eight
+places 13 cm apart: the seams come off by 3.9 to 40 mm before, 3.1 to 147 left
+alone (and the car stood still in one), 4.8 to 46 now.
+
+The greatest force in the weld is that of the first touch, 99 kN at 55.6 m/s and
+120 steps a second before and now. It is a blow within one step: 1921 kN at 1920.
+
+## Soft solids edge on edge (2026-12-23, #531)
+
+Two beams of 150 kg, 0.5 m square and 2 m long, young 1e6, across each other,
+each turned so that an edge looks at the other. No gravity, steps of 1/120 s.
+Their axes are 0.707 m apart when the edges touch; how near they come, m:
+
+| closing at | | 1 cell a side, 4 sub-steps | 2 cells | 4 cells | 2 cells, 32 sub-steps |
+|---|---|---|---|---|---|
+| 0.5 m/s | before | 0.643 | 0.643 | 0.659 | 0.644 |
+| | now | **0.698** | **0.694** | **0.687** | **0.694** |
+| 2 m/s | before | 0.350 | 0.506 | 0.596 | 0.511 |
+| | now | **0.669** | **0.655** | **0.625** | **0.654** |
+| 10 m/s | before | 0.360 | 0.150 | 0.387 | 0.395 |
+| | now | **0.466** | **0.438** | **0.387** | **0.408** |
+
+Before, only vertices met faces, and the edges sank in till one did. What is
+left is the beams bending and being pressed: smaller cells give more there. At
+10 m/s, 4 cells a side, it is as it was.
+
+A pair of edges begins only from outside. While one could begin up to a quarter
+of a cell in, two a little across each other in a struck row came to be so past
+their ends, were pushed out with 7 kN and let go, every 14 sub-steps: 4 of the
+96 struck rows below never slept. Now all 96 do.
+
+200 flush in a row, as below, all awake, ms a step, median of 3 runs one after
+another in turn (least to most):
+
+| `meets` | workers | before | now |
+|---|---|---|---|
+| on | 1 | 81.2 (77.0 to 83.4) | 82.6 (80.6 to 92.0) |
+| on | 8 | 15.7 (15.3 to 17.1) | 16.9 (15.9 to 18.0) |
+| off | 1 | 44.7 (42.0 to 46.1) | 41.7 (41.2 to 44.4) |
+| off | 8 | 6.4 (6.3 to 6.9) | 6.3 (6.1 to 8.2) |
+
 ## Soft solids that meet each other (2026-12-23, #527)
 
 bench/soft.ae: 200 units of 2 x 2 x 7 cells of 0.5 m, 72 vertices each, stood
