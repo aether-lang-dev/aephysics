@@ -3151,7 +3151,8 @@ that, and keep `apart` below half a cell. 1 to 2 cm suits cells of 5 to 10.
 A layer thrown at 50 m/s stays on its side. Pressed layers can keep a vertex
 or two stirring by a tenth of a millimetre a sub-step; a `damping` of 1
 quiets them. It costs: a heap takes 4 times what the same sheet takes without
-it at 170 to 440 vertices, and 8 times at 1,700 (58 ms a step), so leave it
+it at 170 to 440 vertices, and 8 times at 1,700 (58 ms a step on one worker,
+less than half of that on four), so leave it
 off where a cloth hangs free, and keep the mesh coarse where it does not.
 
 **What it does not do.** Two cloths do not meet each other. A recording of
@@ -3175,6 +3176,13 @@ physics_world.step(world, 1.0 / 60.0, 4)
 
 The bodies get their pushes afterwards in the list's order, so the result is
 the same at any worker count.
+
+One large cloth is shared by the workers in `step_in`, with nothing to ask
+for and to the same bits: from about 1,500 vertices on, four workers are
+about twice as fast as one, and more add little
+([times](../bench/RESULTS.md#one-cloth-over-a-worlds-workers-2026-12-23-508)).
+In `step_all` each cloth stays with one worker, so step a cloth that is far
+larger than the others by itself.
 
 ## Snapshots, recording and replay
 
