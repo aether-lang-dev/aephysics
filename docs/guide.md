@@ -3302,8 +3302,8 @@ make them flush. Only those of one `step_all` meet. One that is struck wakes
 those beside it that it moves, not the whole row, and those that lie at each
 other fall asleep together. Awake, a row of 200 that all touch costs about
 twice what it does without; asleep, next to nothing. Their vertices meet each
-other's faces; edge across edge is not looked for, so two sharp edges may
-cross by a part of a cell. Leave it off where they never touch.
+other's faces, and their outer edges each other: those between two faces that
+stand out, not the seams of a flat side. Leave it off where they never touch.
 
 **Several together.** Step solids that one body may touch at once in one
 `step_all`: they are solved together, each with its share of the body. Two

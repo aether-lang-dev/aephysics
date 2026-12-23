@@ -5021,6 +5021,40 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids edge on edge (2026-12-23, #531)
+
+Two beams of 150 kg, 0.5 m square and 2 m long, young 1e6, across each other,
+each turned so that an edge looks at the other. No gravity, steps of 1/120 s.
+Their axes are 0.707 m apart when the edges touch; how near they come, m:
+
+| closing at | | 1 cell a side, 4 sub-steps | 2 cells | 4 cells | 2 cells, 32 sub-steps |
+|---|---|---|---|---|---|
+| 0.5 m/s | before | 0.643 | 0.643 | 0.659 | 0.644 |
+| | now | **0.698** | **0.694** | **0.687** | **0.694** |
+| 2 m/s | before | 0.350 | 0.506 | 0.596 | 0.511 |
+| | now | **0.669** | **0.655** | **0.625** | **0.654** |
+| 10 m/s | before | 0.360 | 0.150 | 0.387 | 0.395 |
+| | now | **0.466** | **0.438** | **0.387** | **0.408** |
+
+Before, only vertices met faces, and the edges sank in till one did. What is
+left is the beams bending and being pressed: smaller cells give more there. At
+10 m/s, 4 cells a side, it is as it was.
+
+A pair of edges begins only from outside. While one could begin up to a quarter
+of a cell in, two a little across each other in a struck row came to be so past
+their ends, were pushed out with 7 kN and let go, every 14 sub-steps: 4 of the
+96 struck rows below never slept. Now all 96 do.
+
+200 flush in a row, as below, all awake, ms a step, median of 3 runs one after
+another in turn (least to most):
+
+| `meets` | workers | before | now |
+|---|---|---|---|
+| on | 1 | 81.2 (77.0 to 83.4) | 82.6 (80.6 to 92.0) |
+| on | 8 | 15.7 (15.3 to 17.1) | 16.9 (15.9 to 18.0) |
+| off | 1 | 44.7 (42.0 to 46.1) | 41.7 (41.2 to 44.4) |
+| off | 8 | 6.4 (6.3 to 6.9) | 6.3 (6.1 to 8.2) |
+
 ## Soft solids that meet each other (2026-12-23, #527)
 
 bench/soft.ae: 200 units of 2 x 2 x 7 cells of 0.5 m, 72 vertices each, stood
