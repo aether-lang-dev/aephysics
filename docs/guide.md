@@ -3273,6 +3273,24 @@ at 30 m/s comes back off the barrier above at 1.4 m/s with 4 sub-steps of
 1/480 s, and at 3.2 with 16 of 1/1920 s. `step_all` takes a number of
 sub-steps of its own, which may be more than the world's.
 
+**What is drawn.** A finer mesh goes with the cells: bind it once, and ask for
+where it is when the solid has moved.
+
+```aether
+bound = soft.bind(solid, points, normals, count)   // Vec3[count] each, at rest
+soft.carry(solid, bound, points_out, normals_out)  // Vec3[count] each, in the world
+soft.unbind(bound)
+```
+
+`points` are in metres in the solid's own frame, that of the grid which
+`SoftDef.at` places. `normals` may be null, and so may `normals_out`. Split
+vertices keep their hard edges: each normal turns and tilts as the solid does
+there, and is not made anew from triangles. A point in no cell goes with the
+nearest, as if that went on, and `bound.outside` counts them. One `bound`
+serves all solids made of the same cells. While `cloth.is_awake` is false
+nothing moves, and nothing need be asked for. 50,000 points take 0.3 ms, with
+normals 1.3 ms.
+
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
 60 m/s. Two solids do not meet each other, nor does one meet itself.
