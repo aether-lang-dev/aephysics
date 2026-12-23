@@ -3255,6 +3255,24 @@ vertices are the cells' corners, numbered along x, then y, then z.
 | `recovers` | 0 | s in which a dent is down to 1/e of itself; 0, it stays |
 | `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
 
+The cells need not be listed by hand: `soft.fill` finds those that a closed
+mesh is made of, the grid about the middle of its box.
+
+```aether
+f = soft.fill(points, point_count, indices, triangle_count, 0.35, 0.5)
+def.cells = f.cells                 // null if the mesh is not closed
+def.cell_count = f.count
+def.edge = f.edge
+def.at = f.at
+def.density = mass / ((f.count as float) * f.edge * f.edge * f.edge)
+solid = soft.create(&def)
+soft.empty(f)
+```
+
+The last number is how much of a cell must be in the mesh: 0.5 keeps about its
+volume, less keeps parts thinner than a cell. The same mesh can then be drawn
+with it by `bind`.
+
 A bar one cell thick already bends as a beam does, so a few cells are enough.
 All cells and the bodies on them are solved at once in each sub-step: a
 solid's stiffness does not depend on iterations, and a load presses it by
