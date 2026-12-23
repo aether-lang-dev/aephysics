@@ -5037,8 +5037,8 @@ highest its centre comes, m, from 0.32:
 | rounded, 60 m/s head on, the same | 1.35 | **0.32** |
 | rounded, 60 m/s head on, 1/120 s, 4 sub-steps | 0.35 | 0.35 |
 
-The seams of joined blocks are as they were (0.62 mm at 8 sub-steps), and so
-is the time.
+The seams of joined blocks are as they were (0.62 mm at 8 sub-steps); the
+time is within the noise of single runs.
 
 ## A foam barrier for less (2026-12-23, #515)
 
