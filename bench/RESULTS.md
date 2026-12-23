@@ -5047,6 +5047,11 @@ Two blocks of 3 x 3 x 3 cells stacked sink 20.23 mm, one of 3 x 6 x 3 sinks
 1.9 mm; it crept at 40 mm/s while each step forgot what the last one's
 friction held.
 
+Seven units held to a wall and struck by 700 kg, 96 speeds and angles from 6 to
+29.5 m/s at 4 and 16 sub-steps: all rows are asleep 6 s later. In 7 of them two
+vertices at a rim let go of each other and were caught again without end, until
+one that presses was held on a little past the rim.
+
 ## A touch found deep in a solid let out by degrees (2026-12-23, #520)
 
 A corner first met 5 cm deep in a crumpled fold was taken out of it in one
