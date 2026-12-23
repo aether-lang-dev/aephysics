@@ -3270,7 +3270,7 @@ leaves it more than 20. Finer cells and steps say the same. So foam is for
 cars are to be stopped, and a smooth wall for where they are to go on.
 
 Two cells of depth do for a barrier. Units of 7 x 2 x 2 cells of 0.525 m, in
-place of 11 x 3 x 3 of 0.35, leave a car at the same speeds within 0.4 m/s at
+place of 11 x 3 x 3 of 0.35, leave a car at the same speeds within 0.7 m/s at
 30 to 50 degrees and 15 to 30 m/s, for a fifth of the time: five of them, struck
 at 40 degrees, take 0.7 ms a step on one worker with 4 sub-steps.
 
