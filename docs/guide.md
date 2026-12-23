@@ -3253,6 +3253,7 @@ vertices are the cells' corners, numbered along x, then y, then z.
 | `gives` | 0 | Pa, the stress above which it keeps a dent; 0 is elastic |
 | `most` | 0.7 | the most strain it keeps: from there on it is dense, and as stiff as before |
 | `recovers` | 0 | s in which a dent is down to 1/e of itself; 0, it stays |
+| `keeps` | 0 | with `recovers`, the share of a dent at its deepest that stays all the same, 0 to 1 |
 | `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
 
 The cells need not be listed by hand: `soft.fill` finds those that a closed
@@ -3284,7 +3285,7 @@ blow: a car of 600 kg into a barrier 1.05 m deep at 15 m/s comes back at
 1.9 m/s, and at 4.7 from an elastic one. `gives` times the area struck is
 about the force it stops a body with, so half the body's mass times its speed
 squared, over that force, is how far it gets in. With `recovers` the dent goes
-again, and the solid stays awake until it has.
+again, all but the share `keeps` of it, and the solid stays awake until it has.
 
 ```aether
 def.density = 200.0
