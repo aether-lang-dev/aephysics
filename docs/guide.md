@@ -3256,6 +3256,16 @@ def.gives = 3.0e4
 def.recovers = 10.0
 ```
 
+**Several together.** Step solids that one body may touch at once in one
+`step_all`: they are solved together, each with its share of the body. Two
+`step_in` calls each stop it as if alone. To join neighbours, tie the ends of
+both to a light body between them, a plate of 20 kg for units of a ton. Give
+its shape `filter.mask_bits` of 0, so that it meets nothing: a plate that a car
+jams against a wall throws the car off. The seam gives by up to 3 cm in a blow
+at 30 m/s with 4 sub-steps, and by less with more. All that are joined tend to
+be awake together, and cost so. A sharp corner digs into foam and ploughs
+through it: a box of a car at 30 m/s and 25 degrees leaves a row at 7 m/s.
+
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
 60 m/s. Two solids do not meet each other, nor does one meet itself.

@@ -120,6 +120,10 @@ struct Cloth {
     stiff: ptr              // Matrix3[64], of any of them
     turns: ptr              // Quat[cell_count], how each is turned, about: the next is looked for from it
     sets: ptr               // Matrix3[cell_count], the strain each keeps
+    ways: ptr               // Vec3[6 * joined * sums_count], how it goes with each motion of its bodies
+    dense: ptr              // and what they are held by with it giving way
+    joined: int             // how many bodies those are
+    parts: float            // sub-steps of the last step
     solid: Cells            // what they are made of
     setting: float          // 1/s, how fast that changes at the most
     sums_cells: ptr         // int[72 * cell_count]: where each pair of its corners goes
@@ -234,6 +238,17 @@ struct Partner {
     inv_inertia: Matrix3
     count: int              // how many particles press on it in this sub-step
     joined: int             // which of the bodies solved for with the sheet, or -1
+    mover: int              // which of those that its solids' set may move, or -1
+    shared: bool            // by more than one of them
+    known: bool             // from the step before
+    solved: bool            // in this sub-step, with any of them
+    from_v: Vec3            // as the sub-step's solve finds it, and then leaves it
+    from_w: Vec3
+    from_x: Vec3
+    from_turn: Vec3
+    others: Vec3            // the impulse the others of the set gave it, N s
+    others_turn: Vec3
+    first: bool             // of the set's solids to have it
     went: Vec3              // and how far that solve moves it and turns it
     went_turn: Vec3
     gains: Vec3             // the acceleration the world gives it, by the step before
@@ -727,7 +742,7 @@ partner_of(k: *Cloth, body: BodyId, gravity: Vec3, dt: float) -> int {
     list = k.partners as Partner[]
     now = dynamics.body_get_transform(body)
     p = Partner { body: body, place: now, center: dynamics.body_get_world_center(body), v: math.vec3_zero(), w: math.vec3_zero(), asleep: false, bore_push: math.vec3_zero(), bore_turn: math.vec3_zero(), inv_mass: 0.0,
-                  inv_inertia: math.mat3_zero(), count: 0, joined: 0 - 1, went: math.vec3_zero(), went_turn: math.vec3_zero(), gains: math.vec3_zero(), pushed: math.vec3_zero(), turned: math.vec3_zero(), leaves: math.vec3_zero(), more_v: math.vec3_zero(), more_w: math.vec3_zero(), more_x: math.vec3_zero(), more_turn: math.vec3_zero() }
+                  inv_inertia: math.mat3_zero(), count: 0, joined: 0 - 1, mover: 0 - 1, shared: false, known: false, solved: false, from_v: math.vec3_zero(), from_w: math.vec3_zero(), from_x: math.vec3_zero(), from_turn: math.vec3_zero(), others: math.vec3_zero(), others_turn: math.vec3_zero(), first: true, went: math.vec3_zero(), went_turn: math.vec3_zero(), gains: math.vec3_zero(), pushed: math.vec3_zero(), turned: math.vec3_zero(), leaves: math.vec3_zero(), more_v: math.vec3_zero(), more_w: math.vec3_zero(), more_x: math.vec3_zero(), more_turn: math.vec3_zero() }
     kind = dynamics.body_get_type(body)
     if kind != dynamics.BODY_STATIC && dynamics.body_is_awake(body) {
         p.v = dynamics.body_get_linear_velocity(body)
@@ -752,6 +767,7 @@ partner_of(k: *Cloth, body: BodyId, gravity: Vec3, dt: float) -> int {
             // but once.
             p.gains = math.mul_sv(dynamics.body_get_gravity_scale(body), gravity)
             if was >= 0 {
+                p.known = true
                 gained = math.mul_sv(1.0 / dt, math.sub(p.v, old[was].leaves))
                 // Asleep, the world held it against the cloth.
                 if old[was].asleep { gained = math.mul_sv(0.0 - p.inv_mass, old[was].bore_push) }
@@ -1245,12 +1261,13 @@ press(k: *Cloth, late: float, h: float) {
         b.joined = 0 - 1
         b.went = math.vec3_zero()
         b.went_turn = math.vec3_zero()
-        if k.cell_count > 0 && k.apart <= 0.0 && b.inv_mass > 0.0 && b.count > 1 && joined < JOINED {
+        if is_solid(k) && b.inv_mass > 0.0 && ((b.shared && b.count > 0) || (b.count > 1 && joined < JOINED)) {
             b.joined = joined
             joined = joined + 1
         }
         i = i + 1
     }
+    k.joined = joined
     i = 0
     while i < k.touch_count {
         t = &touches[i]
@@ -1381,7 +1398,7 @@ step_in(world: WorldId, k: *Cloth, wind: Vec3, dt: float, substeps: int) {
     go(k, world, gravity, wind, dt, substeps)
     dynamics.leave_world(caller)
     k.crew = null
-    if k.skipped == false { bear(k, dt) }
+    if k.skipped == false { bear(k, world, dt) }
 }
 
 // The cloth's own part of a step.
@@ -1389,7 +1406,15 @@ go(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float, substeps: in
     k.skipped = k.asleep && sleeps_on(k, world, gravity, wind, dt)
     if k.skipped { return }
     find_touches(k, world, gravity, dt)
-    advance(k, gravity, wind, dt, substeps)
+    if is_solid(k) {
+        one_block = k as ptr
+        advance_set((&one_block) as ptr, 1, gravity, wind, dt, substeps, null)
+    } else { advance(k, gravity, wind, dt, substeps) }
+    went(k, world, gravity, wind, dt, substeps)
+}
+
+// The step gone, what is left of it to do.
+went(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     ties = k.ties as Tie[]
     n = 0
     while n < k.tie_count {
@@ -1576,13 +1601,14 @@ step_all(world: WorldId, cloths: @keep ptr, count: int, wind: Vec3, dt: float, s
     w = dynamics.world_at(world.index1 - 1)
     caller = dynamics.enter_world(w)
     parallel.parallel_for(w.scheduler as *Scheduler, step_range, count, 1, (&all) as ptr)
+    step_solids(&all, count, w.scheduler as *Scheduler)
     dynamics.leave_world(caller)
     list = cloths as ptr[]
     i = 0
     while i < count {
         if list[i] != null {
             k = list[i] as *Cloth
-            if k.skipped == false { bear(k, dt) }
+            if k.skipped == false { bear(k, world, dt) }
         }
         i = i + 1
     }
@@ -1595,14 +1621,57 @@ step_range(start: int, end: int, worker: int, context: ptr) {
     while i < end {
         if list[i] != null {
             k = list[i] as *Cloth
-            go(k, all.world, all.gravity, all.wind, all.dt, all.substeps)
+            if is_solid(k) {
+                k.skipped = k.asleep && sleeps_on(k, all.world, all.gravity, all.wind, all.dt)
+                if k.skipped == false { find_touches(k, all.world, all.gravity, all.dt) }
+            } else { go(k, all.world, all.gravity, all.wind, all.dt, all.substeps) }
         }
         i = i + 1
     }
 }
 
+// Less than this off, m, a body is left where it is, its contacts with it.
+const PLACED = 0.0001
+
+struct Way {
+    fraction: float
+}
+
+// The nearest thing that never moves.
+fixed_visitor(id: ShapeId, point: Vec3, normal: Vec3, fraction: float, material: long, triangle: int, child: int, context: ptr) -> float {
+    if dynamics.shape_is_sensor(id) || dynamics.body_get_type(dynamics.shape_get_body(id)) != dynamics.BODY_STATIC { return 0.0 - 1.0 }
+    way = context as *Way
+    way.fraction = fraction
+    return fraction
+}
+
+// The cloth pushed the body now more, now less, and has it end the step where
+// that takes it; the world pushes it evenly, which ends elsewhere, by 0.7 m for
+// 20 kg under 1e5 N. Left so, a light plate between two solids was found so far
+// out of place in the next step that it was thrown off. So it begins its step
+// that much off, but not into what stands still. (A sheet is too soft for it to
+// matter, and a ball in one is slower to come to rest.)
+hand_over(k: *Cloth, world: WorldId, b: *Partner, dt: float) {
+    even = 0.5 * dt * (k.parts + 1.0) / k.parts
+    off = math.mul_sub(math.mul_sub(b.more_x, even * dt, b.gains), even * b.inv_mass, math.add(b.pushed, b.others))
+    turn = math.mul_sub(b.more_turn, even, math.mul_mv(b.inv_inertia, math.add(b.turned, b.others_turn)))
+    far = math.length(off)
+    if far + math.length(turn) * dynamics.body_get_max_reach(b.body) < PLACED { return }
+    center = dynamics.body_get_world_center(b.body)
+    if far > 0.0 {
+        // (One without shapes has no size.)
+        room_for = dynamics.body_get_min_extent(b.body)
+        if room_for > 1000.0 { room_for = 0.0 }
+        way = Way { fraction: 2.0 }
+        physics_world.cast_ray(world, center, math.mul_sv((far + room_for) / far, off), shape.default_query_filter(), fixed_visitor, (&way) as ptr)
+        if way.fraction <= 1.0 { off = math.mul_sv(math.clamp_float((way.fraction * (far + room_for) - room_for) / far, 0.0, 1.0), off) }
+    }
+    q = math.integrate_rotation(dynamics.body_get_rotation(b.body), turn)
+    dynamics.body_set_transform(b.body, math.sub(math.add(center, off), math.rotate_vector(q, dynamics.body_get_local_center(b.body))), q)
+}
+
 // The bodies' part of a step: what the cloth gave them in it.
-bear(k: *Cloth, dt: float) {
+bear(k: *Cloth, world: WorldId, dt: float) {
     partners = k.partners as Partner[]
     i = 0
     while i < k.partner_count {
@@ -1617,7 +1686,8 @@ bear(k: *Cloth, dt: float) {
             dynamics.body_apply_force_to_center(b.body, push, true)
             dynamics.body_apply_torque(b.body, turn, true)
         }
-        b.leaves = math.mul_add(dynamics.body_get_linear_velocity(b.body), b.inv_mass, b.pushed)
+        b.leaves = math.mul_add(dynamics.body_get_linear_velocity(b.body), b.inv_mass, math.add(b.pushed, b.others))
+        if is_solid(k) && b.first && b.inv_mass > 0.0 && b.asleep == false { hand_over(k, world, b, dt) }
         i = i + 1
     }
     // One asleep on a cloth that has left it.
@@ -1733,6 +1803,26 @@ settle(k: *Cloth, late: float, left: float, h: float) {
 
 advance(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     if dt <= 0.0 || substeps < 1 { return }
+    start(k, dt, substeps)
+    h = dt / (substeps as float)
+    s = 0
+    while s < substeps {
+        fall(k, gravity, wind, h)
+        late = ((s + 1) as float) * h
+        settle(k, late, dt - late + h, h)
+        if k.touch_count > 0 {
+            pressed(k, h)
+            solve_touches(k, late, h)
+        }
+        if k.solid.gives > 0.0 { set_cells(k, h) }
+        note_speeds(k, h)
+        s = s + 1
+    }
+    rest_held(k)
+}
+
+start(k: *Cloth, dt: float, substeps: int) {
+    k.parts = substeps as float
     h = dt / (substeps as float)
     if h != k.factored_h && k.fold_count > 0 { factor(k, h) }
     particles = k.particles as Particle[]
@@ -1742,36 +1832,38 @@ advance(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
         if particles[i].inv_mass == 0.0 { particles[i].v = math.mul_sv(1.0 / dt, math.sub(particles[i].before, particles[i].x)) }
         i = i + 1
     }
-    s = 0
-    while s < substeps {
-        if k.drag > 0.0 || k.lift > 0.0 { blow(k, wind, h) }
-        keep = 1.0 / (1.0 + h * k.damping)
-        i = 0
-        while i < k.count {
-            p = &particles[i]
-            if p.inv_mass > 0.0 { p.v = math.mul_sv(keep, math.mul_add(p.v, h, gravity)) }
-            p.before = p.x
-            p.x = math.mul_add(p.x, h, p.v)
-            i = i + 1
-        }
-        if k.fold_count > 0 { solve_folds(k, h) }
-        late = ((s + 1) as float) * h
-        if k.touch_count > 0 {
-            coast(k, h)
-        }
-        settle(k, late, dt - late + h, h)
-        if k.touch_count > 0 { pressed(k, h) }
-        if k.touch_count > 0 { solve_touches(k, late, h) }
-        if k.solid.gives > 0.0 { set_cells(k, h) }
-        i = 0
-        while i < k.count {
-            p = &particles[i]
-            p.v = math.mul_sv(1.0 / h, math.sub(p.x, p.before))
-            i = i + 1
-        }
-        s = s + 1
+}
+
+// A sub-step's fall, before anything holds it.
+fall(k: *Cloth, gravity: Vec3, wind: Vec3, h: float) {
+    particles = k.particles as Particle[]
+    if k.drag > 0.0 || k.lift > 0.0 { blow(k, wind, h) }
+    keep = 1.0 / (1.0 + h * k.damping)
+    i = 0
+    while i < k.count {
+        p = &particles[i]
+        if p.inv_mass > 0.0 { p.v = math.mul_sv(keep, math.mul_add(p.v, h, gravity)) }
+        p.before = p.x
+        p.x = math.mul_add(p.x, h, p.v)
+        i = i + 1
     }
-    // Held where they are, until sent on.
+    if k.fold_count > 0 { solve_folds(k, h) }
+    if k.touch_count > 0 { coast(k, h) }
+}
+
+note_speeds(k: *Cloth, h: float) {
+    particles = k.particles as Particle[]
+    i = 0
+    while i < k.count {
+        p = &particles[i]
+        p.v = math.mul_sv(1.0 / h, math.sub(p.x, p.before))
+        i = i + 1
+    }
+}
+
+// Held where they are, until sent on.
+rest_held(k: *Cloth) {
+    particles = k.particles as Particle[]
     i = 0
     while i < k.count {
         if particles[i].inv_mass == 0.0 { particles[i].before = particles[i].x }
@@ -2014,12 +2106,16 @@ solve_sums(k: *Cloth, f: *Fronts, b: @keep ptr) {
 }
 
 solve_edges(k: *Cloth, h: float) {
+    solve_sheet(k, h)
+    take_edges(k, h)
+}
+
+// Where all go with the bodies where they are, into `pulls`.
+solve_sheet(k: *Cloth, h: float) {
     aims = k.aims as Vec3[]
-    h2 = h * h
     if k.sums == null { lay_out_sums(k) }
     f = k.sums as *Fronts
     particles = k.particles as Particle[]
-    edges = k.edges as Edge[]
     order = k.sums_order as int[]
     row_of = k.sums_row as int[]
     diagonal = k.sums_diagonal as int[]
@@ -2065,7 +2161,16 @@ solve_edges(k: *Cloth, h: float) {
     if crew { fronts.factor_with(f, k.crew) } else { fronts.factor(f) }
     solve_sums(k, f, k.pulls)
     if k.meet_count > 0 { join_meets(k, f) }
-    join_bodies(k, f)
+}
+
+// They go there.
+take_edges(k: *Cloth, h: float) {
+    h2 = h * h
+    particles = k.particles as Particle[]
+    edges = k.edges as Edge[]
+    order = k.sums_order as int[]
+    row_of = k.sums_row as int[]
+    pulls = k.pulls as Vec3[]
     i = 0
     while i < k.edge_count {
         e = &edges[i]
@@ -2137,25 +2242,21 @@ gone(k: *Cloth, t: *Touch, rows: Vec3[]) -> Vec3 {
 }
 
 // The answer in `pulls` is with every body where it is. How the solid goes
-// with each of a body's six motions is a solve each, and what the bodies move
-// by is then a small dense system: their masses, and what the touches hold
-// them by with the solid giving way.
-join_bodies(k: *Cloth, f: *Fronts) {
-    partners = k.partners as Partner[]
-    n = 0
-    i = 0
-    while i < k.partner_count {
-        if partners[i].joined >= 0 { n = n + 6 }
-        i = i + 1
-    }
+// with each of a body's six motions is a solve each, into `ways`; and `dense`
+// is what the touches push the bodies with for each of those, with the solid
+// giving way, and as it is: row by row, the last number of a row.
+reduce(k: *Cloth) {
+    n = 6 * k.joined
     if n == 0 { return }
+    f = k.sums as *Fronts
+    partners = k.partners as Partner[]
     touches = k.touches as Touch[]
     size = k.sums_count * sizeof(Vec3)
-    ways_block = basics.alloc_lines(n * size)
-    // Row by row, the right side last.
+    k.ways = basics.alloc_lines(n * size)
+    ways_block = k.ways
     wide = n + 1
-    dense_block = basics.alloc(8 * n * wide)
-    dense = dense_block as float[]
+    k.dense = basics.alloc(8 * n * wide)
+    dense = k.dense as float[]
     i = 0
     while i < k.touch_count {
         t = &touches[i]
@@ -2174,7 +2275,6 @@ join_bodies(k: *Cloth, f: *Fronts) {
         solve_sums(k, f, ways_block + c * size)
         c = c + 1
     }
-    // What the touches push the bodies with, for each motion and as it is.
     i = 0
     while i < k.touch_count {
         t = &touches[i]
@@ -2202,57 +2302,579 @@ join_bodies(k: *Cloth, f: *Fronts) {
         }
         i = i + 1
     }
-    // By the inverse of its mass, which may be 0 about an axis.
+}
+
+// A body that a set of solids may move.
+struct Mover {
+    body: int
+    inv_mass: float
+    inv_inertia: Matrix3
+    users: int              // solids it is near
+    column: int             // of the set's system, or -1
+    went: Vec3
+    went_turn: Vec3
+    v: Vec3                 // what they gave it past the solve
+    w: Vec3
+    x: Vec3
+    turn: Vec3
+}
+
+// The set's bodies, all of its solids' at once: what each solid holds them by
+// just adds up, so two on one body share its mass as they should, where each
+// by itself would stop it as if alone, twice over.
+solve_set(solids: ptr[], count: int, movers: Mover[], mover_count: int, h: float) {
+    n = 0
     i = 0
-    while i < k.partner_count {
-        b = &partners[i]
+    while i < mover_count {
+        movers[i].column = 0 - 1
+        movers[i].went = math.vec3_zero()
+        movers[i].went_turn = math.vec3_zero()
+        i = i + 1
+    }
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            if partners[i].joined >= 0 && movers[partners[i].mover].column < 0 {
+                movers[partners[i].mover].column = n
+                n = n + 6
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    if n > 0 {
+        wide = n + 1
+        dense_block = basics.alloc(8 * n * wide)
+        dense = dense_block as float[]
+        s = 0
+        while s < count {
+            k = solids[s] as *Cloth
+            if k.joined > 0 { add_reduced(k, movers, dense, n) }
+            s = s + 1
+        }
+        // By the inverse of each mass, which may be 0 about an axis.
+        i = 0
+        while i < mover_count {
+            m = &movers[i]
+            if m.column >= 0 {
+                c = 0
+                while c <= n {
+                    row = m.column * wide + c
+                    push = math.mul_sv(m.inv_mass, math.vec3(dense[row], dense[row + wide], dense[row + 2 * wide]))
+                    turn = math.mul_mv(m.inv_inertia, math.vec3(dense[row + 3 * wide], dense[row + 4 * wide], dense[row + 5 * wide]))
+                    dense[row] = push.x
+                    dense[row + wide] = push.y
+                    dense[row + 2 * wide] = push.z
+                    dense[row + 3 * wide] = turn.x
+                    dense[row + 4 * wide] = turn.y
+                    dense[row + 5 * wide] = turn.z
+                    c = c + 1
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            dense[i * wide + i] = dense[i * wide + i] + 1.0
+            i = i + 1
+        }
+        eliminate(dense, n, wide)
+        i = 0
+        while i < mover_count {
+            m = &movers[i]
+            if m.column >= 0 {
+                row = m.column * wide + n
+                m.went = math.vec3(dense[row], dense[row + wide], dense[row + 2 * wide])
+                m.went_turn = math.vec3(dense[row + 3 * wide], dense[row + 4 * wide], dense[row + 5 * wide])
+            }
+            i = i + 1
+        }
+        basics.free_bytes(dense_block, 8 * n * wide)
+    }
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            b = &partners[i]
+            if b.mover >= 0 {
+                m = &movers[b.mover]
+                b.solved = m.column >= 0
+                b.went = m.went
+                b.went_turn = m.went_turn
+                b.from_v = math.mul_add(b.more_v, 1.0 / h, m.went)
+                b.from_w = math.mul_add(b.more_w, 1.0 / h, m.went_turn)
+                b.from_x = math.add(b.more_x, m.went)
+                b.from_turn = math.add(b.more_turn, m.went_turn)
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+}
+
+// What a solid holds its bodies by, where theirs go in the set's system.
+add_reduced(k: *Cloth, movers: Mover[], into: float[], n: int) {
+    partners = k.partners as Partner[]
+    own = k.dense as float[]
+    wide = 6 * k.joined + 1
+    a = 0
+    while a < k.partner_count {
+        if partners[a].joined >= 0 {
+            row = movers[partners[a].mover].column
+            r = 0
+            while r < 6 {
+                from = (6 * partners[a].joined + r) * wide
+                to = (row + r) * (n + 1)
+                b = 0
+                while b < k.partner_count {
+                    if partners[b].joined >= 0 {
+                        column = movers[partners[b].mover].column
+                        c = 0
+                        while c < 6 {
+                            into[to + column + c] = into[to + column + c] + own[from + 6 * partners[b].joined + c]
+                            c = c + 1
+                        }
+                    }
+                    b = b + 1
+                }
+                into[to + n] = into[to + n] + own[from + wide - 1]
+                r = r + 1
+            }
+        }
+        a = a + 1
+    }
+}
+
+// The solid goes with its bodies.
+follow(k: *Cloth) {
+    n = 6 * k.joined
+    if n == 0 { return }
+    partners = k.partners as Partner[]
+    size = k.sums_count * sizeof(Vec3)
+    x = k.pulls as Vec3[]
+    p = 0
+    while p < k.partner_count {
+        b = &partners[p]
         if b.joined >= 0 {
+            by = [b.went.x, b.went.y, b.went.z, b.went_turn.x, b.went_turn.y, b.went_turn.z]
             c = 0
-            while c <= n {
-                row = 6 * b.joined * wide + c
-                push = math.mul_sv(b.inv_mass, math.vec3(dense[row], dense[row + wide], dense[row + 2 * wide]))
-                turn = math.mul_mv(b.inv_inertia, math.vec3(dense[row + 3 * wide], dense[row + 4 * wide], dense[row + 5 * wide]))
-                dense[row] = push.x
-                dense[row + wide] = push.y
-                dense[row + 2 * wide] = push.z
-                dense[row + 3 * wide] = turn.x
-                dense[row + 4 * wide] = turn.y
-                dense[row + 5 * wide] = turn.z
+            while c < 6 {
+                rows = (k.ways + (6 * b.joined + c) * size) as Vec3[]
+                i = 0
+                while i < k.sums_count {
+                    x[i] = math.mul_add(x[i], by[c], rows[i])
+                    i = i + 1
+                }
                 c = c + 1
             }
+        }
+        p = p + 1
+    }
+    basics.free_lines(k.ways, n * size)
+    basics.free_bytes(k.dense, 8 * n * (n + 1))
+    k.ways = null
+    k.dense = null
+}
+
+// --- solids in step -------------------------------------------------------------------------
+
+// Cells, and no layers of its own that meet: its bodies are solved for with it.
+is_solid(k: *Cloth) -> bool { return k.cell_count > 0 && k.apart <= 0.0 }
+
+struct Set {
+    solids: ptr             // ptr[], those that bodies join, set after set
+    h: float
+    late: float
+    gravity: Vec3
+    wind: Vec3
+}
+
+// A sub-step up to where the bodies' motion is asked for.
+lean(k: *Cloth, all: *Set) {
+    fall(k, all.gravity, all.wind, all.h)
+    particles = k.particles as Particle[]
+    aims = k.aims as Vec3[]
+    i = 0
+    while i < k.count {
+        aims[i] = particles[i].x
+        i = i + 1
+    }
+    k.joined = 0
+    if k.touch_count > 0 { press(k, all.late, all.h) }
+    solve_sheet(k, all.h)
+    reduce(k)
+}
+
+// And from there on.
+stand(k: *Cloth, all: *Set) {
+    h = all.h
+    follow(k)
+    take_edges(k, h)
+    if k.touch_count > 0 {
+        pressed(k, h)
+        // The bodies where all of the set take them, not this one alone.
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            b = &partners[i]
+            if b.mover >= 0 && b.solved {
+                b.more_v = b.from_v
+                b.more_w = b.from_w
+                b.more_x = b.from_x
+                b.more_turn = b.from_turn
+            }
+            i = i + 1
+        }
+        solve_touches(k, all.late, h)
+    }
+    if k.solid.gives > 0.0 { set_cells(k, h) }
+    note_speeds(k, h)
+}
+
+lean_range(start: int, end: int, worker: int, context: ptr) {
+    all = context as *Set
+    solids = all.solids as ptr[]
+    i = start
+    while i < end {
+        lean(solids[i] as *Cloth, all)
+        i = i + 1
+    }
+}
+
+stand_range(start: int, end: int, worker: int, context: ptr) {
+    all = context as *Set
+    solids = all.solids as ptr[]
+    i = start
+    while i < end {
+        stand(solids[i] as *Cloth, all)
+        i = i + 1
+    }
+}
+
+// What each gave a body past the solve, to all of them.
+agree(solids: ptr[], count: int, movers: Mover[], mover_count: int) {
+    i = 0
+    while i < mover_count {
+        movers[i].v = math.vec3_zero()
+        movers[i].w = math.vec3_zero()
+        movers[i].x = math.vec3_zero()
+        movers[i].turn = math.vec3_zero()
+        i = i + 1
+    }
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            b = &partners[i]
+            if b.shared {
+                m = &movers[b.mover]
+                m.v = math.add(m.v, math.sub(b.more_v, b.from_v))
+                m.w = math.add(m.w, math.sub(b.more_w, b.from_w))
+                m.x = math.add(m.x, math.sub(b.more_x, b.from_x))
+                m.turn = math.add(m.turn, math.sub(b.more_turn, b.from_turn))
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            b = &partners[i]
+            if b.shared {
+                m = &movers[b.mover]
+                b.more_v = math.add(b.from_v, m.v)
+                b.more_w = math.add(b.from_w, m.w)
+                b.more_x = math.add(b.from_x, m.x)
+                b.more_turn = math.add(b.from_turn, m.turn)
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+}
+
+// The bodies of a set, each once, and what the world gives them the same for
+// all: by a solid that bore it in the step before, if one did; and one asleep
+// is held against what all of them load it with.
+meet_movers(solids: ptr[], count: int, movers: Mover[]) -> int {
+    n = 0
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            b = &partners[i]
+            b.mover = 0 - 1
+            if b.inv_mass > 0.0 {
+                at = 0
+                while at < n && movers[at].body != b.body.index1 { at = at + 1 }
+                if at == n {
+                    movers[n] = Mover { body: b.body.index1, inv_mass: b.inv_mass, inv_inertia: b.inv_inertia }
+                    n = n + 1
+                }
+                b.mover = at
+                m = &movers[at]
+                m.users = m.users + 1
+                if b.asleep { m.v = math.add(m.v, b.gains) } else if m.users == 1 || (b.known && m.column == 0) { m.v = b.gains }
+                if b.known { m.column = 1 }
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        partners = k.partners as Partner[]
+        i = 0
+        while i < k.partner_count {
+            b = &partners[i]
+            if b.mover >= 0 {
+                b.shared = movers[b.mover].users > 1
+                b.gains = movers[b.mover].v
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    return n
+}
+
+// Solids that bodies join, one after another in `solids`, all through a step;
+// by the workers, or where `crew` is null by this one.
+advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: float, substeps: int, crew: *Scheduler) {
+    if dt <= 0.0 || substeps < 1 { return }
+    solids = solids_block as ptr[]
+    most = 0
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        start(k, dt, substeps)
+        most = most + k.partner_count
+        s = s + 1
+    }
+    movers_block = basics.alloc(math.max_int(most, 1) * sizeof(Mover))
+    movers = movers_block as Mover[]
+    mover_count = meet_movers(solids, count, movers)
+    h = dt / (substeps as float)
+    all = Set { solids: solids_block, h: h, late: 0.0, gravity: gravity, wind: wind }
+    s = 0
+    while s < substeps {
+        all.late = ((s + 1) as float) * h
+        if crew != null { parallel.parallel_for(crew, lean_range, count, 1, (&all) as ptr) } else { lean_range(0, count, 0, (&all) as ptr) }
+        solve_set(solids, count, movers, mover_count, h)
+        if crew != null { parallel.parallel_for(crew, stand_range, count, 1, (&all) as ptr) } else { stand_range(0, count, 0, (&all) as ptr) }
+        if count > 1 { agree(solids, count, movers, mover_count) }
+        s = s + 1
+    }
+    // What the others of the set gave each body.
+    if count > 1 {
+        i = 0
+        while i < mover_count {
+            movers[i].v = math.vec3_zero()
+            movers[i].w = math.vec3_zero()
+            movers[i].column = 0 - 1
+            i = i + 1
+        }
+        way = 0
+        while way < 2 {
+            s = 0
+            while s < count {
+                k = solids[s] as *Cloth
+                partners = k.partners as Partner[]
+                i = 0
+                while i < k.partner_count {
+                    b = &partners[i]
+                    if b.shared {
+                        m = &movers[b.mover]
+                        if way == 0 {
+                            m.v = math.add(m.v, b.pushed)
+                            m.w = math.add(m.w, b.turned)
+                            b.first = m.column < 0
+                            m.column = 0
+                        } else {
+                            b.others = math.sub(m.v, b.pushed)
+                            b.others_turn = math.sub(m.w, b.turned)
+                        }
+                    }
+                    i = i + 1
+                }
+                s = s + 1
+            }
+            way = way + 1
+        }
+    }
+    s = 0
+    while s < count {
+        rest_held(solids[s] as *Cloth)
+        s = s + 1
+    }
+    basics.free_bytes(movers_block, math.max_int(most, 1) * sizeof(Mover))
+}
+
+struct Single {
+    all: *Together
+    singles: ptr
+}
+
+single_range(start: int, end: int, worker: int, context: ptr) {
+    one = context as *Single
+    all = one.all
+    singles = one.singles as ptr[]
+    i = start
+    while i < end {
+        advance_set(one.singles + 8 * i, 1, all.gravity, all.wind, all.dt, all.substeps, null)
+        went(singles[i] as *Cloth, all.world, all.gravity, all.wind, all.dt, all.substeps)
+        i = i + 1
+    }
+}
+
+after_range(start: int, end: int, worker: int, context: ptr) {
+    one = context as *Single
+    all = one.all
+    list = one.singles as ptr[]
+    i = start
+    while i < end {
+        went(list[i] as *Cloth, all.world, all.gravity, all.wind, all.dt, all.substeps)
+        i = i + 1
+    }
+}
+
+// The solids of a list, their touches found: those that share a dynamic body
+// go through the sub-steps together, the others each by itself.
+step_solids(all: *Together, count: int, crew: *Scheduler) {
+    list = all.cloths as ptr[]
+    n = 0
+    bodies = 0
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if is_solid(k) && k.skipped == false {
+                n = n + 1
+                bodies = bodies + k.partner_count
+            }
+        }
+        i = i + 1
+    }
+    if n == 0 { return }
+    // Which set each is in: the first of it, found over the bodies.
+    solids_block = basics.alloc(8 * n)
+    solids = solids_block as ptr[]
+    first_block = basics.alloc(4 * n)
+    first = first_block as int[]
+    size = 16
+    while size < 2 * bodies { size = 2 * size }
+    seen_block = basics.alloc(8 * size)
+    seen = seen_block as int[]          // a body, and 1 + a solid by it
+    n = 0
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if is_solid(k) && k.skipped == false {
+                solids[n] = list[i]
+                first[n] = n
+                partners = k.partners as Partner[]
+                p = 0
+                while p < k.partner_count {
+                    if partners[p].inv_mass > 0.0 {
+                        at = (partners[p].body.index1 * 31) & (size - 1)
+                        while seen[2 * at + 1] != 0 && seen[2 * at] != partners[p].body.index1 { at = (at + 1) & (size - 1) }
+                        if seen[2 * at + 1] == 0 {
+                            seen[2 * at] = partners[p].body.index1
+                            seen[2 * at + 1] = n + 1
+                        } else {
+                            a = head_of(first, seen[2 * at + 1] - 1)
+                            b = head_of(first, n)
+                            first[math.max_int(a, b)] = math.min_int(a, b)
+                        }
+                    }
+                    p = p + 1
+                }
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    sorted_block = basics.alloc(8 * n)
+    sorted = sorted_block as ptr[]
+    ends_block = basics.alloc(4 * n)
+    ends = ends_block as int[]
+    sizes_block = basics.alloc(4 * n)
+    sizes = sizes_block as int[]
+    i = 0
+    while i < n {
+        first[i] = head_of(first, i)
+        sizes[first[i]] = sizes[first[i]] + 1
+        i = i + 1
+    }
+    // Those by themselves, then set after set, each in the list's order.
+    at = 0
+    i = 0
+    while i < n {
+        if sizes[i] == 1 {
+            sorted[at] = solids[i]
+            at = at + 1
+        }
+        i = i + 1
+    }
+    alone = at
+    i = 0
+    while i < n {
+        if sizes[i] > 1 {
+            ends[i] = at
+            at = at + sizes[i]
         }
         i = i + 1
     }
     i = 0
     while i < n {
-        dense[i * wide + i] = dense[i * wide + i] + 1.0
+        if sizes[first[i]] > 1 {
+            sorted[ends[first[i]]] = solids[i]
+            ends[first[i]] = ends[first[i]] + 1
+        }
         i = i + 1
     }
-    eliminate(dense, n, wide)
-    x = k.pulls as Vec3[]
-    c = 0
-    while c < n {
-        by = dense[c * wide + n]
-        rows = (ways_block + c * size) as Vec3[]
+    one = Single { all: all, singles: sorted_block }
+    if alone > 0 { parallel.parallel_for(crew, single_range, alone, 1, (&one) as ptr) }
+    if alone < n {
+        at = alone
         i = 0
-        while i < k.sums_count {
-            x[i] = math.mul_add(x[i], by, rows[i])
+        while i < n {
+            if sizes[i] > 1 {
+                advance_set(sorted_block + 8 * at, sizes[i], all.gravity, all.wind, all.dt, all.substeps, crew)
+                at = at + sizes[i]
+            }
             i = i + 1
         }
-        c = c + 1
+        joined = Single { all: all, singles: sorted_block + 8 * alone }
+        parallel.parallel_for(crew, after_range, n - alone, 1, (&joined) as ptr)
     }
-    i = 0
-    while i < k.partner_count {
-        b = &partners[i]
-        if b.joined >= 0 {
-            row = 6 * b.joined * wide + n
-            b.went = math.vec3(dense[row], dense[row + wide], dense[row + 2 * wide])
-            b.went_turn = math.vec3(dense[row + 3 * wide], dense[row + 4 * wide], dense[row + 5 * wide])
-        }
-        i = i + 1
-    }
-    basics.free_lines(ways_block, n * size)
-    basics.free_bytes(dense_block, 8 * n * wide)
+    basics.free_bytes(solids_block, 8 * n)
+    basics.free_bytes(first_block, 4 * n)
+    basics.free_bytes(seen_block, 8 * size)
+    basics.free_bytes(sorted_block, 8 * n)
+    basics.free_bytes(ends_block, 4 * n)
+    basics.free_bytes(sizes_block, 4 * n)
+}
+
+head_of(first: int[], i: int) -> int {
+    at = i
+    while first[at] != at { at = first[at] }
+    return at
 }
 
 // n equations, `wide` numbers a row with the right side last, which the answer
@@ -3991,7 +4613,7 @@ join_meets(k: *Cloth, f: *Fronts) {
 }
 
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 6
+const STATE_VERSION = 7
 
 struct State {
     magic: int

@@ -5021,6 +5021,35 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Solids that share a body (2026-12-23, #515)
+
+bench/soft.ae: a car of 600 kg at 30 m/s and 25 degrees along five foam
+barriers of 11 x 3 x 3 cells, loose, or joined by plates of 20 kg. The first
+half second, 4 sub-steps, up to 8 cores of a busy PC, median of 5 runs (least
+to most), us a step:
+
+| workers | loose | the slowest step | joined | the slowest step |
+|---|---|---|---|---|
+| 1 | 2,458 (2,100 to 2,678) | 3,609 | 9,702 (7,087 to 11,938) | 12,691 |
+| 2 | 1,545 (1,458 to 1,623) | 2,308 | 4,508 (4,230 to 6,713) | 5,289 |
+| 4 | 1,625 (1,296 to 1,909) | 2,363 | 3,666 (2,759 to 10,120) | 6,607 |
+
+The car goes the same way to the last digit printed on any of them.
+
+A body now ends a step where the solids had it go, and not where their impulse
+spread evenly takes it. How fast a box of 10 kg at 10 m/s comes off a free
+block of 4 x 4 x 4 cells, m/s, at steps of 1/60 s with 4 sub-steps:
+
+| block | box | before | now | at 1/3840 s |
+|---|---|---|---|---|
+| foam | 0.5 m | 0.16 | **0.38** | 0.51 |
+| foam | 0.3 m | 0.31 | **0.56** | 0.59 |
+| elastic | 0.5 m | 0.56 | **0.89** | 1.40 |
+| elastic | 0.3 m | 0.77 | **1.27** | 1.58 |
+
+With 16 sub-steps it is nearer too, but for the 0.3 m box off foam: 0.89, and
+0.50 before.
+
 ## Foam that keeps a dent (2026-12-23, #515)
 
 bench/soft.ae: a car of 600 kg, a box 1.8 m wide and 0.6 m high, into a
