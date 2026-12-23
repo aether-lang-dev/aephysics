@@ -5021,6 +5021,24 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Foam that keeps a dent (2026-12-23, #515)
+
+bench/soft.ae: a car of 600 kg, a box 1.8 m wide and 0.6 m high, into a
+barrier of 11 x 3 x 3 cells, 3.85 x 1.05 x 1.05 m, a wall behind it. The first
+half second, 4 sub-steps, one thread pinned to one core of a busy PC, median
+of 5 runs (least to most):
+
+| m/s | gives at | comes back at, m/s | gets in, m | us a step | the slowest step |
+|---|---|---|---|---|---|
+| 15 | never | 4.73 | 0.26 | 1,039 (962 to 1,289) | 2,167 |
+| 5 | 30 kPa | 0.96 | 0.09 | 1,171 (1,014 to 1,233) | 2,168 |
+| 15 | 30 kPa | **1.91** | 0.34 | 1,081 (1,033 to 1,155) | 1,743 |
+| 30 | 30 kPa | 1.85 | 1.00 | 1,227 (1,195 to 1,526) | 1,727 |
+| 60 | 30 kPa | 5.21 | 1.09, all but flat | 1,126 (1,054 to 1,230) | 1,867 |
+
+What it comes back at depends on the sub-steps: 2.9, 3.3 and 3.6 m/s with 4, 8
+and 16 of them, for a barrier of 12 x 3 x 3 cells giving at 60 kPa.
+
 ## Soft solids (2026-12-23, #515)
 
 bench/soft.ae, one thread pinned to one core of a PC busy with other work,

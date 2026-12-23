@@ -106,7 +106,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   See [Cloth](docs/guide.md#cloth).
 - **Soft solids** (`aephysics.soft`): PhysX's deformable volume, on the CPU:
   cushions and foam blocks of cube cells that stretch, bend and bear loads as
-  their stiffness says, come back from being crushed flat, and meet, sleep
+  their stiffness says, come back from being crushed flat or, as foam, keep the dent
+  for as long as told, and meet, sleep
   and save as cloth does (#515). See [Soft solids](docs/guide.md#soft-solids).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.

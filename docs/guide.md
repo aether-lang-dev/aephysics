@@ -3231,6 +3231,9 @@ vertices are the cells' corners, numbered along x, then y, then z.
 | `poisson` | 0.3 | how much it bulges when pressed: 0 a sponge, to 0.499 rubber |
 | `internal` | 0.01 | s, damping of its strain |
 | `damping` | 0 | 1/s, of all its motion |
+| `gives` | 0 | Pa, the stress above which it keeps a dent; 0 is elastic |
+| `most` | 0.7 | the most strain it keeps: from there on it is dense, and as stiff as before |
+| `recovers` | 0 | s in which a dent is down to 1/e of itself; 0, it stays |
 | `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
 
 A bar one cell thick already bends as a beam does, so a few cells are enough.
@@ -3238,8 +3241,24 @@ All cells and the bodies on them are solved at once in each sub-step: a
 solid's stiffness does not depend on iterations, and a load presses it by
 what it weighs. Crushed flat or to a point, it comes back.
 
-**What it does not do.** It is elastic: it gives back most of a blow and
-keeps no dent. Two solids do not meet each other, nor does one meet itself.
+**Foam and crash barriers.** With `gives` set, a cell bears that stress and no
+more, and what it is strained by beyond it stays as a dent. That takes the
+blow: a car of 600 kg into a barrier 1.05 m deep at 15 m/s comes back at
+1.9 m/s, and at 4.7 from an elastic one. `gives` times the area struck is
+about the force it stops a body with, so half the body's mass times its speed
+squared, over that force, is how far it gets in. With `recovers` the dent goes
+again, and the solid stays awake until it has.
+
+```aether
+def.density = 200.0
+def.young = 5.0e5
+def.gives = 3.0e4
+def.recovers = 10.0
+```
+
+**What it does not do.** A blow far beyond what it can take presses it flat:
+the barrier above is all but gone between the car and the wall behind it at
+60 m/s. Two solids do not meet each other, nor does one meet itself.
 One turned wholly inside out can stay tangled. Up to eight bodies are solved
 for with a solid; with more on it at once, the others sink in a little.
 What it touches, and what is too small or too fast for it, is as for a
