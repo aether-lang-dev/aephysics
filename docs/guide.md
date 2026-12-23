@@ -3094,6 +3094,7 @@ their defaults:
 | `friction` | 0.5 | against a shape, the root of its product with the shape's |
 | `filter` | all | the `QueryFilter` of what it meets |
 | `apart` | 0 | m, how far apart its own layers stay; 0 is a cloth that passes through itself |
+| `meets` | false | it meets the [soft solids](#soft-solids) of its `step_all` that have it set too; not with `apart` |
 | `sleep` | 0.05 | m/s, slower than this everywhere for half a second it falls asleep; 0 never |
 
 On a triangle of area `A` in a flow of speed `v` that meets it at an angle
@@ -3306,6 +3307,11 @@ twice what it does without; asleep, next to nothing. Their vertices meet each
 other's faces, and their outer edges each other: those between two faces that
 stand out, not the seams of a flat side. Leave it off where they never touch.
 
+**With a cloth.** Set `meets` on both and step them in one `step_all`: a cover
+lies on a foam block `thickness` off it and hangs down its sides, and a held
+sheet catches a block, from either side of it. A sheet of 169 vertices on a block
+costs about 1.1 ms a step more than on the floor, one of 1,681 about 30.
+
 **Several together.** Step solids that one body may touch at once in one
 `step_all`: they are solved together, each with its share of the body. Two
 `step_in` calls each stop it as if alone. To join neighbours, tie the ends of
@@ -3365,7 +3371,8 @@ loads as a sum of `hit.impulse` over some 10 ms, not from one step.
 
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
-60 m/s. No solid meets a cloth.
+60 m/s. Two cloths go through each other, and a cloth with `apart` through a solid
+(#537). Nothing is tied to a solid but bodies (#536).
 One turned wholly inside out can stay tangled. Up to eight bodies are solved
 for with a solid; with more on it at once, the others sink in a little.
 What it touches, and what is too small or too fast for it, is as for a

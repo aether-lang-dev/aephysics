@@ -1,0 +1,337 @@
+// Probe (#453, not committed): the reference figure as joints or as an
+// articulation, eight a scene over the determinism scene's ground, dropped
+// from 30 to 50 m.
+import std.string
+import std.os
+import aephysics.math
+import aephysics.basics
+import aephysics.mesh
+import aephysics.hull
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.articulation
+import aephysics.human
+
+extern acos(x: float) -> float
+
+knob(name: string, other: int) -> int {
+    asked = os.getenv(name)
+    if asked == null { return other }
+    v, err = string.to_int(asked)
+    if err == "" { return v }
+    return other
+}
+
+struct Part {
+    body: BodyId
+    parent: int
+    kind: int
+    frame_a: Transform
+    frame_b: Transform
+    cone: float
+    lower: float
+    upper: float
+    mass: float
+}
+
+part_at(parts: @into ptr, i: int) -> *Part { return (parts + i * sizeof(Part)) as *Part }
+
+carry(t: Transform, c: Capsule) -> Capsule {
+    return manifold.capsule(math.transform_point(t, c.center1), math.transform_point(t, c.center2), c.radius)
+}
+
+make_filter(world_id: WorldId, a: BodyId, b: BodyId) {
+    f = dynamics.default_filter_joint_def()
+    f.base.body_id_a = a
+    f.base.body_id_b = b
+    id = dynamics.create_filter_joint(world_id, &f)
+    if dynamics.joint_is_valid(id) == false { println("filter refused") }
+}
+
+// A jointed figure read into parts.
+read_joints(h: *Human, parts: ptr) {
+    i = 0
+    while i < human.BONE_COUNT {
+        bone = human.bone_at(h, i)
+        p = part_at(parts, i)
+        p.body = bone.body_id
+        p.parent = bone.parent_index
+        p.kind = bone.joint_kind
+        p.frame_a = bone.local_frame_a
+        p.frame_b = bone.local_frame_b
+        p.cone = bone.swing_limit
+        p.lower = bone.twist_limit.x
+        p.upper = bone.twist_limit.y
+        p.mass = dynamics.body_get_mass(bone.body_id)
+        i = i + 1
+    }
+}
+
+make_joints(world_id: WorldId, shape: ptr, position: Vec3, group: int, parts: ptr) {
+    h = basics.alloc(sizeof(Human)) as *Human
+    h.ankles = knob("FALL_ANKLES", 0) == 1
+    h.head = false
+    h.clavicles = false
+    h.hands = false
+    h.spine_02 = false
+    h.twist = false
+    h.is_spawned = false
+    h.articulated = knob("FALL_ART", 0) == 1
+    human.create_human_shaped(h, world_id, Transform { p: position, q: math.quat_identity() }, shape, 5.0, 1.0, 0.7, group, null)
+    if human.human_articulation(h) != null { articulation.set_joint_iterations(human.human_articulation(h), knob("FALL_ITER", 4)) }
+    read_joints(h, parts)
+    if knob("FALL_PASSES", 1) > 1 || knob("FALL_RELAX", 1) > 1 { dynamics.body_set_solver_iterations(part_at(parts, 0).body, knob("FALL_PASSES", 1), knob("FALL_RELAX", 1)) }
+}
+
+// The same figure as an articulation: a link's frame is its joint's frame
+// on the bone, the pelvis's its body's.
+make_tree(world_id: WorldId, shape: ptr, position: Vec3, group: int, parts: ptr, implicit: bool, iterations: int) {
+    scratch_def = dynamics.default_world_def()
+    scratch = dynamics.create_world(&scratch_def)
+    make_joints(scratch, shape, position, group, parts)
+    part_at(parts, 0).frame_b = math.transform_identity()
+    a = articulation.create_articulation(human.BONE_COUNT, true)
+    i = 0
+    while i < human.BONE_COUNT {
+        p = part_at(parts, i)
+        md = dynamics.body_get_mass_data(p.body)
+        to_link = math.inv_mul_transforms(p.frame_b, math.transform_identity())
+        com = math.transform_point(to_link, md.center)
+        inertia = math.rotate_inertia(to_link.q, md.inertia)
+        if i == 0 {
+            articulation.add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_z(), dynamics.body_get_transform(p.body), md.mass, com, inertia)
+        } else {
+            q = part_at(parts, p.parent)
+            in_parent = math.inv_mul_transforms(q.frame_b, p.frame_a)
+            kind = articulation.JOINT_SPHERICAL
+            if p.kind == dynamics.JOINT_REVOLUTE { kind = articulation.JOINT_REVOLUTE }
+            articulation.add_link(a, p.parent, kind, math.vec3_axis_z(), in_parent, md.mass, com, inertia)
+            world_a = math.mul_transforms(dynamics.body_get_transform(q.body), p.frame_a)
+            world_b = math.mul_transforms(dynamics.body_get_transform(p.body), p.frame_b)
+            rest = math.normalize_quat(math.inv_mul_quat(world_a.q, world_b.q))
+            friction = 5.0 * human.spec_at(shape, i).joint_friction
+            if kind == articulation.JOINT_REVOLUTE {
+                articulation.set_joint_position(a, i, math.get_twist_angle(rest))
+                articulation.set_joint_limits(a, i, p.lower, p.upper)
+            } else {
+                articulation.set_joint_rotation(a, i, rest)
+                articulation.set_spherical_limits(a, i, p.cone, p.lower, p.upper)
+            }
+            if knob("FALL_NOFRICTION", 0) == 0 { articulation.set_joint_friction(a, i, friction, friction, 0.0) }
+            w = 2.0 * math.PI
+            if knob("FALL_NODRIVE", 0) == 0 { articulation.set_joint_drive(a, i, w * w, 1.4 * w, math.MAX_FLOAT, true) }
+        }
+        i = i + 1
+    }
+    articulation.enable_implicit(a, implicit)
+    if knob("FALL_NOLIMIT", 0) == 1 { i = 1; while i < human.BONE_COUNT { articulation.enable_joint_limit(a, i, false); i = i + 1 } }
+    articulation.set_joint_iterations(a, iterations)
+    if knob("FALL_CAP", 100) != 100 { articulation.set_max_joint_velocity(a, knob("FALL_CAP", 100) as float) }
+    index = dynamics.add_articulation(world_id, a)
+    dynamics.articulation_set_self_collision(world_id, index, knob("FALL_NOSELF", 0) == 0)
+    i = 0
+    while i < human.BONE_COUNT {
+        p = part_at(parts, i)
+        spec = human.spec_at(shape, i)
+        body = dynamics.articulation_link_body(world_id, index, i)
+        to_link = math.inv_mul_transforms(p.frame_b, math.transform_identity())
+        sdef = dynamics.default_shape_def()
+        sdef.density = sdef.density * spec.density
+        sdef.filter.group_index = spec.group * group
+        sdef.base_material.friction = spec.friction
+        sdef.base_material.rolling_resistance = 0.1
+        dynamics.create_capsule_shape(body, &sdef, carry(to_link, spec.capsule))
+        if spec.has_foot {
+            fdef = dynamics.default_shape_def()
+            fdef.density = fdef.density * 0.5
+            fdef.base_material.friction = spec.foot_friction
+            fdef.base_material.rolling_resistance = 0.1
+            dynamics.create_capsule_shape(body, &fdef, carry(to_link, spec.foot))
+        }
+        if math.abs_float(dynamics.body_get_mass(body) - p.mass) > 0.0001 { println("mass ${i}: ${dynamics.body_get_mass(body)} against ${p.mass}") }
+        i = i + 1
+    }
+    // From here a part speaks of its link: the frame on the bone is the link's.
+    i = human.BONE_COUNT - 1
+    while i >= 1 {
+        p = part_at(parts, i)
+        p.frame_a = math.inv_mul_transforms(part_at(parts, p.parent).frame_b, p.frame_a)
+        i = i - 1
+    }
+    i = 0
+    while i < human.BONE_COUNT {
+        p = part_at(parts, i)
+        p.frame_b = math.transform_identity()
+        p.body = dynamics.articulation_link_body(world_id, index, i)
+        i = i + 1
+    }
+    make_filter(world_id, part_at(parts, human.BONE_THIGH_L).body, part_at(parts, human.BONE_THIGH_R).body)
+    make_filter(world_id, part_at(parts, human.BONE_NECK).body, part_at(parts, human.BONE_UPPER_ARM_L).body)
+    make_filter(world_id, part_at(parts, human.BONE_NECK).body, part_at(parts, human.BONE_UPPER_ARM_R).body)
+    dynamics.destroy_world(scratch)
+}
+
+var g_overrun = 0.0
+var g_stuck = 0
+var g_under = 0
+var g_apart = 0.0
+
+// How far each joint is past its limit (rad) and its anchors apart (m).
+measure_joints(parts: ptr) {
+    i = 1
+    while i < human.BONE_COUNT {
+        p = part_at(parts, i)
+        a = math.mul_transforms(dynamics.body_get_transform(part_at(parts, p.parent).body), p.frame_a)
+        b = math.mul_transforms(dynamics.body_get_transform(p.body), p.frame_b)
+        g_apart = math.max_float(g_apart, math.length(math.sub(b.p, a.p)))
+        twist = math.get_twist_angle(math.inv_mul_quat(a.q, b.q))
+        over = math.max_float(p.lower - twist, twist - p.upper)
+        if p.kind != dynamics.JOINT_REVOLUTE {
+            c = math.dot(math.rotate_vector(a.q, math.vec3_axis_z()), math.rotate_vector(b.q, math.vec3_axis_z()))
+            over = math.max_float(over, acos(math.clamp_float(c, 0.0 - 1.0, 1.0)) - p.cone)
+        }
+        g_overrun = math.max_float(g_overrun, over)
+        i = i + 1
+    }
+}
+
+// A figure's energy per kilogram (J/kg).
+energy(parts: ptr) -> float {
+    total = 0.0
+    mass = 0.0
+    i = 0
+    while i < human.BONE_COUNT {
+        p = part_at(parts, i)
+        v = dynamics.body_get_linear_velocity(p.body)
+        q = dynamics.body_get_rotation(p.body)
+        w = math.inv_rotate_vector(q, dynamics.body_get_angular_velocity(p.body))
+        spin = math.dot(w, math.mul_mv(dynamics.body_get_local_rotational_inertia(p.body), w))
+        total = total + 0.5 * p.mass * math.dot(v, v) + 0.5 * spin + 10.0 * p.mass * dynamics.body_get_world_center(p.body).y
+        mass = mass + p.mass
+        i = i + 1
+    }
+    return total / mass
+}
+
+main() {
+    tree = knob("FALL_TREE", 0) == 1
+    with_torus = knob("FALL_TORUS", 1) == 1
+    implicit = knob("FALL_IMPLICIT", 0) == 1
+    iterations = knob("FALL_ITER", 4)
+    first = knob("FALL_FROM", 30)
+    last = knob("FALL_TO", 50)
+    steps = knob("FALL_STEPS", 1500)
+    rate = knob("FALL_RATE", 1)
+    steps = steps * rate
+    size = 15.0
+    span = 30.0
+    grid = mesh.create_grid_mesh(8, 8, size / 8.0, 0, true)
+    torus = mesh.create_torus_mesh(16, 16, 0.25 * size, 1.0)
+    shape = human.human_reference_shape()
+    human.human_tight_limits(shape)
+    human.spec_at(shape, human.BONE_CALF_L).friction = 0.1
+    human.spec_at(shape, human.BONE_CALF_R).friction = 0.1
+    human.spec_at(shape, human.BONE_CALF_L).foot_friction = 0.1
+    human.spec_at(shape, human.BONE_CALF_R).foot_friction = 0.1
+    all_lost = 0
+    all_awake = 0
+    all_gain = 0.0
+    all_overrun = 0.0
+    bytes = human.BONE_COUNT * sizeof(Part)
+    height = first
+    while height <= last {
+        wdef = dynamics.default_world_def()
+        wdef.enable_continuous = knob("FALL_CCD", 1) == 1
+        wdef.enable_travel_speculation = knob("FALL_SPEC", 0) == 1
+        world_id = dynamics.create_world(&wdef)
+        crowd = basics.alloc(8 * bytes)
+        n = 0
+        i = 0
+        while i < 2 {
+            j = 0
+            while j < 2 {
+                gdef = dynamics.default_body_def()
+                gdef.position = math.vec3(0.0 - 0.5 * span + 0.5 * size + (i as float) * size, 0.0, 0.0 - 0.5 * span + 0.5 * size + (j as float) * size)
+                ground = dynamics.create_body(world_id, &gdef)
+                sdef = dynamics.default_shape_def()
+                dynamics.create_mesh_shape(ground, &sdef, grid, math.vec3_one())
+                if with_torus { dynamics.create_mesh_shape(ground, &sdef, torus, math.vec3_one()) }
+                position = math.vec3(0.0 - 0.5 * span + size * ((j as float) + 0.5), height as float, 0.0 - 0.5 * span + size * ((i as float) + 0.5))
+                k = 0
+                while k < 2 {
+                    parts = crowd + n * bytes
+                    if tree { make_tree(world_id, shape, position, i * 2 + j, parts, implicit, iterations) } else { make_joints(world_id, shape, position, i * 2 + j, parts) }
+                    position.x = position.x + 0.75
+                    n = n + 1
+                    k = k + 1
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        before = 0.0
+        gain = 0.0
+        g_overrun = 0.0
+        g_apart = 0.0
+        slept = 0 - 1
+        step = 0
+        while step < steps && slept < 0 {
+            physics_world.step(world_id, 1.0 / (60.0 * (rate as float)), 4)
+            now = 0.0
+            n = 0
+            while n < 8 {
+                parts = crowd + n * bytes
+                if knob("FALL_TRACE", 0 - 1) == n && step >= knob("FALL_T0", 0) && step <= knob("FALL_T1", 0) {
+                    println("step ${step} energy ${energy(parts)}")
+                    b = 0
+                    while b < human.BONE_COUNT {
+                        id = part_at(parts, b).body
+                        println("  bone ${b} y ${dynamics.body_get_world_center(id).y} v ${math.length(dynamics.body_get_linear_velocity(id))} w ${math.length(dynamics.body_get_angular_velocity(id))}")
+                        b = b + 1
+                    }
+                }
+                if step < 400 * rate {
+                    measure_joints(parts)
+                    now = now + energy(parts) / 8.0
+                }
+                n = n + 1
+            }
+            if knob("FALL_SCENE", 0) == 1 && step < 400 * rate { n = 0; while n < 8 { println("e ${step} ${n} ${energy(crowd + n * bytes)}"); n = n + 1 } }
+            if step > 0 && step < 400 * rate { gain = gain + math.max_float(0.0, now - before) }
+            before = now
+            awake = 0
+            n = 0
+            while n < 8 {
+                if dynamics.body_is_awake(part_at(crowd + n * bytes, 0).body) { awake = awake + 1 }
+                n = n + 1
+            }
+            if awake == 0 { slept = step }
+            step = step + 1
+        }
+        lost = 0
+        n = 0
+        while n < 8 {
+            y = dynamics.body_get_position(part_at(crowd + n * bytes, 0).body).y
+            if (y > 0.0 - 5.0) == false { lost = lost + 1 } else {
+                under = 0
+                b = 0
+                while b < human.BONE_COUNT {
+                    if dynamics.body_get_world_center(part_at(crowd + n * bytes, b).body).y < 0.0 { under = under + 1 }
+                    b = b + 1
+                }
+                if under > 0 { g_stuck = g_stuck + 1; g_under = g_under + under }
+            }
+            n = n + 1
+        }
+        println("height ${height}: lost ${lost}, slept ${slept}, gained ${gain} J/kg, past a limit ${g_overrun} rad, anchors apart ${g_apart} m")
+        all_lost = all_lost + lost
+        if slept < 0 { all_awake = all_awake + 1 }
+        all_gain = all_gain + gain
+        all_overrun = math.max_float(all_overrun, g_overrun)
+        dynamics.destroy_world(world_id)
+        height = height + 1
+    }
+    println("STUCK figures ${g_stuck}, bones under the ground ${g_under}")
+    println("TOTAL lost ${all_lost} of ${(last - first + 1) * 8}, never slept ${all_awake}, gained ${all_gain} J/kg, worst overrun ${all_overrun} rad")
+}

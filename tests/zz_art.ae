@@ -1,0 +1,445 @@
+// The articulation's step (#252 part A, #259), single thread: a chain of
+// 100 revolute links (alternating about z and x, 0.25 m apart, a 1 kg
+// weight at the end of 0.1 kg links), explicit; a chain of 40 with a 100 kg
+// weight, which only the implicit step holds at 4 sub-steps; a 25-link
+// ragdoll-sized tree of spherical joints on a floating root, explicit and
+// implicit; the tree with capsule links as bodies of a world (#252 part
+// B), dropped on the ground: its contacts solved with the articulation's
+// response; and again colliding with itself (#267); the tree alone and in
+// the world with a drive, a cone and a twist range on every joint (#252
+// part C, a powered ragdoll); the 100-link chain with a limit on every
+// joint (#279: the rows' sweep costs the links once a pass), each again
+// at one iteration a pass, PhysX's like-for-like budget (#316); the inverse
+// dynamics on the tree (#252 part D), microseconds a call; and the tree on
+// the ground, its joints damped, with sleep on (#269: once at rest it is
+// not stepped; main, without sleep, steps it all along); the tree on
+// the ground under 64 boxes, many contacts on each link (#271); and a gear
+// train of 32 wheels on mimic joints (#290), the first turned by a torque;
+// and the train tied by fixed tendons instead (#252 part F), each pair's
+// L = q_k + q_k+1 held to 0 by a stiff spring; and 32 weights each hung
+// on a spatial tendon over a pulley, a block and tackle (#252 part F).
+// The other
+// world scenes run with sleep off, so they time the awake tree. Each 600
+// steps of 1/60 in 4 sub-steps; wall time per step and
+// per link and sub-step; the tip's height as the checksum.
+import std.os
+import aephysics.math
+import aephysics.hull
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.joint_solver
+import aephysics.articulation
+import aephysics.basics
+
+clock() -> long { return os.now_monotonic_ns() }
+ms(ns: long) -> float { return (ns as float) / 1000000.0 }
+
+const STEPS = 600
+const SUB_STEPS = 4
+
+at(p: Vec3) -> Transform { return Transform { p: p, q: math.quat_identity() } }
+
+chain(count: int, tip: float) -> *Articulation {
+    a = articulation.create_articulation(count, false)
+    half = math.vec3(0.02, 0.125, 0.02)
+    i = 0
+    while i < count {
+        axis = math.vec3_axis_z()
+        if i % 2 == 1 { axis = math.vec3_axis_x() }
+        mass = 0.1
+        if i == count - 1 { mass = tip }
+        offset = math.vec3(0.0, 0.0 - 0.25, 0.0)
+        if i == 0 { offset = math.vec3_zero() }
+        articulation.articulation_add_link(a, i - 1, articulation.JOINT_REVOLUTE, axis, at(offset), mass, math.vec3(0.0, 0.0 - 0.125, 0.0), math.box_inertia(mass, math.neg(half), half))
+        i = i + 1
+    }
+    articulation.articulation_set_joint_position(a, 0, 1.2)
+    return a
+}
+
+// A floating root with four limbs of six spherical links each; `spread`
+// hangs them from the torso's corners, clear of it and of each other (as
+// hung at first, the upper two run through the torso and each lies along
+// a lower one: links that collide with each other could never get out).
+tree_of(spread: bool) -> *Articulation {
+    a = articulation.create_articulation(25, true)
+    half = math.vec3(0.05, 0.1, 0.05)
+    inertia = math.box_inertia(2.0, math.neg(half), half)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FREE, math.vec3_axis_z(), at(math.vec3(0.0, 2.0, 0.0)), 10.0, math.vec3_zero(), math.box_inertia(10.0, math.vec3(0.0 - 0.2, 0.0 - 0.3, 0.0 - 0.1), math.vec3(0.2, 0.3, 0.1)))
+    limb = 0
+    while limb < 4 {
+        parent = 0
+        offset = math.vec3(0.2 * ((limb % 2) as float) - 0.1, 0.3 * ((limb / 2) as float) - 0.15, 0.0)
+        if spread { offset = math.vec3(0.5 * ((limb % 2) as float) - 0.25, 0.7 * ((limb / 2) as float) - 0.35, 0.0) }
+        k = 0
+        while k < 6 {
+            parent = articulation.articulation_add_link(a, parent, articulation.JOINT_SPHERICAL, math.vec3_axis_z(), at(offset), 2.0, math.vec3(0.0, 0.0 - 0.1, 0.0), inertia)
+            articulation.articulation_set_joint_angular_velocity(a, parent, math.vec3(0.3 * (k as float), 0.1, 0.0 - 0.2))
+            offset = math.vec3(0.0, 0.0 - 0.2, 0.0)
+            k = k + 1
+        }
+        limb = limb + 1
+    }
+    return a
+}
+
+tree() -> *Articulation { return tree_of(false) }
+
+// Every joint driven back to its rest pose and held within a cone of 1 rad
+// and a twist of 0.5 rad either way, as a powered ragdoll's.
+drive_joints(a: *Articulation) {
+    k = 1
+    while k < articulation.link_count(a) {
+        articulation.set_joint_drive(a, k, 400.0, 40.0, 1000.0, false)
+        articulation.set_spherical_limits(a, k, 1.0, 0.0 - 0.5, 0.5)
+        k = k + 1
+    }
+}
+
+energy(a: *Articulation) -> float { return articulation.kinetic_energy(a) + articulation.potential_energy(a) }
+
+run(name: string, a: *Articulation) {
+    links = articulation.articulation_link_count(a)
+    // The energy after the first 100 steps and at the end (#315): a step
+    // that holds a tree only by its joint speed cap shows it here.
+    early = 0.0
+    start = clock()
+    i = 0
+    while i < STEPS {
+        articulation.articulation_step(a, 1.0 / 60.0, SUB_STEPS)
+        if i == 99 { early = energy(a) }
+        i = i + 1
+    }
+    took = ms(clock() - start)
+    gained = energy(a) - early
+    per_step = took / (STEPS as float)
+    per_link = 1000000.0 * took / ((STEPS * SUB_STEPS * links) as float)
+    tip = articulation.articulation_link_com(a, links - 1)
+    println("aephysics articulation: ${name}: ${links} links, ${STEPS} steps ${took} ms, ${per_step} ms per step, ${per_link} ns per link per sub-step (tip height ${tip.y}; energy gained after step 100 ${gained} J)")
+    articulation.destroy_articulation(a)
+}
+
+// The tree's links given capsules in a world with a ground, dropped from
+// 2 m: it lands, its limbs strike and settle; with `self_collision`, its
+// limbs spread, they strike each other and the torso too (#267), each
+// such contact solved with the two links' coupled response. With `boxes`,
+// 64 boxes of 10 cm and 0.5 kg rain onto it and pile on its links: many
+// contacts on each link (#271).
+run_world(self_collision: bool, driven: bool, sleep: bool, boxes: bool, once: bool) {
+    a = tree_of(self_collision)
+    if driven { drive_joints(a) }
+    if once { articulation.set_joint_iterations(a, 1) }
+    def = dynamics.default_world_def()
+    def.enable_sleep = sleep
+    // Damped joints, as a ragdoll's: undamped, the first link of each limb
+    // spins about its own axis between two frictionless ball joints for
+    // ever, and a spinning body never sleeps.
+    if sleep { articulation.articulation_set_joint_damping(a, 2.0) }
+    world_id = dynamics.create_world(&def)
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    ground = hull.make_box_hull(50.0, 1.0, 50.0)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(dynamics.create_body(world_id, &gdef), &sdef, ground)
+    index = dynamics.add_articulation(world_id, a)
+    dynamics.articulation_set_self_collision(world_id, index, self_collision)
+    torso = hull.make_box_hull(0.2, 0.3, 0.1)
+    sdef.density = 10.0 / (0.4 * 0.6 * 0.2)
+    dynamics.create_hull_shape(dynamics.articulation_link_body(world_id, index, 0), &sdef, torso)
+    k = 1
+    while k < articulation.link_count(a) {
+        sdef.density = 2.0 / (math.PI * 0.05 * 0.05 * 0.1 + 4.0 / 3.0 * math.PI * 0.05 * 0.05 * 0.05)
+        dynamics.create_capsule_shape(dynamics.articulation_link_body(world_id, index, k), &sdef, manifold.capsule(math.vec3(0.0, 0.0 - 0.05, 0.0), math.vec3(0.0, 0.0 - 0.15, 0.0), 0.05))
+        k = k + 1
+    }
+    cube = hull.make_box_hull(0.05, 0.05, 0.05)
+    if boxes {
+        bdef = dynamics.default_body_def()
+        bdef.kind = dynamics.BODY_DYNAMIC
+        bs = dynamics.default_shape_def()
+        bs.density = 0.5 / 0.001
+        b = 0
+        while b < 64 {
+            bdef.position = math.vec3(0.15 * ((b % 4) as float) - 0.225, 2.6 + 0.15 * ((b / 16) as float), 0.15 * (((b / 4) % 4) as float) - 0.225)
+            dynamics.create_hull_shape(dynamics.create_body(world_id, &bdef), &bs, cube)
+            b = b + 1
+        }
+    }
+    links = articulation.link_count(a)
+    start = clock()
+    i = 0
+    while i < STEPS {
+        physics_world.step(world_id, 1.0 / 60.0, SUB_STEPS)
+        i = i + 1
+    }
+    took = ms(clock() - start)
+    per_step = took / (STEPS as float)
+    per_link = 1000000.0 * took / ((STEPS * SUB_STEPS * links) as float)
+    tip = articulation.link_com(a, links - 1)
+    name = "tree in a world, on the ground"
+    if self_collision { name = "tree in a world, colliding with itself" }
+    if driven { name = "tree in a world, driven and limited" }
+    if sleep { name = "tree in a world, damped joints, sleeping" }
+    if boxes { name = "tree in a world, under 64 boxes" }
+    if once { name = "${name}, 1 iteration" }
+    println("aephysics articulation: ${name}: ${links} links, ${STEPS} steps ${took} ms, ${per_step} ms per step, ${per_link} ns per link per sub-step (tip height ${tip.y})")
+    dynamics.remove_articulation(world_id, index)
+    dynamics.destroy_world(world_id)
+    articulation.destroy_articulation(a)
+    hull.destroy_hull(ground)
+    hull.destroy_hull(torso)
+    hull.destroy_hull(cube)
+}
+
+// One inverse-dynamics call, `calls` times, in microseconds a call.
+time_calls(name: string, a: *Articulation, kind: int, calls: int) {
+    n = articulation.dof_count(a)
+    out = basics.alloc(6 * articulation.link_count(a) * n * 8)
+    qdd = basics.alloc(n * 8)
+    k = 0
+    while k < n {
+        (qdd as float[])[k] = 0.1 * (k as float)
+        k = k + 1
+    }
+    start = clock()
+    i = 0
+    while i < calls {
+        if kind == 0 { articulation.inverse_dynamics(a, qdd, out) }
+        if kind == 1 { articulation.mass_matrix(a, out) }
+        if kind == 2 { articulation.jacobian(a, out) }
+        if kind == 3 { articulation.gravity_compensation(a, out) }
+        i = i + 1
+    }
+    took = ms(clock() - start)
+    sum = 0.0
+    k = 0
+    while k < n {
+        sum = sum + (out as float[])[k]
+        k = k + 1
+    }
+    println("aephysics articulation: ${name}: ${n} dofs, ${1000.0 * took / (calls as float)} us a call (first row sum ${sum})")
+    basics.free_bytes(out, 6 * articulation.link_count(a) * n * 8)
+    basics.free_bytes(qdd, n * 8)
+}
+
+// A gear train (#290): `count` wheels of 0.5 kg m^2 about z on a fixed
+// carrier, each meshed with the next by a mimic joint (gear 1: they turn
+// opposite ways at the same rate), a torque of 1 N m on the first. The
+// train turns as one inertia, count times a wheel's: the first wheel's
+// angle after 1 s against 1 / (2 count 0.5), the worst coupling over the
+// run, the cost per step.
+run_gears(count: int) {
+    a = articulation.create_articulation(count + 1, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    k = 0
+    while k < count {
+        articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.5 * (k as float), 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.5, 0.5, 0.5))
+        if k > 0 { articulation.add_mimic_joint(a, k, k + 1, 1.0, 0.0) }
+        k = k + 1
+    }
+    articulation.articulation_set_joint_force(a, 1, math.vec3(1.0, 0.0, 0.0))
+    worst = 0.0
+    first = 0.0
+    start = clock()
+    i = 0
+    while i < STEPS {
+        articulation.articulation_step(a, 1.0 / 60.0, SUB_STEPS)
+        if i == 59 { first = articulation.articulation_get_joint_position(a, 1) }
+        k = 1
+        while k < count {
+            worst = math.max_float(worst, math.abs_float(articulation.articulation_get_joint_position(a, k) + articulation.articulation_get_joint_position(a, k + 1)))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    took = ms(clock() - start)
+    expected = 0.5 / (0.5 * (count as float))
+    println("aephysics articulation: gear train: ${count} wheels, ${count - 1} mimic joints, ${STEPS} steps ${took} ms, ${took / (STEPS as float)} ms per step (first wheel at 1 s ${first} rad, closed form ${expected}; worst coupling ${worst} rad)")
+    articulation.destroy_articulation(a)
+}
+// The same gear train of free bodies (#335): `count` wheels on hinges to
+// a static carrier, each geared -1 to the next by a gear joint (PhysX's
+// PxGearJoint), the torque on the first: the first wheel's angle after
+// 1 s, the worst coupling, the cost per step of the world.
+run_rigid_gears(count: int) {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    wdef.enable_sleep = false
+    world_id = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    carrier = dynamics.create_body(world_id, &gdef)
+    first_wheel = carrier
+    last_wheel = carrier
+    last_hinge = dynamics.null_joint_id()
+    hinge_list = basics.buffer_create(sizeof(JointId), count)
+    k = 0
+    while k < count {
+        bdef = dynamics.default_body_def()
+        bdef.kind = dynamics.BODY_DYNAMIC
+        bdef.position = math.vec3(0.5 * (k as float), 0.0, 0.0)
+        wheel = dynamics.create_body(world_id, &bdef)
+        dynamics.body_set_mass_data(wheel, MassData { mass: 1.0, center: math.vec3_zero(), inertia: math.make_diagonal_matrix(0.5, 0.5, 0.5) })
+        rdef = dynamics.default_revolute_joint_def()
+        rdef.base.body_id_a = carrier
+        rdef.base.body_id_b = wheel
+        rdef.base.local_frame_a.p = bdef.position
+        hinge = dynamics.create_revolute_joint(world_id, &rdef)
+        slot = basics.buffer_push(&hinge_list)
+        (hinge_list.data as JointId[])[slot] = hinge
+        if k == 0 {
+            first_wheel = wheel
+        } else {
+            gdef2 = dynamics.default_gear_joint_def()
+            gdef2.base.body_id_a = last_wheel
+            gdef2.base.body_id_b = wheel
+            gdef2.joint_a = last_hinge
+            gdef2.joint_b = hinge
+            gdef2.ratio = 0.0 - 1.0
+            dynamics.create_gear_joint(world_id, &gdef2)
+        }
+        last_wheel = wheel
+        last_hinge = hinge
+        k = k + 1
+    }
+    hs = hinge_list.data as JointId[]
+    // The angles unwound (the train turns past pi in the run), read
+    // outside the timed steps.
+    angle = basics.buffer_create(sizeof(float), count)
+    last = basics.buffer_create(sizeof(float), count)
+    angle.count = count
+    last.count = count
+    total = angle.data as float[]
+    seen = last.data as float[]
+    k = 0
+    while k < count {
+        total[k] = 0.0
+        seen[k] = joint_solver.revolute_joint_get_angle(hs[k])
+        k = k + 1
+    }
+    worst = 0.0
+    first = 0.0
+    elapsed = clock() - clock()
+    i = 0
+    while i < STEPS {
+        dynamics.body_apply_torque(first_wheel, math.vec3(0.0, 0.0, 1.0), true)
+        start = clock()
+        physics_world.step(world_id, 1.0 / 60.0, SUB_STEPS)
+        elapsed = elapsed + (clock() - start)
+        k = 0
+        while k < count {
+            now = joint_solver.revolute_joint_get_angle(hs[k])
+            total[k] = total[k] + math.unwind_angle(now - seen[k])
+            seen[k] = now
+            k = k + 1
+        }
+        if i == 59 { first = total[0] }
+        k = 0
+        while k < count - 1 {
+            worst = math.max_float(worst, math.abs_float(total[k] + total[k + 1]))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    basics.buffer_destroy(&angle)
+    basics.buffer_destroy(&last)
+    took = ms(elapsed)
+    expected = 0.5 / (0.5 * (count as float))
+    println("aephysics articulation: gear train of free bodies: ${count} wheels, ${count - 1} gear joints, ${STEPS} steps ${took} ms, ${took / (STEPS as float)} ms per step (first wheel at 1 s ${first} rad, closed form ${expected}; worst coupling ${worst} rad)")
+    basics.buffer_destroy(&hinge_list)
+    dynamics.destroy_world(world_id)
+}
+
+
+// The gear train with fixed tendons (#252 part F) for the mimic joints:
+// each pair of wheels tied by a tendon L = q_k + q_k+1 pulled to 0 by a
+// spring of `stiffness` N m/rad, critically damped for two wheels. The
+// train turns as one inertia; the worst |L| over the run against the
+// static deflection the first tendon carries, (count - 1) / count of the
+// torque over k.
+run_tendons(count: int, stiffness: float) {
+    a = articulation.create_articulation(count + 1, false)
+    articulation.articulation_add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_z(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    damping = 2.0 * math.sqrt_float(stiffness * 0.25)
+    k = 0
+    while k < count {
+        articulation.articulation_add_link(a, 0, articulation.JOINT_REVOLUTE, math.vec3_axis_z(), at(math.vec3(0.5 * (k as float), 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.5, 0.5, 0.5))
+        if k > 0 {
+            t = articulation.add_fixed_tendon(a, stiffness, damping, 0.0, 0.0, 0.0 - math.MAX_FLOAT, math.MAX_FLOAT, 0.0)
+            articulation.add_fixed_tendon_joint(a, t, k, 1.0)
+            articulation.add_fixed_tendon_joint(a, t, k + 1, 1.0)
+        }
+        k = k + 1
+    }
+    articulation.articulation_set_joint_force(a, 1, math.vec3(1.0, 0.0, 0.0))
+    worst = 0.0
+    first = 0.0
+    start = clock()
+    i = 0
+    while i < STEPS {
+        articulation.articulation_step(a, 1.0 / 60.0, SUB_STEPS)
+        if i == 59 { first = articulation.articulation_get_joint_position(a, 1) }
+        k = 1
+        while k < count {
+            worst = math.max_float(worst, math.abs_float(articulation.articulation_get_joint_position(a, k) + articulation.articulation_get_joint_position(a, k + 1)))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    took = ms(clock() - start)
+    expected = 0.5 / (0.5 * (count as float))
+    deflection = ((count - 1) as float) / (count as float) / stiffness
+    println("aephysics articulation: tendon train: ${count} wheels, ${count - 1} fixed tendons of ${stiffness} N m/rad, ${STEPS} steps ${took} ms, ${took / (STEPS as float)} ms per step (first wheel at 1 s ${first} rad, closed form ${expected}; worst |L| ${worst} rad, static deflection ${deflection})")
+    articulation.destroy_articulation(a)
+}
+
+// Spatial tendons (#252 part F): `count` weights of 1 kg on vertical
+// sliders, each hung on its own cable from a point on the frame 1 m to its
+// side over a pulley 3 m above it, the last segment counted twice (a block
+// and tackle), a spring of `stiffness` N/m and rest length 4. The slider's
+// drive damps it critically. At rest each weight feels twice the cable's
+// tension: L = 4 + m g / (2 k). The worst |L - that| over the weights at
+// the end, and the time per step.
+run_spatial(count: int, stiffness: float) {
+    a = articulation.create_articulation(count + 1, false)
+    articulation.add_link(a, 0 - 1, articulation.JOINT_FIXED, math.vec3_axis_y(), at(math.vec3_zero()), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+    articulation.set_gravity(a, math.vec3(0.0, 0.0 - 10.0, 0.0))
+    damping = 2.0 * math.sqrt_float(4.0 * stiffness * 1.0)
+    open = 1.0e30
+    k = 0
+    while k < count {
+        x = 0.5 * (k as float)
+        articulation.add_link(a, 0, articulation.JOINT_PRISMATIC, math.vec3_axis_y(), at(math.vec3(x, 0.0, 0.0)), 1.0, math.vec3_zero(), math.make_diagonal_matrix(0.1, 0.1, 0.1))
+        articulation.set_joint_drive(a, k + 1, 0.0, damping, math.MAX_FLOAT, false)
+        t = articulation.add_spatial_tendon(a, stiffness, 0.0, 0.0, 0.0)
+        articulation.add_tendon_attachment(a, t, 0 - 1, 0, math.vec3(x - 1.0, 3.0, 0.0), 1.0, 0.0, 0.0 - open, open)
+        articulation.add_tendon_attachment(a, t, 0, 0, math.vec3(x, 3.0, 0.0), 1.0, 0.0, 0.0 - open, open)
+        articulation.add_tendon_attachment(a, t, 1, k + 1, math.vec3_zero(), 2.0, 4.0, 0.0 - open, open)
+        k = k + 1
+    }
+    start = clock()
+    i = 0
+    while i < STEPS {
+        articulation.step(a, 1.0 / 60.0, SUB_STEPS)
+        i = i + 1
+    }
+    took = ms(clock() - start)
+    expected = 4.0 + 10.0 / (2.0 * stiffness)
+    worst = 0.0
+    k = 0
+    while k < count {
+        worst = math.max_float(worst, math.abs_float(articulation.get_attachment_length(a, k, 2) - expected))
+        k = k + 1
+    }
+    println("aephysics articulation: block and tackle: ${count} weights on spatial tendons of ${stiffness} N/m, ${STEPS} steps ${took} ms, ${took / (STEPS as float)} ms per step (length at rest ${expected}, worst error ${worst} m)")
+    articulation.destroy_articulation(a)
+}
+
+extern getenv(name: string) -> string
+main() {
+    n = 0
+    while n < 12 {
+        if getenv("DRIVEN") != null { run_world(false, true, false, false, true) } else { run_world(true, false, false, false, false) }
+        n = n + 1
+    }
+}
