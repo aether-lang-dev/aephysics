@@ -3129,7 +3129,10 @@ acts on it) the wind is another, or it is pinned elsewhere, untied or given a
 speed. A flag in a wind stays awake, and so does one whose wind changes every
 step. `is_awake(k)` tells, and `wake(k)` is for what it cannot see, such as a
 shape's friction changed. In a world with sleep off it never sleeps, nor when
-stepped by `step`.
+stepped by `step`. `sleep(world, k, wind)` puts one to sleep where it stands,
+without speed, so that a scene can begin with many at rest: place it as it
+would lie, for it settles only when it wakes. It is false, and the cloth awake,
+with something awake near, a dent coming back or a pin still to be moved.
 
 **What it touches.** Its vertices stay `thickness` off every kind of shape.
 Its triangles meet the convex ones (all but meshes, height fields, compounds
