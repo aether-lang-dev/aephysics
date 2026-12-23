@@ -5029,14 +5029,17 @@ other work, ms a step, median of 5 runs (least to most):
 
 | `meets` | workers | all awake | all asleep |
 |---|---|---|---|
-| off | 1 | 41.3 (40.7 to 41.5) | 0.040 |
-| on | 1 | 118.0 (111.2 to 118.7) | 0.073 |
-| off | 8 | 6.7 (6.2 to 6.9) | 0.022 |
-| on | 8 | 22.5 (22.1 to 25.0) | 0.027 |
+| off | 1 | 48.9 (47.7 to 52.0) | 0.047 |
+| on | 1 | 91.5 (90.1 to 98.1) | 0.090 |
+| on, every solve from nothing | 1 | 141.0 (137.7 to 152.1) | 0.097 |
+| off | 8 | 7.9 (7.3 to 8.6) | 0.025 |
+| on | 8 | 18.3 (17.8 to 20.1) | 0.030 |
+| on, every solve from nothing | 8 | 25.9 (24.4 to 28.0) | 0.030 |
 
 Of a sub-step's 11.5 ms on one thread before it was split over the workers,
 2.6 went on finding 3,600 places where a vertex is at a face, and 8.6 on six
-rounds of conjugate gradients. With `meets` off nothing changed: the same
+rounds of conjugate gradients. They begin from the last sub-step's forces now,
+which halves what meeting costs. With `meets` off nothing changed: the same
 places to the last digit printed, and the same time within the noise.
 
 Two blocks of 3 x 3 x 3 cells stacked sink 20.23 mm, one of 3 x 6 x 3 sinks

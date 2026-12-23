@@ -3300,8 +3300,8 @@ def.recovers = 10.0
 into the next moves it, and one stands on another. They lie skin on skin, so
 make them flush. Only those of one `step_all` meet. One that is struck wakes
 those beside it that it moves, not the whole row, and those that lie at each
-other fall asleep together. Awake, a row of 200 that all touch costs three
-times what it does without; asleep, nothing more. Their vertices meet each
+other fall asleep together. Awake, a row of 200 that all touch costs about
+twice what it does without; asleep, next to nothing. Their vertices meet each
 other's faces; edge across edge is not looked for, so two sharp edges may
 cross by a part of a cell. Leave it off where they never touch.
 
