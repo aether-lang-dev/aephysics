@@ -5021,6 +5021,39 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## A cloth on a soft solid (2026-12-23, #535)
+
+A block of 0.6 m, 27 cells and 21.6 kg, let go at 10 m/s into a sheet of 1.2 m
+held by its rim (0.5 kg/m2, `thickness` 10 mm), steps of 1/120 s at 4 sub-steps.
+How near a vertex of the block comes to the sheet, mm, below 0 through it:
+
+| the solve between the two | 169 vertices | 25 vertices |
+|---|---|---|
+| none (before) | falls through | falls through |
+| conjugate gradients as between solids | 9.4 | -152 |
+| eased by the sheet's own factor, at most 4 solves | 9.4 | -23 |
+| and solved until nothing is left 0.01 mm deep (now) | **9.5** | **9.6** |
+
+As between solids, 82% of the solves were not done after their 24 rounds, by up
+to a fifth of what was asked for, and the sheet twitched at 1 to 3 m/s for as
+long as the block lay on it. Now both come to a full stop and sleep.
+
+The same block on the floor under a sheet of 1.2 m, awake, one worker, ms a step
+of 1/60 s, median of 3 runs. Without `meets` the sheet lies on the floor:
+
+| vertices | off | on, eased with two solves a round | on |
+|---|---|---|---|
+| 169 | 0.56 | 4.3 | **1.70** |
+| 1,681 | 9.4 | 138 | **37.9** |
+
+The sheet's answer to an eased push is known from the easing itself, which saved
+one of the two solves; most of the rest is that a contact that did not press in
+the last sub-step is not taken to press in the next.
+
+The gap is to the nearest point of the solid, round at its edges. Where it ended
+with the face, a sheet that slid over the edge was all at once in it and thrown
+off: a scrap gliding at 1 m/s left with 2.4 times its energy.
+
 ## Soft solids that meet themselves (2026-12-23, #533)
 
 A C of 34 cells of 0.1 m, density 300, young 1e5: two arms on a neck of one
