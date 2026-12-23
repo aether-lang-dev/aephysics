@@ -3256,6 +3256,7 @@ vertices are the cells' corners, numbered along x, then y, then z.
 | `recovers` | 0 | s in which a dent is down to 1/e of itself; 0, it stays |
 | `keeps` | 0 | with `recovers`, the share of a dent at its deepest that stays all the same, 0 to 1 |
 | `meets` | false | it meets the others of its `step_all` that have it set too |
+| `meets_itself` | false | it meets itself where it is folded over |
 | `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
 
 The cells need not be listed by hand: `soft.fill` finds those that a closed
@@ -3350,6 +3351,11 @@ serves all solids made of the same cells. While `cloth.is_awake` is false
 nothing moves, and nothing need be asked for. 50,000 points take 0.3 ms, with
 normals 1.3 ms.
 
+**Against itself.** Set `meets_itself` on one with a slot, a hook or arms that can
+fold onto each other, or they go through. A plain block does not need it: foam
+crushed flat is no fold, and nothing changes for it but the time to look, about
+half more for 72 vertices and an eighth for 729.
+
 **Bodies on joints.** A solid moves a body it pushed to where its own sub-steps
 took it. What hangs on that body by joints, up to 64 bodies, goes with it as one
 piece; hung on something that stands still, or a link of an articulation, it
@@ -3359,7 +3365,7 @@ loads as a sum of `hit.impulse` over some 10 ms, not from one step.
 
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
-60 m/s. No solid meets itself, nor a cloth.
+60 m/s. No solid meets a cloth.
 One turned wholly inside out can stay tangled. Up to eight bodies are solved
 for with a solid; with more on it at once, the others sink in a little.
 What it touches, and what is too small or too fast for it, is as for a

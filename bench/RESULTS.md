@@ -5021,6 +5021,35 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids that meet themselves (2026-12-23, #533)
+
+A C of 34 cells of 0.1 m, density 300, young 1e5: two arms on a neck of one
+cell, a slot of 100 mm. The slot's outer corners, one over the other, mm at the
+least and after 2 s, by the load on the upper arm:
+
+| load | before | now |
+|---|---|---|
+| none | -200, -200 | **-4.5, -2.8** |
+| 5 kg | -200, -200 | **-3.4, -3.2** |
+| 20 kg | -202, -200 | **-4.2, 0.2** |
+| 60 kg | -204, -200 | **-5.5, 0.0** |
+
+(The arms are bent, so corners a little past each other are no overlap.) With
+200 kg they come 35 mm past at the least, and 2 mm in the end.
+
+A block awake on the floor, that has nothing to fold, steps of 1/120 s at 4
+sub-steps, one worker, us a step, median of 3 runs:
+
+| vertices | off | on |
+|---|---|---|
+| 72 | 194 | **287** |
+| 144 | 650 | **837** |
+| 729 | 12454 | **14075** |
+
+With every vertex tried at every face, and before edges were looked for in these
+runs, it took 369, 1370 and 25819. Now boxes are compared first. The boxes leave every place as it was to the last digit printed. For 200 units
+flush in a row that meet each other they gain nothing beyond the noise.
+
 ## Bodies on joints at soft solids (2026-12-23, #532)
 
 A car of 505 kg with two wheels of 20 kg welded to its front, wheels first into
