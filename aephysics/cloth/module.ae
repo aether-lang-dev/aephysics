@@ -25,10 +25,13 @@
 // A cloth is its program's, not the world's. `step_in` steps it, just before
 // the world: its particles, balls of its thickness, meet every shape near,
 // each as it moves then, and so do its triangles the convex ones, and dynamic
-// bodies are pushed back. It does not meet itself.
+// bodies are pushed back. Its own layers meet too if it is asked to
+// (`apart`): vertices and triangles, and edges and edges, as PhysX's do, held
+// apart in the same sums as its edges.
 import aephysics.math
 import aephysics.basics
 import aephysics.manifold
+import aephysics.triangle_manifold
 import aephysics.fronts
 import aephysics.shape
 import aephysics.distance
@@ -61,6 +64,9 @@ struct ClothDef {
     thickness: float
     friction: float
     filter: QueryFilter
+    // How far apart its own layers stay, m; 0 for one that passes through
+    // itself. Parts within twice that at rest do not meet.
+    apart: float
 }
 
 struct Particle {
@@ -161,6 +167,24 @@ struct Cloth {
     damping: float
     drag: float
     lift: float
+    aims: ptr               // Vec3[count]: where each was going by itself in the sub-step
+    // Against itself, if at all.
+    apart: float
+    nodes: ptr              // Node[2 * triangle_count - 1]
+    leaves: ptr             // int[triangle_count]: the triangles as the tree has them
+    swept: ptr              // Swept[count]: the box each vertex's way is in, or pairs are looked for again
+    drifts: Vec3            // seen from what moves so, m/s
+    looked: float           // s, since they were
+    owns: ptr               // int[triangle_count]: which vertices (1, 2, 4) and edges (8, 16, 32) are its to test
+    meets: ptr              // Meet[meet_capacity]: what may come together in this step
+    meet_count: int
+    meet_capacity: int
+    pressing: ptr           // int[pressing_capacity]: which of them are held in this solve
+    pressing_count: int
+    pressing_capacity: int
+    old_meets: ptr          // Meet[old_meet_capacity]: of the step before, and by the first vertex the last of them
+    old_meet_capacity: int
+    meet_last: ptr          // int[count]
 }
 
 // A body near the cloth while it steps: what the cloth has given it so far.
@@ -229,7 +253,7 @@ struct Touch {
 }
 
 def() -> ClothDef {
-    return ClothDef { vertices: null, vertex_count: 0, indices: null, triangle_count: 0, density: 0.2, stretch: 5000.0, bending: 1.0e-4, internal: 0.004, damping: 0.0, drag: 1.0, lift: 0.4, thickness: 0.01, friction: 0.5, filter: shape.default_query_filter() }
+    return ClothDef { apart: 0.0, vertices: null, vertex_count: 0, indices: null, triangle_count: 0, density: 0.2, stretch: 5000.0, bending: 1.0e-4, internal: 0.004, damping: 0.0, drag: 1.0, lift: 0.4, thickness: 0.01, friction: 0.5, filter: shape.default_query_filter() }
 }
 
 // The cotangent of the angle at `p` between `q` and `r`.
@@ -253,7 +277,7 @@ struct HalfEdge {
 // mesh is copied.
 create(d: *ClothDef) -> *Cloth {
     if d.vertices == null || d.indices == null || d.vertex_count < 3 || d.triangle_count < 1 { return null }
-    if d.density <= 0.0 || d.stretch <= 0.0 || d.bending < 0.0 || d.damping < 0.0 || d.internal < 0.0 || d.thickness <= 0.0 || d.friction < 0.0 { return null }
+    if d.density <= 0.0 || d.stretch <= 0.0 || d.bending < 0.0 || d.damping < 0.0 || d.internal < 0.0 || d.thickness <= 0.0 || d.friction < 0.0 || d.apart < 0.0 { return null }
     places = d.vertices as Vec3[]
     given = d.indices as int[]
     i = 0
@@ -282,7 +306,9 @@ create(d: *ClothDef) -> *Cloth {
     k.internal = d.internal
     k.thickness = d.thickness
     k.friction = d.friction
+    k.aims = basics.alloc(k.count * sizeof(Vec3))
     k.filter = d.filter
+    k.apart = d.apart
     k.particles = basics.alloc_lines(k.count * sizeof(Particle))
     k.rest = basics.alloc(k.count * sizeof(Vec3))
     memcpy(k.rest, d.vertices, k.count * sizeof(Vec3))
@@ -356,6 +382,7 @@ create(d: *ClothDef) -> *Cloth {
         edges[i].stiffness = d.stretch * edges[i].stiffness / (edges[i].rest * edges[i].rest)
         i = i + 1
     }
+    if k.apart > 0.0 { plant(k) }
     return k
 }
 
@@ -394,6 +421,15 @@ destroy(k: *Cloth) {
     basics.free_bytes(k.old_first, 4 * (k.count + k.triangle_count))
     basics.free_bytes(k.ties, k.tie_capacity * sizeof(Tie))
     basics.free_bytes(k.tied_to, 4 * k.count)
+    basics.free_bytes(k.aims, k.count * sizeof(Vec3))
+    basics.free_bytes(k.nodes, (2 * k.triangle_count - 1) * sizeof(Node))
+    basics.free_bytes(k.leaves, 4 * k.triangle_count)
+    basics.free_bytes(k.owns, 4 * k.triangle_count)
+    basics.free_bytes(k.swept, k.count * sizeof(Swept))
+    basics.free_bytes(k.meets, k.meet_capacity * sizeof(Meet))
+    basics.free_bytes(k.pressing, 4 * k.pressing_capacity)
+    basics.free_bytes(k.old_meets, k.old_meet_capacity * sizeof(Meet))
+    basics.free_bytes(k.meet_last, 4 * k.count)
     drop_sums(k)
     basics.free_bytes(k.order, 4 * k.count)
     basics.free_bytes(k.row_of, 4 * k.count)
@@ -1359,6 +1395,50 @@ step(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     advance(k, gravity, wind, dt, substeps)
 }
 
+// The most solves of a sub-step.
+const TRIES = 4
+
+// Whether the solve took a pair it did not hold through each other.
+crossed(k: *Cloth, h: float) -> bool {
+    meets = k.meets as Meet[]
+    particles = k.particles as Particle[]
+    i = 0
+    while i < k.meet_count {
+        m = &meets[i]
+        if m.behind == 0.0 && lies(k, m, &particles[m.a], &particles[m.b], &particles[m.c], &particles[m.d], h) && m.deep > 0.5 * k.apart { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// The edges and all that is touched. A solve holds what lay too near as it
+// began; where it takes others of the cloth's own layers through each other,
+// once more from there with those held too.
+settle(k: *Cloth, late: float, left: float, h: float) {
+    particles = k.particles as Particle[]
+    aims = k.aims as Vec3[]
+    i = 0
+    while i < k.count {
+        aims[i] = particles[i].x
+        i = i + 1
+    }
+    if k.apart > 0.0 && (late <= h || strayed(k, k.looked + h)) { find_meets(k, left, h) }
+    k.looked = k.looked + h
+    n = 0
+    while n < TRIES {
+        if k.touch_count > 0 { press(k, late, h) }
+        if k.meet_count > 0 { weigh_meets(k, h) }
+        solve_edges(k, h)
+        if k.apart <= 0.0 { return }
+        if strayed(k, k.looked) {
+            find_meets(k, left, h)
+            k.looked = h
+        }
+        if crossed(k, h) == false { return }
+        n = n + 1
+    }
+}
+
 advance(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     if dt <= 0.0 || substeps < 1 { return }
     h = dt / (substeps as float)
@@ -1386,9 +1466,8 @@ advance(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
         late = ((s + 1) as float) * h
         if k.touch_count > 0 {
             coast(k, h)
-            press(k, late, h)
         }
-        solve_edges(k, h)
+        settle(k, late, dt - late + h, h)
         if k.touch_count > 0 { pressed(k, h) }
         if k.touch_count > 0 { solve_touches(k, late, h) }
         i = 0
@@ -1526,6 +1605,7 @@ add_shared(k: *Cloth, t: *Touch, numbers: float[], pull: Vec3) {
 // (block Cholesky). An edge under tension also holds its direction, by its
 // tension over its length.
 solve_edges(k: *Cloth, h: float) {
+    aims = k.aims as Vec3[]
     h2 = h * h
     if k.sums == null { lay_out_sums(k) }
     f = k.sums as *Fronts
@@ -1547,7 +1627,7 @@ solve_edges(k: *Cloth, h: float) {
         numbers[at] = own
         numbers[at + apart + 1] = own
         numbers[at + 2 * apart + 2] = own
-        pulls[i] = math.vec3_zero()
+        pulls[i] = math.mul_sv(own, math.sub(aims[order[i]], particles[order[i]].x))
         i = i + 1
     }
     i = 0
@@ -1590,8 +1670,10 @@ solve_edges(k: *Cloth, h: float) {
         }
         i = i + 1
     }
+    if k.pressing_count > 0 { add_meets(k, numbers) }
     fronts.factor(f)
     fronts.solve(f, k.pulls)
+    if k.pressing_count > 0 { join_meets(k, f) }
     i = 0
     while i < k.edge_count {
         e = &edges[i]
@@ -2161,8 +2243,718 @@ solve_folds(k: *Cloth, h: float) {
     }
 }
 
+// --- against itself ----------------------------------------------------------------------------
+
+// A box over the triangles leaves[first .. first + count). Its first child
+// is the next node, its second 2 * (the first's count) - 1 further on.
+struct Node {
+    lower: Vec3
+    upper: Vec3
+    first: int
+    count: int
+}
+
+struct Swept {
+    lower: Vec3
+    upper: Vec3
+    far: float              // from where it began, at most
+}
+
+// A vertex a and a triangle b, c, d; or two edges a, b and c, d.
+struct Meet {
+    a: int
+    b: int
+    c: int
+    d: int
+    edges: bool
+    // In the sub-step: how it lies, how deep, and what it pushes with, times
+    // h squared, for each metre of that in the edges' sums; 0 is not at all.
+    now: Across
+    way: Vec3               // now's, or the other way: to where the first was
+    sided: bool             // `way` holds from the sub-step before: it pressed then
+    deep: float
+    behind: float
+    held: float             // and what came of it
+    slid: float             // and how far it slid all the same
+    rubbed: float           // and what held it from that
+    beside: float           // and against sliding, for each metre of `slip`
+    slip: Vec3              // how far it slid since the sub-step began
+    next: int               // of the same first vertex, or -1
+}
+
+// Where the two of a meet are nearest: what each of the four has of the
+// distance between them, and the way across, from the second to the first.
+struct Across {
+    share_a: float
+    share_b: float
+    share_c: float
+    share_d: float
+    way: Vec3
+    gap: float              // along it, with its sign
+    over: bool              // each is over the other
+}
+
+// The tree, by the shape at rest, and which triangle tests what.
+plant(k: *Cloth) {
+    n = k.triangle_count
+    k.nodes = basics.alloc((2 * n - 1) * sizeof(Node))
+    k.leaves = basics.alloc(4 * n)
+    k.meet_last = basics.alloc(4 * k.count)
+    k.swept = basics.alloc(k.count * sizeof(Swept))
+    k.owns = basics.alloc(4 * n)
+    leaves = k.leaves as int[]
+    owns = k.owns as int[]
+    indices = k.indices as int[]
+    rest = k.rest as Vec3[]
+    middles_block = basics.alloc(n * sizeof(Vec3))
+    middles = middles_block as Vec3[]
+    seen_block = basics.alloc(4 * k.count)
+    seen = seen_block as int[]
+    t = 0
+    while t < n {
+        leaves[t] = t
+        middles[t] = math.add(rest[indices[3 * t]], math.add(rest[indices[3 * t + 1]], rest[indices[3 * t + 2]]))
+        e = 0
+        while e < 3 {
+            if seen[indices[3 * t + e]] == 0 {
+                seen[indices[3 * t + e]] = 1
+                owns[t] = owns[t] | (1 << e)
+            }
+            e = e + 1
+        }
+        t = t + 1
+    }
+    // Each edge is the first triangle's that has it: a list of them by their
+    // lower vertex.
+    next_block = basics.alloc(12 * n)
+    next = next_block as int[]
+    i = 0
+    while i < k.count {
+        seen[i] = 0
+        i = i + 1
+    }
+    t = 0
+    while t < 3 * n {
+        a = indices[t]
+        b = indices[t - t % 3 + (t + 1) % 3]
+        low = math.min_int(a, b)
+        high = math.max_int(a, b)
+        at = seen[low]
+        while at > 0 {
+            other = indices[at - 1]
+            beyond = indices[(at - 1) - (at - 1) % 3 + at % 3]
+            if math.max_int(other, beyond) == high { break }
+            at = next[at - 1]
+        }
+        if at == 0 {
+            next[t] = seen[low]
+            seen[low] = t + 1
+            owns[t / 3] = owns[t / 3] | (8 << (t % 3))
+        }
+        t = t + 1
+    }
+    basics.free_bytes(next_block, 12 * n)
+    basics.free_bytes(seen_block, 4 * k.count)
+    grow(k.nodes, leaves, middles, 0, 0, n)
+    basics.free_bytes(middles_block, n * sizeof(Vec3))
+}
+
+by_axis(v: Vec3, axis: int) -> float {
+    if axis == 0 { return v.x }
+    if axis == 1 { return v.y }
+    return v.z
+}
+
+grow(nodes_block: ptr, leaves: int[], middles: Vec3[], node: int, first: int, count: int) {
+    nodes = nodes_block as Node[]
+    nodes[node].first = first
+    nodes[node].count = count
+    if count == 1 { return }
+    lower = middles[leaves[first]]
+    upper = lower
+    i = first + 1
+    while i < first + count {
+        lower = math.min_vec3(lower, middles[leaves[i]])
+        upper = math.max_vec3(upper, middles[leaves[i]])
+        i = i + 1
+    }
+    size = math.sub(upper, lower)
+    axis = 0
+    if size.y > size.x { axis = 1 }
+    if size.z > by_axis(size, axis) { axis = 2 }
+    // The middle one in its place, the lower before it (Hoare's selection).
+    half = count / 2
+    want = first + half
+    low = first
+    high = first + count - 1
+    while low < high {
+        pivot = by_axis(middles[leaves[want]], axis)
+        i = low
+        j = high
+        while i <= j {
+            while by_axis(middles[leaves[i]], axis) < pivot { i = i + 1 }
+            while by_axis(middles[leaves[j]], axis) > pivot { j = j - 1 }
+            if i <= j {
+                kept = leaves[i]
+                leaves[i] = leaves[j]
+                leaves[j] = kept
+                i = i + 1
+                j = j - 1
+            }
+        }
+        if j < want { low = i }
+        if i > want { high = j }
+    }
+    grow(nodes_block, leaves, middles, node + 1, first, half)
+    grow(nodes_block, leaves, middles, node + 2 * half, first + half, count - half)
+}
+
+// How far off its straight way a vertex may be pushed before the pairs are
+// looked for again, of `apart`.
+const STRAYS = 0.25
+
+// What may come together in the `dt` from the start of this sub-step on: the
+// boxes about the way of each triangle, seen from what moves as the cloth does
+// on the whole, and pairs of those nearer than `apart`. The boxes hold for as
+// long as every vertex stays in its own (`strayed`).
+find_meets(k: *Cloth, dt: float, h: float) {
+    // Those that pressed, by their first vertex.
+    block = k.old_meets
+    capacity = k.old_meet_capacity
+    k.old_meets = k.meets
+    k.old_meet_capacity = k.meet_capacity
+    k.meets = block
+    k.meet_capacity = capacity
+    old = k.old_meets as Meet[]
+    last = k.meet_last as int[]
+    i = 0
+    while i < k.count {
+        last[i] = 0 - 1
+        i = i + 1
+    }
+    i = 0
+    while i < k.meet_count {
+        if old[i].held > 0.0 {
+            old[i].next = last[old[i].a]
+            last[old[i].a] = i
+        }
+        i = i + 1
+    }
+    k.meet_count = 0
+    k.pressing_count = 0
+    nodes = k.nodes as Node[]
+    leaves = k.leaves as int[]
+    indices = k.indices as int[]
+    particles = k.particles as Particle[]
+    stray = STRAYS * k.apart
+    out = math.vec3(stray, stray, stray)
+    swept = k.swept as Swept[]
+    ahead = dt / h
+    all = math.vec3_zero()
+    i = 0
+    while i < k.count {
+        all = math.add(all, math.sub(particles[i].x, particles[i].before))
+        i = i + 1
+    }
+    all = math.mul_sv(1.0 / (k.count as float), all)
+    k.drifts = math.mul_sv(1.0 / h, all)
+    k.looked = 0.0
+    i = 0
+    while i < k.count {
+        p = &particles[i]
+        way = math.mul_sv(ahead, math.sub(math.sub(p.x, p.before), all))
+        ends = math.add(p.before, way)
+        swept[i] = Swept { lower: math.sub(math.min_vec3(p.before, ends), out), upper: math.add(math.max_vec3(p.before, ends), out), far: math.length(way) + 1.7320508 * stray }
+        i = i + 1
+    }
+    half = 0.5 * k.apart
+    out = math.vec3(half, half, half)
+    i = 2 * k.triangle_count - 2
+    while i >= 0 {
+        n = &nodes[i]
+        if n.count == 1 {
+            t = 3 * leaves[n.first]
+            box = swept_two(&swept[indices[t]], &swept[indices[t + 1]])
+            box = swept_two(&box, &swept[indices[t + 2]])
+            n.lower = math.sub(box.lower, out)
+            n.upper = math.add(box.upper, out)
+        } else {
+            one = &nodes[i + 1]
+            two = &nodes[i + 2 * one.count]
+            n.lower = math.min_vec3(one.lower, two.lower)
+            n.upper = math.max_vec3(one.upper, two.upper)
+        }
+        i = i - 1
+    }
+    meet_self(k, 0)
+}
+
+// Whether any vertex is out of its box, `late` after they were made.
+strayed(k: *Cloth, late: float) -> bool {
+    particles = k.particles as Particle[]
+    swept = k.swept as Swept[]
+    all = math.mul_sv(late, k.drifts)
+    i = 0
+    while i < k.count {
+        at = math.sub(particles[i].x, all)
+        box = &swept[i]
+        if at.x < box.lower.x || at.y < box.lower.y || at.z < box.lower.z || at.x > box.upper.x || at.y > box.upper.y || at.z > box.upper.z { return true }
+        i = i + 1
+    }
+    return false
+}
+
+boxes_meet(a: *Node, b: *Node) -> bool {
+    return a.lower.x <= b.upper.x && b.lower.x <= a.upper.x && a.lower.y <= b.upper.y && b.lower.y <= a.upper.y && a.lower.z <= b.upper.z && b.lower.z <= a.upper.z
+}
+
+near_by(a: *Swept, b: *Swept, far: float) -> bool {
+    return a.lower.x <= b.upper.x + far && b.lower.x <= a.upper.x + far && a.lower.y <= b.upper.y + far && b.lower.y <= a.upper.y + far && a.lower.z <= b.upper.z + far && b.lower.z <= a.upper.z + far
+}
+
+swept_two(a: *Swept, b: *Swept) -> Swept {
+    return Swept { lower: math.min_vec3(a.lower, b.lower), upper: math.max_vec3(a.upper, b.upper), far: 0.0 }
+}
+
+meet_self(k: *Cloth, node: int) {
+    nodes = k.nodes as Node[]
+    if nodes[node].count == 1 { return }
+    one = node + 1
+    two = node + 2 * nodes[one].count
+    meet_self(k, one)
+    meet_self(k, two)
+    meet_both(k, one, two)
+}
+
+meet_both(k: *Cloth, a: int, b: int) {
+    nodes = k.nodes as Node[]
+    if boxes_meet(&nodes[a], &nodes[b]) == false { return }
+    if nodes[a].count == 1 && nodes[b].count == 1 {
+        leaves = k.leaves as int[]
+        meet_triangles(k, leaves[nodes[a].first], leaves[nodes[b].first])
+        return
+    }
+    if nodes[a].count >= nodes[b].count {
+        one = a + 1
+        meet_both(k, one, b)
+        meet_both(k, a + 2 * nodes[one].count, b)
+    } else {
+        one = b + 1
+        meet_both(k, a, one)
+        meet_both(k, a, b + 2 * nodes[one].count)
+    }
+}
+
+meet_triangles(k: *Cloth, s: int, t: int) {
+    indices = k.indices as int[]
+    owns = k.owns as int[]
+    i = 0
+    while i < 3 {
+        if (owns[s] & (1 << i)) != 0 { meet(k, indices[3 * s + i], indices[3 * t], indices[3 * t + 1], indices[3 * t + 2], false) }
+        if (owns[t] & (1 << i)) != 0 { meet(k, indices[3 * t + i], indices[3 * s], indices[3 * s + 1], indices[3 * s + 2], false) }
+        if (owns[s] & (8 << i)) != 0 {
+            j = 0
+            while j < 3 {
+                if (owns[t] & (8 << j)) != 0 {
+                    meet(k, indices[3 * s + i], indices[3 * s + (i + 1) % 3], indices[3 * t + j], indices[3 * t + (j + 1) % 3], true)
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+// The distance from a to the triangle b, c, d, or from the edge a, b to c, d.
+between(edges: bool, a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> float {
+    if edges {
+        near = math.segment_distance(a, b, c, d)
+        return math.distance(near.point1, near.point2)
+    }
+    on = triangle_manifold.closest_point_on_triangle(b, c, d, a)
+    return math.distance(on.point, a)
+}
+
+meet(k: *Cloth, a: int, b: int, c: int, d: int, edges: bool) {
+    if a == b || a == c || a == d || (edges && (b == c || b == d)) { return }
+    swept = k.swept as Swept[]
+    if edges {
+        one = swept_two(&swept[a], &swept[b])
+        two = swept_two(&swept[c], &swept[d])
+        if near_by(&one, &two, k.apart) == false { return }
+    } else {
+        two = swept_two(&swept[b], &swept[c])
+        two = swept_two(&two, &swept[d])
+        if near_by(&swept[a], &two, k.apart) == false { return }
+    }
+    far = math.max_float(swept[c].far, swept[d].far)
+    if edges { far = far + math.max_float(swept[a].far, swept[b].far) } else { far = swept[a].far + math.max_float(swept[b].far, far) }
+    particles = k.particles as Particle[]
+    if between(edges, particles[a].before, particles[b].before, particles[c].before, particles[d].before) > k.apart + far { return }
+    // Neighbours in the sheet at rest.
+    rest = k.rest as Vec3[]
+    if between(edges, rest[a], rest[b], rest[c], rest[d]) <= 2.0 * k.apart { return }
+    k.meets, k.meet_capacity = room(k.meets, k.meet_count, k.meet_capacity, sizeof(Meet))
+    meets = k.meets as Meet[]
+    held = 0.0
+    slid = 0.0
+    rubbed = 0.0
+    way = math.vec3_zero()
+    last = k.meet_last as int[]
+    old = k.old_meets as Meet[]
+    i = last[a]
+    while i >= 0 {
+        if old[i].b == b && old[i].c == c && old[i].d == d && old[i].edges == edges {
+            held = old[i].held
+            slid = old[i].slid
+            rubbed = old[i].rubbed
+            way = old[i].way
+        }
+        i = old[i].next
+    }
+    meets[k.meet_count] = Meet { a: a, b: b, c: c, d: d, edges: edges, behind: 0.0, held: held, slid: slid, rubbed: rubbed, way: way, sided: held > 0.0 }
+    k.meet_count = k.meet_count + 1
+}
+
+// How fast two layers found too near are parted, m/s.
+const PARTS = 0.3
+
+// Two edges closer to parallel than this, by the sine, have no way across:
+// the vertices at their ends are over the triangles beside them.
+const PARALLEL = 0.05
+
+// By how much of its size each may be past the other's border and still be over
+// it: a hair counts for both beside the border, not for neither, and one that
+// pressed is held on further, or it comes and goes where it rests at a corner.
+const HAIR = 0.001
+const HOLDS = 0.05
+
+across(m: *Meet, a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Across {
+    past = HAIR
+    if m.sided { past = HOLDS }
+    no_way = Across { share_a: 0.0, share_b: 0.0, share_c: 0.0, share_d: 0.0, way: math.vec3_zero(), gap: 0.0, over: false }
+    if m.edges {
+        one = math.sub(b, a)
+        two = math.sub(d, c)
+        n = math.cross(one, two)
+        size = math.length(n)
+        if size <= PARALLEL * math.length(one) * math.length(two) { return no_way }
+        way = math.mul_sv(1.0 / size, n)
+        near = math.line_distance(a, one, c, two)
+        s = near.fraction1
+        t = near.fraction2
+        return Across { share_a: 1.0 - s, share_b: s, share_c: t - 1.0, share_d: 0.0 - t, way: way, gap: math.dot(math.sub(a, c), way),
+                        over: s >= 0.0 - past && s <= 1.0 + past && t >= 0.0 - past && t <= 1.0 + past }
+    }
+    n = math.cross(math.sub(c, b), math.sub(d, b))
+    size = math.length(n)
+    if size <= 0.0 { return no_way }
+    way = math.mul_sv(1.0 / size, n)
+    off = math.sub(a, b)
+    v = math.dot(math.cross(off, math.sub(d, b)), way) / size
+    w = math.dot(math.cross(math.sub(c, b), off), way) / size
+    u = 1.0 - v - w
+    return Across { share_a: 1.0, share_b: 0.0 - u, share_c: 0.0 - v, share_d: 0.0 - w, way: way, gap: math.dot(off, way),
+                    over: u >= 0.0 - past && v >= 0.0 - past && w >= 0.0 - past }
+}
+
+// How each lies as the edges are to be solved. Those too near, and those that
+// pressed, are held in the edges' sums, against sliding too. By themselves the
+// edges pull one layer through the other, and a pass after them to put it back
+// throws the two at each other again: a heap of 1 J got 0.8 J of it a sub-step.
+weigh_meets(k: *Cloth, h: float) {
+    meets = k.meets as Meet[]
+    particles = k.particles as Particle[]
+    k.pressing_count = 0
+    i = 0
+    while i < k.meet_count {
+        m = &meets[i]
+        m.behind = 0.0
+        m.beside = 0.0
+        pressed = m.held
+        m.held = 0.0
+        m.sided = pressed > 0.0
+        a = &particles[m.a]
+        b = &particles[m.b]
+        c = &particles[m.c]
+        d = &particles[m.d]
+        if lies(k, m, a, b, c, d, h) {
+            gives = gives_of(m, a, b, c, d)
+            if (m.deep > 0.0 || (pressed > 0.0 && m.deep > 0.0 - LETS * k.apart)) && gives > 0.0 {
+                m.behind = math.max_float(STIFF / gives, k.stretch * h * h)
+                k.pressing, k.pressing_capacity = room(k.pressing, k.pressing_count, k.pressing_capacity, 4)
+                pressing = k.pressing as int[]
+                pressing[k.pressing_count] = i
+                k.pressing_count = k.pressing_count + 1
+                m.slip = slipped(m, a, b, c, d)
+                most = k.friction * pressed
+                // As stiff as gives the most by how far it slid last. By how
+                // far it would by itself, it creeps like in oil; and what it
+                // gave past the most then, it slides further by now, or it
+                // takes many sub-steps to break loose.
+                far = m.slid + math.max_float(m.rubbed - most, 0.0) * gives
+                m.beside = m.behind
+                if most <= 0.0 { m.beside = 0.0 } else if most < m.behind * far { m.beside = most / far }
+            }
+        }
+        i = i + 1
+    }
+}
+
+slipped(m: *Meet, a: *Particle, b: *Particle, c: *Particle, d: *Particle) -> Vec3 {
+    n = &m.now
+    went = math.mul_sv(n.share_a, math.sub(a.x, a.before))
+    went = math.mul_add(went, n.share_b, math.sub(b.x, b.before))
+    went = math.mul_add(went, n.share_c, math.sub(c.x, c.before))
+    went = math.mul_add(went, n.share_d, math.sub(d.x, d.before))
+    return math.mul_sub(went, math.dot(went, m.way), m.way)
+}
+
+// One that pressed is held on until it would pull, or is off by this part of
+// `apart`. (Held only while too near, a layer at rest falls free for a
+// sub-step and is caught in the next, for ever.)
+const LETS = 0.1
+// A meet is as stiff as the edges are, or they pull one layer through another,
+// and in a cloth that stretches easily this many times as stiff as the four
+// vertices are heavy.
+const STIFF = 100.0
+
+gives_of(m: *Meet, a: *Particle, b: *Particle, c: *Particle, d: *Particle) -> float {
+    n = &m.now
+    return n.share_a * n.share_a * a.inv_mass + n.share_b * n.share_b * b.inv_mass + n.share_c * n.share_c * c.inv_mass + n.share_d * n.share_d * d.inv_mass
+}
+
+// Whether the two are over each other, and then how deep each is in the
+// other's side of where it was as the sub-step began.
+lies(k: *Cloth, m: *Meet, a: *Particle, b: *Particle, c: *Particle, d: *Particle, h: float) -> bool {
+    m.now = across(m, a.x, b.x, c.x, d.x)
+    if m.now.over == false { return false }
+    was = across(m, a.before, b.before, c.before, d.before)
+    if was.share_a == 0.0 && was.share_b == 0.0 { return false }
+    // One that pressed keeps its side: pushed through by a hair, it comes back.
+    if m.sided { was.gap = math.dot(math.mul_sv(was.gap, was.way), m.way) }
+    side = was.way
+    if m.sided { side = m.way } else if was.gap < 0.0 { side = math.neg(side) }
+    m.way = m.now.way
+    if math.dot(side, m.way) < 0.0 { m.way = math.neg(m.way) }
+    gap = math.dot(m.now.way, m.way) * m.now.gap
+    // Not over each other then, they may have come round the border and not
+    // through: that shows where they are level.
+    if gap < 0.0 && m.sided == false && was.over == false {
+        part = math.abs_float(was.gap) / (math.abs_float(was.gap) - gap)
+        level = across(m, math.lerp(a.before, a.x, part), math.lerp(b.before, b.x, part), math.lerp(c.before, c.x, part), math.lerp(d.before, d.x, part))
+        if level.over == false { return false }
+    }
+    if m.sided == false { was.gap = math.abs_float(was.gap) }
+    m.deep = math.min_float(k.apart, was.gap + PARTS * h) - gap
+    return true
+}
+
+// What they put on the rows of their own vertices: with it the edges' matrix
+// is what the whole is solved by.
+add_meets(k: *Cloth, numbers: float[]) {
+    diagonal = k.sums_diagonal as int[]
+    row_of = k.sums_row as int[]
+    pulls = k.pulls as Vec3[]
+    meets = k.meets as Meet[]
+    pressing = k.pressing as int[]
+    i = 0
+    while i < k.pressing_count {
+        m = &meets[pressing[i]]
+        pull = math.mul_sub(math.mul_sv(m.behind * m.deep, m.way), m.beside, m.slip)
+        rows = [row_of[m.a], row_of[m.b], row_of[m.c], row_of[m.d]]
+        shares = [m.now.share_a, m.now.share_b, m.now.share_c, m.now.share_d]
+        j = 0
+        while j < 4 {
+            if rows[j] >= 0 {
+                add_block(numbers, diagonal[2 * rows[j]], diagonal[2 * rows[j] + 1], shares[j] * shares[j], m.way, m.behind, m.beside)
+                pulls[rows[j]] = math.mul_add(pulls[rows[j]], shares[j], pull)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// What each of the four moves for the others' moves, `x` by rows: the part of
+// the whole that the edges' matrix has no place for.
+between_rows(k: *Cloth, x_block: ptr, out_block: ptr) {
+    x = x_block as Vec3[]
+    out = out_block as Vec3[]
+    row_of = k.sums_row as int[]
+    meets = k.meets as Meet[]
+    pressing = k.pressing as int[]
+    i = 0
+    while i < k.sums_count {
+        out[i] = math.vec3_zero()
+        i = i + 1
+    }
+    i = 0
+    while i < k.pressing_count {
+        m = &meets[pressing[i]]
+        a = row_of[m.a]
+        b = row_of[m.b]
+        c = row_of[m.c]
+        d = row_of[m.d]
+        of_a = math.vec3_zero()
+        of_b = of_a
+        of_c = of_a
+        of_d = of_a
+        if a >= 0 { of_a = math.mul_sv(m.now.share_a, x[a]) }
+        if b >= 0 { of_b = math.mul_sv(m.now.share_b, x[b]) }
+        if c >= 0 { of_c = math.mul_sv(m.now.share_c, x[c]) }
+        if d >= 0 { of_d = math.mul_sv(m.now.share_d, x[d]) }
+        all = math.add(math.add(of_a, of_b), math.add(of_c, of_d))
+        if a >= 0 { out[a] = math.mul_add(out[a], m.now.share_a, resists(m, math.sub(all, of_a))) }
+        if b >= 0 { out[b] = math.mul_add(out[b], m.now.share_b, resists(m, math.sub(all, of_b))) }
+        if c >= 0 { out[c] = math.mul_add(out[c], m.now.share_c, resists(m, math.sub(all, of_c))) }
+        if d >= 0 { out[d] = math.mul_add(out[d], m.now.share_d, resists(m, math.sub(all, of_d))) }
+        i = i + 1
+    }
+}
+
+resists(m: *Meet, went: Vec3) -> Vec3 {
+    up = math.dot(m.way, went)
+    return math.mul_add(math.mul_sv(m.beside, went), (m.behind - m.beside) * up, m.way)
+}
+
+inner(a_block: ptr, b_block: ptr, count: int) -> float {
+    a = a_block as Vec3[]
+    b = b_block as Vec3[]
+    sum = 0.0
+    i = 0
+    while i < count {
+        sum = sum + math.dot(a[i], b[i])
+        i = i + 1
+    }
+    return sum
+}
+
+const ROUNDS = 24
+const ENOUGH = 1.0e-6       // of the first remainder, squared
+
+// What the rows' moves are as one, by their masses.
+as_one(k: *Cloth, moves: Vec3[]) -> Vec3 {
+    particles = k.particles as Particle[]
+    order = k.sums_order as int[]
+    sum = math.vec3_zero()
+    mass = 0.0
+    i = 0
+    while i < k.sums_count {
+        own = particles[order[i]].mass
+        sum = math.mul_add(sum, own, moves[i])
+        mass = mass + own
+        i = i + 1
+    }
+    return math.mul_sv(1.0 / mass, sum)
+}
+
+// The answer in `pulls` is for the edges' matrix alone. Conjugate gradients
+// with that matrix, already factored, carry it to the whole's: each round is
+// a solve, not a factorization. Moved as one, a free cloth has nothing against
+// it but its masses, and what it is given within adds up to nothing: that part
+// is taken out of each round (`even`), or its momentum is off by what the
+// rounds leave, a third in a sheet thrown at another.
+join_meets(k: *Cloth, f: *Fronts) {
+    n = k.sums_count
+    size = n * sizeof(Vec3)
+    rest_block = basics.alloc(size)
+    way_block = basics.alloc(size)
+    of_way_block = basics.alloc(size)
+    more_block = basics.alloc(size)
+    next_block = basics.alloc_lines(size)
+    x = k.pulls as Vec3[]
+    left = rest_block as Vec3[]
+    way = way_block as Vec3[]
+    of_way = of_way_block as Vec3[]
+    more = more_block as Vec3[]
+    next = next_block as Vec3[]
+    particles = k.particles as Particle[]
+    order = k.sums_order as int[]
+    free = k.touch_count == 0 && n == k.count
+    between_rows(k, k.pulls, more_block)
+    even = math.vec3_zero()
+    if free { even = as_one(k, x) }
+    i = 0
+    while i < n {
+        x[i] = math.sub(x[i], even)
+        left[i] = math.mul_sub(math.mul_sv(particles[order[i]].mass, even), 1.0, more[i])
+        i = i + 1
+    }
+    even = math.vec3_zero()
+    first = 0.0
+    before = 0.0
+    round = 0
+    while round < ROUNDS {
+        memcpy(next_block, rest_block, size)
+        fronts.solve(f, next_block)
+        more_even = math.vec3_zero()
+        if free { more_even = as_one(k, next) }
+        now = 0.0
+        i = 0
+        while i < n {
+            next[i] = math.sub(next[i], more_even)
+            now = now + math.dot(left[i], next[i])
+            i = i + 1
+        }
+        if round == 0 { first = now }
+        if now <= ENOUGH * first || now <= 0.0 { break }
+        keep = 0.0
+        if round > 0 { keep = now / before }
+        before = now
+        even = math.mul_add(more_even, keep, even)
+        // (The edges' matrix times the way comes of the remainders.)
+        i = 0
+        while i < n {
+            way[i] = math.mul_add(math.add(next[i], more_even), keep, way[i])
+            of_way[i] = math.mul_add(left[i], keep, of_way[i])
+            i = i + 1
+        }
+        between_rows(k, way_block, more_block)
+        against = 0.0
+        i = 0
+        while i < n {
+            more[i] = math.mul_sub(math.add(of_way[i], more[i]), particles[order[i]].mass, even)
+            against = against + math.dot(math.sub(way[i], even), more[i])
+            i = i + 1
+        }
+        if against <= 0.0 { break }
+        far = now / against
+        i = 0
+        while i < n {
+            x[i] = math.mul_add(x[i], far, math.sub(way[i], even))
+            left[i] = math.mul_sub(left[i], far, more[i])
+            i = i + 1
+        }
+        round = round + 1
+    }
+    basics.free_bytes(rest_block, size)
+    basics.free_bytes(way_block, size)
+    basics.free_bytes(of_way_block, size)
+    basics.free_bytes(more_block, size)
+    basics.free_lines(next_block, size)
+    // What each pushed with.
+    row_of = k.sums_row as int[]
+    meets = k.meets as Meet[]
+    pressing = k.pressing as int[]
+    i = 0
+    while i < k.pressing_count {
+        m = &meets[pressing[i]]
+        went = math.vec3_zero()
+        if row_of[m.a] >= 0 { went = math.mul_add(went, m.now.share_a, x[row_of[m.a]]) }
+        if row_of[m.b] >= 0 { went = math.mul_add(went, m.now.share_b, x[row_of[m.b]]) }
+        if row_of[m.c] >= 0 { went = math.mul_add(went, m.now.share_c, x[row_of[m.c]]) }
+        if row_of[m.d] >= 0 { went = math.mul_add(went, m.now.share_d, x[row_of[m.d]]) }
+        up = math.dot(went, m.way)
+        m.held = math.max_float(m.behind * (m.deep - up), 0.0)
+        m.slid = math.length(math.add(m.slip, math.mul_sub(went, up, m.way)))
+        m.rubbed = m.beside * m.slid
+        i = i + 1
+    }
+}
+
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 1
+const STATE_VERSION = 2
 
 struct State {
     magic: int
@@ -2173,12 +2965,13 @@ struct State {
     tie_count: int
     touch_count: int
     partner_count: int
+    meet_count: int
     made: long              // of the shape at rest and its triangles
     sum: long               // of all that follows
 }
 
 state_size(s: *State) -> int {
-    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner)
+    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet)
 }
 
 made_of(k: *Cloth) -> long {
@@ -2187,10 +2980,10 @@ made_of(k: *Cloth) -> long {
 
 // The cloth's motion between two steps as bytes, for `load_state`: where its
 // particles are and go, which are held, its ties, and what it touches and
-// bears. Free them with `free_state`.
+// bears, itself too. Free them with `free_state`.
 save_state(k: *Cloth) -> (ptr, int) {
     head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: k.count, triangle_count: k.triangle_count, edge_count: k.edge_count,
-                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, made: made_of(k), sum: 0 }
+                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, made: made_of(k), sum: 0 }
     size = state_size(&head)
     data = basics.alloc(size)
     at = sizeof(State)
@@ -2199,6 +2992,7 @@ save_state(k: *Cloth) -> (ptr, int) {
     at = put(data, at, k.ties, k.tie_count * sizeof(Tie))
     at = put(data, at, k.touches, k.touch_count * sizeof(Touch))
     at = put(data, at, k.partners, k.partner_count * sizeof(Partner))
+    at = put(data, at, k.meets, k.meet_count * sizeof(Meet))
     head.sum = basics.hash_bytes(data + sizeof(State), size - sizeof(State))
     memcpy(data, (&head) as ptr, sizeof(State))
     return data, size
@@ -2220,7 +3014,7 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     s = data as *State
     if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
     if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count { return false }
-    if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
+    if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.meet_count < 0 || s.meet_count > size || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
     if s.tie_count > k.count || state_size(s) != size || s.made != made_of(k) { return false }
     if basics.hash_bytes(data + sizeof(State), size - sizeof(State)) != s.sum { return false }
     at = sizeof(State)
@@ -2242,6 +3036,13 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     k.partner_count = s.partner_count
     k.partner_capacity = s.partner_count
     k.partners = taken(data, at, s.partner_count * sizeof(Partner))
+    at = at + s.partner_count * sizeof(Partner)
+    if k.apart > 0.0 {
+        basics.free_bytes(k.meets, k.meet_capacity * sizeof(Meet))
+        k.meet_count = s.meet_count
+        k.meet_capacity = s.meet_count
+        k.meets = taken(data, at, s.meet_count * sizeof(Meet))
+    }
     basics.free_bytes(k.tied_to, 4 * k.count)
     k.tied_to = null
     if k.tie_count > 0 { k.tied_to = basics.alloc(4 * k.count) }
