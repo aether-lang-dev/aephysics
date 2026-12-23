@@ -5021,6 +5021,47 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## A touch found deep in a solid let out by degrees (2026-12-23, #520)
+
+A corner first met 5 cm deep in a crumpled fold was taken out of it in one
+sub-step, the whole depth as a speed: a throw, and a harder one the finer the
+sub-steps. Now the depth it is found with goes at 3 m/s, as in the world's
+contacts. 600 kg, foam units of 11 x 3 x 3 cells of 0.35 m, no friction, the
+highest its centre comes, m, from 0.32:
+
+| | before | now |
+|---|---|---|
+| square nose, 30 m/s, 25 degrees, units on the floor, 32 sub-steps | 0.57 | **0.33** |
+| the same, 4 sub-steps | 0.37 | 0.37 |
+| rounded, 45 m/s head on, steps of 1/2880 s, 4 sub-steps | 2.14 | **0.32** |
+| rounded, 60 m/s head on, the same | 1.35 | **0.32** |
+| rounded, 60 m/s head on, 1/120 s, 4 sub-steps | 0.35 | 0.35 |
+
+The seams of joined blocks are as they were (0.62 mm at 8 sub-steps); the
+time is within the noise of single runs.
+
+## A foam barrier for less (2026-12-23, #515)
+
+600 kg, rounded nose, along five units 1.05 m deep, steps of 1/120 s, friction
+0.39 in all, single runs on a busy PC. Speeds along and off the wall after 1 s,
+how far the nose gets, and the mean of the first second, us a step:
+
+| cells of a unit | sub-steps | 40 degrees, 30 m/s: along, off, m/s | nose in, m | 1 worker | 2 workers |
+|---|---|---|---|---|---|
+| 11 x 3 x 3 of 0.35 m | 8 | 5.5, 5.1 | 1.07 | 6,181 | 3,404 |
+| 11 x 3 x 3 of 0.35 m | 4 | 5.7, 5.4 | 1.03 | 3,154 | 1,723 |
+| 7 x 2 x 2 of 0.525 m | 8 | 5.1, 4.7 | 1.14 | 1,216 | 760 |
+| 7 x 2 x 2 of 0.525 m | 4 | 5.6, 4.8 | 1.08 | **672** | **422** |
+
+How stiff it is, with the last of these; `young` goes up with `gives`:
+
+| gives, Pa | 40 degrees, 24 m/s: nose in, m | 40 degrees, 30 m/s | 50 degrees, 30 m/s | 25 degrees, 55 m/s |
+|---|---|---|---|---|
+| 30,000 | 0.93 | 1.08 | 1.05 | 1.21 |
+| 60,000 | 0.64 | 0.78 | 0.77 | 0.96 |
+| 100,000 | 0.48 | 0.58 | 0.58 | 0.79 |
+| 150,000 | 0.40 | 0.46 | 0.49 | 0.68 |
+
 ## A mesh carried by a solid (2026-12-23, #515)
 
 `soft.carry`, 50,000 points in 11 x 3 x 3 cells, one thread, the least of 40

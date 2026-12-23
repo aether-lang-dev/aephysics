@@ -48,7 +48,7 @@ import aephysics.physics_world
 
 exports (
     ClothDef, Cloth, def, create, destroy, step, step_in, step_all, pin, unpin, tie, untie, is_tied, set_tie_strength, tie_force, place, velocity, set_velocity, mass,
-    particle_count, triangle_count, energy, is_awake, wake, save_state, load_state, free_state
+    particle_count, triangle_count, energy, is_awake, wake, sleep, Pushed, push_count, push, save_state, load_state, free_state
 )
 
 struct ClothDef {
@@ -169,6 +169,11 @@ struct Cloth {
     old_touches: ptr        // Touch[old_capacity]
     old_capacity: int
     old_first: ptr          // int[count + triangle_count]: by key, the first of them
+    // What it pushed the dynamic bodies with in the last step.
+    pushes: ptr             // Push[push_capacity]
+    push_number: int
+    push_capacity: int
+    push_first: ptr         // int[count + triangle_count]: by key, the last of them, if it is of that key
     hard: float             // stiffer than any edge: what does not move, N/m
     // The edges' sums: the rows of the free vertices, in the order they are
     // eliminated.
@@ -306,11 +311,38 @@ struct Touch {
     // From the sub-step before: how hard it pressed, N, and how fast it slid.
     pressed: float
     slid: float
+    spared: float           // of its depth, m, what it was found with and may still have
     tied: bool              // held to the body both ways, at `anchor` as it was found
     anchor: Vec3
     tie: int                // which
     body: int               // whose, to know it by in the next step
     next: int               // of the same particle, or -1
+    shape: int              // in the cloth's list, or -1
+    comes: float            // m/s, how fast the two closed as it was found
+}
+
+// A place a body was pushed at, over a step's sub-steps: a vertex, or a corner
+// of the body.
+struct Push {
+    key: int                // as the touch's
+    feature: int
+    next: int               // of the same key, or -1
+    shape: ShapeId
+    impulse: Vec3
+    by: float               // the sum of what pressed there, and by it
+    point: Vec3
+    normal: Vec3
+    comes: float
+}
+
+// One, as it is asked for.
+struct Pushed {
+    body: BodyId
+    shape: ShapeId
+    point: Vec3             // in the world
+    normal: Vec3            // from the cloth to the body
+    impulse: Vec3           // on the body in all of the step, N s, friction in it
+    speed: float            // m/s, how fast the two closed there when the step began, or came near in it; below 0, parting
 }
 
 def() -> ClothDef {
@@ -460,7 +492,7 @@ fill(k: *Cloth, all: *Cells) {
     k.stiff = basics.alloc(64 * sizeof(Matrix3))
     cells.stiffness(k.stiff, all)
     k.turns = basics.alloc(all.count * sizeof(Quat))
-    k.sets = basics.alloc(all.count * sizeof(Matrix3))
+    k.sets = basics.alloc(2 * all.count * sizeof(Matrix3))
     memcpy((&k.solid) as ptr, all as ptr, sizeof(Cells))
     k.solid.corners = null
     turns = k.turns as Quat[]
@@ -512,6 +544,8 @@ destroy(k: *Cloth) {
     basics.free_bytes(k.touches, k.touch_capacity * sizeof(Touch))
     basics.free_bytes(k.old_touches, k.old_capacity * sizeof(Touch))
     basics.free_bytes(k.old_first, 4 * (k.count + k.triangle_count))
+    basics.free_bytes(k.pushes, k.push_capacity * sizeof(Push))
+    basics.free_bytes(k.push_first, 4 * (k.count + k.triangle_count))
     basics.free_bytes(k.ties, k.tie_capacity * sizeof(Tie))
     basics.free_bytes(k.tied_to, 4 * k.count)
     basics.free_bytes(k.aims, k.count * sizeof(Vec3))
@@ -526,7 +560,7 @@ destroy(k: *Cloth) {
     drop_sums(k)
     basics.free_bytes(k.cells, 32 * k.cell_count)
     basics.free_bytes(k.turns, k.cell_count * sizeof(Quat))
-    basics.free_bytes(k.sets, k.cell_count * sizeof(Matrix3))
+    basics.free_bytes(k.sets, 2 * k.cell_count * sizeof(Matrix3))
     if k.stiff != null { basics.free_bytes(k.stiff, 64 * sizeof(Matrix3)) }
     basics.free_bytes(k.order, 4 * k.count)
     basics.free_bytes(k.row_of, 4 * k.count)
@@ -898,6 +932,7 @@ carried(k: *Cloth, key: int, body: int, feature: int, normal: Vec3) -> ptr {
 // touches with them. A solid's sub-steps are `h` long.
 find_touches(k: *Cloth, world: WorldId, gravity: Vec3, dt: float, h: float) {
     k.shape_count = 0
+    k.push_number = 0
     block = k.old_partners
     capacity = k.old_partner_capacity
     k.old_partners = k.partners
@@ -1047,7 +1082,7 @@ find_planes(k: *Cloth, gravity: Vec3, late: float, dt: float) {
             touches[k.touch_count] = Touch { key: i, feature: NO_CORNER, particle: i, second: 0 - 1, third: 0 - 1, share: math.vec3(1.0, 0.0, 0.0), partner: partner, normal: math.vec3_axis_y(), offset: 0.0, lever: lever,
                                              v: math.add(b.v, math.cross(b.w, lever)), friction: 0.0,
                                              force: math.vec3_zero(), behind: 0.0, beside: 0.0, deep: 0.0, slip: math.vec3_zero(), at: math.vec3_zero(),
-                                             pressed: 0.0, slid: 0.0, tied: true, anchor: anchor, tie: n, body: 0, next: 0 - 1 }
+                                             pressed: 0.0, slid: 0.0, spared: 0.0, tied: true, anchor: anchor, tie: n, body: 0, next: 0 - 1, shape: 0 - 1, comes: 0.0 }
             k.touch_count = k.touch_count + 1
         }
         n = n + 1
@@ -1117,8 +1152,10 @@ find_planes(k: *Cloth, gravity: Vec3, late: float, dt: float) {
                         touches[k.touch_count] = Touch { key: i, feature: NO_CORNER, particle: i, second: 0 - 1, third: 0 - 1, share: math.vec3(1.0, 0.0, 0.0), partner: partner, normal: normal, offset: math.dot(normal, at) + k.thickness, lever: lever,
                                                          v: math.add(b.v, math.cross(b.w, lever)), friction: friction,
                                                          force: math.vec3_zero(), behind: 0.0, beside: 0.0, deep: 0.0, slip: math.vec3_zero(), at: math.vec3_zero(),
-                                                         pressed: 0.0, slid: 0.0, tied: false, anchor: math.vec3_zero(), tie: 0 - 1, body: body.index1, next: 0 - 1 }
+                                                         pressed: 0.0, slid: 0.0, spared: 0.0, tied: false, anchor: math.vec3_zero(), tie: 0 - 1, body: body.index1, next: 0 - 1, shape: n,
+                                                         comes: math.dot(normal, math.sub(math.add(b.now_v, math.cross(b.now_w, lever)), p.v)) }
                         last = carried(k, i, body.index1, NO_CORNER, normal)
+                        spare(k, &touches[k.touch_count], k.thickness - gap, last)
                         if last != null {
                             was = last as *Touch
                             touches[k.touch_count].pressed = was.pressed
@@ -1131,7 +1168,7 @@ find_planes(k: *Cloth, gravity: Vec3, late: float, dt: float) {
             }
             i = i + 1
         }
-        if near && shape.is_convex(s.geometry.kind) { find_triangles(k, partner, body, s, bounds, friction, gaps, fall, dt) }
+        if near && shape.is_convex(s.geometry.kind) { find_triangles(k, partner, body, n, s, bounds, friction, gaps, fall, dt) }
         n = n + 1
     }
     basics.free_bytes(gaps_block, 8 * k.count)
@@ -1143,7 +1180,7 @@ const FAR = 1.0e30
 // The planes between the shape, a convex one, and the triangles: at each of
 // its corners over a triangle (a ball's centre is one, its radius off), and
 // where an edge is nearer to it than any vertex or corner.
-find_triangles(k: *Cloth, partner: int, body: BodyId, s: *WorldShape, bounds: AABB, friction: float, gaps: float[], fall: float, dt: float) {
+find_triangles(k: *Cloth, partner: int, body: BodyId, shape_at: int, s: *WorldShape, bounds: AABB, friction: float, gaps: float[], fall: float, dt: float) {
     particles = k.particles as Particle[]
     indices = k.indices as int[]
     tied_to = k.tied_to as int[]
@@ -1218,11 +1255,22 @@ find_triangles(k: *Cloth, partner: int, body: BodyId, s: *WorldShape, bounds: AA
                         if side > 0.0 { normal = math.neg(flat) }
                         was = carried(k, key, body.index1, c, flat)
                         if was != null && math.dot((was as *Touch).normal, normal) < 0.0 && math.abs_float(off) + proxy.radius < reach { normal = math.neg(normal) }
+                        meets = true
+                        if k.cell_count > 0 {
+                            // A solid's skin has an outside, and what is met is
+                            // met from there. A corner in the solid did not come
+                            // through this face if the body is not before it: a
+                            // car's, a hand under a barrier or in its front, was
+                            // pulled through the barrier's underside, and the
+                            // car thrown up.
+                            normal = math.neg(flat)
+                            meets = off >= 0.0 || side > 0.0
+                        }
                         at = math.mul_add(point, proxy.radius, normal)
                         gap = math.dot(normal, math.sub(p.x, at))
-                        if gap < reach {
+                        if meets && gap < reach {
                             nearest = math.min_float(nearest, gap)
-                            add_triangle_touch(k, m, share, key, c, partner, body, normal, at, friction, was)
+                            add_triangle_touch(k, m, share, key, c, partner, body, shape_at, normal, at, friction, was)
                         }
                     }
                 }
@@ -1243,7 +1291,7 @@ find_triangles(k: *Cloth, partner: int, body: BodyId, s: *WorldShape, bounds: AA
                     at = math.add(p.x, math.mul_add(found.point_b, proxy.radius, normal))
                     key = k.count + (body.index1 * 31 + proxy.count + m) % k.triangle_count
                     was = carried(k, key, body.index1, NO_CORNER, normal)
-                    add_triangle_touch(k, m, share, key, NO_CORNER, partner, body, normal, at, friction, was)
+                    add_triangle_touch(k, m, share, key, NO_CORNER, partner, body, shape_at, normal, at, friction, was)
                 }
             }
         }
@@ -1265,7 +1313,7 @@ blend(share: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 
 // `at` on the body against the point of triangle m that `share` gives; `was`
 // the touch it carries on, or null.
-add_triangle_touch(k: *Cloth, m: int, share: Vec3, key: int, feature: int, partner: int, body: BodyId, normal: Vec3, at: Vec3, friction: float, was: ptr) {
+add_triangle_touch(k: *Cloth, m: int, share: Vec3, key: int, feature: int, partner: int, body: BodyId, shape_at: int, normal: Vec3, at: Vec3, friction: float, was: ptr) {
     particles = k.particles as Particle[]
     indices = k.indices as int[]
     i = indices[3 * m]
@@ -1293,8 +1341,22 @@ add_triangle_touch(k: *Cloth, m: int, share: Vec3, key: int, feature: int, partn
                                      offset: math.dot(normal, at) + INNER * k.thickness, lever: lever,
                                      v: math.add(b.v, math.cross(b.w, lever)), friction: friction,
                                      force: math.vec3_zero(), behind: 0.0, beside: 0.0, deep: 0.0, slip: math.vec3_zero(), at: at,
-                                     pressed: pressed, slid: slid, tied: false, anchor: math.vec3_zero(), tie: 0 - 1, body: body.index1, next: 0 - 1 }
+                                     pressed: pressed, slid: slid, spared: 0.0, tied: false, anchor: math.vec3_zero(), tie: 0 - 1, body: body.index1, next: 0 - 1, shape: shape_at,
+                                     comes: math.dot(normal, math.sub(math.add(b.now_v, math.cross(b.now_w, lever)), blend(share, particles[i].v, particles[i2].v, particles[i3].v))) }
+    if feature != NO_CORNER { spare(k, &touches[k.touch_count], math.dot(normal, math.sub(at, particles[i].x)) + INNER * k.thickness, was) }
     k.touch_count = k.touch_count + 1
+}
+
+// A solid's touch found `deep` in is let out by degrees, as a contact of the
+// world is. All at once, in a sub-step, is a throw, and the harder the finer
+// the sub-steps: a car's corner found 5 cm in a crumpled fold threw the car up
+// at 4 m/s.
+const LETS_OUT = 3.0            // m/s
+
+spare(k: *Cloth, t: *Touch, deep: float, was: ptr) {
+    if k.cell_count == 0 || deep <= 0.0 { return }
+    t.spared = deep
+    if was != null { t.spared = math.min_float(deep, (was as *Touch).spared) }
 }
 
 // How `at`, over the triangle of 0, a and b, is made of the three; one of them
@@ -1318,6 +1380,57 @@ give(b: *Partner, lever: Vec3, push: Vec3, h: float) {
     b.more_w = math.mul_sub(b.more_w, 1.0 / h, turn)
     b.more_x = math.mul_sub(b.more_x, b.inv_mass, push)
     b.more_turn = math.sub(b.more_turn, turn)
+}
+
+// `push` as `give` has it, by a touch at `at`, put down for `push`.
+note_push(k: *Cloth, t: *Touch, b: *Partner, at: Vec3, push: Vec3, h: float) {
+    if b.inv_mass <= 0.0 || t.shape < 0 || math.length_squared(push) == 0.0 { return }
+    if k.push_first == null { k.push_first = basics.alloc(4 * (k.count + k.triangle_count)) }
+    first = k.push_first as int[]
+    shapes = k.shapes as ShapeId[]
+    list = k.pushes as Push[]
+    // (Never cleared: what it says is of another key, or past the end.)
+    head = first[t.key]
+    if head >= k.push_number || (head >= 0 && list[head].key != t.key) { head = 0 - 1 }
+    i = head
+    while i >= 0 && (list[i].feature != t.feature || list[i].shape.index1 != shapes[t.shape].index1) { i = list[i].next }
+    if i < 0 {
+        block, capacity = room(k.pushes, k.push_number, k.push_capacity, sizeof(Push))
+        k.pushes = block
+        k.push_capacity = capacity
+        list = k.pushes as Push[]
+        i = k.push_number
+        list[i] = Push { key: t.key, feature: t.feature, next: head, shape: shapes[t.shape], impulse: math.vec3_zero(), by: 0.0, point: math.vec3_zero(), normal: math.vec3_zero(), comes: t.comes }
+        first[t.key] = i
+        k.push_number = i + 1
+    }
+    one = &list[i]
+    one.impulse = math.mul_sub(one.impulse, 1.0 / h, push)
+    by = math.dot(push, t.normal)
+    if by > 0.0 {
+        one.by = one.by + by
+        one.point = math.mul_add(one.point, by, at)
+        one.normal = math.mul_sub(one.normal, by, t.normal)
+    }
+}
+
+// In how many places it pushed dynamic bodies in the last `step_in` or
+// `step_all`; none if that passed it by asleep. Ties are not among them: see
+// `tie_force`.
+push_count(k: *Cloth) -> int {
+    if k.skipped { return 0 }
+    return k.push_number
+}
+
+// The i-th of them, in no order. Together they are what its touches gave the
+// bodies. To be read before the bodies and shapes in it are destroyed.
+push(k: *Cloth, i: int) -> Pushed {
+    if i < 0 || i >= push_count(k) { return Pushed {} }
+    list = k.pushes as Push[]
+    one = &list[i]
+    got = Pushed { body: dynamics.shape_get_body(one.shape), shape: one.shape, point: one.point, normal: math.normalize(one.normal), impulse: one.impulse, speed: one.comes }
+    if one.by > 0.0 { got.point = math.mul_sv(1.0 / one.by, one.point) }
+    return got
 }
 
 // How easily the body gives way to a push along `way` at `lever`.
@@ -1374,7 +1487,7 @@ look(t: *Touch, p: *Spot, b: *Partner, late: float, h: float) {
         t.slip = math.sub(math.mul_sv(t.deep, t.normal), off)
         return
     }
-    t.deep = t.offset - math.dot(t.normal, math.sub(p.x, moved))
+    t.deep = t.offset - math.dot(t.normal, math.sub(p.x, moved)) - t.spared
     t.slip = math.mul_sub(slip, math.dot(slip, t.normal), t.normal)
 }
 
@@ -1399,6 +1512,7 @@ press(k: *Cloth, late: float, h: float) {
         t = &touches[i]
         b = &partners[t.partner]
         p = spot(t, particles)
+        t.spared = math.max_float(t.spared - LETS_OUT * h, 0.0)
         look(t, &p, b, late, h)
         t.at = p.x
         t.force = math.vec3_zero()
@@ -1472,6 +1586,7 @@ pressed(k: *Cloth, h: float) {
             slid = math.add(t.slip, math.mul_sub(went, up, t.normal))
             t.force = math.mul_sub(math.mul_sv(t.behind * (t.deep - up), t.normal), t.beside, slid)
             give(b, t.lever, t.force, h)
+            note_push(k, t, b, p.x, t.force, h)
         }
         i = i + 1
     }
@@ -1524,6 +1639,7 @@ solve_touches(k: *Cloth, late: float, h: float) {
         }
         shove(t, particles, change)
         give(b, t.lever, change, h)
+        note_push(k, t, b, p.x, change, h)
         t.pressed = math.max_float(push, 0.0) / (h * h)
         if t.tied { ties[t.tie].pull = math.add(ties[t.tie].pull, math.add(t.force, change)) }
         i = i + 1
@@ -1618,8 +1734,14 @@ doze(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float) {
     }
     k.still = k.still + dt
     if k.still < dynamics.TIME_TO_SLEEP { return }
+    _slept = lie(k, world, gravity, wind, dt)
+}
+
+// Asleep as it is now, unless something awake is near.
+lie(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float) -> bool {
+    particles = k.particles as Particle[]
     stirred, by = about(k, world, dt)
-    if stirred { return }
+    if stirred { return false }
     i = 0
     while i < k.count {
         particles[i].v = math.vec3_zero()
@@ -1629,6 +1751,28 @@ doze(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float) {
     k.slept_gravity = gravity
     k.slept_wind = wind
     k.slept_by = by
+    return true
+}
+
+// Put to sleep where it stands, for one placed at rest: `step_in` and
+// `step_all` in this world and wind pass it by from the next step on, until it
+// wakes as any other. False, and it is awake, with something awake near, a
+// dent coming back, a held vertex still to be moved, or where it never sleeps.
+sleep(world: WorldId, k: *Cloth, wind: Vec3) -> bool {
+    wake(k)
+    if physics_world.is_valid(world) == false || k.sleep <= 0.0 || k.setting > SETTLED { return false }
+    w = dynamics.world_at(world.index1 - 1)
+    if w.enable_sleep == false { return false }
+    particles = k.particles as Particle[]
+    i = 0
+    while i < k.count {
+        if particles[i].inv_mass == 0.0 && math.distance(particles[i].before, particles[i].x) > 0.0 { return false }
+        i = i + 1
+    }
+    caller = dynamics.enter_world(w)
+    slept = lie(k, world, physics_world.get_gravity(world), wind, 0.0)
+    dynamics.leave_world(caller)
+    return slept
 }
 
 // Whether all is as it fell asleep in; awake if not.
@@ -1938,6 +2082,7 @@ leave_all(k: *Cloth) {
 // The cloth `dt` seconds on by itself, in `substeps` equal parts.
 step(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     k.touch_count = 0
+    k.push_number = 0
     leave_all(k)
     wake(k)
     advance(k, gravity, wind, dt, substeps)
@@ -3238,7 +3383,8 @@ set_cells(k: *Cloth, h: float) {
         spread = cells.spread_of(&now, k.cell_edge)
         turns[i] = cells.turned(spread, turns[i])
         was = sets[i]
-        sets[i] = cells.kept(was, spread, turns[i], &k.solid, h)
+        sets[i] = cells.kept(cells.eased(was, sets[k.cell_count + i], &k.solid, h), spread, turns[i], &k.solid, h)
+        if k.solid.keeps > 0.0 && k.solid.recovers > 0.0 { sets[k.cell_count + i] = cells.lasting(sets[k.cell_count + i], sets[i], k.solid.keeps) }
         by = math.sub_mm(sets[i], was)
         fast = math.max_float(fast, math.length_squared(by.cx) + math.length_squared(by.cy) + math.length_squared(by.cz))
         i = i + 1
@@ -4829,7 +4975,7 @@ join_meets(k: *Cloth, f: *Fronts) {
 }
 
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 8
+const STATE_VERSION = 10
 
 struct State {
     magic: int
@@ -4852,7 +4998,7 @@ struct State {
 }
 
 state_size(s: *State) -> int {
-    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.cell_count * (sizeof(Quat) + sizeof(Matrix3))
+    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.cell_count * (sizeof(Quat) + 2 * sizeof(Matrix3))
 }
 
 made_of(k: *Cloth) -> long {
@@ -4878,7 +5024,7 @@ save_state(k: *Cloth) -> (ptr, int) {
     at = put(data, at, k.partners, k.partner_count * sizeof(Partner))
     at = put(data, at, k.meets, k.meet_count * sizeof(Meet))
     at = put(data, at, k.turns, k.cell_count * sizeof(Quat))
-    at = put(data, at, k.sets, k.cell_count * sizeof(Matrix3))
+    at = put(data, at, k.sets, 2 * k.cell_count * sizeof(Matrix3))
     memcpy(data, (&head) as ptr, sizeof(State))
     (data as *State).sum = sum_of(data, size)
     return data, size
@@ -4912,6 +5058,7 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     if s.tie_count > k.count || state_size(s) != size || s.made != made_of(k) { return false }
     if sum_of(data, size) != s.sum { return false }
     k.still = s.still
+    k.push_number = 0
     k.asleep = s.asleep
     k.slept_gravity = s.slept_gravity
     k.slept_wind = s.slept_wind
@@ -4947,7 +5094,7 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     at = at + s.meet_count * sizeof(Meet)
     if k.cell_count > 0 {
         memcpy(k.turns, data + at, k.cell_count * sizeof(Quat))
-        memcpy(k.sets, data + at + k.cell_count * sizeof(Quat), k.cell_count * sizeof(Matrix3))
+        memcpy(k.sets, data + at + k.cell_count * sizeof(Quat), 2 * k.cell_count * sizeof(Matrix3))
     }
     basics.free_bytes(k.tied_to, 4 * k.count)
     k.tied_to = null

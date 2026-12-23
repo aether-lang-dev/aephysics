@@ -3120,6 +3120,22 @@ cloth lets go of it. Shapes that are sensors are passed through.
 `step(k, gravity, wind, dt, substeps)` steps a cloth on its own, meeting
 nothing.
 
+**What it pushed.** A cloth raises no contact events. After `step_in` or
+`step_all`, `push_count(k)` is in how many places it pushed dynamic bodies in
+that step, 0 where it slept, and `push(k, i)` is one of them: the body and
+shape, the point in the world, the normal from the cloth to the body, the
+impulse on the body in N s, and how fast the two closed there when the step
+began. Add them up for a sound, or press a dent in at each.
+
+```aether
+i = 0
+while i < cloth.push_count(k) {
+    hit = cloth.push(k, i)
+    // hit.body, hit.shape, hit.point, hit.normal, hit.impulse, hit.speed
+    i = i + 1
+}
+```
+
 **Sleep.** Once all of it has been slower than `sleep` for half a second, and
 nothing awake is near, a cloth stops, and `step_in` and `step_all` only look
 whether it should go on: about 1 us a step instead of 0.9 ms for a cover of
@@ -3129,7 +3145,10 @@ acts on it) the wind is another, or it is pinned elsewhere, untied or given a
 speed. A flag in a wind stays awake, and so does one whose wind changes every
 step. `is_awake(k)` tells, and `wake(k)` is for what it cannot see, such as a
 shape's friction changed. In a world with sleep off it never sleeps, nor when
-stepped by `step`.
+stepped by `step`. `sleep(world, k, wind)` puts one to sleep where it stands,
+without speed, so that a scene can begin with many at rest: place it as it
+would lie, for it settles only when it wakes. It is false, and the cloth awake,
+with something awake near, a dent coming back or a pin still to be moved.
 
 **What it touches.** Its vertices stay `thickness` off every kind of shape.
 Its triangles meet the convex ones (all but meshes, height fields, compounds
@@ -3234,7 +3253,26 @@ vertices are the cells' corners, numbered along x, then y, then z.
 | `gives` | 0 | Pa, the stress above which it keeps a dent; 0 is elastic |
 | `most` | 0.7 | the most strain it keeps: from there on it is dense, and as stiff as before |
 | `recovers` | 0 | s in which a dent is down to 1/e of itself; 0, it stays |
+| `keeps` | 0 | with `recovers`, the share of a dent at its deepest that stays all the same, 0 to 1 |
 | `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
+
+The cells need not be listed by hand: `soft.fill` finds those that a closed
+mesh is made of, the grid about the middle of its box.
+
+```aether
+f = soft.fill(points, point_count, indices, triangle_count, 0.35, 0.5)
+def.cells = f.cells                 // null if the mesh is not closed
+def.cell_count = f.count
+def.edge = f.edge
+def.at = f.at
+def.density = mass / ((f.count as float) * f.edge * f.edge * f.edge)
+solid = soft.create(&def)
+soft.empty(f)
+```
+
+The last number is how much of a cell must be in the mesh: 0.5 keeps about its
+volume, less keeps parts thinner than a cell. The same mesh can then be drawn
+with it by `bind`.
 
 A bar one cell thick already bends as a beam does, so a few cells are enough.
 All cells and the bodies on them are solved at once in each sub-step: a
@@ -3247,7 +3285,7 @@ blow: a car of 600 kg into a barrier 1.05 m deep at 15 m/s comes back at
 1.9 m/s, and at 4.7 from an elastic one. `gives` times the area struck is
 about the force it stops a body with, so half the body's mass times its speed
 squared, over that force, is how far it gets in. With `recovers` the dent goes
-again, and the solid stays awake until it has.
+again, all but the share `keeps` of it, and the solid stays awake until it has.
 
 ```aether
 def.density = 200.0
@@ -3263,15 +3301,25 @@ both to a light body between them, a plate of 20 kg for units of a ton. Give
 its shape `filter.mask_bits` of 0, so that it meets nothing: a plate that a car
 jams against a wall throws the car off. The seam gives by up to 3 cm in a blow
 at 30 m/s with 4 sub-steps, and by less with more. All that are joined tend to
-be awake together, and cost so. A sharp corner digs into foam and ploughs
-through it: a box of a car at 30 m/s and 25 degrees leaves a row at 7 m/s.
+be awake together, and cost so. A car that
+comes along a row digs into it and ploughs on: at 30 m/s and 25 degrees it
+leaves at 7 to 8 m/s, with a square nose or a rounded one, where a rigid wall
+leaves it more than 20. Finer cells and steps say the same. So foam is for
+where cars are to be stopped, and a smooth wall for where they are to go on.
+
+Two cells of depth do for a barrier. Units of 7 x 2 x 2 cells of 0.525 m, in
+place of 11 x 3 x 3 of 0.35, leave a car at the same speeds within 0.7 m/s at
+30 to 50 degrees and 15 to 30 m/s, for a fifth of the time: five of them, struck
+at 40 degrees, take 0.7 ms a step on one worker with 4 sub-steps.
 
 **Fast bodies.** What touches a solid is found once a step, and again within
 the step each time a body has gone a quarter of a cell past it. So how a step
 is parted hardly changes the outcome; how long a sub-step is still does: a car
 at 30 m/s comes back off the barrier above at 1.4 m/s with 4 sub-steps of
 1/480 s, and at 3.2 with 16 of 1/1920 s. `step_all` takes a number of
-sub-steps of its own, which may be more than the world's.
+sub-steps of its own, which may be more than the world's. What a body is found
+deep in already, a crumpled fold for one, lets it out at up to 3 m/s, as a
+contact of the world does.
 
 **What is drawn.** A finer mesh goes with the cells: bind it once, and ask for
 where it is when the solid has moved.
