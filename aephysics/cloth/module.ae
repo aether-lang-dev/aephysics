@@ -47,7 +47,7 @@ import aephysics.native
 import aephysics.physics_world
 
 exports (
-    ClothDef, Cloth, def, create, destroy, step, step_in, step_all, pin, unpin, tie, untie, is_tied, set_tie_strength, tie_force, place, velocity, set_velocity, mass,
+    ClothDef, Cloth, def, create, destroy, step, step_in, step_all, pin, unpin, tie, untie, is_tied, set_tie_strength, tie_force, sew, unsew, is_sewn, set_seam_strength, seam_force, place, velocity, set_velocity, mass,
     particle_count, triangle_count, energy, is_awake, wake, sleep, Pushed, push_count, push, save_state, load_state, free_state
 )
 
@@ -178,6 +178,14 @@ struct Cloth {
     ties: ptr               // Tie[tie_capacity]
     tie_count: int
     tie_capacity: int
+    seams: ptr              // Seam[seam_capacity]: its vertices held to others
+    seam_count: int
+    seam_capacity: int
+    sewers: ptr             // ptr[sewer_capacity]: whose seams hold to it, once for each
+    sewer_count: int
+    sewer_capacity: int
+    among: ptr              // the list it is stepped in, while it is
+    turn: int               // and its place among the solids of that, or of its set
     tied_to: ptr            // int[count]: the index1 of the body each is tied to, or 0
     // The step before's, to go on from: each particle's first, or -1.
     old_touches: ptr        // Touch[old_capacity]
@@ -299,6 +307,20 @@ struct Tie {
     at: Vec3
     most: float             // N, the pull it breaks by, or 0
     pull: Vec3              // what the particle got over the last step, N
+}
+
+// A vertex held to a point of another's triangle, or a little off it.
+struct Seam {
+    particle: int
+    to: *Cloth
+    a: int
+    b: int
+    c: int
+    share: Vec3
+    off: Vec3               // from that point, along the triangle's first side, its normal and across both
+    most: float             // N, the pull it breaks by, or 0
+    pull: Vec3              // what the vertex got over the last step, N
+    force: Vec3             // in the last sub-step, times h squared
 }
 
 // A plane a particle may meet.
@@ -550,6 +572,7 @@ fold_sum(f: *Fold, a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Vec3 {
 destroy(k: *Cloth) {
     if k == null { return }
     leave_all(k)
+    unsew_all(k)
     basics.free_lines(k.particles, k.count * sizeof(Particle))
     basics.free_bytes(k.rest, k.count * sizeof(Vec3))
     basics.free_bytes(k.indices, 12 * k.triangle_count)
@@ -756,6 +779,132 @@ untie(k: *Cloth, i: int) {
         }
         n = n + 1
     }
+}
+
+// Vertex i held to `m` from now on where it is, by the nearest point of the
+// skin of that, in the steps of a `step_all` with both: a solid to a solid, or a
+// cloth and a solid either way. Sew what is close: the two are pushed apart at
+// the vertex and at that point, so far off each other that a pull across them
+// turns them a little. False, and nothing done, for two cloths, itself, or one
+// with `apart`.
+sew(k: *Cloth, i: int, m: *Cloth) -> bool {
+    if k == null || m == null || k == m || i < 0 || i >= k.count || m.triangle_count == 0 { return false }
+    if (k.cell_count == 0 && m.cell_count == 0) || k.apart > 0.0 || m.apart > 0.0 { return false }
+    unsew(k, i)
+    particles = k.particles as Particle[]
+    theirs = m.particles as Particle[]
+    indices = m.indices as int[]
+    x = particles[i].x
+    best = 0 - 1
+    nearest = FAR
+    at = x
+    n = 0
+    while n < m.triangle_count {
+        a = theirs[indices[3 * n]].x
+        b = theirs[indices[3 * n + 1]].x
+        c = theirs[indices[3 * n + 2]].x
+        if math.length_squared(math.cross(math.sub(b, a), math.sub(c, a))) > 0.0 {
+            q = distance.closest_on_triangle(x, a, b, c).point
+            far = math.distance(q, x)
+            if far < nearest {
+                best = n
+                nearest = far
+                at = q
+            }
+        }
+        n = n + 1
+    }
+    if best < 0 { return false }
+    one = Seam { particle: i, to: m, a: indices[3 * best], b: indices[3 * best + 1], c: indices[3 * best + 2] }
+    a = theirs[one.a].x
+    one.share = shares_of(math.sub(at, a), math.sub(theirs[one.b].x, a), math.sub(theirs[one.c].x, a))
+    frame = frame_of(a, theirs[one.b].x, theirs[one.c].x)
+    gone = math.sub(x, at)
+    one.off = math.vec3(math.dot(gone, frame.cx), math.dot(gone, frame.cy), math.dot(gone, frame.cz))
+    k.seams, k.seam_capacity = room(k.seams, k.seam_count, k.seam_capacity, sizeof(Seam))
+    seams = k.seams as Seam[]
+    seams[k.seam_count] = one
+    k.seam_count = k.seam_count + 1
+    m.sewers, m.sewer_capacity = room(m.sewers, m.sewer_count, m.sewer_capacity, 8)
+    sewers = m.sewers as ptr[]
+    sewers[m.sewer_count] = k as ptr
+    m.sewer_count = m.sewer_count + 1
+    wake(k)
+    wake(m)
+    return true
+}
+
+// A triangle's first side, its normal, and across both.
+frame_of(a: Vec3, b: Vec3, c: Vec3) -> Matrix3 {
+    side = math.normalize(math.sub(b, a))
+    up = math.normalize(math.cross(side, math.sub(c, a)))
+    return Matrix3 { cx: side, cy: up, cz: math.cross(side, up) }
+}
+
+// The place in `seams` of a vertex's, or -1.
+seam_of(k: *Cloth, i: int) -> int {
+    seams = k.seams as Seam[]
+    n = 0
+    while n < k.seam_count {
+        if seams[n].particle == i { return n }
+        n = n + 1
+    }
+    return 0 - 1
+}
+
+is_sewn(k: *Cloth, i: int) -> bool { return seam_of(k, i) >= 0 }
+
+unsew(k: *Cloth, i: int) {
+    n = seam_of(k, i)
+    if n < 0 { return }
+    seams = k.seams as Seam[]
+    m = seams[n].to
+    wake(k)
+    wake(m)
+    sewers = m.sewers as ptr[]
+    s = 0
+    while sewers[s] != k as ptr { s = s + 1 }
+    m.sewer_count = m.sewer_count - 1
+    while s < m.sewer_count {
+        sewers[s] = sewers[s + 1]
+        s = s + 1
+    }
+    k.seam_count = k.seam_count - 1
+    while n < k.seam_count {
+        seams[n] = seams[n + 1]
+        n = n + 1
+    }
+}
+
+// As a tie's.
+set_seam_strength(k: *Cloth, i: int, most: float) {
+    n = seam_of(k, i)
+    if n < 0 || math.is_valid_float(most) == false || most < 0.0 { return }
+    seams = k.seams as Seam[]
+    seams[n].most = most
+    wake(k)
+}
+
+// What its seam pulled the vertex with over the last step, N; what it is sewn
+// to got the opposite.
+seam_force(k: *Cloth, i: int) -> Vec3 {
+    n = seam_of(k, i)
+    if n < 0 { return math.vec3_zero() }
+    return (k.seams as Seam[])[n].pull
+}
+
+// All that hold it or that it holds by, let go.
+unsew_all(k: *Cloth) {
+    while k.seam_count > 0 { unsew(k, (k.seams as Seam[])[k.seam_count - 1].particle) }
+    while k.sewer_count > 0 {
+        other = (k.sewers as ptr[])[k.sewer_count - 1] as *Cloth
+        seams = other.seams as Seam[]
+        n = 0
+        while seams[n].to != k { n = n + 1 }
+        unsew(other, seams[n].particle)
+    }
+    basics.free_bytes(k.seams, k.seam_capacity * sizeof(Seam))
+    basics.free_bytes(k.sewers, 8 * k.sewer_capacity)
 }
 
 // Room for one more of `size` bytes: the block, twice as long when full.
@@ -1732,6 +1881,14 @@ went(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float, substeps: 
         ties[n].pull = math.mul_sv(1.0 / (h * dt), ties[n].pull)
         n = n + 1
     }
+    // (Not let go here: others of its set may be at their ends too.)
+    seams = k.seams as Seam[]
+    n = 0
+    while n < k.seam_count {
+        h = dt / (substeps as float)
+        seams[n].pull = math.mul_sv(1.0 / (h * dt), seams[n].pull)
+        n = n + 1
+    }
     snap(k)
     doze(k, world, gravity, wind, dt)
 }
@@ -1946,6 +2103,13 @@ step_all(world: WorldId, cloths: @keep ptr, count: int, wind: Vec3, dt: float, s
         if list[i] != null {
             k = list[i] as *Cloth
             if k.skipped == false { bear(k, world, dt) }
+            k.among = null
+            seams = k.seams as Seam[]
+            n = k.seam_count - 1
+            while n >= 0 {
+                if k.skipped == false && seams[n].most > 0.0 && math.length(seams[n].pull) > seams[n].most { unsew(k, seams[n].particle) }
+                n = n - 1
+            }
         }
         i = i + 1
     }
@@ -1959,6 +2123,7 @@ step_range(start: int, end: int, worker: int, context: ptr) {
         if list[i] != null {
             k = list[i] as *Cloth
             k.beside = false
+            k.among = all.cloths
             if in_sets(k) {
                 k.skipped = k.asleep && sleeps_on(k, all.world, all.gravity, all.wind, all.dt)
                 if k.skipped == false { find_touches(k, all.world, all.gravity, all.dt, all.dt / (all.substeps as float)) }
@@ -2307,6 +2472,12 @@ advance(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
 }
 
 start(k: *Cloth, dt: float, substeps: int) {
+    seams = k.seams as Seam[]
+    n = 0
+    while n < k.seam_count {
+        seams[n].pull = math.vec3_zero()
+        n = n + 1
+    }
     k.parts = substeps as float
     h = dt / (substeps as float)
     if h != k.factored_h && k.fold_count > 0 { factor(k, h) }
@@ -2888,7 +3059,7 @@ solve_set(all: *Set, solids: ptr[], count: int, movers: Mover[], mover_count: in
             dense[i * wide + i] = dense[i * wide + i] + 1.0
             i = i + 1
         }
-        if all.pair_count > 0 {
+        if all.pair_count + all.seam_count > 0 {
             // Wanted again and again there.
             all.n = n
             all.inverse = basics.alloc(16 * n * n)
@@ -3018,7 +3189,7 @@ drop_ways(k: *Cloth) {
 // Cells, or a sheet that meets those, and no layers of its own that meet. A
 // solid's bodies are solved for with it; a sheet's as on any other, but for one
 // a solid of its set is at too.
-in_sets(k: *Cloth) -> bool { return (k.cell_count > 0 || k.meets_others) && k.apart <= 0.0 }
+in_sets(k: *Cloth) -> bool { return (k.cell_count > 0 || k.meets_others || k.seam_count > 0 || k.sewer_count > 0) && k.apart <= 0.0 }
 
 struct Set {
     solids: ptr             // ptr[], those that bodies join, set after set
@@ -3030,6 +3201,7 @@ struct Set {
     // Those that may meet each other in the step, and where they do.
     pairs: ptr              // int[2 * pair_count], by their places in `solids`
     pair_count: int
+    seam_count: int         // of all in it, to others in it
     crosses: ptr            // Cross[cross_capacity]
     cross_count: int
     cross_capacity: int
@@ -3082,6 +3254,8 @@ struct Cross {
     pressed: float          // N, in the sub-step before
     slid: float             // m/s
     known: bool             // it was there then
+    seam: int               // 1 + the place of the seam it is in `one`'s, or 0
+    aside: Vec3             // where that has the vertex, from the point
     // In the sub-step, times h squared where it is a force.
     deep: float
     slip: Vec3
@@ -3289,6 +3463,22 @@ pair_up(all: *Set, count: int) {
     if count == 1 && (solids[0] as *Cloth).meets_itself == false { return }
     all.pairs = basics.alloc(4 * count * (count + 1))
     pairs = all.pairs as int[]
+    a = 0
+    while a < count {
+        (solids[a] as *Cloth).turn = a
+        a = a + 1
+    }
+    a = 0
+    while a < count {
+        k = solids[a] as *Cloth
+        seams = k.seams as Seam[]
+        n = 0
+        while n < k.seam_count {
+            if seams[n].to.among != null && seams[n].to.among == k.among { all.seam_count = all.seam_count + 1 }
+            n = n + 1
+        }
+        a = a + 1
+    }
     a = 0
     while a < count {
         // One with itself is a pair of the same twice.
@@ -3717,14 +3907,38 @@ find_range(start: int, end: int, worker: int, context: ptr) {
     }
 }
 
+// The seams of the set, from `at` on.
+add_seams(all: *Set, at: int) {
+    solids = all.solids as ptr[]
+    list = all.crosses as Cross[]
+    s = 0
+    next = at
+    while next < at + all.seam_count {
+        k = solids[s] as *Cloth
+        seams = k.seams as Seam[]
+        n = 0
+        while n < k.seam_count {
+            one = &seams[n]
+            if one.to.among != null && one.to.among == k.among {
+                theirs = one.to.particles as Particle[]
+                frame = frame_of(theirs[one.a].before, theirs[one.b].before, theirs[one.c].before)
+                list[next] = Cross { one: s, key: 0 - 1, i: one.particle, j: 0 - 1, part: 0.0, other: one.to.turn, a: one.a, b: one.b, c: one.c, share: one.share, normal: frame.cy, force: one.force, seam: n + 1, aside: math.mul_mv(frame, one.off) }
+                next = next + 1
+            }
+            n = n + 1
+        }
+        s = s + 1
+    }
+}
+
 // All the crosses, in the pairs' order whoever found them.
 find_crosses(all: *Set) {
     n = 2 * all.pair_count
-    found_block = basics.alloc(n * sizeof(List))
+    found_block = basics.alloc(math.max_int(n, 1) * sizeof(List))
     found = found_block as List[]
     context = Finding { all: all, found: found_block }
     if all.crew != null { parallel.parallel_for(all.crew as *Scheduler, find_range, n, 1, (&context) as ptr) } else { find_range(0, n, 0, (&context) as ptr) }
-    total = 0
+    total = all.seam_count
     i = 0
     while i < n {
         total = total + found[i].count
@@ -3744,7 +3958,8 @@ find_crosses(all: *Set) {
         basics.free_bytes(found[i].items, found[i].capacity * sizeof(Cross))
         i = i + 1
     }
-    basics.free_bytes(found_block, n * sizeof(List))
+    basics.free_bytes(found_block, math.max_int(n, 1) * sizeof(List))
+    if all.seam_count > 0 { add_seams(all, at) }
 }
 
 // A vertex past a face's rim by this part of its size is over it yet, and one
@@ -3909,6 +4124,15 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
         off = math.sub(at, blend(x.share, theirs[x.a].x, theirs[x.b].x, theirs[x.c].x))
         was = math.sub(at_first, blend(x.share, theirs[x.a].before, theirs[x.b].before, theirs[x.c].before))
         gone_by = cross_gone(x, k, m, k.pulls as Vec3[], m.pulls as Vec3[])
+        if x.seam > 0 {
+            // Every way, and not let go.
+            miss = math.sub(math.add(off, gone_by), x.aside)
+            x.deep = 0.0 - math.dot(x.normal, miss)
+            x.slip = math.mul_add(miss, x.deep, x.normal)
+            x.behind = math.min_float(k.hard, m.hard) * h * h
+            i = i + 1
+            continue
+        }
         // As each would lie by itself.
         x.deep = gap_of(k, m) - x.spared - math.dot(x.normal, math.add(off, gone_by))
         slip = math.add(math.sub(off, was), gone_by)
@@ -3972,6 +4196,10 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
         i = 0
         while i < all.cross_count {
             x = &list[i]
+            if x.seam > 0 {
+                i = i + 1
+                continue
+            }
             if x.behind > 0.0 && math.dot(x.force, x.normal) < 0.0 {
                 x.behind = 0.0
                 again = true
@@ -3993,6 +4221,13 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
         by = cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, sums[x.one] as Vec3[], sums[x.other] as Vec3[])
         // For the next sub-step, of this step or the next one.
         k = solids[x.one] as *Cloth
+        if x.seam > 0 {
+            sewn = &(k.seams as Seam[])[x.seam - 1]
+            sewn.force = x.force
+            sewn.pull = math.add(sewn.pull, x.force)
+            i = i + 1
+            continue
+        }
         k.held, k.held_capacity = room(k.held, k.held_count, k.held_capacity, sizeof(Held))
         kept = k.held as Held[]
         kept[k.held_count] = Held { i: x.key, part: x.part, normal: x.normal, spared: x.spared, pressed: math.max_float(math.dot(x.force, x.normal), 0.0) / (h * h),
@@ -4359,7 +4594,7 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
         x.left = math.vec3_zero()
         x.beside = 0.0
         if x.behind == 0.0 { x.force = math.vec3_zero() } else {
-            if x.pressed > 0.0 {
+            if x.seam > 0 { x.beside = x.behind } else if x.pressed > 0.0 {
                 may = x.friction * x.pressed * h
                 x.beside = x.behind
                 if may < x.behind * x.slid { x.beside = may / x.slid }
@@ -4482,7 +4717,7 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
     all = Set { solids: solids_block, h: h, late: 0.0, again: false, gravity: gravity, wind: wind, crew: crew as ptr }
     pair_up(&all, count)
     s = 0
-    while s < count && all.pair_count > 0 {
+    while s < count && all.pair_count + all.seam_count > 0 {
         if (solids[s] as *Cloth).cell_count == 0 && all.yields == null {
             all.yields = basics.alloc(8 * count)
             all.answers = basics.alloc(8 * count)
@@ -4501,7 +4736,7 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
         s = s + 1
     }
     s = 0
-    while s < count && all.pair_count == 0 {
+    while s < count && all.pair_count + all.seam_count == 0 {
         (solids[s] as *Cloth).held_count = 0
         s = s + 1
     }
@@ -4518,7 +4753,7 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
         }
         if crew != null { parallel.parallel_for(crew, lean_range, count, 1, (&all) as ptr) } else { lean_range(0, count, 0, (&all) as ptr) }
         solve_set(&all, solids, count, movers, mover_count, h)
-        if all.pair_count > 0 { solve_crosses(&all, count, movers, mover_count) }
+        if all.pair_count + all.seam_count > 0 { solve_crosses(&all, count, movers, mover_count) }
         tell_movers(solids, count, movers, h)
         if crew != null { parallel.parallel_for(crew, stand_range, count, 1, (&all) as ptr) } else { stand_range(0, count, 0, (&all) as ptr) }
         if count > 1 { agree(solids, count, movers, mover_count) }
@@ -4650,6 +4885,30 @@ rouse(all: *Together, count: int) {
         }
         i = i + 1
     }
+    // What is sewn together sleeps together, however far it goes.
+    again = true
+    while again {
+        again = false
+        i = 0
+        while i < count {
+            if list[i] != null {
+                k = list[i] as *Cloth
+                seams = k.seams as Seam[]
+                j = 0
+                while j < k.seam_count {
+                    m = seams[j].to
+                    mine = k.skipped == false || k.still < 0.0
+                    its = m.skipped == false || m.still < 0.0
+                    if m.among == k.among && mine != its {
+                        if mine { m.still = 0.0 - 1.0 } else { k.still = 0.0 - 1.0 }
+                        again = true
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+    }
     i = 0
     while i < count {
         if list[i] != null {
@@ -4732,6 +4991,7 @@ step_solids(all: *Together, count: int, crew: *Scheduler) {
             k = list[i] as *Cloth
             if in_sets(k) && k.skipped == false {
                 solids[n] = list[i]
+                k.turn = n
                 first[n] = n
                 group[n] = n
                 partners = k.partners as Partner[]
@@ -4757,6 +5017,28 @@ step_solids(all: *Together, count: int, crew: *Scheduler) {
         i = i + 1
     }
     met = false
+    i = 0
+    while i < n {
+        k = solids[i] as *Cloth
+        seams = k.seams as Seam[]
+        j = 0
+        while j < k.seam_count {
+            m = seams[j].to
+            if m.among == k.among {
+                a = head_of(first, i)
+                b = head_of(first, m.turn)
+                first[math.max_int(a, b)] = math.min_int(a, b)
+                a = head_of(group, i)
+                b = head_of(group, m.turn)
+                group[math.max_int(a, b)] = math.min_int(a, b)
+                k.beside = true
+                m.beside = true
+                met = true
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
     i = 0
     while i < n {
         j = i + 1
@@ -6585,7 +6867,7 @@ join_meets(k: *Cloth, f: *Fronts) {
 }
 
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 12
+const STATE_VERSION = 13
 
 struct State {
     magic: int
@@ -6598,6 +6880,7 @@ struct State {
     partner_count: int
     meet_count: int
     held_count: int
+    seam_count: int
     cell_count: int
     still: float
     asleep: bool
@@ -6609,7 +6892,7 @@ struct State {
 }
 
 state_size(s: *State) -> int {
-    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.held_count * sizeof(Held) + s.cell_count * (sizeof(Quat) + 2 * sizeof(Matrix3))
+    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.held_count * sizeof(Held) + s.seam_count * sizeof(Seam) + s.cell_count * (sizeof(Quat) + 2 * sizeof(Matrix3))
 }
 
 made_of(k: *Cloth) -> long {
@@ -6623,7 +6906,7 @@ made_of(k: *Cloth) -> long {
 // bears, itself too. Free them with `free_state`.
 save_state(k: *Cloth) -> (ptr, int) {
     head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: k.count, triangle_count: k.triangle_count, edge_count: k.edge_count,
-                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, held_count: k.held_count, cell_count: k.cell_count,
+                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, held_count: k.held_count, seam_count: k.seam_count, cell_count: k.cell_count,
                    still: k.still, asleep: k.asleep, slept_gravity: k.slept_gravity, slept_wind: k.slept_wind, slept_by: k.slept_by, made: made_of(k), sum: 0 }
     size = state_size(&head)
     data = basics.alloc(size)
@@ -6635,6 +6918,14 @@ save_state(k: *Cloth) -> (ptr, int) {
     at = put(data, at, k.partners, k.partner_count * sizeof(Partner))
     at = put(data, at, k.meets, k.meet_count * sizeof(Meet))
     at = put(data, at, k.held, k.held_count * sizeof(Held))
+    seams = (data + at) as Seam[]
+    at = put(data, at, k.seams, k.seam_count * sizeof(Seam))
+    i = 0
+    while i < k.seam_count {
+        // Where that is in memory is no part of it.
+        seams[i].to = null
+        i = i + 1
+    }
     at = put(data, at, k.turns, k.cell_count * sizeof(Quat))
     at = put(data, at, k.sets, 2 * k.cell_count * sizeof(Matrix3))
     memcpy(data, (&head) as ptr, sizeof(State))
@@ -6665,10 +6956,25 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     if k == null || data == null || size < sizeof(State) || physics_world.is_valid(world) == false { return false }
     s = data as *State
     if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
-    if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count || s.cell_count != k.cell_count { return false }
+    if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count || s.cell_count != k.cell_count || s.seam_count != k.seam_count { return false }
     if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.meet_count < 0 || s.held_count < 0 || s.held_count > size || s.meet_count > size || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
     if s.tie_count > k.count || state_size(s) != size || s.made != made_of(k) { return false }
     if sum_of(data, size) != s.sum { return false }
+    // What it was sewn to is not in the bytes: it has to be sewn alike.
+    saved = (data + size - k.cell_count * (sizeof(Quat) + 2 * sizeof(Matrix3)) - k.seam_count * sizeof(Seam)) as Seam[]
+    seams = k.seams as Seam[]
+    i = 0
+    while i < k.seam_count {
+        if saved[i].particle != seams[i].particle || saved[i].a != seams[i].a || saved[i].b != seams[i].b || saved[i].c != seams[i].c { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < k.seam_count {
+        to = seams[i].to
+        seams[i] = saved[i]
+        seams[i].to = to
+        i = i + 1
+    }
     k.still = s.still
     k.push_number = 0
     k.asleep = s.asleep
@@ -6708,7 +7014,7 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     k.held_count = s.held_count
     k.held_capacity = s.held_count
     k.held = taken(data, at, s.held_count * sizeof(Held))
-    at = at + s.held_count * sizeof(Held)
+    at = at + s.held_count * sizeof(Held) + s.seam_count * sizeof(Seam)
     if k.cell_count > 0 {
         memcpy(k.turns, data + at, k.cell_count * sizeof(Quat))
         memcpy(k.sets, data + at + k.cell_count * sizeof(Quat), 2 * k.cell_count * sizeof(Matrix3))
