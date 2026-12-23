@@ -3092,6 +3092,7 @@ their defaults:
 | `friction` | 0.5 | against a shape, the root of its product with the shape's |
 | `filter` | all | the `QueryFilter` of what it meets |
 | `apart` | 0 | m, how far apart its own layers stay; 0 is a cloth that passes through itself |
+| `sleep` | 0.05 | m/s, slower than this everywhere for half a second it falls asleep; 0 never |
 
 On a triangle of area `A` in a flow of speed `v` that meets it at an angle
 `a` from edge on, the air pushes with `0.5 * 1.225 * A * v^2 * drag * sin a`
@@ -3116,6 +3117,17 @@ and wakes when its load changes by more than 1 m/s² of its mass, or the
 cloth lets go of it. Shapes that are sensors are passed through.
 `step(k, gravity, wind, dt, substeps)` steps a cloth on its own, meeting
 nothing.
+
+**Sleep.** Once all of it has been slower than `sleep` for half a second, and
+nothing awake is near, a cloth stops, and `step_in` and `step_all` only look
+whether it should go on: about 1 us a step instead of 0.9 ms for a cover of
+289 vertices, 2.5 us instead of 4.8 ms for one of 1,089. It wakes when an awake or moving body comes near, a shape about it
+or a body it is tied to is moved, added or taken away, gravity or (if air
+acts on it) the wind is another, or it is pinned elsewhere, untied or given a
+speed. A flag in a wind stays awake, and so does one whose wind changes every
+step. `is_awake(k)` tells, and `wake(k)` is for what it cannot see, such as a
+shape's friction changed. In a world with sleep off it never sleeps, nor when
+stepped by `step`.
 
 **What it touches.** Its vertices stay `thickness` off every kind of shape.
 Its triangles meet the convex ones (all but meshes, height fields, compounds
