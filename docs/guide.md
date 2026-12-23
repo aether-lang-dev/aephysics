@@ -3350,6 +3350,13 @@ serves all solids made of the same cells. While `cloth.is_awake` is false
 nothing moves, and nothing need be asked for. 50,000 points take 0.3 ms, with
 normals 1.3 ms.
 
+**Bodies on joints.** A solid moves a body it pushed to where its own sub-steps
+took it. What hangs on that body by joints, up to 64 bodies, goes with it as one
+piece; hung on something that stands still, or a link of an articulation, it
+stays where the world has it. The solid still meets each body with that body's
+own mass, so the first touch of a light wheel is a blow within one step: read
+loads as a sum of `hit.impulse` over some 10 ms, not from one step.
+
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
 60 m/s. No solid meets itself, nor a cloth.

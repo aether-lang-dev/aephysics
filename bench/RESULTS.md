@@ -5021,6 +5021,29 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Bodies on joints at soft solids (2026-12-23, #532)
+
+A car of 505 kg with two wheels of 20 kg welded to its front, wheels first into
+foam 1.14 m deep before concrete. How far a wheel comes off its weld, mm:
+
+| speed | steps a second | sub-steps | before | left where the world has it | now, moved as one |
+|---|---|---|---|---|---|
+| 55.6 m/s | 120 | 4 | 63 | 16 | **16** |
+| 55.6 m/s | 120 | 16 | 227 | 29 | **27** |
+| 55.6 m/s | 480 | 4 | 194 | 50 | **53** |
+| 55.6 m/s | 1920 | 4 | 90 | 36 | **36** |
+| 15 m/s | 120 | 4 | 113 | 8 | **8** |
+| 15 m/s | 480 | 4 | 139 | 31 | **29** |
+| 15 m/s | 1920 | 4 | 49 | 18 | **18** |
+
+Leaving a body with joints alone is not enough. Five joined blocks scraped by a
+car at 30 m/s, wheels welded to the car and a bolt to each plate, from eight
+places 13 cm apart: the seams come off by 3.9 to 40 mm before, 3.1 to 147 left
+alone (and the car stood still in one), 4.8 to 46 now.
+
+The greatest force in the weld is that of the first touch, 99 kN at 55.6 m/s and
+120 steps a second before and now. It is a blow within one step: 1921 kN at 1920.
+
 ## Soft solids edge on edge (2026-12-23, #531)
 
 Two beams of 150 kg, 0.5 m square and 2 m long, young 1e6, across each other,
