@@ -5021,6 +5021,30 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids (2026-12-23, #515)
+
+bench/soft.ae, one thread pinned to one core of a PC busy with other work,
+us a step of 1/60 s at 4 sub-steps, median of 5 runs (least to most):
+
+| cells | vertices | hanging by one end | on the floor | with 40 kg on it |
+|---|---|---|---|---|
+| 4 x 2 x 2 | 45 | 76 (64 to 105) | | |
+| 4 x 2 x 4 | 75 | | 247 (235 to 272) | 400 (360 to 464) |
+| 8 x 3 x 3 | 144 | 559 (541 to 633) | 652 (591 to 781) | 919 (803 to 958) |
+| 12 x 3 x 3 | 208 | 925 (848 to 998) | | |
+| 8 x 8 x 8 | 729 | 12,737 (12,569 to 13,152) | | |
+
+Asleep, the 8 x 3 x 3 one with its load takes 0.4 us.
+
+How much farther than it should each layer of a 4 x 4 x 4 block is pressed by
+a box, bottom to top, 4 sub-steps, with the box's mass shared among its
+touches as on a sheet, and solved for with the block:
+
+| box | shared | solved for |
+|---|---|---|
+| 40 kg | 1.026, 1.003, 1.003, **1.272** | 1.025, 1.001, 1.001, **1.024** |
+| 4 kg | 1.028, 1.020, 1.041, **2.366** | 1.026, 1.003, 1.003, **1.012** |
+
 ## A cloth asleep (2026-12-23, #508)
 
 bench/cloth.ae: covers of 1.6 m dropped on nine crates of 0.3 m, one thread,
