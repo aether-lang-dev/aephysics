@@ -5021,6 +5021,46 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Touches found again within a step (2026-12-23, #515)
+
+A car of 600 kg with a rounded nose at 30 m/s and 25 degrees along five loose
+foam barriers of 11 x 3 x 3 cells, without friction, at steps of 1/120 s. The
+speed it keeps along them, m/s; at steps as short as the sub-step, where all is
+found anew each time, it is 7.1 to 7.4:
+
+| sub-steps | found once a step | found again |
+|---|---|---|
+| 4 | 7.6 | **7.3** |
+| 8 | 19.6 | **7.3** |
+| 16 | 7.5 | **7.2** |
+| 32 | 25.0 | **6.7** |
+
+The seam between blocks that light plates join, the middle one struck at
+10 m/s, opens by at most, mm:
+
+| sub-steps | found once a step | found again |
+|---|---|---|
+| 4 | 1.84 | 2.08 |
+| 8 | 3.55 | **0.62** |
+| 16 | 1.30 | **0.27** |
+| 32 | 0.73 | **0.19** |
+
+What it costs, bench/soft.ae, 4 sub-steps, up to 8 cores of a busy PC, median
+of 5 runs taken in turns (least to most), us a step:
+
+| | found once a step | found again |
+|---|---|---|
+| along five loose ones, 1 worker | 2,352 (2,232 to 2,581) | 2,871 (2,782 to 3,990) |
+| 2 workers | 1,650 (1,336 to 1,727) | 2,213 (2,097 to 2,266) |
+| 4 workers | 1,653 (1,529 to 1,953) | 2,025 (1,696 to 2,351) |
+| along five joined ones, 1 worker | 9,054 (8,653 to 9,974) | 9,931 (9,781 to 10,891) |
+| 2 workers | 5,006 (4,892 to 5,120) | 5,654 (5,572 to 6,133) |
+| 4 workers | 3,014 (2,954 to 3,198) | 3,414 (3,397 to 3,536) |
+| one struck square at 15 m/s | 1,122 (1,080 to 1,280) | 1,262 (1,114 to 1,425) |
+| one struck square at 30 m/s | 1,206 (1,148 to 1,254) | 1,295 (1,214 to 1,569) |
+
+Solids at rest or hanging cost what they did, within the runs' spread.
+
 ## Solids that share a body (2026-12-23, #515)
 
 bench/soft.ae: a car of 600 kg at 30 m/s and 25 degrees along five foam

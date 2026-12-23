@@ -3266,6 +3266,13 @@ at 30 m/s with 4 sub-steps, and by less with more. All that are joined tend to
 be awake together, and cost so. A sharp corner digs into foam and ploughs
 through it: a box of a car at 30 m/s and 25 degrees leaves a row at 7 m/s.
 
+**Fast bodies.** What touches a solid is found once a step, and again within
+the step each time a body has gone a quarter of a cell past it. So how a step
+is parted hardly changes the outcome; how long a sub-step is still does: a car
+at 30 m/s comes back off the barrier above at 1.4 m/s with 4 sub-steps of
+1/480 s, and at 3.2 with 16 of 1/1920 s. `step_all` takes a number of
+sub-steps of its own, which may be more than the world's.
+
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
 60 m/s. Two solids do not meet each other, nor does one meet itself.
