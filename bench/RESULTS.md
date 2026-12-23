@@ -5021,6 +5021,29 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids that meet each other (2026-12-23, #527)
+
+bench/soft.ae: 200 units of 2 x 2 x 7 cells of 0.5 m, 72 vertices each, stood
+flush in a row on a floor, steps of 1/120 s at 4 sub-steps on a PC busy with
+other work, ms a step, median of 5 runs (least to most):
+
+| `meets` | workers | all awake | all asleep |
+|---|---|---|---|
+| off | 1 | 41.3 (40.7 to 41.5) | 0.040 |
+| on | 1 | 118.0 (111.2 to 118.7) | 0.073 |
+| off | 8 | 6.7 (6.2 to 6.9) | 0.022 |
+| on | 8 | 22.5 (22.1 to 25.0) | 0.027 |
+
+Of a sub-step's 11.5 ms on one thread before it was split over the workers,
+2.6 went on finding 3,600 places where a vertex is at a face, and 8.6 on six
+rounds of conjugate gradients. With `meets` off nothing changed: the same
+places to the last digit printed, and the same time within the noise.
+
+Two blocks of 3 x 3 x 3 cells stacked sink 20.23 mm, one of 3 x 6 x 3 sinks
+20.22. A block on another on a slope of 0.4 by a friction of 0.5 settles by
+1.9 mm; it crept at 40 mm/s while each step forgot what the last one's
+friction held.
+
 ## A touch found deep in a solid let out by degrees (2026-12-23, #520)
 
 A corner first met 5 cm deep in a crumpled fold was taken out of it in one
