@@ -3188,7 +3188,8 @@ it at 170 to 440 vertices, and 8 times at 1,700 (58 ms a step on one worker,
 less than half of that on four), so leave it
 off where a cloth hangs free, and keep the mesh coarse where it does not.
 
-**What it does not do.** Two cloths do not meet each other. A recording of
+**What it does not do.** Two cloths do not meet each other ([soft
+solids](#soft-solids) can). A recording of
 the world does not hold them, though it does hold the forces they gave.
 
 **Reading it.** `place(k, i)`, `velocity(k, i)`, `mass(k, i)`,
@@ -3254,6 +3255,7 @@ vertices are the cells' corners, numbered along x, then y, then z.
 | `most` | 0.7 | the most strain it keeps: from there on it is dense, and as stiff as before |
 | `recovers` | 0 | s in which a dent is down to 1/e of itself; 0, it stays |
 | `keeps` | 0 | with `recovers`, the share of a dent at its deepest that stays all the same, 0 to 1 |
+| `meets` | false | it meets the others of its `step_all` that have it set too |
 | `thickness`, `friction`, `filter`, `sleep` | as a cloth's | |
 
 The cells need not be listed by hand: `soft.fill` finds those that a closed
@@ -3293,6 +3295,15 @@ def.young = 5.0e5
 def.gives = 3.0e4
 def.recovers = 10.0
 ```
+
+**Against each other.** Set `meets` on those that should: a barrier pushed
+into the next moves it, and one stands on another. They lie skin on skin, so
+make them flush. Only those of one `step_all` meet. One that is struck wakes
+those beside it that it moves, not the whole row, and those that lie at each
+other fall asleep together. Awake, a row of 200 that all touch costs about
+twice what it does without; asleep, next to nothing. Their vertices meet each
+other's faces; edge across edge is not looked for, so two sharp edges may
+cross by a part of a cell. Leave it off where they never touch.
 
 **Several together.** Step solids that one body may touch at once in one
 `step_all`: they are solved together, each with its share of the body. Two
@@ -3341,7 +3352,7 @@ normals 1.3 ms.
 
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
-60 m/s. Two solids do not meet each other, nor does one meet itself.
+60 m/s. No solid meets itself, nor a cloth.
 One turned wholly inside out can stay tangled. Up to eight bodies are solved
 for with a solid; with more on it at once, the others sink in a little.
 What it touches, and what is too small or too fast for it, is as for a

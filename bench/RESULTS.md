@@ -5021,6 +5021,37 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids that meet each other (2026-12-23, #527)
+
+bench/soft.ae: 200 units of 2 x 2 x 7 cells of 0.5 m, 72 vertices each, stood
+flush in a row on a floor, steps of 1/120 s at 4 sub-steps on a PC busy with
+other work, ms a step, median of 5 runs (least to most):
+
+| `meets` | workers | all awake | all asleep |
+|---|---|---|---|
+| off | 1 | 48.9 (47.7 to 52.0) | 0.047 |
+| on | 1 | 91.5 (90.1 to 98.1) | 0.090 |
+| on, every solve from nothing | 1 | 141.0 (137.7 to 152.1) | 0.097 |
+| off | 8 | 7.9 (7.3 to 8.6) | 0.025 |
+| on | 8 | 18.3 (17.8 to 20.1) | 0.030 |
+| on, every solve from nothing | 8 | 25.9 (24.4 to 28.0) | 0.030 |
+
+Of a sub-step's 11.5 ms on one thread before it was split over the workers,
+2.6 went on finding 3,600 places where a vertex is at a face, and 8.6 on six
+rounds of conjugate gradients. They begin from the last sub-step's forces now,
+which halves what meeting costs. With `meets` off nothing changed: the same
+places to the last digit printed, and the same time within the noise.
+
+Two blocks of 3 x 3 x 3 cells stacked sink 20.23 mm, one of 3 x 6 x 3 sinks
+20.22. A block on another on a slope of 0.4 by a friction of 0.5 settles by
+1.9 mm; it crept at 40 mm/s while each step forgot what the last one's
+friction held.
+
+Seven units held to a wall and struck by 700 kg, 96 speeds and angles from 6 to
+29.5 m/s at 4 and 16 sub-steps: all rows are asleep 6 s later. In 7 of them two
+vertices at a rim let go of each other and were caught again without end, until
+one that presses was held on a little past the rim.
+
 ## A touch found deep in a solid let out by degrees (2026-12-23, #520)
 
 A corner first met 5 cm deep in a crumpled fold was taken out of it in one

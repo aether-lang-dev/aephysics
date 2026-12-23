@@ -51,6 +51,8 @@ exports (
     particle_count, triangle_count, energy, is_awake, wake, sleep, Pushed, push_count, push, save_state, load_state, free_state
 )
 
+extern memset(block: ptr, value: int, size: int) -> ptr
+
 struct ClothDef {
     vertices: ptr           // Vec3[vertex_count]
     vertex_count: int
@@ -123,6 +125,8 @@ struct Cloth {
     ways: ptr               // Vec3[6 * joined * sums_count], how it goes with each motion of its bodies
     dense: ptr              // and what they are held by with it giving way
     joined: int             // how many bodies those are
+    meets_others: bool      // solids of a `step_all` that do so as well
+    box: AABB               // where it may come to in the step
     parts: float            // sub-steps of the last step
     solid: Cells            // what they are made of
     setting: float          // 1/s, how fast that changes at the most
@@ -131,6 +135,10 @@ struct Cloth {
     still: float            // s, how long it has been slower than that
     asleep: bool
     skipped: bool           // the last step, asleep
+    held: ptr               // Held[held_capacity]: where its vertices were at other solids
+    held_count: int
+    held_capacity: int
+    beside: bool            // another solid, in this step: they fall asleep together
     slept_gravity: Vec3     // what it fell asleep in
     slept_wind: Vec3
     slept_by: long
@@ -557,6 +565,7 @@ destroy(k: *Cloth) {
     basics.free_bytes(k.pairs, k.pair_capacity * sizeof(Pair))
     basics.free_bytes(k.old_meets, k.old_meet_capacity * sizeof(Meet))
     basics.free_bytes(k.meet_last, 4 * k.count)
+    basics.free_bytes(k.held, k.held_capacity * sizeof(Held))
     drop_sums(k)
     basics.free_bytes(k.cells, 32 * k.cell_count)
     basics.free_bytes(k.turns, k.cell_count * sizeof(Quat))
@@ -1692,6 +1701,7 @@ step_in(world: WorldId, k: *Cloth, wind: Vec3, dt: float, substeps: int) {
 
 // The cloth's own part of a step.
 go(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
+    k.beside = false
     k.skipped = k.asleep && sleeps_on(k, world, gravity, wind, dt)
     if k.skipped { return }
     find_touches(k, world, gravity, dt, dt / (substeps as float))
@@ -1746,7 +1756,7 @@ doze(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float) {
         i = i + 1
     }
     k.still = k.still + dt
-    if k.still < dynamics.TIME_TO_SLEEP { return }
+    if k.still < dynamics.TIME_TO_SLEEP || k.beside { return }
     _slept = lie(k, world, gravity, wind, dt)
 }
 
@@ -1938,9 +1948,11 @@ step_range(start: int, end: int, worker: int, context: ptr) {
     while i < end {
         if list[i] != null {
             k = list[i] as *Cloth
+            k.beside = false
             if is_solid(k) {
                 k.skipped = k.asleep && sleeps_on(k, all.world, all.gravity, all.wind, all.dt)
                 if k.skipped == false { find_touches(k, all.world, all.gravity, all.dt, all.dt / (all.substeps as float)) }
+                if k.meets_others { box_way(k, all.gravity, all.dt) }
             } else { go(k, all.world, all.gravity, all.wind, all.dt, all.substeps) }
         }
         i = i + 1
@@ -2686,7 +2698,7 @@ struct Mover {
 // The set's bodies, all of its solids' at once: what each solid holds them by
 // just adds up, so two on one body share its mass as they should, where each
 // by itself would stop it as if alone, twice over.
-solve_set(solids: ptr[], count: int, movers: Mover[], mover_count: int, h: float) {
+solve_set(all: *Set, solids: ptr[], count: int, movers: Mover[], mover_count: int, h: float) {
     n = 0
     i = 0
     while i < mover_count {
@@ -2745,6 +2757,19 @@ solve_set(solids: ptr[], count: int, movers: Mover[], mover_count: int, h: float
             dense[i * wide + i] = dense[i * wide + i] + 1.0
             i = i + 1
         }
+        if all.pair_count > 0 {
+            // Wanted again and again there.
+            all.n = n
+            all.inverse = basics.alloc(16 * n * n)
+            inverse = all.inverse as float[]
+            i = 0
+            while i < n {
+                memcpy(all.inverse + 16 * n * i, dense_block + 8 * wide * i, 8 * n)
+                inverse[2 * n * i + n + i] = 1.0
+                i = i + 1
+            }
+            eliminate(inverse, n, 2 * n)
+        }
         eliminate(dense, n, wide)
         i = 0
         while i < mover_count {
@@ -2758,6 +2783,10 @@ solve_set(solids: ptr[], count: int, movers: Mover[], mover_count: int, h: float
         }
         basics.free_bytes(dense_block, 8 * n * wide)
     }
+}
+
+// What each solid is told of how the set's bodies go in the sub-step.
+tell_movers(solids: ptr[], count: int, movers: Mover[], h: float) {
     s = 0
     while s < count {
         k = solids[s] as *Cloth
@@ -2839,10 +2868,18 @@ follow(k: *Cloth) {
         }
         p = p + 1
     }
+    drop_ways(k)
+}
+
+drop_ways(k: *Cloth) {
+    n = 6 * k.joined
+    if n == 0 { return }
+    size = k.sums_count * sizeof(Vec3)
     basics.free_lines(k.ways, n * size)
     basics.free_bytes(k.dense, 8 * n * (n + 1))
     k.ways = null
     k.dense = null
+    k.joined = 0
 }
 
 // --- solids in step -------------------------------------------------------------------------
@@ -2857,6 +2894,60 @@ struct Set {
     again: bool             // the touches to be found again first
     gravity: Vec3
     wind: Vec3
+    // Those that may meet each other in the step, and where they do.
+    pairs: ptr              // int[2 * pair_count], by their places in `solids`
+    pair_count: int
+    crosses: ptr            // Cross[cross_capacity]
+    cross_count: int
+    cross_capacity: int
+    // Of the rounds: each solid's crosses, `theirs` from `firsts` on, as 2 * the
+    // cross, + 1 where it has the triangle; how a push moves it and how all have.
+    theirs: ptr
+    firsts: ptr             // int[solids + 1]
+    loads: ptr              // ptr[solids]
+    sums: ptr
+    stride: float           // of the last round, not in `sums` yet
+    crew: ptr
+    // The bodies' system of the sub-step, n = 6 * the bodies in it: its inverse,
+    // and how a round moves them and all rounds do.
+    n: int
+    inverse: ptr            // float[n * 2 * n], in the second half of each row
+    goes: ptr               // float[n]
+    went: ptr               // float[n]
+}
+
+// A vertex of one solid at a triangle of another's skin.
+struct Held {
+    i: int
+    normal: Vec3            // out of the other
+    spared: float           // of its depth, m, as a touch's
+    pressed: float          // N
+    slid: float             // m/s
+    force: Vec3             // times h squared, where the next solve begins
+}
+
+struct Cross {
+    one: int                // its solid's place in the set
+    i: int
+    other: int              // and the triangle's
+    a: int
+    b: int
+    c: int
+    share: Vec3             // how the point it is over is made of those
+    normal: Vec3            // out of the other
+    friction: float
+    spared: float           // as a touch's
+    pressed: float          // N, in the sub-step before
+    slid: float             // m/s
+    // In the sub-step, times h squared where it is a force.
+    deep: float
+    slip: Vec3
+    behind: float           // 0, not pressing
+    beside: float
+    force: Vec3             // on the vertex
+    left: Vec3              // of the conjugate gradients
+    way: Vec3
+    gives: Vec3
 }
 
 // A sub-step up to where the bodies' motion is asked for.
@@ -3018,6 +3109,724 @@ meet_movers(solids: ptr[], count: int, movers: Mover[]) -> int {
     return n
 }
 
+// --- solids that meet ------------------------------------------------------------------------
+
+// The box all of it stays in for `dt` seconds.
+box_way(k: *Cloth, gravity: Vec3, dt: float) {
+    particles = k.particles as Particle[]
+    fall = math.length(gravity) * dt * dt
+    k.box = AABB { lower: particles[0].x, upper: particles[0].x }
+    i = 0
+    while i < k.count {
+        far = math.length(particles[i].v) * dt + fall + k.thickness
+        around = math.vec3(far, far, far)
+        k.box.lower = math.min_vec3(k.box.lower, math.sub(particles[i].x, around))
+        k.box.upper = math.max_vec3(k.box.upper, math.add(particles[i].x, around))
+        i = i + 1
+    }
+}
+
+may_meet(a: *Cloth, b: *Cloth) -> bool { return a.meets_others && b.meets_others && far_apart(a.box, b.box, 0.0) == false }
+
+pair_up(all: *Set, count: int) {
+    if count < 2 { return }
+    solids = all.solids as ptr[]
+    all.pairs = basics.alloc(4 * count * (count - 1))
+    pairs = all.pairs as int[]
+    a = 0
+    while a < count {
+        b = a + 1
+        while b < count {
+            if may_meet(solids[a] as *Cloth, solids[b] as *Cloth) {
+                pairs[2 * all.pair_count] = a
+                pairs[2 * all.pair_count + 1] = b
+                all.pair_count = all.pair_count + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+}
+
+// Whether the vertex pressed on a face that looks this way in the last sub-step.
+pressed_on(k: *Cloth, i: int, way: Vec3) -> bool {
+    was = k.held as Held[]
+    n = 0
+    while n < k.held_count {
+        if was[n].i == i && was[n].pressed > 0.0 && math.dot(was[n].normal, way) > 0.9 { return true }
+        n = n + 1
+    }
+    return false
+}
+
+// Where vertices of `one` are at the skin of `other`, or come to it in the
+// sub-step: each at the triangle nearest to it when that began, from outside
+// or by less than half a cell in it.
+cross_find(all: *Set, one: int, other: int, into: *List) {
+    solids = all.solids as ptr[]
+    k = solids[one] as *Cloth
+    m = solids[other] as *Cloth
+    particles = k.particles as Particle[]
+    theirs = m.particles as Particle[]
+    indices = m.indices as int[]
+    // They lie skin on skin, not `thickness` apart, or those made flush would
+    // push each other off. That far off they are looked for.
+    apart = k.thickness + m.thickness
+    // Of both, what is near the other.
+    box = AABB { lower: theirs[0].x, upper: theirs[0].x }
+    i = 0
+    while i < m.count {
+        box.lower = math.min_vec3(box.lower, math.min_vec3(theirs[i].x, theirs[i].before))
+        box.upper = math.max_vec3(box.upper, math.max_vec3(theirs[i].x, theirs[i].before))
+        i = i + 1
+    }
+    // Which way the skin looks at each vertex.
+    looks_block = basics.alloc(k.count * sizeof(Vec3))
+    looks = looks_block as Vec3[]
+    ours = k.indices as int[]
+    n = 0
+    while n < k.triangle_count {
+        q = particles[ours[3 * n]].before
+        face = math.cross(math.sub(particles[ours[3 * n + 1]].before, q), math.sub(particles[ours[3 * n + 2]].before, q))
+        c = 0
+        while c < 3 {
+            looks[ours[3 * n + c]] = math.add(looks[ours[3 * n + c]], face)
+            c = c + 1
+        }
+        n = n + 1
+    }
+    was = k.held as Held[]
+    from = 0
+    i = 0
+    while i < k.count {
+        p = &particles[i]
+        if far_apart(box, AABB { lower: math.min_vec3(p.x, p.before), upper: math.max_vec3(p.x, p.before) }, apart) {
+            i = i + 1
+            continue
+        }
+        best = 0 - 1
+        nearest = FAR
+        share = math.vec3_zero()
+        normal = math.vec3_zero()
+        n = 0
+        while n < m.triangle_count {
+            a = &theirs[indices[3 * n]]
+            b = &theirs[indices[3 * n + 1]]
+            d = &theirs[indices[3 * n + 2]]
+            u = math.sub(b.before, a.before)
+            v = math.sub(d.before, a.before)
+            away = math.sub(p.before, a.before)
+            flat = math.cross(u, v)
+            size = math.length(flat)
+            if size > 0.0 && math.dot(flat, looks[i]) < 0.0 {
+                flat = math.mul_sv(1.0 / size, flat)
+                off = math.dot(away, flat)
+                if math.abs_float(off) < nearest && off > 0.0 - 0.5 * m.cell_edge {
+                    s = shares_of(away, u, v)
+                    least = math.min_float(s.x, math.min_float(s.y, s.z))
+                    over = least >= 0.0 - RIM
+                    if over == false && least >= 0.0 - HOLDS { over = pressed_on(k, i, flat) }
+                    if over && math.dot(math.sub(p.x, blend(s, a.x, b.x, d.x)), flat) < apart {
+                        best = n
+                        nearest = math.abs_float(off)
+                        share = s
+                        normal = flat
+                    }
+                }
+            }
+            n = n + 1
+        }
+        if best >= 0 {
+            into.items, into.capacity = room(into.items, into.count, into.capacity, sizeof(Cross))
+            list = into.items as Cross[]
+            x = &list[into.count]
+            list[into.count] = Cross { one: one, i: i, other: other, a: indices[3 * best], b: indices[3 * best + 1], c: indices[3 * best + 2], share: share, normal: normal, friction: math.sqrt_float(k.friction * m.friction) }
+            into.count = into.count + 1
+            deep = 0.0 - math.dot(normal, math.sub(p.before, blend(share, theirs[x.a].before, theirs[x.b].before, theirs[x.c].before)))
+            x.spared = math.max_float(deep, 0.0)
+            // (Both lists are in the same order.)
+            n = 0
+            while n < k.held_count {
+                w = &was[(from + n) % k.held_count]
+                if w.i == i && math.dot(w.normal, normal) > 0.9 {
+                    x.spared = math.min_float(x.spared, w.spared)
+                    x.pressed = w.pressed
+                    x.slid = w.slid
+                    x.force = w.force
+                    from = (from + n + 1) % k.held_count
+                    n = k.held_count
+                }
+                n = n + 1
+            }
+            x.spared = math.max_float(x.spared - LETS_OUT * all.h, 0.0)
+        }
+        i = i + 1
+    }
+    basics.free_bytes(looks_block, k.count * sizeof(Vec3))
+}
+
+// Of pair n / 2, one at the other or the other at the one, each into its own list.
+struct Finding {
+    all: *Set
+    found: ptr              // List[2 * pairs]
+}
+
+find_range(start: int, end: int, worker: int, context: ptr) {
+    one = context as *Finding
+    pairs = one.all.pairs as int[]
+    found = one.found as List[]
+    n = start
+    while n < end {
+        cross_find(one.all, pairs[n], pairs[n ^ 1], &found[n])
+        n = n + 1
+    }
+}
+
+// All the crosses, in the pairs' order whoever found them.
+find_crosses(all: *Set) {
+    n = 2 * all.pair_count
+    found_block = basics.alloc(n * sizeof(List))
+    found = found_block as List[]
+    context = Finding { all: all, found: found_block }
+    if all.crew != null { parallel.parallel_for(all.crew as *Scheduler, find_range, n, 1, (&context) as ptr) } else { find_range(0, n, 0, (&context) as ptr) }
+    total = 0
+    i = 0
+    while i < n {
+        total = total + found[i].count
+        i = i + 1
+    }
+    if total > all.cross_capacity {
+        basics.free_bytes(all.crosses, all.cross_capacity * sizeof(Cross))
+        all.crosses = basics.alloc(total * sizeof(Cross))
+        all.cross_capacity = total
+    }
+    all.cross_count = total
+    at = 0
+    i = 0
+    while i < n {
+        if found[i].count > 0 { memcpy(all.crosses + at * sizeof(Cross), found[i].items, found[i].count * sizeof(Cross)) }
+        at = at + found[i].count
+        basics.free_bytes(found[i].items, found[i].capacity * sizeof(Cross))
+        i = i + 1
+    }
+    basics.free_bytes(found_block, n * sizeof(List))
+}
+
+// A vertex past a face's rim by this part of its size is over it yet, and one
+// that pressed by `HOLDS`. Two that stand flush on a floor have their lowest
+// edges in one line: a vertex a hair past the other's was let go there and
+// caught again, 1 mm deep, for ever. With as much for all, one well past the
+// rim and deep behind the face was pushed off it whenever it came so near.
+const RIM = 0.01
+
+// How the vertex moves against the triangle, by each solid's `rows`.
+cross_gone(x: *Cross, k: *Cloth, m: *Cloth, ours: Vec3[], theirs: Vec3[]) -> Vec3 {
+    row_of = k.sums_row as int[]
+    their_row = m.sums_row as int[]
+    sum = math.vec3_zero()
+    if row_of[x.i] >= 0 { sum = ours[row_of[x.i]] }
+    if their_row[x.a] >= 0 { sum = math.mul_sub(sum, x.share.x, theirs[their_row[x.a]]) }
+    if their_row[x.b] >= 0 { sum = math.mul_sub(sum, x.share.y, theirs[their_row[x.b]]) }
+    if their_row[x.c] >= 0 { sum = math.mul_sub(sum, x.share.z, theirs[their_row[x.c]]) }
+    return sum
+}
+
+// Its `way` as a push on the vertex, or from `under` off the triangle.
+cross_push(x: *Cross, k: *Cloth, rows: Vec3[], under: bool) {
+    row_of = k.sums_row as int[]
+    if under == false {
+        if row_of[x.i] >= 0 { rows[row_of[x.i]] = math.add(rows[row_of[x.i]], x.way) }
+        return
+    }
+    if row_of[x.a] >= 0 { rows[row_of[x.a]] = math.mul_sub(rows[row_of[x.a]], x.share.x, x.way) }
+    if row_of[x.b] >= 0 { rows[row_of[x.b]] = math.mul_sub(rows[row_of[x.b]], x.share.y, x.way) }
+    if row_of[x.c] >= 0 { rows[row_of[x.c]] = math.mul_sub(rows[row_of[x.c]], x.share.z, x.way) }
+}
+
+// What a cross does not bear by itself: nothing across where it does not rub.
+of_cross(x: *Cross, v: Vec3) -> Vec3 {
+    if x.beside > 0.0 { return v }
+    return math.mul_sv(math.dot(v, x.normal), x.normal)
+}
+
+// How much a cross gives under `force`.
+cross_give(x: *Cross, force: Vec3) -> Vec3 {
+    up = math.dot(force, x.normal)
+    sum = math.mul_sv(up / x.behind, x.normal)
+    if x.beside > 0.0 { sum = math.mul_add(sum, 1.0 / x.beside, math.mul_sub(force, up, x.normal)) }
+    return sum
+}
+
+// `x`, rows, by how the bodies go: `went`, as the set's system has them.
+go_along(k: *Cloth, x: Vec3[], went: ptr, movers: Mover[]) {
+    n = 6 * k.joined
+    if n == 0 { return }
+    partners = k.partners as Partner[]
+    size = k.sums_count * sizeof(Vec3)
+    p = 0
+    while p < k.partner_count {
+        b = &partners[p]
+        if b.joined >= 0 {
+            by = (went + 8 * movers[b.mover].column) as float[]
+            c = 0
+            while c < 6 {
+                rows = (k.ways + (6 * b.joined + c) * size) as Vec3[]
+                i = 0
+                while i < k.sums_count {
+                    x[i] = math.mul_add(x[i], by[c], rows[i])
+                    i = i + 1
+                }
+                c = c + 1
+            }
+        }
+        p = p + 1
+    }
+}
+
+// The crosses as springs between the solids, each of which is solved for by
+// its own factors: the forces are looked for by conjugate gradients, a solve of
+// each solid a round. Few rounds do, as what one cross moves another by is
+// less than what it moves itself by. What a push gives the one it takes from
+// the other, however many rounds there are.
+solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
+    solids = all.solids as ptr[]
+    h = all.h
+    find_crosses(all)
+    s = 0
+    while s < count {
+        (solids[s] as *Cloth).held_count = 0
+        s = s + 1
+    }
+    if all.cross_count == 0 {
+        drop_inverse(all)
+        return
+    }
+    // From where the bodies take each, which is kept to be taken farther.
+    if all.n > 0 {
+        all.goes = basics.alloc(8 * all.n)
+        all.went = basics.alloc(8 * all.n)
+        went = all.went as float[]
+        i = 0
+        while i < mover_count {
+            mover = &movers[i]
+            if mover.column >= 0 {
+                went[mover.column] = mover.went.x
+                went[mover.column + 1] = mover.went.y
+                went[mover.column + 2] = mover.went.z
+                went[mover.column + 3] = mover.went_turn.x
+                went[mover.column + 4] = mover.went_turn.y
+                went[mover.column + 5] = mover.went_turn.z
+            }
+            i = i + 1
+        }
+        s = 0
+        while s < count {
+            go_along(solids[s] as *Cloth, (solids[s] as *Cloth).pulls as Vec3[], all.went, movers)
+            s = s + 1
+        }
+        memset(all.went, 0, 8 * all.n)
+    }
+    list = all.crosses as Cross[]
+    // Two rows of each solid in a cross, or at a body: how a push moves it, and
+    // how all do.
+    loads_block = basics.alloc(8 * count)
+    loads = loads_block as ptr[]
+    sums_block = basics.alloc(8 * count)
+    sums = sums_block as ptr[]
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        k = solids[x.one] as *Cloth
+        m = solids[x.other] as *Cloth
+        if loads[x.one] == null {
+            loads[x.one] = basics.alloc_lines(k.sums_count * sizeof(Vec3))
+            sums[x.one] = basics.alloc(k.sums_count * sizeof(Vec3))
+        }
+        if loads[x.other] == null {
+            loads[x.other] = basics.alloc_lines(m.sums_count * sizeof(Vec3))
+            sums[x.other] = basics.alloc(m.sums_count * sizeof(Vec3))
+        }
+        ours = k.particles as Particle[]
+        theirs = m.particles as Particle[]
+        off = math.sub(ours[x.i].x, blend(x.share, theirs[x.a].x, theirs[x.b].x, theirs[x.c].x))
+        was = math.sub(ours[x.i].before, blend(x.share, theirs[x.a].before, theirs[x.b].before, theirs[x.c].before))
+        gone_by = cross_gone(x, k, m, k.pulls as Vec3[], m.pulls as Vec3[])
+        // As each would lie by itself.
+        x.deep = 0.0 - x.spared - math.dot(x.normal, math.add(off, gone_by))
+        slip = math.add(math.sub(off, was), gone_by)
+        x.slip = math.mul_sub(slip, math.dot(slip, x.normal), x.normal)
+        if x.deep > 0.0 || x.pressed > 0.0 { x.behind = math.min_float(k.hard, m.hard) * h * h }
+        i = i + 1
+    }
+    s = 0
+    while s < count {
+        if loads[s] == null && (solids[s] as *Cloth).joined > 0 {
+            loads[s] = basics.alloc_lines((solids[s] as *Cloth).sums_count * sizeof(Vec3))
+            sums[s] = basics.alloc((solids[s] as *Cloth).sums_count * sizeof(Vec3))
+        }
+        s = s + 1
+    }
+    // By solid, each in the list's order.
+    firsts_block = basics.alloc(4 * (count + 1))
+    firsts = firsts_block as int[]
+    theirs_block = basics.alloc(8 * all.cross_count)
+    theirs_of = theirs_block as int[]
+    i = 0
+    while i < all.cross_count {
+        firsts[list[i].one + 1] = firsts[list[i].one + 1] + 1
+        firsts[list[i].other + 1] = firsts[list[i].other + 1] + 1
+        i = i + 1
+    }
+    s = 0
+    while s < count {
+        firsts[s + 1] = firsts[s + 1] + firsts[s]
+        s = s + 1
+    }
+    i = all.cross_count - 1
+    while i >= 0 {
+        firsts[list[i].other + 1] = firsts[list[i].other + 1] - 1
+        theirs_of[firsts[list[i].other + 1]] = 2 * i + 1
+        firsts[list[i].one + 1] = firsts[list[i].one + 1] - 1
+        theirs_of[firsts[list[i].one + 1]] = 2 * i
+        i = i - 1
+    }
+    // (Now what is at s + 1 is where s begins.)
+    s = 0
+    while s < count {
+        firsts[s] = firsts[s + 1]
+        s = s + 1
+    }
+    firsts[count] = 2 * all.cross_count
+    all.firsts = firsts_block
+    all.theirs = theirs_block
+    all.loads = loads_block
+    all.sums = sums_block
+    tries = 0
+    again = true
+    while again && tries < TRIES {
+        cross_round(all, count, movers, mover_count)
+        again = false
+        i = 0
+        while i < all.cross_count {
+            x = &list[i]
+            if x.behind > 0.0 && math.dot(x.force, x.normal) < 0.0 {
+                x.behind = 0.0
+                again = true
+            } else if x.behind == 0.0 {
+                by = cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, sums[x.one] as Vec3[], sums[x.other] as Vec3[])
+                if x.deep - math.dot(x.normal, by) > 1.0e-9 {
+                    x.behind = math.min_float((solids[x.one] as *Cloth).hard, (solids[x.other] as *Cloth).hard) * h * h
+                    again = tries == 0
+                }
+            }
+            i = i + 1
+        }
+        tries = tries + 1
+    }
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        by = cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, sums[x.one] as Vec3[], sums[x.other] as Vec3[])
+        // For the next sub-step, of this step or the next one.
+        k = solids[x.one] as *Cloth
+        k.held, k.held_capacity = room(k.held, k.held_count, k.held_capacity, sizeof(Held))
+        kept = k.held as Held[]
+        kept[k.held_count] = Held { i: x.i, normal: x.normal, spared: x.spared, pressed: math.max_float(math.dot(x.force, x.normal), 0.0) / (h * h),
+                                    slid: math.length(math.add(x.slip, math.mul_sub(by, math.dot(by, x.normal), x.normal))) / h, force: x.force }
+        k.held_count = k.held_count + 1
+        i = i + 1
+    }
+    s = 0
+    while s < count {
+        if loads[s] != null {
+            k = solids[s] as *Cloth
+            pulls = k.pulls as Vec3[]
+            sum = sums[s] as Vec3[]
+            i = 0
+            while i < k.sums_count {
+                pulls[i] = math.add(pulls[i], sum[i])
+                i = i + 1
+            }
+            basics.free_lines(loads[s], k.sums_count * sizeof(Vec3))
+            basics.free_bytes(sums[s], k.sums_count * sizeof(Vec3))
+        }
+        drop_ways(solids[s] as *Cloth)
+        s = s + 1
+    }
+    if all.n > 0 {
+        went = all.went as float[]
+        i = 0
+        while i < mover_count {
+            mover = &movers[i]
+            if mover.column >= 0 {
+                mover.went = math.add(mover.went, math.vec3(went[mover.column], went[mover.column + 1], went[mover.column + 2]))
+                mover.went_turn = math.add(mover.went_turn, math.vec3(went[mover.column + 3], went[mover.column + 4], went[mover.column + 5]))
+            }
+            i = i + 1
+        }
+        basics.free_bytes(all.goes, 8 * all.n)
+        basics.free_bytes(all.went, 8 * all.n)
+    }
+    drop_inverse(all)
+    basics.free_bytes(firsts_block, 4 * (count + 1))
+    basics.free_bytes(theirs_block, 8 * all.cross_count)
+    basics.free_bytes(loads_block, 8 * count)
+    basics.free_bytes(sums_block, 8 * count)
+}
+
+drop_inverse(all: *Set) {
+    if all.n > 0 { basics.free_bytes(all.inverse, 16 * all.n * all.n) }
+    all.n = 0
+}
+
+// How the bodies go as the solids go by `loads`, which touch them: in
+// `all.goes`, and the solids taken along.
+take_bodies(all: *Set, count: int, movers: Mover[], mover_count: int) {
+    n = all.n
+    if n == 0 { return }
+    solids = all.solids as ptr[]
+    loads = all.loads as ptr[]
+    firsts = all.firsts as int[]
+    rows_block = basics.alloc(8 * n)
+    rows = rows_block as float[]
+    s = 0
+    while s < count {
+        k = solids[s] as *Cloth
+        if firsts[s + 1] > firsts[s] && k.joined > 0 {
+            partners = k.partners as Partner[]
+            touches = k.touches as Touch[]
+            i = 0
+            while i < k.touch_count {
+                t = &touches[i]
+                if t.behind > 0.0 && partners[t.partner].joined >= 0 {
+                    push = held_by(t, gone(k, t, loads[s] as Vec3[]))
+                    turn = math.cross(t.lever, push)
+                    at = movers[partners[t.partner].mover].column
+                    rows[at] = rows[at] + push.x
+                    rows[at + 1] = rows[at + 1] + push.y
+                    rows[at + 2] = rows[at + 2] + push.z
+                    rows[at + 3] = rows[at + 3] + turn.x
+                    rows[at + 4] = rows[at + 4] + turn.y
+                    rows[at + 5] = rows[at + 5] + turn.z
+                }
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+    i = 0
+    while i < mover_count {
+        m = &movers[i]
+        if m.column >= 0 {
+            at = m.column
+            push = math.mul_sv(m.inv_mass, math.vec3(rows[at], rows[at + 1], rows[at + 2]))
+            turn = math.mul_mv(m.inv_inertia, math.vec3(rows[at + 3], rows[at + 4], rows[at + 5]))
+            rows[at] = push.x
+            rows[at + 1] = push.y
+            rows[at + 2] = push.z
+            rows[at + 3] = turn.x
+            rows[at + 4] = turn.y
+            rows[at + 5] = turn.z
+        }
+        i = i + 1
+    }
+    inverse = all.inverse as float[]
+    goes = all.goes as float[]
+    i = 0
+    while i < n {
+        sum = 0.0
+        j = 0
+        while j < n {
+            sum = sum + inverse[2 * n * i + n + j] * rows[j]
+            j = j + 1
+        }
+        goes[i] = sum
+        i = i + 1
+    }
+    basics.free_bytes(rows_block, 8 * n)
+    s = 0
+    while s < count {
+        if loads[s] != null { go_along(solids[s] as *Cloth, loads[s] as Vec3[], all.goes, movers) }
+        s = s + 1
+    }
+}
+
+// How far each solid goes by the pushes on it, `way` of its crosses: into
+// `loads`, once what the last round had there is in `sums`.
+load_range(start: int, end: int, worker: int, context: ptr) {
+    all = context as *Set
+    solids = all.solids as ptr[]
+    loads = all.loads as ptr[]
+    sums = all.sums as ptr[]
+    firsts = all.firsts as int[]
+    theirs = all.theirs as int[]
+    list = all.crosses as Cross[]
+    s = start
+    while s < end {
+        if loads[s] != null {
+            k = solids[s] as *Cloth
+            load = loads[s] as Vec3[]
+            sum = sums[s] as Vec3[]
+            i = 0
+            while i < k.sums_count && all.stride != 0.0 {
+                sum[i] = math.mul_add(sum[i], all.stride, load[i])
+                i = i + 1
+            }
+            memset(loads[s], 0, k.sums_count * sizeof(Vec3))
+            n = firsts[s]
+            while n < firsts[s + 1] {
+                x = &list[theirs[n] / 2]
+                if x.behind > 0.0 { cross_push(x, k, load, theirs[n] % 2 == 1) }
+                n = n + 1
+            }
+            if firsts[s + 1] > firsts[s] { solve_sums(k, k.sums as *Fronts, loads[s]) }
+        }
+        s = s + 1
+    }
+}
+
+// What each cross gives by its `way`.
+gives_range(start: int, end: int, worker: int, context: ptr) {
+    all = context as *Set
+    solids = all.solids as ptr[]
+    loads = all.loads as ptr[]
+    list = all.crosses as Cross[]
+    i = start
+    while i < end {
+        x = &list[i]
+        if x.behind > 0.0 {
+            x.gives = of_cross(x, math.add(cross_give(x, x.way), cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, loads[x.one] as Vec3[], loads[x.other] as Vec3[])))
+        }
+        i = i + 1
+    }
+}
+
+const ONES = 64             // crosses at a time
+
+// What each cross gives, the solids and the bodies solved for, by its `way`.
+go_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
+    if all.crew != null { parallel.parallel_for(all.crew as *Scheduler, load_range, count, 1, all as ptr) } else { load_range(0, count, 0, all as ptr) }
+    take_bodies(all, count, movers, mover_count)
+    if all.crew != null && all.cross_count > ONES { parallel.parallel_for(all.crew as *Scheduler, gives_range, all.cross_count, ONES, all as ptr) } else { gives_range(0, all.cross_count, 0, all as ptr) }
+}
+
+// The forces of those that press, and in `sums` how far they move each solid.
+cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
+    solids = all.solids as ptr[]
+    loads = all.loads as ptr[]
+    sums = all.sums as ptr[]
+    list = all.crosses as Cross[]
+    h = all.h
+    s = 0
+    while s < count {
+        if sums[s] != null { memset(sums[s], 0, (solids[s] as *Cloth).sums_count * sizeof(Vec3)) }
+        s = s + 1
+    }
+    if all.n > 0 { memset(all.went, 0, 8 * all.n) }
+    size = 0.0
+    begun = 0.0
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        x.left = math.vec3_zero()
+        x.beside = 0.0
+        if x.behind == 0.0 { x.force = math.vec3_zero() } else {
+            if x.pressed > 0.0 {
+                may = x.friction * x.pressed * h
+                x.beside = x.behind
+                if may < x.behind * x.slid { x.beside = may / x.slid }
+            }
+            x.left = of_cross(x, math.sub(math.mul_sv(x.deep, x.normal), x.slip))
+            size = size + math.length_squared(x.left)
+            x.force = of_cross(x, x.force)
+            begun = begun + math.length_squared(x.force)
+        }
+        x.way = x.force
+        i = i + 1
+    }
+    all.stride = 0.0
+    left = size
+    if begun > 0.0 {
+        // From the last forces on: what rests is nearly solved by them.
+        go_round(all, count, movers, mover_count)
+        all.stride = 1.0
+        i = 0
+        while i < all.n {
+            went = all.went as float[]
+            goes = all.goes as float[]
+            went[i] = goes[i]
+            i = i + 1
+        }
+        left = 0.0
+        i = 0
+        while i < all.cross_count {
+            x = &list[i]
+            if x.behind > 0.0 {
+                x.left = math.sub(x.left, x.gives)
+                left = left + math.length_squared(x.left)
+            }
+            i = i + 1
+        }
+    }
+    i = 0
+    while i < all.cross_count {
+        list[i].way = list[i].left
+        i = i + 1
+    }
+    n = 0
+    while n < ROUNDS && left > ENOUGH * size {
+        go_round(all, count, movers, mover_count)
+        along = 0.0
+        i = 0
+        while i < all.cross_count {
+            x = &list[i]
+            if x.behind > 0.0 { along = along + math.dot(x.way, x.gives) }
+            i = i + 1
+        }
+        step = left / along
+        all.stride = step
+        i = 0
+        while i < all.n {
+            went = all.went as float[]
+            goes = all.goes as float[]
+            went[i] = went[i] + step * goes[i]
+            i = i + 1
+        }
+        next = 0.0
+        i = 0
+        while i < all.cross_count {
+            x = &list[i]
+            if x.behind > 0.0 {
+                x.force = math.mul_add(x.force, step, x.way)
+                x.left = math.mul_sub(x.left, step, x.gives)
+                next = next + math.length_squared(x.left)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < all.cross_count {
+            x = &list[i]
+            if x.behind > 0.0 { x.way = math.mul_add(x.left, next / left, x.way) }
+            i = i + 1
+        }
+        left = next
+        n = n + 1
+    }
+    s = 0
+    while s < count && all.stride != 0.0 {
+        if loads[s] != null {
+            load = loads[s] as Vec3[]
+            sum = sums[s] as Vec3[]
+            i = 0
+            while i < (solids[s] as *Cloth).sums_count {
+                sum[i] = math.mul_add(sum[i], all.stride, load[i])
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+}
+
 // Solids that bodies join, one after another in `solids`, all through a step;
 // by the workers, or where `crew` is null by this one.
 advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: float, substeps: int, crew: *Scheduler) {
@@ -3035,7 +3844,13 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
     movers = movers_block as Mover[]
     mover_count = meet_movers(solids, count, movers)
     h = dt / (substeps as float)
-    all = Set { solids: solids_block, h: h, late: 0.0, again: false, gravity: gravity, wind: wind }
+    all = Set { solids: solids_block, h: h, late: 0.0, again: false, gravity: gravity, wind: wind, crew: crew as ptr }
+    pair_up(&all, count)
+    s = 0
+    while s < count && all.pair_count == 0 {
+        (solids[s] as *Cloth).held_count = 0
+        s = s + 1
+    }
     s = 0
     while s < substeps {
         all.late = ((s + 1) as float) * h
@@ -3048,11 +3863,15 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
             i = i + 1
         }
         if crew != null { parallel.parallel_for(crew, lean_range, count, 1, (&all) as ptr) } else { lean_range(0, count, 0, (&all) as ptr) }
-        solve_set(solids, count, movers, mover_count, h)
+        solve_set(&all, solids, count, movers, mover_count, h)
+        if all.pair_count > 0 { solve_crosses(&all, count, movers, mover_count) }
+        tell_movers(solids, count, movers, h)
         if crew != null { parallel.parallel_for(crew, stand_range, count, 1, (&all) as ptr) } else { stand_range(0, count, 0, (&all) as ptr) }
         if count > 1 { agree(solids, count, movers, mover_count) }
         s = s + 1
     }
+    basics.free_bytes(all.pairs, 4 * count * (count - 1))
+    basics.free_bytes(all.crosses, all.cross_capacity * sizeof(Cross))
     // What the others of the set gave each body.
     if count > 1 {
         i = 0
@@ -3128,8 +3947,95 @@ after_range(start: int, end: int, worker: int, context: ptr) {
 
 // The solids of a list, their touches found: those that share a dynamic body
 // go through the sub-steps together, the others each by itself.
+// Whether it goes, or is about to be sent, faster than it would sleep at.
+goes_on(k: *Cloth) -> bool {
+    particles = k.particles as Particle[]
+    i = 0
+    while i < k.count {
+        if math.length_squared(particles[i].v) > k.sleep * k.sleep { return true }
+        i = i + 1
+    }
+    touches = k.touches as Touch[]
+    i = 0
+    while i < k.touch_count {
+        if touches[i].comes > k.sleep { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// A solid that goes wakes those asleep beside it: not those beside them, or a
+// car at one barrier would wake the whole row. They do when they go.
+rouse(all: *Together, count: int) {
+    list = all.cloths as ptr[]
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if is_solid(k) && k.meets_others && k.skipped == false && goes_on(k) {
+                j = 0
+                while j < count {
+                    if list[j] != null {
+                        m = list[j] as *Cloth
+                        // (`still` as below 0: woken here, and so not looked at in turn.)
+                        if is_solid(m) && m.skipped && may_meet(k, m) { m.still = 0.0 - 1.0 }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if is_solid(k) && k.skipped && k.still < 0.0 {
+                wake(k)
+                k.skipped = false
+                find_touches(k, all.world, all.gravity, all.dt, all.dt / (all.substeps as float))
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Those of a group that lie at each other fall asleep when all have been still
+// for long enough, or none: one left awake would have nothing to lean on.
+doze_together(all: *Together, solids: ptr[], group: int[], n: int) {
+    least_block = basics.alloc(8 * n)
+    least = least_block as float[]
+    i = 0
+    while i < n {
+        least[i] = FAR
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        group[i] = head_of(group, i)
+        least[group[i]] = math.min_float(least[group[i]], (solids[i] as *Cloth).still)
+        i = i + 1
+    }
+    way = 0
+    while way < 2 {
+        i = 0
+        while i < n {
+            k = solids[i] as *Cloth
+            if k.beside && least[group[i]] >= dynamics.TIME_TO_SLEEP {
+                if way == 0 {
+                    if lie(k, all.world, all.gravity, all.wind, all.dt) == false { least[group[i]] = 0.0 }
+                }
+            } else if k.beside && k.asleep { k.asleep = false }
+            i = i + 1
+        }
+        way = way + 1
+    }
+    basics.free_bytes(least_block, 8 * n)
+}
+
 step_solids(all: *Together, count: int, crew: *Scheduler) {
     list = all.cloths as ptr[]
+    rouse(all, count)
     n = 0
     bodies = 0
     i = 0
@@ -3149,6 +4055,8 @@ step_solids(all: *Together, count: int, crew: *Scheduler) {
     solids = solids_block as ptr[]
     first_block = basics.alloc(4 * n)
     first = first_block as int[]
+    group_block = basics.alloc(4 * n)       // over those that lie at each other alone
+    group = group_block as int[]
     size = 16
     while size < 2 * bodies { size = 2 * size }
     seen_block = basics.alloc(8 * size)
@@ -3161,6 +4069,7 @@ step_solids(all: *Together, count: int, crew: *Scheduler) {
             if is_solid(k) && k.skipped == false {
                 solids[n] = list[i]
                 first[n] = n
+                group[n] = n
                 partners = k.partners as Partner[]
                 p = 0
                 while p < k.partner_count {
@@ -3180,6 +4089,26 @@ step_solids(all: *Together, count: int, crew: *Scheduler) {
                 }
                 n = n + 1
             }
+        }
+        i = i + 1
+    }
+    met = false
+    i = 0
+    while i < n {
+        j = i + 1
+        while j < n && (solids[i] as *Cloth).meets_others {
+            if may_meet(solids[i] as *Cloth, solids[j] as *Cloth) {
+                a = head_of(first, i)
+                b = head_of(first, j)
+                first[math.max_int(a, b)] = math.min_int(a, b)
+                a = head_of(group, i)
+                b = head_of(group, j)
+                group[math.max_int(a, b)] = math.min_int(a, b)
+                (solids[i] as *Cloth).beside = true
+                (solids[j] as *Cloth).beside = true
+                met = true
+            }
+            j = j + 1
         }
         i = i + 1
     }
@@ -3237,8 +4166,10 @@ step_solids(all: *Together, count: int, crew: *Scheduler) {
         joined = Single { all: all, singles: sorted_block + 8 * alone }
         parallel.parallel_for(crew, after_range, n - alone, 1, (&joined) as ptr)
     }
+    if met { doze_together(all, solids, group, n) }
     basics.free_bytes(solids_block, 8 * n)
     basics.free_bytes(first_block, 4 * n)
+    basics.free_bytes(group_block, 4 * n)
     basics.free_bytes(seen_block, 8 * size)
     basics.free_bytes(sorted_block, 8 * n)
     basics.free_bytes(ends_block, 4 * n)
@@ -4990,7 +5921,7 @@ join_meets(k: *Cloth, f: *Fronts) {
 }
 
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 10
+const STATE_VERSION = 11
 
 struct State {
     magic: int
@@ -5002,6 +5933,7 @@ struct State {
     touch_count: int
     partner_count: int
     meet_count: int
+    held_count: int
     cell_count: int
     still: float
     asleep: bool
@@ -5013,7 +5945,7 @@ struct State {
 }
 
 state_size(s: *State) -> int {
-    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.cell_count * (sizeof(Quat) + 2 * sizeof(Matrix3))
+    return sizeof(State) + s.count * sizeof(Particle) + s.edge_count * sizeof(Edge) + s.tie_count * sizeof(Tie) + s.touch_count * sizeof(Touch) + s.partner_count * sizeof(Partner) + s.meet_count * sizeof(Meet) + s.held_count * sizeof(Held) + s.cell_count * (sizeof(Quat) + 2 * sizeof(Matrix3))
 }
 
 made_of(k: *Cloth) -> long {
@@ -5027,7 +5959,7 @@ made_of(k: *Cloth) -> long {
 // bears, itself too. Free them with `free_state`.
 save_state(k: *Cloth) -> (ptr, int) {
     head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: k.count, triangle_count: k.triangle_count, edge_count: k.edge_count,
-                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, cell_count: k.cell_count,
+                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, held_count: k.held_count, cell_count: k.cell_count,
                    still: k.still, asleep: k.asleep, slept_gravity: k.slept_gravity, slept_wind: k.slept_wind, slept_by: k.slept_by, made: made_of(k), sum: 0 }
     size = state_size(&head)
     data = basics.alloc(size)
@@ -5038,6 +5970,7 @@ save_state(k: *Cloth) -> (ptr, int) {
     at = put(data, at, k.touches, k.touch_count * sizeof(Touch))
     at = put(data, at, k.partners, k.partner_count * sizeof(Partner))
     at = put(data, at, k.meets, k.meet_count * sizeof(Meet))
+    at = put(data, at, k.held, k.held_count * sizeof(Held))
     at = put(data, at, k.turns, k.cell_count * sizeof(Quat))
     at = put(data, at, k.sets, 2 * k.cell_count * sizeof(Matrix3))
     memcpy(data, (&head) as ptr, sizeof(State))
@@ -5069,7 +6002,7 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
     s = data as *State
     if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
     if s.count != k.count || s.triangle_count != k.triangle_count || s.edge_count != k.edge_count || s.cell_count != k.cell_count { return false }
-    if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.meet_count < 0 || s.meet_count > size || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
+    if s.tie_count < 0 || s.touch_count < 0 || s.partner_count < 0 || s.meet_count < 0 || s.held_count < 0 || s.held_count > size || s.meet_count > size || s.tie_count > size || s.touch_count > size || s.partner_count > size { return false }
     if s.tie_count > k.count || state_size(s) != size || s.made != made_of(k) { return false }
     if sum_of(data, size) != s.sum { return false }
     k.still = s.still
@@ -5107,6 +6040,11 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
         link_meets(k)
     }
     at = at + s.meet_count * sizeof(Meet)
+    basics.free_bytes(k.held, k.held_capacity * sizeof(Held))
+    k.held_count = s.held_count
+    k.held_capacity = s.held_count
+    k.held = taken(data, at, s.held_count * sizeof(Held))
+    at = at + s.held_count * sizeof(Held)
     if k.cell_count > 0 {
         memcpy(k.turns, data + at, k.cell_count * sizeof(Quat))
         memcpy(k.sets, data + at + k.cell_count * sizeof(Quat), 2 * k.cell_count * sizeof(Matrix3))
