@@ -5021,6 +5021,12 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## A mesh carried by a solid (2026-12-23, #515)
+
+`soft.carry`, 50,000 points in 11 x 3 x 3 cells, one thread, the least of 40
+calls on a busy PC: 325 us for the points, 1,307 us with their normals.
+`soft.bind` takes 640 us, once.
+
 ## Touches found again within a step (2026-12-23, #515)
 
 A car of 600 kg with a rounded nose at 30 m/s and 25 degrees along five loose
