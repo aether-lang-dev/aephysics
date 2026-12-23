@@ -5033,7 +5033,7 @@ found anew each time, it is 7.1 to 7.4:
 | 4 | 7.6 | **7.3** |
 | 8 | 19.6 | **7.3** |
 | 16 | 7.5 | **7.2** |
-| 32 | 25.0 | **7.6** |
+| 32 | 25.0 | **6.7** |
 
 The seam between blocks that light plates join, the middle one struck at
 10 m/s, opens by at most, mm:
