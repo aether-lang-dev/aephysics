@@ -5076,6 +5076,23 @@ Blocks whose held backs lie in each other from the beginning
 | two in a row | both awake, 3.8 m/s | asleep |
 | three in a row | all awake, 1.2 m/s | asleep |
 
+The 200 stood awake at their places on a circuit's own ground, a gravel bed 10 mm
+over the lawn in one mesh, 1 to 4 s later, two builds side by side, one run:
+
+| | before | now |
+|---|---|---|
+| awake | 53 | 0 |
+| us a step | 10,100 to 10,900 | 18 to 22 |
+
+A block of 0.5 m on two such floors, its fastest vertex past the first 2 s,
+against the floors, mm/s (tests/test_soft.ae):
+
+| floors | before | now |
+|---|---|---|
+| at rest | 210 | under 2 |
+| going up at 2 m/s | 271 | under 2 |
+| going along at 3 m/s | 285 | under 2 |
+
 ## Cloths sewn to each other, and what lifts a sheet (2026-12-24, #540, #543, #541)
 
 tests/test_sheets.ae, panels of 1 m and 0.5 kg/m2 with 13 vertices a side, 4
