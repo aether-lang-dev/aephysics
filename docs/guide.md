@@ -53,7 +53,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.character` | a character controller: a capsule that walks, climbs steps, rides platforms and pushes |
 | `aephysics.cloth` | cloth: flags, nets, covers and sheets that hang from bodies and rest on them |
 | `aephysics.soft` | soft solids: cushions, foam blocks, anything of cube cells |
-| `aephysics.grains` | gravel, sand, shingle: thousands of small balls that heap |
+| `aephysics.grains` | gravel, sand, shingle: thousands of small balls that heap; and liquids, that flow and float things |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -3481,6 +3481,8 @@ floor wedges grains under its edge, as a real one does. Let it end lower.
 | `rolling` | 0.1 | the lever rolling is held back by, of the radius, as a real grain's flats and corners do: one alone stays on a slope up to this much. At 0 there is no heap on a flat floor |
 | `sleep` | 0.02 | m/s; those slower than this for half a second sleep. 0 is never |
 | `filter` | all | which of a world's shapes they meet |
+| `liquid` | false | drops of a liquid, not grains: see [below](#liquids) |
+| `viscosity` | 0 | of a liquid, m2/s |
 
 **Ids.** They are 0 to `count - 1`. `add` gives the next. `remove(g, id)` gives
 the last one's grain the id that is free, so a list of your own beside them
@@ -3530,6 +3532,51 @@ The scheduler may be the one a world steps with, but not while it does.
 2.4 ms as they pour; 40,000 four times that. A ball of 270 kg thrown through
 10,000 on a floor of triangles takes 3.0 ms
 ([times](../bench/RESULTS.md#grains-2026-12-24-551)).
+
+### Liquids
+
+With `grains.liquid_def()` the same calls make a liquid: water in a tank, a dam
+that breaks, a crate that floats.
+
+```aether
+def = grains.liquid_def()
+def.radius = 0.05                          // drops 0.1 m apart: 1,000 to a cubic metre
+water = grains.create(&def)
+grains.add(water, at, math.vec3_zero())    // each, 2 * radius from the next
+while running {
+    grains.step_in(world, water, 1.0 / 60.0, 4)
+    physics_world.step(world, 1.0 / 60.0, 4)
+}
+```
+
+Put them in `2 * radius` apart in rows, and they are as dense as `density` from
+the first step on. Ids, planes, sleep and saving are as for grains. What differs:
+
+| field | `liquid_def` | |
+|---|---|---|
+| `radius` | 0.05 | m, half of how far apart they lie; a drop is a cube of its share, not a ball |
+| `density` | 1000 | kg/m3, of the liquid |
+| `viscosity` | 0.002 | m2/s. Water's is 0.000001, which drops of centimetres cannot show; this much calms them. 0.01 is honey, 0.1 creeps |
+| `sleep` | 0.05 | m/s |
+
+`friction` and `rolling` do nothing in one: it slides along walls.
+
+How true it is, by [its test](testing.md):
+
+- 60 layers deep it is as dense at the bottom as at the top within 3%, and still.
+- Bodies float as deep as Archimedes says, to half a drop, and sleep there. So a
+  body should be five drops wide or more, and a gap it is to flow through four.
+- A dam's front runs out 7% faster than in Martin and Moyce's experiment, whose
+  floor had friction.
+- What it gives to a body it loses itself, to one part in a million.
+
+Not in it: surface tension, so a splash falls apart into drops; two liquids, or a
+liquid and grains, that meet; cloths and soft solids; and a surface to draw,
+which is the renderer's to make from the places.
+
+A drop costs two to three times what a grain does
+([times](../bench/RESULTS.md#liquids-2026-12-24-551)), as each has some 18 others
+about it to a grain's 6.
 
 ## Snapshots, recording and replay
 

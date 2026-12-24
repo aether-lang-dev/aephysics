@@ -5721,3 +5721,27 @@ median of 3:
 | 257 x 257 | 0.015 | 0.050 | 2.9 |
 | 1025 x 1025 | 0.015 | 0.90 | 47 |
 | 2049 x 2049 | 0.014 | 3.4 | 178 |
+
+## Liquids (2026-12-24, #551)
+
+bench/liquid.ae: 10 cm drops at 1/60 s and 4 sub-steps, kept awake. The dam is a
+block 22 x 21 x 22 let go in a tank three times as long, its first 2 s; at rest
+is the same block in a tank of its size, steps 300 to 360. An i7-13700K with
+other work on it; ms a step, the median and range of 3 runs:
+
+| drops | pairs | | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 10,164 | 116,000 | dam | 20.5 (20.3 to 22.5) | 11.6 (11.5 to 12.3) | 7.9 (7.3 to 8.7) | 5.1 (5.0 to 5.3) |
+| | | at rest | 14.0 (13.8 to 14.2) | 8.7 (8.3 to 10.4) | 5.3 (4.9 to 6.3) | 3.9 (3.6 to 4.0) |
+| 40,656 | 476,000 | dam | | | | 23.7 (23.6 to 25.5) |
+| | | at rest | | | | 15.4 (14.9 to 15.7) |
+
+Two crates that fall into 10,164 drops in a pool of static boxes, `grains.step_in`
+over 3 s: 20.0 (19.5 to 24.4) on 1 worker, 5.3 (5.1 to 6.8) on 8. Asleep a step
+takes under 0.01 us; 10,164 were, 30 s after they were let go.
+
+In a splash the neighbours of all are looked for in every sub-step, 40% of the
+time. Four candidates are now tried at once and none guessed at, and a link's
+sums are done four floats at a time. Grains gained by the first too, on the same
+bin, 5 runs of each build in turn: 2.03 to 1.89 ms on 8 workers, 8.22 to 7.39 on
+one.
