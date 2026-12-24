@@ -5130,9 +5130,9 @@ soft block beside (`test_stood_on` in tests/test_sheets.ae). Drops from 0.33 to
 |---|---|---|
 | 4 sub-steps | 40 of 54 | 5 of 54 |
 | 4 sub-steps, from below 1 m | 29 of 36 | 0 of 36 |
-| 8 sub-steps | not measured | 12 of 54 |
+| 8 sub-steps | 35 of 54 | 12 of 54 |
 
-What is left is at a sewn corner in the nine traced (#549).
+What is left is the seam's doing (#549, below).
 
 ms a step over the first second, pinned to one core, best of 3 taken in turn. Before,
 the sheets were through each other in all seven:
@@ -5150,6 +5150,33 @@ the sheets were through each other in all seven:
 So 1.3 to 1.7 times the time: contacts are solved again as hard as they bear. Sheets
 that meet with nothing on them (bench/soft.ae) move the same and took -4% to +5%,
 which is the noise of these runs.
+
+## A seam that holds sheets off each other (2026-12-24, #549)
+
+What held a vertex 10 mm off another sheet gave its force back on that sheet's
+surface, without the turn of the 10 mm lever. So it made energy: two sheets of 1 m,
+sewn round the rim, and a post of 5 kg let go together with no air and no floor, the
+most the sheets move against free fall within 1 s, mJ (tests/test_sheets.ae):
+
+| sub-steps | before | now |
+|---|---|---|
+| 4 | 252 | 22 |
+| 8 | 508 | 23 |
+
+In long drops a corner fluttered until it folded under, and its flaps crossed. Drops
+that end with an edge of one sheet through the other:
+
+| | before #545 | with #545 | now |
+|---|---|---|---|
+| 4 sub-steps | 40 of 54 | 5 of 54 | 0 of 54 |
+| 8 sub-steps | 35 of 54 | 12 of 54 | 0 of 54 |
+
+And none of 780 closer together (0.33 to 1.35 m by 0.02 m, posts of 2, 5 and 20 kg;
+4 and 8 sub-steps with air and without, and 8 without the lid).
+
+What it costs: the seven drops above take 0.95 to 1.18 times as long (best of 4, in
+turn). Rows of barriers and a block of 729 vertices, 36 runs each in turn: the best
+of each within 0.5%.
 
 ## Soft solids sewn together (2026-12-23, #536)
 
