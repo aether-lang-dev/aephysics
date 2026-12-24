@@ -5021,6 +5021,42 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Cloths on each other (2026-12-24, #537)
+
+bench/soft.ae: two sheets of 1.2 m and 0.5 kg/m2, one 5 cm over the other, fall on
+a floor. Steps of 1/60 s at 4 sub-steps, never asleep, ms a step, median of 3 runs;
+landing is the first 24 steps, at rest the next 24. Without `meets` the two lie in
+the same place:
+
+| vertices | off, landing | at rest | on, 1 worker, landing | at rest | 4 workers, landing | at rest |
+|---|---|---|---|---|---|---|
+| 169 and 196 | 0.94 | 1.03 | 7.18 | 9.08 | 5.71 | 7.49 |
+| 1,681 and 1,764 | 18.0 | 19.6 | 150 | 185 | 87.1 | 121 |
+
+They rest 9.999 mm apart of 10. It is dear, and four workers give little (#541).
+
+Eased by one sheet's factor alone, as a sheet on a solid is, 21,274 of 25,647 solves
+were not done and the sheets were 48 mm through each other. So those that hold each
+other are one matrix, factored with their contacts in it. How far contacts may give
+way is by what they bear, up to 2% of the gap. Where all but a sliver of a contact is
+held, that made it harder and harder: one vertex free among held ones was thrown at
+32 m/s, 100 mm off. Now such a contact gives way itself (at most 1.5 m/s and 23 mm).
+
+What is near is found in a tree over each mesh at rest, its boxes fitted anew each
+sub-step. Trees made anew each time cost a sheet of 169 vertices on a block 28%.
+Against main, on one pinned core, best of 5 runs taken in turn, ms a step:
+
+| scene | main | now |
+|---|---|---|
+| sheet of 169 vertices on a block | 1.445 | 1.454 |
+| sheet of 1,681 | 36.4 | 34.0 |
+| block of 144 vertices that meets itself | 0.789 | 0.692 |
+| block of 729 vertices that meets itself | 14.1 | 13.1 |
+| block of 729 vertices, hanging | 9.69 | 9.41 |
+
+A row of 200 flush blocks takes 78.0 against 73.4 on one worker and 22.3 against 20.8
+on eight (median of 3, not pinned).
+
 ## Soft solids sewn together (2026-12-23, #536)
 
 Five barriers of 99 cells in a row, scraped by a car of 600 kg at 30 m/s and 25
