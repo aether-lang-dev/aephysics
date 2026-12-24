@@ -5057,6 +5057,32 @@ Against main, on one pinned core, best of 5 runs taken in turn, ms a step:
 A row of 200 flush blocks takes 78.0 against 73.4 on one worker and 22.3 against 20.8
 on eight (median of 3, not pinned).
 
+## Cloths sewn to each other, and what lifts a sheet (2026-12-24, #540, #543, #541)
+
+tests/test_sheets.ae, panels of 1 m and 0.5 kg/m2 with 13 vertices a side, 4
+sub-steps. Before: `sew` let through for two cloths, without the rest.
+
+| | before | now |
+|---|---|---|
+| hung under another by an edge, both meet: the seam opens | 9.6 mm | 0.001 mm |
+| and bears, of 5 N | 5,531 N | 4.99 N |
+| three at one seam: the fastest vertex | 21.2 m/s | 2.8 m/s |
+| a box of six dropped 0.3 m: the seams open | 26.7 mm | 0.08 mm |
+| two sewn 10 mm over each other, dropped 0.5 m: the least between them | 2.9 mm | 9.9 mm |
+
+What it costs, with 160 vertices sewn of two sheets of 1,681: 0.6 ms a step to list
+what is near a seam, and about 1 ms each time the contacts are looked for (13.3 to
+14.5 ms). Going through all of the seam for each contact took 36 ms.
+
+A touch let go in the sub-step another cloth lifts its sheet (#543) costs nothing
+that can be measured: bench/soft.ae's cloths, pinned, best of 4, went -5% to +4%.
+For soft solids it bought nothing (five sewn along a wall that a car scrapes opened
+0.6 mm for 0.5) and took up to 2.6 times as long, so it is for sheets alone.
+
+The joint matrix of two large sheets is filled by the crew (#541): a step with 4
+workers takes 8% less for 1,681 on 1,764 vertices and 13% less for 169 on 196, with 8
+workers 12% less for the large pair, with one worker the same.
+
 ## Soft solids sewn together (2026-12-23, #536)
 
 Five barriers of 99 cells in a row, scraped by a car of 600 kg at 30 m/s and 25

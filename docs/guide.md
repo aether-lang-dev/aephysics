@@ -3330,9 +3330,16 @@ costs about 1.1 ms a step more than on the floor, one of 1,681 about 30.
 point of the skin of `b`, as far off it as it is now: units into a row, a cover
 onto a seat. They need no `meets` for it, only one `step_all`, and sleep and wake
 as one. `unsew` lets go, `seam_force` is what it pulls with, and past
-`set_seam_strength` it breaks. Sew only what is close. Two cloths, or a cloth with
-`apart`, cannot be sewn (#540). What is sewn has to be sewn alike before
-`load_state`.
+`set_seam_strength` it breaks. Sew only what is close. What is sewn has to be
+sewn alike before `load_state`.
+
+Two cloths are sewn edge on edge, panels to a tent, a sack or a box: put the edges
+in the same place and sew each vertex of the finer one to the other. With `meets`
+they push each other off everywhere but beside the seam, where they are neighbours
+as parts of one cloth are, also three or more sewn at one place. Vertices of the
+edge that are left out of the seam may go a few mm through the other there. Sheets
+that lie on each other, as the two of a pillowcase, begin `thickness` apart: in the
+same place neither is on a side of the other.
 
 ```aether
 cloth.sew(next, i, unit)                 // false for what cannot be
