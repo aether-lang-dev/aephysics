@@ -3317,7 +3317,9 @@ into the next moves it, and one stands on another. They lie skin on skin, so
 make them flush. Only those of one `step_all` meet. One that is struck wakes
 those beside it that it moves, not the whole row, and those that lie at each
 other fall asleep together. Awake, a row of 200 that all touch costs about
-twice what it does without; asleep, next to nothing. Their vertices meet each
+twice what it does without; asleep, next to nothing. Flush, but never in each
+other: those that begin in each other are pushed apart and stay dented, and held
+vertices that begin in another stay there, for no push moves them. Their vertices meet each
 other's faces, and their outer edges each other: those between two faces that
 stand out, not the seams of a flat side. Leave it off where they never touch.
 

@@ -5057,6 +5057,25 @@ Against main, on one pinned core, best of 5 runs taken in turn, ms a step:
 A row of 200 flush blocks takes 78.0 against 73.4 on one worker and 22.3 against 20.8
 on eight (median of 3, not pinned).
 
+## Soft solids at rest: asleep, and held in each other (2026-12-24, #546)
+
+200 blocks of 2 x 2 x 7 cells with `meets` as they stand round a circuit, each
+with its back held, all asleep, us a step of the 200, the median of 70 steps in
+three runs, not pinned:
+
+| | before | now |
+|---|---|---|
+| all asleep | 111, 122, 117 | 31, 32, 31 |
+
+Blocks whose held backs lie in each other from the beginning
+(tests/test_soft.ae: 100 mm, 1 MPa, giving at 60 kPa, 480 sub-steps a second),
+2 s later:
+
+| | before | now |
+|---|---|---|
+| two in a row | both awake, 3.8 m/s | asleep |
+| three in a row | all awake, 1.2 m/s | asleep |
+
 ## Cloths sewn to each other, and what lifts a sheet (2026-12-24, #540, #543, #541)
 
 tests/test_sheets.ae, panels of 1 m and 0.5 kg/m2 with 13 vertices a side, 4
