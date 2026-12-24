@@ -3312,9 +3312,22 @@ lies on a foam block `thickness` off it and hangs down its sides, and a held
 sheet catches a block, from either side of it. A sheet of 169 vertices on a block
 costs about 1.1 ms a step more than on the floor, one of 1,681 about 30.
 
+**Sewn together.** `cloth.sew(a, i, b)` holds vertex `i` of `a` to the nearest
+point of the skin of `b`, as far off it as it is now: units into a row, a cover
+onto a seat. They need no `meets` for it, only one `step_all`, and sleep and wake
+as one. `unsew` lets go, `seam_force` is what it pulls with, and past
+`set_seam_strength` it breaks. Sew only what is close. Two cloths, or a cloth with
+`apart`, cannot be sewn (#537). What is sewn has to be sewn alike before
+`load_state`.
+
+```aether
+cloth.sew(next, i, unit)                 // false for what cannot be
+cloth.set_seam_strength(next, i, 5000.0) // N; 0, as at first, never breaks
+```
+
 **Several together.** Step solids that one body may touch at once in one
 `step_all`: they are solved together, each with its share of the body. Two
-`step_in` calls each stop it as if alone. To join neighbours, tie the ends of
+`step_in` calls each stop it as if alone. To join neighbours, sew them, or tie the ends of
 both to a light body between them, a plate of 20 kg for units of a ton. Give
 its shape `filter.mask_bits` of 0, so that it meets nothing: a plate that a car
 jams against a wall throws the car off. The seam gives by up to 3 cm in a blow
@@ -3372,7 +3385,7 @@ loads as a sum of `hit.impulse` over some 10 ms, not from one step.
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
 60 m/s. Two cloths go through each other, and a cloth with `apart` through a solid
-(#537). Nothing is tied to a solid but bodies (#536).
+(#537).
 One turned wholly inside out can stay tangled. Up to eight bodies are solved
 for with a solid; with more on it at once, the others sink in a little.
 What it touches, and what is too small or too fast for it, is as for a

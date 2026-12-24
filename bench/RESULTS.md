@@ -5021,6 +5021,22 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Soft solids sewn together (2026-12-23, #536)
+
+Five barriers of 99 cells in a row, scraped by a car of 600 kg at 30 m/s and 25
+degrees, the first half second. Neighbours apart, joined by a plate of 20 kg in
+a gap of 0.1 m, or flush and sewn by 16 vertices. Steps of 1/60 s at 4 sub-steps,
+us a step, median of 3 runs:
+
+| | ends apart at the most | 1 worker | slowest step | 4 workers |
+|---|---|---|---|---|
+| apart | 454 mm | 2,501 | 3,643 | |
+| plates | 100.1 mm (100 at rest) | 7,652 | 9,095 | 2,625 |
+| sewn | **0.5 mm** (0 at rest) | 8,244 | 12,028 | 3,326 |
+
+Seams need no plate and no gap, and cost 8% more than plates on one worker and
+27% on four.
+
 ## A cloth on a soft solid (2026-12-23, #535)
 
 A block of 0.6 m, 27 cells and 21.6 kg, let go at 10 m/s into a sheet of 1.2 m
