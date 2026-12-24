@@ -54,6 +54,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.cloth` | cloth: flags, nets, covers and sheets that hang from bodies and rest on them |
 | `aephysics.soft` | soft solids: cushions, foam blocks, anything of cube cells |
 | `aephysics.grains` | gravel, sand, shingle: thousands of small balls that heap; and liquids, that flow and float things |
+| `aephysics.surface` | a liquid's surface, as a mesh to draw |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -3576,13 +3577,37 @@ How true it is, by [its test](testing.md):
 - What it gives to a body it loses itself, to one part in a million.
 
 Not in it: surface tension, so a splash falls apart into drops; two liquids, or a
-liquid and grains, that meet; cloths and soft solids; and a surface to draw,
-which is the renderer's to make from the places.
+liquid and grains, that meet; cloths and soft solids.
 
 A drop costs about three times what a grain does
 ([times](../bench/RESULTS.md#liquids-2026-12-24-551)), as each has some 34 others
 about it to a grain's 6. One that has been stirred takes 10 to 50 s to fall
 asleep.
+
+#### A liquid's surface
+
+`aephysics.surface` makes the mesh a renderer draws a liquid by:
+
+```aether
+skin = surface.create()                    // once
+surface.of_liquid(skin, water, 0.0, crew)  // each frame it is drawn; crew as for grains.step, or null
+at = surface.vertices(skin)                // Vec3[skin.vertex_count]
+out = surface.normals(skin)                // Vec3f[skin.vertex_count], unit, out of the liquid
+three = surface.indices(skin)              // int[3 * skin.triangle_count], counter-clockwise from outside
+surface.destroy(skin)
+```
+
+The arrays are the surface's own and stay until its next build. The third argument is
+the mesh's cell in m, 0 for a drop's radius; half of it makes four times the triangles
+of the same shape. `surface.build(skin, points, count, spacing, cell, crew)` does the
+same for any points that lie about `spacing` apart.
+
+The mesh is closed, still water is flat in it to a fifth of a drop's spacing, and a
+drop alone is a small ball. It holds about 5% less than its drops do, as edges and
+corners come out round, and may reach half a spacing into a wall. What it costs goes
+by the drops, not by the room they lie in, and its bits do not depend on the number of
+workers. It is only to be looked at: nothing is simulated by it.
+[tools/picture.ae](../tools/picture.ae) draws water by it, bent light and all.
 
 ## Snapshots, recording and replay
 

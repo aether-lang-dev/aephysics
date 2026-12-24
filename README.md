@@ -128,19 +128,19 @@ and runs each of them.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/water.webp" alt="A dam of 21,870 drops breaks and carries nine crates against a wall"></td>
+    <td width="50%"><img src="docs/images/water.webp" alt="A block of water collapses, curls over and carries nine crates against a wall"></td>
     <td width="50%"><img src="docs/images/stairs.webp" alt="Forty-two ragdolls fall down a flight of stairs"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Liquids.</b> A dam of 21,870 drops breaks onto nine crates.</sub></td>
+    <td align="center"><sub><b>Liquids.</b> A dam of 237,600 drops breaks onto nine crates.</sub></td>
     <td align="center"><sub><b>Ragdolls.</b> 42 figures with a person's joint ranges.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/images/gravel.webp" alt="A heavy ball ploughs into a heap of gravel"></td>
-    <td width="50%"><img src="docs/images/cloth.webp" alt="A red sheet lies in folds over a ball and a box"></td>
+    <td width="50%"><img src="docs/images/gravel.webp" alt="A column of gravel falls to a heap and a steel ball drops into it"></td>
+    <td width="50%"><img src="docs/images/cloth.webp" alt="A red sheet falls in folds over a ball and a box"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Grains.</b> A column of gravel, fallen to a heap, meets a steel ball.</sub></td>
+    <td align="center"><sub><b>Grains.</b> A column of gravel falls to a heap, and a steel ball into it.</sub></td>
     <td align="center"><sub><b>Cloth.</b> A sheet of 8,100 vertices over a ball and a box.</sub></td>
   </tr>
 </table>
@@ -156,7 +156,7 @@ and runs each of them.
 | **[Ragdolls](docs/guide.md#ragdolls)** and **[characters](docs/guide.md#character-controller)** | an anatomical figure with pose drives; a capsule controller for steps, slopes and moving platforms |
 | **[Cloth](docs/guide.md#cloth)** | tears off its ties, is sewn, folds on itself, takes the wind; its stretch is the material's, not the mesh's |
 | **[Soft solids](docs/guide.md#soft-solids)** | cushions, rubber and foam that bear loads as their stiffness says, and can keep a dent |
-| **[Grains](docs/guide.md#grains)** and **[liquids](docs/guide.md#liquids)** | gravel and sand that heap; water that finds its level and floats things |
+| **[Grains](docs/guide.md#grains)** and **[liquids](docs/guide.md#liquids)** | gravel and sand that heap; water that finds its level and floats things, with a [surface to draw](docs/guide.md#a-liquids-surface) |
 | **[Queries](docs/guide.md#queries)** | ray and shape casts, overlaps and penetration depth, from any thread between steps |
 | **[Events and callbacks](docs/guide.md#events)** | contacts, hits, sensors, contact forces, breaking joints; [contacts you can change](docs/guide.md#contact-modification) before they are solved |
 | **[State](docs/guide.md#snapshots-recording-and-replay)** | snapshots that resume bit for bit; recording and replay with seeking; double-precision positions for worlds thousands of kilometres wide |
@@ -218,7 +218,7 @@ What each test holds the engine to is listed in [testing.md](docs/testing.md).
 - It runs on the CPU only. PhysX's particles on a GPU reach counts this will not.
 - Results are the same across machines, not across versions of the engine. A change
   that alters them says so and renews the golden trace.
-- A liquid has no surface to draw, no surface tension, and does not mix with grains
+- A liquid has no surface tension, and does not mix with grains
   ([#552](https://github.com/aether-lang-dev/aephysics/issues/552)). It slows what
   moves through it too much
   ([#553](https://github.com/aether-lang-dev/aephysics/issues/553)).
