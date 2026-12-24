@@ -3094,7 +3094,7 @@ their defaults:
 | `friction` | 0.5 | against a shape, the root of its product with the shape's |
 | `filter` | all | the `QueryFilter` of what it meets |
 | `apart` | 0 | m, how far apart its own layers stay; 0 is a cloth that passes through itself |
-| `meets` | false | it meets the [soft solids](#soft-solids) of its `step_all` that have it set too; not with `apart` |
+| `meets` | false | it meets the other cloths and the [soft solids](#soft-solids) of its `step_all` that have it set too |
 | `sleep` | 0.05 | m/s, slower than this everywhere for half a second it falls asleep; 0 never |
 
 On a triangle of area `A` in a flow of speed `v` that meets it at an angle
@@ -3177,9 +3177,7 @@ bits. The mesh and settings are not in the bytes. `load_state` returns false
 and changes nothing for bytes that are damaged or of another mesh.
 
 **Against itself.** With `apart` set, its layers meet: it folds, lies in a
-heap, and one part slides on another by `friction`. Several sheets that
-should meet each other go into one cloth, as separate parts of its mesh.
-Parts within twice `apart` of each other in the mesh as given count as
+heap, and one part slides on another by `friction`. Parts within twice `apart` of each other in the mesh as given count as
 neighbours and never push each other, so lay layers out farther apart than
 that, and keep `apart` below half a cell. 1 to 2 cm suits cells of 5 to 10.
 A layer thrown at 50 m/s stays on its side. Pressed layers can keep a vertex
@@ -3189,8 +3187,24 @@ it at 170 to 440 vertices, and 8 times at 1,700 (58 ms a step on one worker,
 less than half of that on four), so leave it
 off where a cloth hangs free, and keep the mesh coarse where it does not.
 
-**What it does not do.** Two cloths do not meet each other ([soft
-solids](#soft-solids) can). A recording of
+**Against each other.** Set `meets` on cloths that should, and step them in one
+`step_all`: one lies on the other, slides on it by the root of their frictions'
+product, and is caught by it. They stay the larger `thickness` of the two apart.
+`apart` is only for a cloth's own layers, and goes with it: a folded cover can lie
+on another. One thrown at 120 m/s with cells of 10 cm stays on its side; at 200 it
+goes through. Those that lie at each other fall asleep together, and wake when what
+they lay on is destroyed or left out of the list. It costs: two sheets of 170 to 200
+vertices take some 8 ms a step awake on one worker where they take 1 without, and
+two of 1,700 some 185 where they take 20 (#541); asleep, next to nothing. Two sheets
+both held, and drawn into each other harder than they can be kept apart, may be left
+with edges through each other.
+
+```aether
+list = [flag as ptr, cover as ptr]       // both made with def.meets = true
+cloth.step_all(world, (&list) as ptr, 2, wind, dt, 4)
+```
+
+**What it does not do.** A recording of
 the world does not hold them, though it does hold the forces they gave.
 
 **Reading it.** `place(k, i)`, `velocity(k, i)`, `mass(k, i)`,
@@ -3317,7 +3331,7 @@ point of the skin of `b`, as far off it as it is now: units into a row, a cover
 onto a seat. They need no `meets` for it, only one `step_all`, and sleep and wake
 as one. `unsew` lets go, `seam_force` is what it pulls with, and past
 `set_seam_strength` it breaks. Sew only what is close. Two cloths, or a cloth with
-`apart`, cannot be sewn (#537). What is sewn has to be sewn alike before
+`apart`, cannot be sewn (#540). What is sewn has to be sewn alike before
 `load_state`.
 
 ```aether
@@ -3384,9 +3398,7 @@ loads as a sum of `hit.impulse` over some 10 ms, not from one step.
 
 **What it does not do.** A blow far beyond what it can take presses it flat:
 the barrier above is all but gone between the car and the wall behind it at
-60 m/s. Two cloths go through each other, and a cloth with `apart` through a solid
-(#537).
-One turned wholly inside out can stay tangled. Up to eight bodies are solved
+60 m/s. One turned wholly inside out can stay tangled. Up to eight bodies are solved
 for with a solid; with more on it at once, the others sink in a little.
 What it touches, and what is too small or too fast for it, is as for a
 [cloth](#cloth).

@@ -77,7 +77,7 @@ struct ClothDef {
     // itself. Parts within twice that at rest do not meet.
     apart: float
     // Whether it meets the soft solids of a `step_all` that do so too, `thickness`
-    // off them: not yet one with `apart`, nor another cloth.
+    // off them, and the other cloths that do.
     meets: bool
     // Slower than this everywhere for half a second, m/s, it falls asleep; 0
     // for one that never does.
@@ -142,8 +142,14 @@ struct Cloth {
     held: ptr               // Held[held_capacity]: where its vertices were at other solids
     held_count: int
     held_capacity: int
+    held_first: ptr         // int[held_wide], while they are looked for: 1 + the first of those whose key ends alike
+    held_next: ptr          // int[held_count]: and the next, or 0
+    held_wide: int
+    strays: float           // m, how far from where it falls to the sub-step's solve took it
     rims: ptr               // Rim[rim_count]: its skin's outer edges, once it has met another
     rim_count: int
+    face_tree: Grove        // over its triangles and over those edges, at rest
+    rim_tree: Grove
     beside: bool            // another solid, in this step: they fall asleep together
     slept_gravity: Vec3     // what it fell asleep in
     slept_wind: Vec3
@@ -186,6 +192,9 @@ struct Cloth {
     sewer_capacity: int
     among: ptr              // the list it is stepped in, while it is
     turn: int               // and its place among the solids of that, or of its set
+    listed: int             // its place in the list itself
+    listed_of: int          // among how many
+    slept_beside: int       // how many it fell asleep at; below 0 till they are counted
     tied_to: ptr            // int[count]: the index1 of the body each is tied to, or 0
     // The step before's, to go on from: each particle's first, or -1.
     old_touches: ptr        // Touch[old_capacity]
@@ -442,6 +451,7 @@ create(d: *ClothDef) -> *Cloth {
     k.filter = d.filter
     k.apart = d.apart
     k.meets_others = d.meets
+    k.listed = 0 - 1
     k.sleep = d.sleep
     k.particles = basics.alloc_lines(k.count * sizeof(Particle))
     k.rest = basics.alloc(k.count * sizeof(Vec3))
@@ -518,6 +528,15 @@ create(d: *ClothDef) -> *Cloth {
         i = i + 1
     }
     if k.apart > 0.0 { plant(k) }
+    // From the first on: one that a state was loaded into was not held by what
+    // it lay on for a sub-step when this waited for its first touch.
+    edges = k.edges as Edge[]
+    e = 0
+    while e < k.edge_count {
+        k.hard = math.max_float(k.hard, HARD * edges[e].stiffness)
+        e = e + 1
+    }
+    k.hard = math.max_float(k.hard, HARD * k.young * k.cell_edge)
     return k
 }
 
@@ -599,6 +618,8 @@ destroy(k: *Cloth) {
     basics.free_bytes(k.meet_last, 4 * k.count)
     basics.free_bytes(k.held, k.held_capacity * sizeof(Held))
     basics.free_bytes(k.rims, k.rim_count * sizeof(Rim))
+    drop_grove(&k.face_tree)
+    drop_grove(&k.rim_tree)
     drop_sums(k)
     basics.free_bytes(k.cells, 32 * k.cell_count)
     basics.free_bytes(k.turns, k.cell_count * sizeof(Quat))
@@ -1049,13 +1070,6 @@ keep_touches(k: *Cloth) {
     k.touch_capacity = capacity
     if k.old_first == null {
         k.old_first = basics.alloc(4 * (k.count + k.triangle_count))
-        edges = k.edges as Edge[]
-        e = 0
-        while e < k.edge_count {
-            k.hard = math.max_float(k.hard, HARD * edges[e].stiffness)
-            e = e + 1
-        }
-        k.hard = math.max_float(k.hard, HARD * k.young * k.cell_edge)
     }
     first = k.old_first as int[]
     old = k.old_touches as Touch[]
@@ -1861,6 +1875,8 @@ step_in(world: WorldId, k: *Cloth, wind: Vec3, dt: float, substeps: int) {
 // The cloth's own part of a step.
 go(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     k.beside = false
+    // It fell asleep at others, and is by itself.
+    if k.asleep && k.slept_beside > 0 { wake(k) }
     k.skipped = k.asleep && sleeps_on(k, world, gravity, wind, dt)
     if k.skipped { return }
     find_touches(k, world, gravity, dt, dt / (substeps as float))
@@ -1938,6 +1954,7 @@ lie(k: *Cloth, world: WorldId, gravity: Vec3, wind: Vec3, dt: float) -> bool {
         i = i + 1
     }
     k.asleep = true
+    k.slept_beside = 0 - 1
     k.slept_gravity = gravity
     k.slept_wind = wind
     k.slept_by = by
@@ -2078,6 +2095,117 @@ struct Together {
     substeps: int
 }
 
+// The box it stays in as it lies.
+at_rest_box(k: *Cloth) { box_way(k, math.vec3_zero(), 0.0) }
+
+count_beside(list: ptr[], count: int, k: *Cloth) -> int {
+    n = 0
+    i = 0
+    while i < count {
+        if list[i] != null && list[i] != k as ptr && may_meet(k, list[i] as *Cloth) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// One is gone from the list: those asleep at fewer than they fell asleep at
+// wake, or a sheet would hang in the air where the one under it was.
+miss(list: ptr[], count: int) {
+    i = 0
+    while i < count {
+        if list[i] != null && (list[i] as *Cloth).meets_others { at_rest_box(list[i] as *Cloth) }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if k.asleep && k.meets_others && k.slept_beside != 0 && (k.slept_beside < 0 || count_beside(list, count, k) < k.slept_beside) { wake(k) }
+        }
+        i = i + 1
+    }
+}
+
+// How many each that fell asleep in this step did so at.
+count_asleep(list: ptr[], count: int) {
+    some = false
+    i = 0
+    while i < count {
+        if list[i] != null && (list[i] as *Cloth).asleep && (list[i] as *Cloth).slept_beside < 0 { some = true }
+        i = i + 1
+    }
+    if some == false { return }
+    i = 0
+    while i < count {
+        if list[i] != null && (list[i] as *Cloth).meets_others { at_rest_box(list[i] as *Cloth) }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        if list[i] != null && (list[i] as *Cloth).asleep && (list[i] as *Cloth).slept_beside < 0 { (list[i] as *Cloth).slept_beside = count_beside(list, count, list[i] as *Cloth) }
+        i = i + 1
+    }
+}
+
+// Each cloth's place in the list, by which another remembers that it was at it:
+// where one changed, what they remember goes with it.
+list_all(list: ptr[], count: int) {
+    same = true
+    most = 0
+    alive = 0
+    known = 0
+    i = 0
+    while i < count {
+        if list[i] != null {
+            alive = alive + 1
+            if (list[i] as *Cloth).listed >= 0 { known = known + 1 }
+        }
+        i = i + 1
+    }
+    left = false
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if k.listed >= 0 && k.listed_of > known { left = true }
+            k.listed_of = alive
+            if k.listed != i { same = false }
+            most = math.max_int(most, k.listed + 1)
+        }
+        i = i + 1
+    }
+    if left { miss(list, count) }
+    if same { return }
+    // The place now, + 1, of the one that was at each.
+    now_block = basics.alloc(4 * math.max_int(most, 1))
+    now = now_block as int[]
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            if k.listed >= 0 { now[k.listed] = i + 1 }
+            k.listed = i
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        if list[i] != null {
+            k = list[i] as *Cloth
+            held = k.held as Held[]
+            n = 0
+            while n < k.held_count {
+                was = held[n].at
+                held[n].at = 0 - 1
+                if was >= 0 && was < most { held[n].at = now[was] - 1 }
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    basics.free_bytes(now_block, 4 * math.max_int(most, 1))
+}
+
 // `count` cloths, cloths[i] a *Cloth or null and none twice, each as `step_in`
 // steps it but over the world's workers. Only what each finds and does to
 // itself goes side by side; the bodies get their pushes after, in the cloths'
@@ -2093,6 +2221,7 @@ step_all(world: WorldId, cloths: @keep ptr, count: int, wind: Vec3, dt: float, s
     }
     all = Together { cloths: cloths, world: world, gravity: physics_world.get_gravity(world), wind: wind, dt: dt, substeps: substeps }
     w = dynamics.world_at(world.index1 - 1)
+    list_all(cloths as ptr[], count)
     caller = dynamics.enter_world(w)
     parallel.parallel_for(w.scheduler as *Scheduler, step_range, count, 1, (&all) as ptr)
     step_solids(&all, count, w.scheduler as *Scheduler)
@@ -2113,6 +2242,7 @@ step_all(world: WorldId, cloths: @keep ptr, count: int, wind: Vec3, dt: float, s
         }
         i = i + 1
     }
+    count_asleep(list, count)
 }
 
 step_range(start: int, end: int, worker: int, context: ptr) {
@@ -2379,7 +2509,7 @@ step(k: *Cloth, gravity: Vec3, wind: Vec3, dt: float, substeps: int) {
     k.push_number = 0
     leave_all(k)
     wake(k)
-    if in_sets(k) && k.meets_itself {
+    if in_sets(k) && is_folded(k) {
         one_block = k as ptr
         advance_set((&one_block) as ptr, 1, gravity, wind, dt, substeps, null)
         return
@@ -3189,7 +3319,18 @@ drop_ways(k: *Cloth) {
 // Cells, or a sheet that meets those, and no layers of its own that meet. A
 // solid's bodies are solved for with it; a sheet's as on any other, but for one
 // a solid of its set is at too.
-in_sets(k: *Cloth) -> bool { return (k.cell_count > 0 || k.meets_others || k.seam_count > 0 || k.sewer_count > 0) && k.apart <= 0.0 }
+in_sets(k: *Cloth) -> bool {
+    if k.cell_count > 0 { return k.apart <= 0.0 }
+    return k.meets_others || k.seam_count > 0 || k.sewer_count > 0
+}
+
+// Whether a sheet that nothing is near to is stepped as one that meets nothing:
+// it knows its own layers, and by what `advance` does for these a heap of 1,229
+// vertices took 40 ms a step where it took a set of one 400.
+by_itself(k: *Cloth) -> bool { return k.cell_count == 0 && k.apart > 0.0 && k.seam_count == 0 && k.sewer_count == 0 }
+
+// Whether its own parts are at each other in its set.
+is_folded(k: *Cloth) -> bool { return k.meets_itself || (k.cell_count == 0 && k.apart > 0.0) }
 
 struct Set {
     solids: ptr             // ptr[], those that bodies join, set after set
@@ -3202,6 +3343,8 @@ struct Set {
     pairs: ptr              // int[2 * pair_count], by their places in `solids`
     pair_count: int
     seam_count: int         // of all in it, to others in it
+    skins: ptr              // Skin[solids], while they are looked for
+    finds: int              // how often they were found again in the sub-step
     crosses: ptr            // Cross[cross_capacity]
     cross_count: int
     cross_capacity: int
@@ -3217,6 +3360,16 @@ struct Set {
     yields: ptr             // ptr[solids], float[count] each, or null for none
     answers: ptr            // ptr[solids]: how `eased` moves each sheet, Vec3 by rows
     part: float             // of the last round's way in this one's; below 0, all is solved for
+    // The sheets that lie at each other, with what holds them there, as one
+    // matrix: for as long as it has a place for all of their crosses.
+    joint: ptr              // *Fronts
+    joint_rows: int
+    joint_order: ptr        // int[joint_rows]
+    joint_row: ptr          // int[joint_rows]: by a sheet's first and its own row
+    joint_first: ptr        // int[solids], or -1 for one not in it
+    joint_places: ptr       // int[2 * (rows + edges)]: each sheet's rows, then its edges
+    joint_place_count: int
+    joint_answer: ptr       // Vec3[joint_rows]
     crew: ptr
     // The bodies' system of the sub-step, n = 6 * the bodies in it: its inverse,
     // and how a round moves them and all rounds do.
@@ -3229,6 +3382,7 @@ struct Set {
 // A vertex of one solid at a triangle of another's skin, or an edge at an edge.
 struct Held {
     i: int                  // a `Cross`'s key
+    at: int                 // which other, by its place in the list
     part: float             // and its part of the way along the edge
     normal: Vec3            // out of the other
     spared: float           // of its depth, m, as a touch's
@@ -3268,6 +3422,9 @@ struct Cross {
     rubs: float
     way: Vec3
     gives: Vec3
+    // Between sheets, from try to try: how far it has gone, and by what force.
+    went: Vec3
+    bore: Vec3
 }
 
 // A sub-step up to where the bodies' motion is asked for.
@@ -3447,20 +3604,28 @@ box_way(k: *Cloth, gravity: Vec3, dt: float) {
 }
 
 may_meet(a: *Cloth, b: *Cloth) -> bool {
-    return a.meets_others && b.meets_others && (a.cell_count > 0 || b.cell_count > 0) && far_apart(a.box, b.box, 0.0) == false
+    return a.meets_others && b.meets_others && far_apart(a.box, b.box, 0.0) == false
 }
 
 // How far apart two stay: two solids lie skin on skin, or those made flush would
 // push each other off, and a sheet as far off as it does from a shape.
 gap_of(k: *Cloth, m: *Cloth) -> float {
+    if k.cell_count == 0 && k as ptr == m as ptr { return k.apart }
+    if k.cell_count == 0 && m.cell_count == 0 { return math.max_float(k.thickness, m.thickness) }
     if k.cell_count == 0 { return k.thickness }
     if m.cell_count == 0 { return m.thickness }
     return 0.0
 }
 
+// And how near they are looked for.
+reach_of(k: *Cloth, m: *Cloth) -> float {
+    if k.cell_count == 0 && k as ptr == m as ptr { return 2.0 * k.apart }
+    return k.thickness + m.thickness
+}
+
 pair_up(all: *Set, count: int) {
     solids = all.solids as ptr[]
-    if count == 1 && (solids[0] as *Cloth).meets_itself == false { return }
+    if count == 1 && is_folded(solids[0] as *Cloth) == false { return }
     all.pairs = basics.alloc(4 * count * (count + 1))
     pairs = all.pairs as int[]
     a = 0
@@ -3482,7 +3647,7 @@ pair_up(all: *Set, count: int) {
     a = 0
     while a < count {
         // One with itself is a pair of the same twice.
-        if (solids[a] as *Cloth).meets_itself {
+        if is_folded(solids[a] as *Cloth) {
             if (solids[a] as *Cloth).rims == null { find_rims(solids[a] as *Cloth) }
             pairs[2 * all.pair_count] = a
             pairs[2 * all.pair_count + 1] = a
@@ -3501,13 +3666,150 @@ pair_up(all: *Set, count: int) {
     }
 }
 
-// Whether the vertex pressed on a face that looks this way in the last sub-step.
-pressed_on(k: *Cloth, i: int, way: Vec3) -> bool {
+// Whether what is `off` a sheet, up along `way`, belongs on the other side of
+// it. Held a gap off it, it is on the side where it is. Only where it is all but
+// in the sheet does the side it pressed on count: one between two layers did on
+// both, and by that alone was taken through the floor it lay on by what lay on it.
+is_behind(k: *Cloth, m: *Cloth, key: int, way: Vec3, off: float, gap: float) -> bool {
+    if math.abs_float(off) < 0.25 * gap {
+        up = pressed_on(k, m, key, way)
+        if up != pressed_on(k, m, key, math.neg(way)) { return up == false }
+    }
+    return off < 0.0
+}
+
+// Boxes in a tree of halves (`grow`), so that those near a box are soon found:
+// trying each vertex and edge of a sheet at all of another's was 25 million
+// pairs a sub-step for two of 1,681 vertices.
+struct Grove {
+    nodes: ptr              // Node[2 * count - 1]
+    leaves: ptr             // int[count], which box each is
+    count: int
+}
+
+// A tree of things by where their middles, `count` of them, are at rest.
+grove_of(middles: Vec3[], count: int) -> Grove {
+    b = Grove { nodes: null, leaves: null, count: count }
+    if count == 0 { return b }
+    b.nodes = basics.alloc((2 * count - 1) * sizeof(Node))
+    b.leaves = basics.alloc(4 * count)
+    leaves = b.leaves as int[]
+    i = 0
+    while i < count {
+        leaves[i] = i
+        i = i + 1
+    }
+    grow(b.nodes, leaves, middles, 0, 0, count)
+    return b
+}
+
+// The same tree over the boxes as they are now, its leaves lent: what is near
+// at rest mostly stays so, and to sort them anew each time was a quarter of a
+// step for a sheet of 169 vertices on a block.
+fit_grove(shape: Grove, boxes: AABB[]) -> Grove {
+    b = Grove { nodes: null, leaves: shape.leaves, count: shape.count }
+    if b.count == 0 { return b }
+    b.nodes = basics.alloc((2 * b.count - 1) * sizeof(Node))
+    nodes = b.nodes as Node[]
+    was = shape.nodes as Node[]
+    leaves = b.leaves as int[]
+    // Those under each come after it.
+    i = 2 * b.count - 2
+    while i >= 0 {
+        nodes[i].first = was[i].first
+        nodes[i].count = was[i].count
+        if was[i].count == 1 {
+            box = &boxes[leaves[was[i].first]]
+            nodes[i].lower = box.lower
+            nodes[i].upper = box.upper
+        } else {
+            two = i + 2 * nodes[i + 1].count
+            nodes[i].lower = math.min_vec3(nodes[i + 1].lower, nodes[two].lower)
+            nodes[i].upper = math.max_vec3(nodes[i + 1].upper, nodes[two].upper)
+        }
+        i = i - 1
+    }
+    return b
+}
+
+drop_nodes(b: *Grove) {
+    if b.count > 0 { basics.free_bytes(b.nodes, (2 * b.count - 1) * sizeof(Node)) }
+}
+
+drop_grove(b: *Grove) {
+    drop_nodes(b)
+    if b.count > 0 { basics.free_bytes(b.leaves, 4 * b.count) }
+}
+
+// Those not `far_apart` from `box`, into `found`, int[count].
+near_grove(b: *Grove, box: AABB, far: float, found: int[]) -> int {
+    nodes = b.nodes as Node[]
+    leaves = b.leaves as int[]
+    count = 0
+    at = 0
+    end = 2 * b.count - 1
+    while at < end {
+        one = &nodes[at]
+        if far_apart(AABB { lower: one.lower, upper: one.upper }, box, far) {
+            at = at + 2 * one.count - 1
+            continue
+        }
+        if one.count == 1 {
+            // In the list's order: of two as near the first is taken.
+            which = leaves[one.first]
+            j = count - 1
+            while j >= 0 && found[j] > which {
+                found[j + 1] = found[j]
+                j = j - 1
+            }
+            found[j + 1] = which
+            count = count + 1
+        }
+        at = at + 1
+    }
+    return count
+}
+
+// What a cloth remembers by its key: there are as many as crosses, and to go
+// over them all for each that is looked at was most of a step.
+key_held(k: *Cloth) {
+    wide = 16
+    while wide < k.held_count { wide = 2 * wide }
+    k.held_wide = wide
+    k.held_first = basics.alloc(4 * wide)
+    k.held_next = basics.alloc(4 * math.max_int(k.held_count, 1))
+    first = k.held_first as int[]
+    next = k.held_next as int[]
     was = k.held as Held[]
-    n = 0
-    while n < k.held_count {
-        if was[n].i == i && was[n].pressed > 0.0 && math.dot(was[n].normal, way) > 0.9 { return true }
-        n = n + 1
+    // From the last, so that they come in their order.
+    n = k.held_count - 1
+    while n >= 0 {
+        at = was[n].i & (wide - 1)
+        next[n] = first[at]
+        first[at] = n + 1
+        n = n - 1
+    }
+}
+
+drop_keys(k: *Cloth) {
+    basics.free_bytes(k.held_first, 4 * k.held_wide)
+    basics.free_bytes(k.held_next, 4 * math.max_int(k.held_count, 1))
+    k.held_first = null
+    k.held_next = null
+}
+
+first_held(k: *Cloth, key: int) -> int { return (k.held_first as int[])[key & (k.held_wide - 1)] - 1 }
+
+next_held(k: *Cloth, n: int) -> int { return (k.held_next as int[])[n] - 1 }
+
+// Whether the vertex pressed on a face of `m` that looks this way in the last
+// sub-step.
+pressed_on(k: *Cloth, m: *Cloth, i: int, way: Vec3) -> bool {
+    was = k.held as Held[]
+    n = first_held(k, i)
+    while n >= 0 {
+        if was[n].i == i && was[n].at == m.listed && was[n].pressed > 0.0 && math.dot(was[n].normal, way) > 0.9 { return true }
+        n = next_held(k, n)
     }
     return false
 }
@@ -3519,7 +3821,7 @@ pressed_on(k: *Cloth, i: int, way: Vec3) -> bool {
 // crushed flat has its far side less than half a cell off. A sheet has two
 // sides: any of its vertices may be at a solid's, and a solid's is on the side
 // of the sheet that its own skin looks away from, from there only as well.
-cross_find(all: *Set, one: int, other: int, into: *List) {
+cross_find(all: *Set, one: int, other: int, from: int, to: int, into: *List) {
     solids = all.solids as ptr[]
     k = solids[one] as *Cloth
     m = solids[other] as *Cloth
@@ -3527,169 +3829,127 @@ cross_find(all: *Set, one: int, other: int, into: *List) {
     theirs = m.particles as Particle[]
     indices = m.indices as int[]
     // That far off they are looked for.
-    apart = k.thickness + m.thickness
+    apart = reach_of(k, m)
     gap = gap_of(k, m)
     sheet = m.cell_count == 0
     cell = math.max_float(k.cell_edge, m.cell_edge)
-    // Of both, what is near the other.
-    box = AABB { lower: theirs[0].x, upper: theirs[0].x }
-    i = 0
-    while i < m.count {
-        box.lower = math.min_vec3(box.lower, math.min_vec3(theirs[i].x, theirs[i].before))
-        box.upper = math.max_vec3(box.upper, math.max_vec3(theirs[i].x, theirs[i].before))
-        i = i + 1
-    }
-    // Which way the skin looks at each vertex.
-    looks_block = basics.alloc(k.count * sizeof(Vec3))
-    looks = looks_block as Vec3[]
-    ours = k.indices as int[]
-    n = 0
-    while n < k.triangle_count && k.cell_count > 0 {
-        q = particles[ours[3 * n]].before
-        face = math.cross(math.sub(particles[ours[3 * n + 1]].before, q), math.sub(particles[ours[3 * n + 2]].before, q))
-        c = 0
-        while c < 3 {
-            looks[ours[3 * n + c]] = math.add(looks[ours[3 * n + c]], face)
-            c = c + 1
-        }
-        n = n + 1
-    }
-    // Each triangle's box, by which nearly all are passed over. A vertex over
-    // one, and at it when the sub-step ends, began it no farther off than both
-    // went; one held past a rim is past it by a part of the longest side.
-    boxes_block = basics.alloc(m.triangle_count * sizeof(AABB))
-    boxes = boxes_block as AABB[]
-    longest = 0.0
-    n = 0
-    while n < m.triangle_count {
-        q0 = theirs[indices[3 * n]].before
-        q1 = theirs[indices[3 * n + 1]].before
-        q2 = theirs[indices[3 * n + 2]].before
-        boxes[n] = AABB { lower: math.min_vec3(q0, math.min_vec3(q1, q2)), upper: math.max_vec3(q0, math.max_vec3(q1, q2)) }
-        longest = math.max_float(longest, math.distance(boxes[n].lower, boxes[n].upper))
-        n = n + 1
-    }
-    went = 0.0
-    i = 0
-    while i < m.count {
-        went = math.max_float(went, math.length_squared(math.sub(theirs[i].x, theirs[i].before)))
-        i = i + 1
-    }
-    went = math.sqrt_float(went)
-    // Those near the first at all.
-    own = AABB { lower: particles[0].before, upper: particles[0].before }
-    most = 0.0
-    i = 0
-    while i < k.count {
-        own.lower = math.min_vec3(own.lower, particles[i].before)
-        own.upper = math.max_vec3(own.upper, particles[i].before)
-        most = math.max_float(most, math.length_squared(math.sub(particles[i].x, particles[i].before)))
-        i = i + 1
-    }
-    far = math.max_float(apart + went + math.sqrt_float(most), 0.5 * m.cell_edge) + 3.0 * HOLDS * longest
-    near_block = basics.alloc(4 * m.triangle_count)
-    near = near_block as int[]
-    near_count = 0
-    n = 0
-    while n < m.triangle_count {
-        if far_apart(boxes[n], own, far) == false {
-            near[near_count] = n
-            near_count = near_count + 1
-        }
-        n = n + 1
-    }
+    both = sheet && k.cell_count == 0
+    if both { cell = 2.0 * gap }
+    rest = k.rest as Vec3[]
+    // Farther than it falls the solve may take a sheet.
+    wide = 0.0
+    if both { wide = k.strays + m.strays }
+    our_skin = &(all.skins as Skin[])[one]
+    skin = &(all.skins as Skin[])[other]
+    looks = our_skin.looks as Vec3[]
+    some_block = basics.alloc(4 * m.triangle_count)
+    some = some_block as int[]
     was = k.held as Held[]
-    from = 0
-    i = 0
-    while i < k.count {
+    i = from
+    while i < to {
         p = &particles[i]
         inside = k.cell_count > 0 && looks[i].x == 0.0 && looks[i].y == 0.0 && looks[i].z == 0.0
-        if inside || far_apart(box, AABB { lower: math.min_vec3(p.x, p.before), upper: math.max_vec3(p.x, p.before) }, apart) {
+        if inside || far_apart(skin.box, AABB { lower: math.min_vec3(p.x, p.before), upper: math.max_vec3(p.x, p.before) }, apart + wide) {
             i = i + 1
             continue
         }
-        reach = math.max_float(apart + went + math.distance(p.x, p.before), 0.5 * m.cell_edge) + 3.0 * HOLDS * longest
+        // One over a triangle when the sub-step ends began it no farther off
+        // than both went, but for what they went alike.
         around = AABB { lower: p.before, upper: p.before }
-        best = 0 - 1
-        nearest = FAR
-        share = math.vec3_zero()
-        normal = math.vec3_zero()
-        at = 0
-        while at < near_count {
-            n = near[at]
-            at = at + 1
-            if far_apart(boxes[n], around, reach) { continue }
-            a = &theirs[indices[3 * n]]
-            b = &theirs[indices[3 * n + 1]]
-            d = &theirs[indices[3 * n + 2]]
-            u = math.sub(b.before, a.before)
-            v = math.sub(d.before, a.before)
-            away = math.sub(p.before, a.before)
-            flat = math.cross(u, v)
-            size = math.length(flat)
-            if one == other && (indices[3 * n] == i || indices[3 * n + 1] == i || indices[3 * n + 2] == i) { size = 0.0 }
-            if sheet && math.dot(flat, looks[i]) > 0.0 { flat = math.neg(flat) }
-            if size > 0.0 && (k.cell_count == 0 || math.dot(flat, looks[i]) < 0.0) {
-                flat = math.mul_sv(1.0 / size, flat)
-                off = math.dot(away, flat)
-                if math.abs_float(off) < nearest && off > 0.0 - 0.5 * cell {
-                    s = shares_of(away, u, v)
-                    least = math.min_float(s.x, math.min_float(s.y, s.z))
-                    over = least >= 0.0 - RIM
-                    if over == false && gap > 0.0 && off >= 0.0 {
-                        // Beside it, off its rim or corner every way: a gap
-                        // that ended with the face held one that slid over it
-                        // all at once, deep, and threw it off.
-                        q = distance.closest_on_triangle(p.before, a.before, b.before, d.before).point
-                        out = math.sub(p.before, q)
-                        off = math.length(out)
-                        if off == 0.0 || off >= nearest { continue }
-                        flat = math.mul_sv(1.0 / off, out)
-                        if k.cell_count > 0 && math.dot(flat, looks[i]) >= 0.0 { continue }
-                        s = shares_of(math.sub(q, a.before), u, v)
-                        over = true
-                    }
-                    if over == false && least >= 0.0 - HOLDS { over = pressed_on(k, i, flat) }
-                    if (one == other || sheet) && off < 0.0 - 1.0e-6 * cell && over { over = pressed_on(k, i, flat) }
-                    if over && math.dot(math.sub(p.x, blend(s, a.x, b.x, d.x)), flat) < apart {
-                        best = n
-                        nearest = math.abs_float(off)
-                        share = s
-                        normal = flat
-                    }
-                }
-            }
+        reach = apart + wide
+        if sheet {
+            around.lower = math.min_vec3(p.before, math.sub(p.x, skin.drift))
+            around.upper = math.max_vec3(p.before, math.sub(p.x, skin.drift))
+        } else {
+            reach = math.max_float(reach + skin.went + math.distance(math.sub(p.x, p.before), skin.drift), 0.5 * m.cell_edge)
         }
-        if best >= 0 {
-            into.items, into.capacity = room(into.items, into.count, into.capacity, sizeof(Cross))
-            list = into.items as Cross[]
-            x = &list[into.count]
-            list[into.count] = Cross { one: one, key: i, i: i, j: 0 - 1, part: 0.0, other: other, a: indices[3 * best], b: indices[3 * best + 1], c: indices[3 * best + 2], share: share, normal: normal, friction: math.sqrt_float(k.friction * m.friction) }
-            into.count = into.count + 1
-            deep = gap - math.dot(normal, math.sub(p.before, blend(share, theirs[x.a].before, theirs[x.b].before, theirs[x.c].before)))
-            x.spared = math.max_float(deep, 0.0)
-            // (Both lists are in the same order.)
-            n = 0
-            while n < k.held_count {
-                w = &was[(from + n) % k.held_count]
-                if w.i == i && math.dot(w.normal, normal) > 0.9 {
-                    x.spared = math.min_float(x.spared, w.spared)
-                    x.pressed = w.pressed
-                    x.known = true
-                    x.slid = w.slid
-                    x.force = w.force
-                    from = (from + n + 1) % k.held_count
-                    n = k.held_count
+        some_count = near_grove(&skin.faces, around, reach, some)
+        // One between two layers is held off both: the nearest on each side.
+        side = 0
+        first = math.vec3_zero()
+        while side == 0 || (side == 1 && both) {
+            best = 0 - 1
+            nearest = FAR
+            share = math.vec3_zero()
+            normal = math.vec3_zero()
+            at = 0
+            while at < some_count {
+                n = some[at]
+                at = at + 1
+                a = &theirs[indices[3 * n]]
+                b = &theirs[indices[3 * n + 1]]
+                d = &theirs[indices[3 * n + 2]]
+                u = math.sub(b.before, a.before)
+                v = math.sub(d.before, a.before)
+                away = math.sub(p.before, a.before)
+                flat = math.cross(u, v)
+                size = math.length(flat)
+                if one == other && (indices[3 * n] == i || indices[3 * n + 1] == i || indices[3 * n + 2] == i) { size = 0.0 }
+                if sheet && math.dot(flat, looks[i]) > 0.0 { flat = math.neg(flat) }
+                if both && size > 0.0 {
+                    if is_behind(k, m, i, math.mul_sv(1.0 / size, flat), math.dot(away, flat) / size, gap) { flat = math.neg(flat) }
                 }
-                n = n + 1
+                if size > 0.0 && (k.cell_count == 0 || math.dot(flat, looks[i]) < 0.0) {
+                    flat = math.mul_sv(1.0 / size, flat)
+                    off = math.dot(away, flat)
+                    if math.abs_float(off) < nearest && off > 0.0 - 0.5 * cell {
+                        s = shares_of(away, u, v)
+                        least = math.min_float(s.x, math.min_float(s.y, s.z))
+                        over = least >= 0.0 - RIM
+                        if over == false && gap > 0.0 && off >= 0.0 {
+                            // Beside it, off its rim or corner every way: a gap
+                            // that ended with the face held one that slid over it
+                            // all at once, deep, and threw it off.
+                            q = distance.closest_on_triangle(p.before, a.before, b.before, d.before).point
+                            out = math.sub(p.before, q)
+                            off = math.length(out)
+                            if off == 0.0 || off >= nearest { continue }
+                            flat = math.mul_sv(1.0 / off, out)
+                            if k.cell_count > 0 && math.dot(flat, looks[i]) >= 0.0 { continue }
+                            s = shares_of(math.sub(q, a.before), u, v)
+                            over = true
+                        }
+                        if over == false && least >= 0.0 - HOLDS { over = pressed_on(k, m, i, flat) }
+                        if (one == other || sheet) && off < 0.0 - 1.0e-6 * cell && over { over = pressed_on(k, m, i, flat) }
+                        if over && (side == 0 || math.dot(flat, first) < 0.0) && ((both && off < apart + wide) || math.dot(math.sub(p.x, blend(s, a.x, b.x, d.x)), flat) < apart + wide) &&
+                           (both == false || one != other || between(false, rest[i], rest[indices[3 * n]], rest[indices[3 * n + 1]], rest[indices[3 * n + 2]]) > 2.0 * gap) {
+                            best = n
+                            nearest = math.abs_float(off)
+                            share = s
+                            normal = flat
+                        }
+                    }
+                }
             }
-            x.spared = math.max_float(x.spared - LETS_OUT * all.h, 0.0)
+            if best >= 0 {
+                into.items, into.capacity = room(into.items, into.count, into.capacity, sizeof(Cross))
+                list = into.items as Cross[]
+                x = &list[into.count]
+                list[into.count] = Cross { one: one, key: i, i: i, j: 0 - 1, part: 0.0, other: other, a: indices[3 * best], b: indices[3 * best + 1], c: indices[3 * best + 2], share: share, normal: normal, friction: math.sqrt_float(k.friction * m.friction) }
+                into.count = into.count + 1
+                deep = gap - math.dot(normal, math.sub(p.before, blend(share, theirs[x.a].before, theirs[x.b].before, theirs[x.c].before)))
+                x.spared = math.max_float(deep, 0.0)
+                n = first_held(k, i)
+                while n >= 0 {
+                    w = &was[n]
+                    if w.i == i && w.at == m.listed && math.dot(w.normal, normal) > 0.9 {
+                        x.spared = math.min_float(x.spared, w.spared)
+                        x.pressed = w.pressed
+                        x.known = true
+                        x.slid = w.slid
+                        x.force = w.force
+                        break
+                    }
+                    n = next_held(k, n)
+                }
+                x.spared = math.max_float(x.spared - LETS_OUT * all.h, 0.0)
+            } else { side = 1 }
+            first = normal
+            side = side + 1
         }
         i = i + 1
     }
-    basics.free_bytes(near_block, 4 * m.triangle_count)
-    basics.free_bytes(boxes_block, m.triangle_count * sizeof(AABB))
-    basics.free_bytes(looks_block, k.count * sizeof(Vec3))
+    basics.free_bytes(some_block, 4 * m.triangle_count)
 }
 
 // An edge of the skin with its faces turned away from each other: a, b, c is one
@@ -3748,6 +4008,21 @@ find_rims(k: *Cloth) {
     k.rims = basics.alloc(math.max_int(count, 1) * sizeof(Rim))
     if count > 0 { memcpy(k.rims, found_block, count * sizeof(Rim)) }
     k.rim_count = math.max_int(count, 1)
+    middles_block = basics.alloc(math.max_int(count, k.triangle_count) * sizeof(Vec3))
+    middles = middles_block as Vec3[]
+    e = 0
+    while e < count {
+        middles[e] = math.add(rest[found[e].a], rest[found[e].b])
+        e = e + 1
+    }
+    k.rim_tree = grove_of(middles, count)
+    e = 0
+    while e < k.triangle_count {
+        middles[e] = math.add(rest[indices[3 * e]], math.add(rest[indices[3 * e + 1]], rest[indices[3 * e + 2]]))
+        e = e + 1
+    }
+    k.face_tree = grove_of(middles, k.triangle_count)
+    basics.free_bytes(middles_block, math.max_int(count, k.triangle_count) * sizeof(Vec3))
     basics.free_bytes(found_block, n * sizeof(Rim))
     basics.free_bytes(nexts_block, 4 * n)
     basics.free_bytes(firsts_block, 4 * k.count)
@@ -3770,7 +4045,7 @@ looks_out(particles: Particle[], e: *Rim, way: Vec3, past: float) -> bool {
 // till a quarter of a cell in. Not a new one: two edges only come to be deep in
 // each other past their ends, where vertices hold the solids already, and to be
 // pushed out of there was a kick every few sub-steps that kept a row awake.
-rims_find(all: *Set, one: int, other: int, into: *List) {
+rims_find(all: *Set, one: int, other: int, from: int, to: int, into: *List) {
     solids = all.solids as ptr[]
     k = solids[one] as *Cloth
     m = solids[other] as *Cloth
@@ -3778,58 +4053,45 @@ rims_find(all: *Set, one: int, other: int, into: *List) {
     theirs = m.particles as Particle[]
     mine = k.rims as Rim[]
     others = m.rims as Rim[]
-    apart = k.thickness + m.thickness
+    apart = reach_of(k, m)
     gap = gap_of(k, m)
     cell = math.min_float(k.cell_edge, m.cell_edge)
     if cell == 0.0 { cell = math.max_float(k.cell_edge, m.cell_edge) }
+    both = cell == 0.0
+    if both { cell = 4.0 * gap }
+    rest = k.rest as Vec3[]
     most = 0.25 * cell
-    around = math.vec3(apart, apart, apart)
-    // Those of the other near the first's box.
-    box = AABB { lower: ours[0].before, upper: ours[0].before }
-    i = 0
-    while i < k.count {
-        box.lower = math.min_vec3(box.lower, math.min_vec3(ours[i].x, ours[i].before))
-        box.upper = math.max_vec3(box.upper, math.max_vec3(ours[i].x, ours[i].before))
-        i = i + 1
-    }
-    box.lower = math.sub(box.lower, around)
-    box.upper = math.add(box.upper, around)
-    near_block = basics.alloc(4 * m.rim_count)
-    near = near_block as int[]
-    count = 0
-    theirs_box = AABB { lower: math.vec3(FAR, FAR, FAR), upper: math.vec3(0.0 - FAR, 0.0 - FAR, 0.0 - FAR) }
-    n = 0
-    while n < m.rim_count {
-        c = theirs[others[n].a].before
-        d = theirs[others[n].b].before
-        if others[n].a != others[n].b && far_apart(box, AABB { lower: math.min_vec3(c, d), upper: math.max_vec3(c, d) }, 0.0) == false {
-            near[count] = n
-            count = count + 1
-            theirs_box.lower = math.min_vec3(theirs_box.lower, math.min_vec3(c, d))
-            theirs_box.upper = math.max_vec3(theirs_box.upper, math.max_vec3(c, d))
-        }
-        n = n + 1
-    }
-    e = 0
-    while e < k.rim_count && count > 0 {
+    wide = 0.0
+    if both { wide = k.strays + m.strays }
+    skin = &(all.skins as Skin[])[other]
+    if skin.edges.count == 0 { return }
+    some_block = basics.alloc(4 * m.rim_count)
+    some = some_block as int[]
+    e = from
+    while e < to {
         a = ours[mine[e].a].before
         b = ours[mine[e].b].before
+        // (A solid's other edges were never said to go anywhere.)
         reach = apart + most + math.max_float(math.distance(a, ours[mine[e].a].x), math.distance(b, ours[mine[e].b].x))
         own = AABB { lower: math.min_vec3(a, b), upper: math.max_vec3(a, b) }
-        if mine[e].a == mine[e].b || far_apart(own, theirs_box, reach) {
+        if both {
+            reach = apart + wide
+            own = swept_by(own, math.sub(ours[mine[e].a].x, skin.drift), math.sub(ours[mine[e].b].x, skin.drift))
+        }
+        if mine[e].a == mine[e].b {
             e = e + 1
             continue
         }
         u = math.sub(b, a)
         n = 0
-        while n < count {
-            q = &others[near[n]]
+        some_count = near_grove(&skin.edges, own, reach, some)
+        while n < some_count {
+            q = &others[some[n]]
             c = theirs[q.a].before
             d = theirs[q.b].before
             n = n + 1
             // Of its own each two once, and none that begin where it does.
-            if one == other && (near[n - 1] <= e || q.a == mine[e].a || q.a == mine[e].b || q.b == mine[e].a || q.b == mine[e].b) { continue }
-            if far_apart(own, AABB { lower: math.min_vec3(c, d), upper: math.max_vec3(c, d) }, reach) { continue }
+            if one == other && (some[n - 1] <= e || q.a == mine[e].a || q.a == mine[e].b || q.b == mine[e].a || q.b == mine[e].b) { continue }
             v = math.sub(d, c)
             way = math.cross(u, v)
             size = math.length(way)
@@ -3839,13 +4101,13 @@ rims_find(all: *Set, one: int, other: int, into: *List) {
             w = line.fraction2
             if s < 0.0 - HOLDS || s > 1.0 + HOLDS || w < 0.0 - HOLDS || w > 1.0 + HOLDS { continue }
             way = math.mul_sv(1.0 / size, way)
-            key = k.count + e * m.rim_count + near[n - 1]
+            key = k.count + e * m.rim_count + some[n - 1]
             // One that pressed is held on past the ends, as a vertex past a rim,
             // also if the two stood the other way round in the set then.
             past = 0.0
             deepest = 1.0e-6 * cell
-            turned = m.count + near[n - 1] * k.rim_count + e
-            if pressed_on(k, key, way) || pressed_on(k, key, math.neg(way)) || pressed_on(m, turned, way) || pressed_on(m, turned, math.neg(way)) {
+            turned = m.count + some[n - 1] * k.rim_count + e
+            if pressed_on(k, m, key, way) || pressed_on(k, m, key, math.neg(way)) || pressed_on(m, k, turned, way) || pressed_on(m, k, turned, math.neg(way)) {
                 past = HOLDS
                 deepest = most
             }
@@ -3854,32 +4116,39 @@ rims_find(all: *Set, one: int, other: int, into: *List) {
             if looks_out(theirs, q, way, past) == false || looks_out(ours, &mine[e], math.neg(way), past) == false { way = math.neg(way) }
             if looks_out(theirs, q, way, past) == false || looks_out(ours, &mine[e], math.neg(way), past) == false { continue }
             off = math.dot(way, math.sub(math.mul_add(a, s, u), math.mul_add(c, w, v)))
+            if both && is_behind(k, m, key, way, off, gap) {
+                way = math.neg(way)
+                off = 0.0 - off
+            }
             if off < 0.0 - deepest { continue }
             now = math.dot(way, math.sub(math.lerp(ours[mine[e].a].x, ours[mine[e].b].x, s), math.lerp(theirs[q.a].x, theirs[q.b].x, w)))
+            // (A sheet is looked for again if the solve takes it half a gap farther.)
+            if both { now = math.min_float(now, off) - wide }
             if now >= apart { continue }
+            if both && one == other && between(true, rest[mine[e].a], rest[mine[e].b], rest[q.a], rest[q.b]) <= 2.0 * gap { continue }
             into.items, into.capacity = room(into.items, into.count, into.capacity, sizeof(Cross))
             list = into.items as Cross[]
             x = &list[into.count]
             list[into.count] = Cross { one: one, key: key, i: mine[e].a, j: mine[e].b, part: s, other: other, a: q.a, b: q.b, c: q.a, share: math.vec3(1.0 - w, w, 0.0), normal: way, friction: math.sqrt_float(k.friction * m.friction) }
             into.count = into.count + 1
             x.spared = math.max_float(gap - off, 0.0)
-            carry_on(k, x)
+            carry_on(k, m, x)
             x.spared = math.max_float(x.spared - LETS_OUT * all.h, 0.0)
         }
         e = e + 1
     }
-    basics.free_bytes(near_block, 4 * m.rim_count)
+    basics.free_bytes(some_block, 4 * m.rim_count)
 }
 
 // What it was held by in the last sub-step. An edge across two solids made alike
 // is at the same edge of both: of those the one nearest along it.
-carry_on(k: *Cloth, x: *Cross) {
+carry_on(k: *Cloth, m: *Cloth, x: *Cross) {
     was = k.held as Held[]
     best = 0 - 1
-    n = 0
-    while n < k.held_count {
-        if was[n].i == x.key && math.dot(was[n].normal, x.normal) > 0.9 && (best < 0 || math.abs_float(was[n].part - x.part) < math.abs_float(was[best].part - x.part)) { best = n }
-        n = n + 1
+    n = first_held(k, x.key)
+    while n >= 0 {
+        if was[n].i == x.key && was[n].at == m.listed && math.dot(was[n].normal, x.normal) > 0.9 && (best < 0 || math.abs_float(was[n].part - x.part) < math.abs_float(was[best].part - x.part)) { best = n }
+        n = next_held(k, n)
     }
     if best < 0 { return }
     x.spared = math.min_float(x.spared, was[best].spared)
@@ -3889,22 +4158,157 @@ carry_on(k: *Cloth, x: *Cross) {
     x.force = was[best].force
 }
 
-// Of pair n / 2, one at the other or the other at the one, each into its own list.
-struct Finding {
-    all: *Set
-    found: ptr              // List[2 * pairs]
+// Of a solid or a sheet, what others look for near them.
+struct Skin {
+    box: AABB               // all of it, from the sub-step's beginning to its end
+    drift: Vec3             // how it goes on the whole, m
+    went: float             // and how much farther any of it does
+    looks: ptr              // Vec3[count]: which way a solid's skin looks at each vertex; a sheet's no way
+    faces: Grove            // its triangles, with some of their size all round: one held past a rim is so far past it
+    edges: Grove            // its rims
 }
 
-find_range(start: int, end: int, worker: int, context: ptr) {
-    one = context as *Finding
-    pairs = one.all.pairs as int[]
-    found = one.found as List[]
-    n = start
-    while n < end {
-        if n % 2 == 0 || pairs[n] != pairs[n - 1] { cross_find(one.all, pairs[n], pairs[n ^ 1], &found[n]) }
-        if n % 2 == 0 { rims_find(one.all, pairs[n], pairs[n + 1], &found[n]) }
+skin_range(start: int, end: int, worker: int, context: ptr) {
+    all = context as *Set
+    s = start
+    while s < end {
+        k = (all.solids as ptr[])[s] as *Cloth
+        key_held(k)
+        (all.skins as Skin[])[s] = skin_of(k)
+        s = s + 1
+    }
+}
+
+swept_by(box: AABB, a: Vec3, b: Vec3) -> AABB {
+    return AABB { lower: math.min_vec3(box.lower, math.min_vec3(a, b)), upper: math.max_vec3(box.upper, math.max_vec3(a, b)) }
+}
+
+// A solid's boxes are where the sub-step finds it, and those of a sheet about
+// the way each part goes, seen from what goes as it does on the whole: a heap
+// where one corner still falls has not to be looked through as far as that goes.
+skin_of(k: *Cloth) -> Skin {
+    particles = k.particles as Particle[]
+    box = AABB { lower: particles[0].x, upper: particles[0].x }
+    sum = math.vec3_zero()
+    i = 0
+    while i < k.count {
+        box.lower = math.min_vec3(box.lower, math.min_vec3(particles[i].x, particles[i].before))
+        box.upper = math.max_vec3(box.upper, math.max_vec3(particles[i].x, particles[i].before))
+        sum = math.add(sum, math.sub(particles[i].x, particles[i].before))
+        i = i + 1
+    }
+    drift = math.mul_sv(1.0 / (k.count as float), sum)
+    went = 0.0
+    i = 0
+    while i < k.count {
+        went = math.max_float(went, math.distance_squared(math.sub(particles[i].x, particles[i].before), drift))
+        i = i + 1
+    }
+    indices = k.indices as int[]
+    looks_block = basics.alloc(k.count * sizeof(Vec3))
+    looks = looks_block as Vec3[]
+    most = math.max_int(k.triangle_count, k.rim_count)
+    boxes_block = basics.alloc(most * sizeof(AABB))
+    boxes = boxes_block as AABB[]
+    n = 0
+    while n < k.triangle_count {
+        a = particles[indices[3 * n]].before
+        b = particles[indices[3 * n + 1]].before
+        c = particles[indices[3 * n + 2]].before
+        if k.cell_count > 0 {
+            face = math.cross(math.sub(b, a), math.sub(c, a))
+            i = 0
+            while i < 3 {
+                looks[indices[3 * n + i]] = math.add(looks[indices[3 * n + i]], face)
+                i = i + 1
+            }
+        }
+        lower = math.min_vec3(a, math.min_vec3(b, c))
+        upper = math.max_vec3(a, math.max_vec3(b, c))
+        past = 3.0 * HOLDS * math.distance(lower, upper)
+        boxes[n] = AABB { lower: math.sub(lower, math.vec3(past, past, past)), upper: math.add(upper, math.vec3(past, past, past)) }
+        if k.cell_count == 0 {
+            i = 0
+            while i < 3 {
+                at = math.sub(particles[indices[3 * n + i]].x, drift)
+                boxes[n] = swept_by(boxes[n], math.sub(at, math.vec3(past, past, past)), math.add(at, math.vec3(past, past, past)))
+                i = i + 1
+            }
+        }
         n = n + 1
     }
+    faces = fit_grove(k.face_tree, boxes)
+    rims = k.rims as Rim[]
+    n = 0
+    while n < k.rim_count {
+        if rims[n].a != rims[n].b {
+            a = particles[rims[n].a].before
+            b = particles[rims[n].b].before
+            boxes[n] = AABB { lower: math.min_vec3(a, b), upper: math.max_vec3(a, b) }
+            if k.cell_count == 0 { boxes[n] = swept_by(boxes[n], math.sub(particles[rims[n].a].x, drift), math.sub(particles[rims[n].b].x, drift)) }
+        }
+        n = n + 1
+    }
+    edges = fit_grove(k.rim_tree, boxes)
+    basics.free_bytes(boxes_block, most * sizeof(AABB))
+    return Skin { box: box, drift: drift, went: math.sqrt_float(went), looks: looks_block, faces: faces, edges: edges }
+}
+
+drop_skins(all: *Set, count: int) {
+    s = 0
+    while s < count {
+        k = (all.solids as ptr[])[s] as *Cloth
+        skin = &(all.skins as Skin[])[s]
+        drop_keys(k)
+        drop_nodes(&skin.faces)
+        drop_nodes(&skin.edges)
+        basics.free_bytes(skin.looks, k.count * sizeof(Vec3))
+        s = s + 1
+    }
+    basics.free_bytes(all.skins, count * sizeof(Skin))
+    all.skins = null
+}
+
+// Some vertices of the one, or edges, at the other, into a list of their own.
+struct Finding {
+    one: int
+    other: int
+    rims: bool
+    from: int
+    to: int
+    list: List
+}
+
+struct Findings {
+    all: *Set
+    parts: ptr              // Finding[]
+}
+
+// So many of them at a time.
+const LOOKS = 128
+
+find_range(start: int, end: int, worker: int, context: ptr) {
+    findings = context as *Findings
+    parts = findings.parts as Finding[]
+    n = start
+    while n < end {
+        f = &parts[n]
+        if f.rims { rims_find(findings.all, f.one, f.other, f.from, f.to, &f.list) } else { cross_find(findings.all, f.one, f.other, f.from, f.to, &f.list) }
+        n = n + 1
+    }
+}
+
+// The parts of one kind; how many, where `parts` is null.
+cut_finding(parts: ptr, at: int, one: int, other: int, rims: bool, count: int) -> int {
+    list = parts as Finding[]
+    from = 0
+    n = at
+    while from < count {
+        if parts != null { list[n] = Finding { one: one, other: other, rims: rims, from: from, to: math.min_int(from + LOOKS, count) } }
+        from = from + LOOKS
+        n = n + 1
+    }
+    return n
 }
 
 // The seams of the set, from `at` on.
@@ -3932,16 +4336,37 @@ add_seams(all: *Set, at: int) {
 }
 
 // All the crosses, in the pairs' order whoever found them.
-find_crosses(all: *Set) {
-    n = 2 * all.pair_count
-    found_block = basics.alloc(math.max_int(n, 1) * sizeof(List))
-    found = found_block as List[]
-    context = Finding { all: all, found: found_block }
-    if all.crew != null { parallel.parallel_for(all.crew as *Scheduler, find_range, n, 1, (&context) as ptr) } else { find_range(0, n, 0, (&context) as ptr) }
+find_crosses(all: *Set, count: int) {
+    solids = all.solids as ptr[]
+    crew = all.crew as *Scheduler
+    all.skins = basics.alloc(count * sizeof(Skin))
+    if all.crew != null { parallel.parallel_for(crew, skin_range, count, 1, all as ptr) } else { skin_range(0, count, 0, all as ptr) }
+    pairs = all.pairs as int[]
+    n = 0
+    parts_block = null as ptr
+    round = 0
+    while round < 2 {
+        if round == 1 { parts_block = basics.alloc(math.max_int(n, 1) * sizeof(Finding)) }
+        n = 0
+        i = 0
+        while i < all.pair_count {
+            one = pairs[2 * i]
+            other = pairs[2 * i + 1]
+            n = cut_finding(parts_block, n, one, other, false, (solids[one] as *Cloth).count)
+            n = cut_finding(parts_block, n, one, other, true, (solids[one] as *Cloth).rim_count)
+            if one != other { n = cut_finding(parts_block, n, other, one, false, (solids[other] as *Cloth).count) }
+            i = i + 1
+        }
+        round = round + 1
+    }
+    context = Findings { all: all, parts: parts_block }
+    if all.crew != null { parallel.parallel_for(crew, find_range, n, 1, (&context) as ptr) } else { find_range(0, n, 0, (&context) as ptr) }
+    drop_skins(all, count)
+    found = parts_block as Finding[]
     total = all.seam_count
     i = 0
     while i < n {
-        total = total + found[i].count
+        total = total + found[i].list.count
         i = i + 1
     }
     if total > all.cross_capacity {
@@ -3953,12 +4378,12 @@ find_crosses(all: *Set) {
     at = 0
     i = 0
     while i < n {
-        if found[i].count > 0 { memcpy(all.crosses + at * sizeof(Cross), found[i].items, found[i].count * sizeof(Cross)) }
-        at = at + found[i].count
-        basics.free_bytes(found[i].items, found[i].capacity * sizeof(Cross))
+        if found[i].list.count > 0 { memcpy(all.crosses + at * sizeof(Cross), found[i].list.items, found[i].list.count * sizeof(Cross)) }
+        at = at + found[i].list.count
+        basics.free_bytes(found[i].list.items, found[i].list.capacity * sizeof(Cross))
         i = i + 1
     }
-    basics.free_bytes(found_block, math.max_int(n, 1) * sizeof(List))
+    basics.free_bytes(parts_block, math.max_int(n, 1) * sizeof(Finding))
     if all.seam_count > 0 { add_seams(all, at) }
 }
 
@@ -4010,8 +4435,13 @@ cross_push(x: *Cross, k: *Cloth, rows: Vec3[], push: Vec3, under: bool) {
     if row_of[x.c] >= 0 { rows[row_of[x.c]] = math.mul_sub(rows[row_of[x.c]], x.share.z, push) }
 }
 
+// Whether it holds the two at all: one between sheets rubs for the rest of a
+// sub-step it was let go in.
+holds(x: *Cross) -> bool { return x.behind > 0.0 || x.beside > 0.0 }
+
 // What a cross does not bear by itself: nothing across where it does not rub.
 of_cross(x: *Cross, v: Vec3) -> Vec3 {
+    if x.behind == 0.0 { return math.mul_sub(v, math.dot(v, x.normal), x.normal) }
     if x.beside > 0.0 { return v }
     return math.mul_sv(math.dot(v, x.normal), x.normal)
 }
@@ -4019,7 +4449,8 @@ of_cross(x: *Cross, v: Vec3) -> Vec3 {
 // How much a cross gives under `force`.
 cross_give(x: *Cross, force: Vec3) -> Vec3 {
     up = math.dot(force, x.normal)
-    sum = math.mul_sv(up / x.behind, x.normal)
+    sum = math.vec3_zero()
+    if x.behind > 0.0 { sum = math.mul_sv(up / x.behind, x.normal) }
     if x.beside > 0.0 { sum = math.mul_add(sum, 1.0 / x.beside, math.mul_sub(force, up, x.normal)) }
     return sum
 }
@@ -4058,18 +4489,14 @@ go_along(k: *Cloth, x: Vec3[], went: ptr, movers: Mover[]) {
 solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
     solids = all.solids as ptr[]
     h = all.h
-    find_crosses(all)
-    s = 0
-    while s < count {
-        (solids[s] as *Cloth).held_count = 0
-        s = s + 1
-    }
+    find_crosses(all, count)
     if all.cross_count == 0 {
+        forget_held(all, count)
         drop_inverse(all)
         return
     }
     // From where the bodies take each, which is kept to be taken farther.
-    if all.n > 0 {
+    if all.n > 0 && all.finds == 0 {
         all.goes = basics.alloc(8 * all.n)
         all.went = basics.alloc(8 * all.n)
         went = all.went as float[]
@@ -4091,8 +4518,8 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
             go_along(solids[s] as *Cloth, (solids[s] as *Cloth).pulls as Vec3[], all.went, movers)
             s = s + 1
         }
-        memset(all.went, 0, 8 * all.n)
     }
+    if all.n > 0 { memset(all.went, 0, 8 * all.n) }
     list = all.crosses as Cross[]
     // Two rows of each solid in a cross, or at a body: how a push moves it, and
     // how all do.
@@ -4129,7 +4556,7 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
             miss = math.sub(math.add(off, gone_by), x.aside)
             x.deep = 0.0 - math.dot(x.normal, miss)
             x.slip = math.mul_add(miss, x.deep, x.normal)
-            x.behind = math.min_float(k.hard, m.hard) * h * h
+            x.behind = hard_of(all, x)
             i = i + 1
             continue
         }
@@ -4139,7 +4566,7 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
         x.slip = math.mul_sub(slip, math.dot(slip, x.normal), x.normal)
         // One at a sheet that did not press most likely does not now: others
         // beside it bear what it would.
-        if x.pressed > 0.0 || (x.deep > 0.0 && (x.known == false || all.yields == null)) { x.behind = math.min_float(k.hard, m.hard) * h * h }
+        if x.pressed > 0.0 || (x.deep > 0.0 && (x.known == false || all.yields == null)) { x.behind = hard_of(all, x) }
         i = i + 1
     }
     s = 0
@@ -4186,12 +4613,24 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
     all.loads = loads_block
     all.sums = sums_block
     tries = 0
+    rubs = 0
     again = true
     // A sheet let go where it is held is through what held it in a sub-step.
     most = TRIES
     if all.yields != null { most = SHEET_TRIES }
     while again && tries < most {
+        if all.yields != null { keep_joint(all, count) }
         cross_round(all, count, movers, mover_count)
+        if all.joint != null {
+            again = press_right(all, tries)
+            // With the tries there are anyway, not after them.
+            if rubs < RUBS {
+                rubs = rubs + 1
+                if slides_on(all) { again = true }
+            }
+            tries = tries + 1
+            continue
+        }
         again = false
         i = 0
         while i < all.cross_count {
@@ -4207,7 +4646,7 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
                 by = cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, sums[x.one] as Vec3[], sums[x.other] as Vec3[])
                 over = x.deep - math.dot(x.normal, by)
                 if over > 1.0e-9 {
-                    x.behind = math.min_float((solids[x.one] as *Cloth).hard, (solids[x.other] as *Cloth).hard) * h * h
+                    x.behind = hard_of(all, x)
                     if tries == 0 || (all.yields != null && over > MISSED) { again = true }
                 }
             }
@@ -4215,6 +4654,26 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
         }
         tries = tries + 1
     }
+    if all.joint != null && all.finds < FINDS && went_wide(all, count) {
+        // One struck in this sub-step is at what its own fall led nowhere near.
+        s = 0
+        while s < count {
+            if loads[s] != null {
+                size = (solids[s] as *Cloth).sums_count * sizeof(Vec3)
+                basics.free_lines(loads[s], size)
+                basics.free_bytes(sums[s], size)
+            }
+            s = s + 1
+        }
+        basics.free_bytes(firsts_block, 4 * (count + 1))
+        basics.free_bytes(theirs_block, 8 * all.cross_count)
+        basics.free_bytes(loads_block, 8 * count)
+        basics.free_bytes(sums_block, 8 * count)
+        all.finds = all.finds + 1
+        solve_crosses(all, count, movers, mover_count)
+        return
+    }
+    forget_held(all, count)
     i = 0
     while i < all.cross_count {
         x = &list[i]
@@ -4230,7 +4689,7 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
         }
         k.held, k.held_capacity = room(k.held, k.held_count, k.held_capacity, sizeof(Held))
         kept = k.held as Held[]
-        kept[k.held_count] = Held { i: x.key, part: x.part, normal: x.normal, spared: x.spared, pressed: math.max_float(math.dot(x.force, x.normal), 0.0) / (h * h),
+        kept[k.held_count] = Held { i: x.key, at: (solids[x.other] as *Cloth).listed, part: x.part, normal: x.normal, spared: x.spared, pressed: math.max_float(math.dot(x.force, x.normal), 0.0) / (h * h),
                                     slid: math.length(math.add(x.slip, math.mul_sub(by, math.dot(by, x.normal), x.normal))) / h, force: x.force }
         k.held_count = k.held_count + 1
         i = i + 1
@@ -4271,6 +4730,168 @@ solve_crosses(all: *Set, count: int, movers: Mover[], mover_count: int) {
     basics.free_bytes(theirs_block, 8 * all.cross_count)
     basics.free_bytes(loads_block, 8 * count)
     basics.free_bytes(sums_block, 8 * count)
+}
+
+// Friction is as a spring that is as much softer as the two slid faster, in the
+// sub-step before: one that gathers speed was held back by a fifth too much.
+// Whether any slides so much faster by what was solved for, which it is given.
+slides_on(all: *Set) -> bool {
+    list = all.crosses as Cross[]
+    faster = false
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        if x.seam == 0 && x.beside > 0.0 {
+            slid = math.length(math.add(x.slip, math.mul_sub(x.way, math.dot(x.way, x.normal), x.normal))) / all.h
+            if x.friction * x.pressed * all.h < x.beside * slid && slid > 1.05 * x.slid {
+                x.slid = slid
+                faster = true
+            }
+        }
+        i = i + 1
+    }
+    return faster
+}
+
+forget_held(all: *Set, count: int) {
+    s = 0
+    while s < count {
+        ((all.solids as ptr[])[s] as *Cloth).held_count = 0
+        s = s + 1
+    }
+}
+
+// Whether the solve took a sheet farther than its crosses were looked for: they
+// are to be found again as far as it went.
+went_wide(all: *Set, count: int) -> bool {
+    sums = all.sums as ptr[]
+    wide = false
+    s = 0
+    while s < count {
+        k = (all.solids as ptr[])[s] as *Cloth
+        if k.cell_count == 0 && sums[s] != null {
+            pulls = k.pulls as Vec3[]
+            sum = sums[s] as Vec3[]
+            strays = 0.0
+            i = 0
+            while i < k.sums_count {
+                strays = math.max_float(strays, math.length_squared(math.add(pulls[i], sum[i])))
+                i = i + 1
+            }
+            strays = math.sqrt_float(strays)
+            gap = k.thickness
+            if k.apart > 0.0 { gap = math.min_float(gap, k.apart) }
+            if strays > k.strays + 0.5 * gap {
+                k.strays = strays
+                wide = true
+            }
+        }
+        s = s + 1
+    }
+    return wide
+}
+
+// How hard what is at each other pushes, for each metre in and times h squared.
+// What does for blocks is some 20,000 times what a vertex of a sheet weighs:
+// one of two sheets that let go flew off by so much more than it was held by
+// that a landing took more tries than there are.
+hard_of(all: *Set, x: *Cross) -> float {
+    k = (all.solids as ptr[])[x.one] as *Cloth
+    m = (all.solids as ptr[])[x.other] as *Cloth
+    hard = math.min_float(k.hard, m.hard) * all.h * all.h
+    if k.cell_count > 0 || m.cell_count > 0 || x.seam > 0 { return hard }
+    // Harder for one that would come deep, or that bears much: a sheet thrown at
+    // 50 m/s, or drawn tight over another, gave way by a gap and went through.
+    mass = math.min_float((k.particles as Particle[])[x.i].mass, (m.particles as Particle[])[x.a].mass)
+    gives = GIVES * gap_of(k, m)
+    hard = math.min_float(hard, math.max_float(mass * math.max_float(LIGHT, x.deep / gives), x.pressed * all.h * all.h / gives))
+    return hard / (1.0 + hard * stuck(x, k.particles as Particle[], m.particles as Particle[]))
+}
+
+// By how much less the two give way, for the push on them, than a small part of
+// what they would were none of their vertices held; 0 where they lie on each
+// other away from held ones. A cross of held vertices stays as deep
+// however hard it pushes: made harder for that, it took the one free vertex
+// among them 100 mm off at 32 m/s. So it gives way itself.
+stuck(x: *Cross, ours: Particle[], theirs: Particle[]) -> float {
+    i = &ours[x.i]
+    a = &theirs[x.a]
+    b = &theirs[x.b]
+    c = &theirs[x.c]
+    s = math.vec3(x.share.x * x.share.x, x.share.y * x.share.y, x.share.z * x.share.z)
+    near = (1.0 - x.part) * (1.0 - x.part)
+    gives = near * i.inv_mass + s.x * a.inv_mass + s.y * b.inv_mass + s.z * c.inv_mass
+    all = near * loose(i) + s.x * loose(a) + s.y * loose(b) + s.z * loose(c)
+    if x.j >= 0 {
+        j = &ours[x.j]
+        gives = gives + x.part * x.part * j.inv_mass
+        all = all + x.part * x.part * loose(j)
+    }
+    return math.max_float(0.0, STUCK * all - gives)
+}
+
+// The spring of a cross where it has gone by `went`, whether it pressed or not.
+spring_of(x: *Cross, went: Vec3, hard: float) -> Vec3 {
+    deep = x.deep - math.dot(x.normal, went)
+    if x.seam == 0 && deep <= 0.0 { deep = 0.0 }
+    across = math.add(x.slip, math.mul_sub(went, math.dot(went, x.normal), x.normal))
+    return math.mul_sub(math.mul_sv(hard * deep, x.normal), x.beside, across)
+}
+
+// Which press, for the next try; false if those of this one were right. All
+// that pull let go and all that are missed caught at once went round in a ring
+// between two sheets, some 40 each way every try. What the sheets and the
+// springs hold has one lowest place, and the way from the last place to the one
+// solved for leads down: so they go along it as far as it does (Newton's method
+// with an exact line search), and those deep there press. How steep it is takes
+// no solve: the sheets pull back by the forces that brought them there.
+press_right(all: *Set, tries: int) -> bool {
+    solids = all.solids as ptr[]
+    sums = all.sums as ptr[]
+    list = all.crosses as Cross[]
+    wrong = false
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        x.way = cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, sums[x.one] as Vec3[], sums[x.other] as Vec3[])
+        if x.seam == 0 {
+            if x.behind > 0.0 { if math.dot(x.force, x.normal) < 0.0 { wrong = true } } else if x.deep - math.dot(x.normal, x.way) > MISSED { wrong = true }
+        }
+        i = i + 1
+    }
+    if wrong == false { return false }
+    part = 1.0
+    if tries > 0 {
+        low = 0.0
+        high = 1.0
+        n = 0
+        while n < 30 {
+            part = 0.5 * (low + high)
+            if n == 0 { part = 1.0 }
+            steep = 0.0
+            i = 0
+            while i < all.cross_count {
+                x = &list[i]
+                by = math.sub(x.way, x.went)
+                steep = steep + math.dot(by, math.sub(math.lerp(x.bore, x.force, part), spring_of(x, math.lerp(x.went, x.way, part), hard_of(all, x))))
+                i = i + 1
+            }
+            if steep > 0.0 { high = part } else { low = part }
+            if n == 0 && steep <= 0.0 { n = 30 }
+            n = n + 1
+        }
+    }
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        x.went = math.lerp(x.went, x.way, part)
+        x.bore = math.lerp(x.bore, x.force, part)
+        if x.seam == 0 {
+            if x.deep - math.dot(x.normal, x.went) > 0.0 { x.behind = hard_of(all, x) } else { x.behind = 0.0 }
+        }
+        i = i + 1
+    }
+    return true
 }
 
 drop_inverse(all: *Set) {
@@ -4371,7 +4992,7 @@ load_range(start: int, end: int, worker: int, context: ptr) {
                 sum[i] = math.mul_add(sum[i], all.stride, load[i])
                 i = i + 1
             }
-            if all.part >= 0.0 && k.eased != null && k.joined == 0 && firsts[s + 1] > firsts[s] {
+            if all.part >= 0.0 && all.yields != null && (all.answers as ptr[])[s] != null && k.joined == 0 && firsts[s + 1] > firsts[s] {
                 // `way` is `eased` and this part of the last: known already.
                 answer = (all.answers as ptr[])[s] as Vec3[]
                 i = 0
@@ -4386,7 +5007,7 @@ load_range(start: int, end: int, worker: int, context: ptr) {
             n = firsts[s]
             while n < firsts[s + 1] {
                 x = &list[theirs[n] / 2]
-                if x.behind > 0.0 { cross_push(x, k, load, x.way, theirs[n] % 2 == 1) }
+                if holds(x) { cross_push(x, k, load, x.way, theirs[n] % 2 == 1) }
                 n = n + 1
             }
             if firsts[s + 1] > firsts[s] { solve_sums(k, k.sums as *Fronts, loads[s]) }
@@ -4404,13 +5025,28 @@ gives_range(start: int, end: int, worker: int, context: ptr) {
     i = start
     while i < end {
         x = &list[i]
-        if x.behind > 0.0 {
+        if holds(x) {
             x.gives = of_cross(x, math.add(cross_give(x, x.way), cross_gone(x, solids[x.one] as *Cloth, solids[x.other] as *Cloth, loads[x.one] as Vec3[], loads[x.other] as Vec3[])))
         }
         i = i + 1
     }
 }
 
+const FAINT = 1.0e-9
+// The most times the crosses of a sub-step are found again.
+const FINDS = 3
+// And that the friction between sheets is.
+const RUBS = 3
+const NEARLY = 0.1
+// Between sheets, the mass of a vertex so many times: landing at 1 m/s they are
+// 0.07 mm nearer than they should be with this, and at rest 0.01 mm.
+const LIGHT = 30.0
+// Beside held vertices, the least they give way of what they would were none
+// held. From 0.15 a stiff sheet drawn hard over a held one is pulled through; at
+// 0.01 a vertex among held ones is pushed 37 mm off, here 23.
+const STUCK = 0.05
+// And of the gap, how much it may give way at the most, about.
+const GIVES = 0.02
 const ONES = 64             // crosses at a time
 // In a set with sheets, the most solves of a sub-step, and how deep one may be
 // left that is not held, m.
@@ -4458,6 +5094,390 @@ yield_of(x: *Cross, each: float[], under: bool) -> float {
     return (1.0 - x.part) * (1.0 - x.part) * each[x.i] + x.part * x.part * each[x.j]
 }
 
+// --- sheets at each other ---------------------------------------------------------------------
+
+in_joint(all: *Set, s: int) -> bool { return all.joint != null && (all.joint_first as int[])[s] >= 0 }
+
+drop_joint(all: *Set, count: int) {
+    if all.joint == null { return }
+    fronts.destroy(all.joint as *Fronts)
+    all.joint = null
+    basics.free_bytes(all.joint_order, 4 * all.joint_rows)
+    basics.free_bytes(all.joint_row, 4 * all.joint_rows)
+    basics.free_bytes(all.joint_first, 4 * count)
+    basics.free_bytes(all.joint_places, 8 * all.joint_place_count)
+    basics.free_lines(all.joint_answer, all.joint_rows * sizeof(Vec3))
+}
+
+// The rows a cross has in the joint matrix, as those of the one over it and
+// those of the one under, and its shares of them.
+struct Hold {
+    count: int
+    rows: ptr               // int[5]
+    shares: ptr             // float[5]
+}
+
+hold_add(all: *Set, into: *Hold, s: int, vertex: int, share: float) {
+    first = (all.joint_first as int[])[s]
+    if first < 0 || share == 0.0 { return }
+    own = ((all.solids as ptr[])[s] as *Cloth).sums_row as int[]
+    if own[vertex] < 0 { return }
+    (into.rows as int[])[into.count] = first + own[vertex]
+    (into.shares as float[])[into.count] = share
+    into.count = into.count + 1
+}
+
+// By the sheets' rows one after another, not yet by the matrix's.
+hold_of(all: *Set, x: *Cross, into: *Hold) {
+    into.count = 0
+    hold_add(all, into, x.one, x.i, 1.0 - x.part)
+    if x.j >= 0 { hold_add(all, into, x.one, x.j, x.part) }
+    hold_add(all, into, x.other, x.a, 0.0 - x.share.x)
+    hold_add(all, into, x.other, x.b, 0.0 - x.share.y)
+    hold_add(all, into, x.other, x.c, 0.0 - x.share.z)
+}
+
+// Whether the joint matrix is made with a place for it: it holds two sheets, or
+// comes near to. Of two that lie flat on each other three in four do neither.
+near_joint(all: *Set, x: *Cross) -> bool {
+    if is_sheet(all, x.one) == false || is_sheet(all, x.other) == false { return false }
+    return holds(x) || x.seam > 0 || x.deep > 0.0 - NEARLY * gap_of((all.solids as ptr[])[x.one] as *Cloth, (all.solids as ptr[])[x.other] as *Cloth)
+}
+
+is_sheet(all: *Set, s: int) -> bool { return ((all.solids as ptr[])[s] as *Cloth).cell_count == 0 }
+
+// Two sheets that press on each other give alike, and more of them press than
+// either could follow alone: eased by one of the two as below, 24 rounds left
+// four in five solves undone and one went through the other. So those are one
+// matrix, what holds them to each other in it.
+keep_joint(all: *Set, count: int) {
+    list = all.crosses as Cross[]
+    needed = false
+    i = 0
+    while i < all.cross_count && needed == false {
+        needed = is_sheet(all, list[i].one) && is_sheet(all, list[i].other)
+        i = i + 1
+    }
+    if needed == false {
+        drop_joint(all, count)
+        return
+    }
+    rows_block = basics.alloc(20)
+    shares_block = basics.alloc(40)
+    hold = Hold { count: 0, rows: rows_block, shares: shares_block }
+    rows = rows_block as int[]
+    // As it is, if it has all of them.
+    fits = all.joint != null
+    i = 0
+    while i < all.cross_count && fits {
+        x = &list[i]
+        i = i + 1
+        if holds(x) == false || is_sheet(all, x.one) == false || is_sheet(all, x.other) == false { continue }
+        if in_joint(all, x.one) == false || in_joint(all, x.other) == false {
+            fits = false
+            continue
+        }
+        hold_of(all, x, &hold)
+        row_of = all.joint_row as int[]
+        n = 1
+        while n < hold.count {
+            j = 0
+            while j < n {
+                if fronts.meets(all.joint as *Fronts, row_of[rows[n]], row_of[rows[j]]) == false { fits = false }
+                j = j + 1
+            }
+            n = n + 1
+        }
+    }
+    if fits == false {
+        drop_joint(all, count)
+        lay_out_joint(all, count, &hold)
+    }
+    basics.free_bytes(rows_block, 20)
+    basics.free_bytes(shares_block, 40)
+}
+
+lay_out_joint(all: *Set, count: int, hold: *Hold) {
+    list = all.crosses as Cross[]
+    solids = all.solids as ptr[]
+    rows = hold.rows as int[]
+    all.joint_first = basics.alloc(4 * count)
+    first = all.joint_first as int[]
+    s = 0
+    while s < count {
+        first[s] = 0 - 1
+        s = s + 1
+    }
+    i = 0
+    while i < all.cross_count {
+        if is_sheet(all, list[i].one) && is_sheet(all, list[i].other) {
+            first[list[i].one] = 0
+            first[list[i].other] = 0
+        }
+        i = i + 1
+    }
+    total = 0
+    places = 0
+    s = 0
+    while s < count {
+        if first[s] >= 0 {
+            k = solids[s] as *Cloth
+            first[s] = total
+            total = total + k.sums_count
+            places = places + k.sums_count + k.edge_count
+        }
+        s = s + 1
+    }
+    all.joint_rows = total
+    all.joint_place_count = places
+    // Who meets whom: by the edges, and by the crosses of two sheets.
+    starts_block = basics.alloc(4 * (total + 1))
+    starts = starts_block as int[]
+    counts_block = basics.alloc(4 * (total + 1))
+    counts = counts_block as int[]
+    items = null as ptr
+    sum = 0
+    round = 0
+    while round < 2 {
+        s = 0
+        while s < count {
+            if first[s] >= 0 {
+                k = solids[s] as *Cloth
+                edges = k.edges as Edge[]
+                own = k.sums_row as int[]
+                i = 0
+                while i < k.edge_count {
+                    a = own[edges[i].a]
+                    b = own[edges[i].b]
+                    if a >= 0 && b >= 0 { link_pair(counts, items, first[s] + a, first[s] + b, round == 1) }
+                    i = i + 1
+                }
+            }
+            s = s + 1
+        }
+        i = 0
+        while i < all.cross_count {
+            if near_joint(all, &list[i]) {
+                hold_of(all, &list[i], hold)
+                n = 1
+                while n < hold.count {
+                    j = 0
+                    while j < n {
+                        link_pair(counts, items, rows[n], rows[j], round == 1)
+                        j = j + 1
+                    }
+                    n = n + 1
+                }
+            }
+            i = i + 1
+        }
+        if round == 0 {
+            i = 0
+            while i < total {
+                starts[i] = sum
+                sum = sum + counts[i]
+                counts[i] = starts[i]
+                i = i + 1
+            }
+            starts[total] = sum
+            items = basics.alloc(4 * math.max_int(sum, 1))
+        }
+        round = round + 1
+    }
+    basics.free_bytes(counts_block, 4 * (total + 1))
+    // Cut where they are now, so that one part has what lies at each other.
+    at_block = basics.alloc(total * sizeof(Vec3))
+    at_of = at_block as Vec3[]
+    all.joint_order = basics.alloc(4 * total)
+    all.joint_row = basics.alloc(4 * total)
+    order = all.joint_order as int[]
+    s = 0
+    while s < count {
+        if first[s] >= 0 {
+            k = solids[s] as *Cloth
+            particles = k.particles as Particle[]
+            theirs = k.sums_order as int[]
+            i = 0
+            while i < k.sums_count {
+                at_of[first[s] + i] = particles[theirs[i]].before
+                order[first[s] + i] = first[s] + i
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+    mark_block = basics.alloc(4 * total)
+    spare_block = basics.alloc(4 * total)
+    links = Links { starts: starts_block, items: items, count: sum }
+    u = Cut { places: at_block, links: links, order: all.joint_order, mark: mark_block, next_mark: 1, spare: spare_block }
+    dissect(&u, 0, total)
+    basics.free_bytes(mark_block, 4 * total)
+    basics.free_bytes(spare_block, 4 * total)
+    basics.free_bytes(at_block, total * sizeof(Vec3))
+    f = fronts.create(total, starts, items as int[], order, all.joint_row as int[])
+    all.joint = f as ptr
+    basics.free_bytes(starts_block, 4 * (total + 1))
+    basics.free_bytes(items, 4 * math.max_int(sum, 1))
+    all.joint_answer = basics.alloc_lines(total * sizeof(Vec3))
+    // Where each sheet's own numbers go.
+    row_of = all.joint_row as int[]
+    all.joint_places = basics.alloc(8 * places)
+    to = all.joint_places as int[]
+    n = 0
+    s = 0
+    while s < count {
+        if first[s] >= 0 {
+            k = solids[s] as *Cloth
+            edges = k.edges as Edge[]
+            own = k.sums_row as int[]
+            i = 0
+            while i < k.sums_count {
+                at, apart = fronts.place_of(f, row_of[first[s] + i], row_of[first[s] + i])
+                to[2 * n] = at
+                to[2 * n + 1] = apart
+                n = n + 1
+                i = i + 1
+            }
+            i = 0
+            while i < k.edge_count {
+                a = own[edges[i].a]
+                b = own[edges[i].b]
+                if a >= 0 && b >= 0 {
+                    at, apart = fronts.place_of(f, row_of[first[s] + a], row_of[first[s] + b])
+                    to[2 * n] = at
+                    to[2 * n + 1] = apart
+                }
+                n = n + 1
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+}
+
+// A symmetric block, from one matrix to another.
+copy_block(from: float[], at: int, apart: int, to: float[], there: int, stride: int) {
+    c = 0
+    while c < 3 {
+        to[there + c * stride] = from[at + c * apart]
+        to[there + c * stride + 1] = from[at + c * apart + 1]
+        to[there + c * stride + 2] = from[at + c * apart + 2]
+        c = c + 1
+    }
+}
+
+fill_joint(all: *Set, count: int) {
+    f = all.joint as *Fronts
+    crew = all.crew != null && fronts.work_of(f) > CREW
+    if crew { fronts.clear_with(f, all.crew as *Scheduler) } else { fronts.clear(f) }
+    numbers = fronts.numbers(f) as float[]
+    solids = all.solids as ptr[]
+    first = all.joint_first as int[]
+    to = all.joint_places as int[]
+    n = 0
+    s = 0
+    while s < count {
+        if first[s] >= 0 {
+            k = solids[s] as *Cloth
+            from = k.bare as float[]
+            diagonal = k.sums_diagonal as int[]
+            places = k.sums_edges as int[]
+            i = 0
+            while i < k.sums_count {
+                copy_block(from, diagonal[2 * i], diagonal[2 * i + 1], numbers, to[2 * n], to[2 * n + 1])
+                n = n + 1
+                i = i + 1
+            }
+            i = 0
+            while i < k.edge_count {
+                if places[2 * i] >= 0 { copy_block(from, places[2 * i], places[2 * i + 1], numbers, to[2 * n], to[2 * n + 1]) }
+                n = n + 1
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+    rows_block = basics.alloc(20)
+    shares_block = basics.alloc(40)
+    hold = Hold { count: 0, rows: rows_block, shares: shares_block }
+    rows = rows_block as int[]
+    shares = shares_block as float[]
+    row_of = all.joint_row as int[]
+    list = all.crosses as Cross[]
+    i = 0
+    while i < all.cross_count {
+        x = &list[i]
+        i = i + 1
+        if holds(x) == false { continue }
+        hold_of(all, x, &hold)
+        a = 0
+        while a < hold.count {
+            b = 0
+            while b <= a {
+                at, apart = fronts.place_of(f, row_of[rows[a]], row_of[rows[b]])
+                add_block(numbers, at, apart, shares[a] * shares[b], x.normal, x.firm, x.rubs)
+                b = b + 1
+            }
+            a = a + 1
+        }
+    }
+    basics.free_bytes(rows_block, 20)
+    basics.free_bytes(shares_block, 40)
+    if crew { fronts.factor_with(f, all.crew as *Scheduler) } else { fronts.factor(f) }
+}
+
+// `ease_left` for the sheets of the joint matrix.
+solve_joint(all: *Set, count: int) {
+    f = all.joint as *Fronts
+    rows_block = basics.alloc(20)
+    shares_block = basics.alloc(40)
+    hold = Hold { count: 0, rows: rows_block, shares: shares_block }
+    rows = rows_block as int[]
+    shares = shares_block as float[]
+    row_of = all.joint_row as int[]
+    answer = all.joint_answer as Vec3[]
+    memset(all.joint_answer, 0, all.joint_rows * sizeof(Vec3))
+    list = all.crosses as Cross[]
+    way = 0
+    while way < 2 {
+        i = 0
+        while i < all.cross_count {
+            x = &list[i]
+            i = i + 1
+            if holds(x) == false { continue }
+            hold_of(all, x, &hold)
+            gone_by = math.vec3_zero()
+            n = 0
+            while n < hold.count {
+                at = row_of[rows[n]]
+                if way == 0 { answer[at] = math.mul_add(answer[at], shares[n], x.eased) } else { gone_by = math.mul_add(gone_by, shares[n], answer[at]) }
+                n = n + 1
+            }
+            if way == 1 && hold.count > 0 { x.eased = math.sub(x.eased, eased_by(x, gone_by)) }
+        }
+        if way == 0 {
+            if all.crew != null && fronts.number_count(f) > LONG { fronts.solve_with(f, all.joint_answer, all.crew as *Scheduler) } else { fronts.solve(f, all.joint_answer) }
+        }
+        way = way + 1
+    }
+    basics.free_bytes(rows_block, 20)
+    basics.free_bytes(shares_block, 40)
+    // Each sheet's part, by its own rows.
+    first = all.joint_first as int[]
+    s = 0
+    while s < count {
+        if first[s] >= 0 {
+            own = (all.answers as ptr[])[s] as Vec3[]
+            i = 0
+            while i < ((all.solids as ptr[])[s] as *Cloth).sums_count {
+                own[i] = answer[row_of[first[s] + i]]
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+}
+
 // For the crosses that press now, each sheet with what it lies at as springs
 // that stand still, as stiff as what the solids there give way by. With J how
 // the crosses take a sheet's rows, K those and D the springs' yields, what the
@@ -4476,11 +5496,12 @@ ease(all: *Set, count: int) {
     i = 0
     while i < all.cross_count {
         x = &list[i]
-        if x.behind > 0.0 {
+        if holds(x) {
             by = 0.0
             if each[x.one] != null { by = by + yield_of(x, each[x.one] as float[], false) }
             if each[x.other] != null { by = by + yield_of(x, each[x.other] as float[], true) }
-            x.firm = 1.0 / (by + 1.0 / x.behind)
+            x.firm = 0.0
+            if x.behind > 0.0 { x.firm = 1.0 / (by + 1.0 / x.behind) }
             x.rubs = 0.0
             if x.beside > 0.0 { x.rubs = 1.0 / (by + 1.0 / x.beside) }
         }
@@ -4489,14 +5510,14 @@ ease(all: *Set, count: int) {
     s = 0
     while s < count {
         k = solids[s] as *Cloth
-        if k.eased != null && firsts[s + 1] > firsts[s] {
+        if (all.answers as ptr[])[s] != null && firsts[s + 1] > firsts[s] && in_joint(all, s) == false {
             f = k.eased as *Fronts
             memcpy(fronts.numbers(f), k.bare, 8 * fronts.number_count(f))
             numbers = fronts.numbers(f) as float[]
             n = firsts[s]
             while n < firsts[s + 1] {
                 x = &list[theirs[n] / 2]
-                if x.behind > 0.0 {
+                if holds(x) {
                     if theirs[n] % 2 == 1 { add_three(k, numbers, x.a, x.b, x.c, x.share, x.normal, x.firm, x.rubs) } else {
                         second = x.j
                         if x.j < 0 { second = x.i }
@@ -4509,6 +5530,7 @@ ease(all: *Set, count: int) {
         }
         s = s + 1
     }
+    if all.joint != null { fill_joint(all, count) }
 }
 
 // What the springs hold `v` with.
@@ -4528,7 +5550,7 @@ ease_left(all: *Set, count: int) -> float {
         while i < all.cross_count {
             x = &list[i]
             x.eased = x.left
-            if x.behind > 0.0 { sum = sum + math.length_squared(x.left) }
+            if holds(x) { sum = sum + math.length_squared(x.left) }
             i = i + 1
         }
         return sum
@@ -4538,36 +5560,37 @@ ease_left(all: *Set, count: int) -> float {
     theirs = all.theirs as int[]
     i = 0
     while i < all.cross_count {
-        if list[i].behind > 0.0 { list[i].eased = eased_by(&list[i], list[i].left) }
+        if holds(&list[i]) { list[i].eased = eased_by(&list[i], list[i].left) }
         i = i + 1
     }
     s = 0
     while s < count {
         k = solids[s] as *Cloth
-        if k.eased != null && firsts[s + 1] > firsts[s] {
+        if (all.answers as ptr[])[s] != null && firsts[s + 1] > firsts[s] && in_joint(all, s) == false {
             block = (all.answers as ptr[])[s]
             memset(block, 0, k.sums_count * sizeof(Vec3))
             rows = block as Vec3[]
             n = firsts[s]
             while n < firsts[s + 1] {
                 x = &list[theirs[n] / 2]
-                if x.behind > 0.0 { cross_push(x, k, rows, x.eased, theirs[n] % 2 == 1) }
+                if holds(x) { cross_push(x, k, rows, x.eased, theirs[n] % 2 == 1) }
                 n = n + 1
             }
             if all.crew != null && fronts.number_count(k.eased as *Fronts) > LONG { fronts.solve_with(k.eased as *Fronts, block, all.crew as *Scheduler) } else { fronts.solve(k.eased as *Fronts, block) }
             n = firsts[s]
             while n < firsts[s + 1] {
                 x = &list[theirs[n] / 2]
-                if x.behind > 0.0 { x.eased = math.sub(x.eased, eased_by(x, cross_at(x, k, rows, theirs[n] % 2 == 1))) }
+                if holds(x) { x.eased = math.sub(x.eased, eased_by(x, cross_at(x, k, rows, theirs[n] % 2 == 1))) }
                 n = n + 1
             }
         }
         s = s + 1
     }
+    if all.joint != null { solve_joint(all, count) }
     i = 0
     while i < all.cross_count {
         x = &list[i]
-        if x.behind > 0.0 { sum = sum + math.dot(x.left, x.eased) }
+        if holds(x) { sum = sum + math.dot(x.left, x.eased) }
         i = i + 1
     }
     return sum
@@ -4593,12 +5616,21 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
         x = &list[i]
         x.left = math.vec3_zero()
         x.beside = 0.0
-        if x.behind == 0.0 { x.force = math.vec3_zero() } else {
-            if x.seam > 0 { x.beside = x.behind } else if x.pressed > 0.0 {
-                may = x.friction * x.pressed * h
-                x.beside = x.behind
-                if may < x.behind * x.slid { x.beside = may / x.slid }
+        if x.seam > 0 { x.beside = x.behind } else if x.pressed > 0.0 && x.friction > 0.0 && (x.behind > 0.0 || all.joint != null) {
+            may = x.friction * x.pressed * h
+            x.beside = hard_of(all, x)
+            if may < x.beside * x.slid { x.beside = may / x.slid }
+            if all.joint != null {
+                // One that hardly pressed: nothing, not a spring that takes a
+                // force from before for miles. Nor more than it can rub by now.
+                if x.beside < FAINT * hard_of(all, x) { x.beside = 0.0 }
+                up = math.dot(x.force, x.normal)
+                across = math.mul_sub(x.force, up, x.normal)
+                size_of = math.length(across)
+                if size_of > may * h { x.force = math.mul_add(math.mul_sv(up, x.normal), may * h / size_of, across) }
             }
+        }
+        if holds(x) == false { x.force = math.vec3_zero() } else {
             x.left = of_cross(x, math.sub(math.mul_sv(x.deep, x.normal), x.slip))
             size = size + math.length_squared(x.left)
             x.force = of_cross(x, x.force)
@@ -4625,7 +5657,7 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
         i = 0
         while i < all.cross_count {
             x = &list[i]
-            if x.behind > 0.0 {
+            if holds(x) {
                 x.left = math.sub(x.left, x.gives)
                 left = left + math.length_squared(x.left)
             }
@@ -4641,13 +5673,16 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
         i = i + 1
     }
     n = 0
-    while n < ROUNDS && left > ENOUGH * size {
+    // Sheets at each other settle by which way the smallest forces are.
+    enough = ENOUGH
+    if all.joint != null { enough = ENOUGH * ENOUGH }
+    while n < ROUNDS && left > enough * size {
         go_round(all, count, movers, mover_count)
         along = 0.0
         i = 0
         while i < all.cross_count {
             x = &list[i]
-            if x.behind > 0.0 { along = along + math.dot(x.way, x.gives) }
+            if holds(x) { along = along + math.dot(x.way, x.gives) }
             i = i + 1
         }
         step = eased / along
@@ -4663,7 +5698,7 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
         i = 0
         while i < all.cross_count {
             x = &list[i]
-            if x.behind > 0.0 {
+            if holds(x) {
                 x.force = math.mul_add(x.force, step, x.way)
                 x.left = math.mul_sub(x.left, step, x.gives)
                 next = next + math.length_squared(x.left)
@@ -4676,7 +5711,7 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
         i = 0
         while i < all.cross_count {
             x = &list[i]
-            if x.behind > 0.0 { x.way = math.mul_add(x.eased, all.part, x.way) }
+            if holds(x) { x.way = math.mul_add(x.eased, all.part, x.way) }
             i = i + 1
         }
         left = next
@@ -4702,10 +5737,20 @@ cross_round(all: *Set, count: int, movers: Mover[], mover_count: int) {
 advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: float, substeps: int, crew: *Scheduler) {
     if dt <= 0.0 || substeps < 1 { return }
     solids = solids_block as ptr[]
+    if count == 1 && by_itself(solids[0] as *Cloth) {
+        (solids[0] as *Cloth).held_count = 0
+        advance(solids[0] as *Cloth, gravity, wind, dt, substeps)
+        return
+    }
     most = 0
     s = 0
     while s < count {
         k = solids[s] as *Cloth
+        if k.meet_count > 0 {
+            // It was by itself: its layers are the set's to hold now.
+            k.meet_count = 0
+            link_meets(k)
+        }
         start(k, dt, substeps)
         most = most + k.partner_count
         s = s + 1
@@ -4727,12 +5772,14 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
     s = 0
     while s < count && all.yields != null {
         k = solids[s] as *Cloth
-        if k.cell_count > 0 { (all.yields as ptr[])[s] = find_yields(k, h) } else if k.eased == null {
+        if k.cell_count > 0 { (all.yields as ptr[])[s] = find_yields(k, h) } else {
             if k.sums == null { lay_out_sums(k) }
-            k.eased = fronts.twin(k.sums as *Fronts) as ptr
-            k.bare = basics.alloc(8 * fronts.number_count(k.sums as *Fronts))
+            if k.eased == null {
+                k.eased = fronts.twin(k.sums as *Fronts) as ptr
+                k.bare = basics.alloc(8 * fronts.number_count(k.sums as *Fronts))
+            }
+            (all.answers as ptr[])[s] = basics.alloc_lines(k.sums_count * sizeof(Vec3))
         }
-        if k.eased != null { (all.answers as ptr[])[s] = basics.alloc_lines(k.sums_count * sizeof(Vec3)) }
         s = s + 1
     }
     s = 0
@@ -4753,7 +5800,15 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
         }
         if crew != null { parallel.parallel_for(crew, lean_range, count, 1, (&all) as ptr) } else { lean_range(0, count, 0, (&all) as ptr) }
         solve_set(&all, solids, count, movers, mover_count, h)
-        if all.pair_count + all.seam_count > 0 { solve_crosses(&all, count, movers, mover_count) }
+        if all.pair_count + all.seam_count > 0 {
+            all.finds = 0
+            i = 0
+            while i < count {
+                (solids[i] as *Cloth).strays = 0.0
+                i = i + 1
+            }
+            solve_crosses(&all, count, movers, mover_count)
+        }
         tell_movers(solids, count, movers, h)
         if crew != null { parallel.parallel_for(crew, stand_range, count, 1, (&all) as ptr) } else { stand_range(0, count, 0, (&all) as ptr) }
         if count > 1 { agree(solids, count, movers, mover_count) }
@@ -4767,6 +5822,7 @@ advance_set(solids_block: @keep ptr, count: int, gravity: Vec3, wind: Vec3, dt: 
         if answers[s] != null { basics.free_lines(answers[s], (solids[s] as *Cloth).sums_count * sizeof(Vec3)) }
         s = s + 1
     }
+    drop_joint(&all, count)
     if all.yields != null { basics.free_bytes(all.answers, 8 * count) }
     basics.free_bytes(all.yields, 8 * count)
     basics.free_bytes(all.pairs, 4 * count * (count + 1))
@@ -6867,7 +7923,7 @@ join_meets(k: *Cloth, f: *Fronts) {
 }
 
 const STATE_MAGIC = 0x48544C43   // "CLTH"
-const STATE_VERSION = 13
+const STATE_VERSION = 14
 
 struct State {
     magic: int
@@ -6882,6 +7938,9 @@ struct State {
     held_count: int
     seam_count: int
     cell_count: int
+    listed: int
+    listed_of: int
+    slept_beside: int
     still: float
     asleep: bool
     slept_gravity: Vec3
@@ -6906,7 +7965,7 @@ made_of(k: *Cloth) -> long {
 // bears, itself too. Free them with `free_state`.
 save_state(k: *Cloth) -> (ptr, int) {
     head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: k.count, triangle_count: k.triangle_count, edge_count: k.edge_count,
-                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, held_count: k.held_count, seam_count: k.seam_count, cell_count: k.cell_count,
+                   tie_count: k.tie_count, touch_count: k.touch_count, partner_count: k.partner_count, meet_count: k.meet_count, held_count: k.held_count, seam_count: k.seam_count, cell_count: k.cell_count, listed: k.listed, listed_of: k.listed_of, slept_beside: k.slept_beside,
                    still: k.still, asleep: k.asleep, slept_gravity: k.slept_gravity, slept_wind: k.slept_wind, slept_by: k.slept_by, made: made_of(k), sum: 0 }
     size = state_size(&head)
     data = basics.alloc(size)
@@ -6975,6 +8034,9 @@ load_state(k: *Cloth, world: WorldId, data: ptr, size: int) -> bool {
         seams[i].to = to
         i = i + 1
     }
+    k.listed = s.listed
+    k.listed_of = s.listed_of
+    k.slept_beside = s.slept_beside
     k.still = s.still
     k.push_number = 0
     k.asleep = s.asleep
