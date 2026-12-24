@@ -45,7 +45,8 @@ import aephysics.basics
 exports (
     MAX_WORKERS, MAX_TASKS, MAX_BACKGROUND_TASKS, Task, BackgroundTask, Scheduler,
     create_scheduler, destroy_scheduler, reset_scheduler, begin_round, enqueue, finish, wait_turn, parallel_for, scheduler_worker_count,
-    scheduler_task_count, submit_background, background_done, release_background
+    scheduler_task_count, submit_background, background_done, release_background,
+    Team, start_team, team_for, stop_team
 )
 
 extern abort()
@@ -456,4 +457,124 @@ parallel_for(s: *Scheduler, body: fn(int, int, int, ptr) -> void, item_count: in
     }
     native.set_worker_index(caller_index)
     return block_count
+}
+
+// --- a team ---------------------------------------------------------------------------------------
+
+// Workers kept for many short ranges one after another. parallel_for wakes its
+// threads by a semaphore each time, 12 us for 8 workers that do nothing; a
+// team's are woken once and then watch a word, as the solver's stages do.
+//
+// `left` counts the pieces not yet taken. Taking one is moving it down by one,
+// and only then is the range read: the caller changes it once every piece
+// is done, so whoever has one reads the range it is of.
+const TEAM_OVER = 0 - 1
+
+struct Team {
+    left: int                      // atomic: pieces to take, or TEAM_OVER
+    apart: int[31]                 // the two counts each in cache lines of their own
+    done: int                      // atomic
+    apart_too: int[31]
+    body: fn(int, int, int, ptr) -> void
+    context: ptr
+    count: int                     // pieces
+    size: int                      // of one
+    items: int
+    scheduler: ptr
+    workers: int
+    members: ptr                   // TeamMember[workers]
+    handles: ptr                   // *Task[workers]
+}
+
+struct TeamMember {
+    team: ptr
+    worker: int
+}
+
+// Until stop_team the scheduler's threads are the team's: no parallel_for on it.
+// Without a scheduler the team is the caller alone.
+start_team(s: *Scheduler) -> *Team {
+    t = basics.alloc(sizeof(Team)) as *Team
+    t.scheduler = s as ptr
+    t.workers = 1
+    if s != null { t.workers = s.worker_count }
+    t.members = basics.alloc(t.workers * sizeof(TeamMember))
+    t.handles = basics.alloc(t.workers * 8)
+    if t.workers > 1 { begin_round(s) }
+    caller = native.worker_index()
+    members = t.members as TeamMember[]
+    i = 1
+    while i < t.workers {
+        members[i] = TeamMember { team: t as ptr, worker: i }
+        (t.handles as ptr[])[i] = enqueue(s, member_task, (t.members + i * sizeof(TeamMember)), caller + i) as ptr
+        i = i + 1
+    }
+    return t
+}
+
+stop_team(t: *Team) {
+    native.atomic_store((&t.left) as ptr, TEAM_OVER)
+    caller = native.worker_index()
+    i = 1
+    while i < t.workers {
+        finish(t.scheduler as *Scheduler, (t.handles as ptr[])[i] as *Task)
+        i = i + 1
+    }
+    native.set_worker_index(caller)
+    basics.free_bytes(t.members, t.workers * sizeof(TeamMember))
+    basics.free_bytes(t.handles, t.workers * 8)
+    basics.free_bytes(t as ptr, sizeof(Team))
+}
+
+// One piece taken and done, if there is one: how many were left before, 0 if
+// none, TEAM_OVER if there will be no more.
+take_piece(t: *Team, worker: int) -> int {
+    cell = (&t.left) as ptr
+    while true {
+        left = native.atomic_load(cell)
+        if left <= 0 { return left }
+        if native.atomic_cas(cell, left, left - 1) {
+            start = (t.count - left) * t.size
+            end = start + t.size
+            if end > t.items { end = t.items }
+            t.body(start, end, worker, t.context)
+            native.atomic_add((&t.done) as ptr, 1)
+            return left
+        }
+    }
+}
+
+member_task(context: ptr) {
+    m = context as *TeamMember
+    t = m.team as *Team
+    since = os.now_monotonic_ns()
+    while true {
+        left = take_piece(t, m.worker)
+        if left == TEAM_OVER { return }
+        if left > 0 { since = os.now_monotonic_ns() } else { wait_turn(since) }
+    }
+}
+
+// As parallel_for, by the team: pieces of at least `least`.
+team_for(t: *Team, body: fn(int, int, int, ptr) -> void, items: int, least: int, context: @keep ptr) {
+    if items <= 0 { return }
+    if t.workers <= 1 || items <= least {
+        body(0, items, 0, context)
+        return
+    }
+    most = 32 * t.workers
+    size = (items + most - 1) / most
+    if size < least { size = least }
+    count = (items + size - 1) / size
+    t.body = body
+    t.context = context
+    t.size = size
+    t.items = items
+    t.count = count
+    done = (&t.done) as ptr
+    native.atomic_store(done, 0)
+    native.atomic_store((&t.left) as ptr, count)
+    while take_piece(t, 0) > 0 { }
+    since = os.now_monotonic_ns()
+    while native.atomic_load(done) != count { wait_turn(since) }
 }

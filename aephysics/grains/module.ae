@@ -1,0 +1,3013 @@
+// aephysics.grains -- gravel, sand, shingle: many round grains of one size
+// that push each other and rest in heaps (#551; PhysX has them as particles,
+// PxPBDParticleSystem, on a GPU only and without turning).
+//
+// A grain is a ball with a place, a speed and a spin. It is solved for as the
+// world's bodies are, by soft steps: PhysX's way, places put right one after
+// another, left a bin of 40 layers trembling at 130 mm/s after 5 s, and this
+// lets it rest. The contacts are as stiff as the sub-steps bear, not the 30
+// Hz of bodies, by which 40 layers lay 15% in each other. Rolling is held back
+// by a lever, as the flats and corners of a real grain do; without it there is
+// no heap on a flat floor, and without spin a column stands as it was poured.
+//
+// Each step the grains are sorted by place into blocks of 4 x 4 x 4 cells, a
+// cell as wide as a grain reaches. A block has the contacts from its grains on
+// to later ones, those reach no farther than one cell into the next, and the
+// blocks go in eight turns by whether their places are odd or even. So no two
+// workers ever have one grain, and the bits are the same by any number of them.
+import std.lanes
+import aephysics.math
+import aephysics.basics
+import aephysics.parallel
+import aephysics.shape
+import aephysics.manifold
+import aephysics.dynamics
+import aephysics.physics_world
+
+exports (
+    GrainsDef, Grains, def, liquid_def, create, destroy, add, remove, count, place, velocity, set_velocity, spin, step, step_in, add_plane, contact_count, awake, awake_count, wake, save_state, load_state, free_state
+)
+
+extern memcpy(to: ptr, from: ptr, size: int) -> ptr
+extern memset(to: ptr, value: int, size: int) -> ptr
+
+struct GrainsDef {
+    radius: float           // m
+    density: float          // kg/m3, of a grain itself
+    friction: float
+    rolling: float          // the lever rolling is held back by, of the radius
+    sleep: float            // m/s: all slower than this for half a second sleep; 0 is never
+    filter: QueryFilter     // which of a world's shapes they meet
+    liquid: bool            // drops of it: `radius` is half of how far apart they lie, `density` the liquid's
+    viscosity: float        // of a liquid, m2/s: 0.000001 is water, 0.01 is honey
+}
+
+def() -> GrainsDef { return GrainsDef { radius: 0.05, density: 2600.0, friction: 0.5, rolling: 0.1, sleep: 0.02, filter: shape.default_query_filter() } }
+
+// Water, but for its viscosity: by drops of centimetres it is what calms it.
+liquid_def() -> GrainsDef { return GrainsDef { radius: 0.05, density: 1000.0, sleep: 0.05, filter: shape.default_query_filter(), liquid: true, viscosity: 0.002 } }
+
+struct Grain {
+    x: Vec3
+    v: Vec3f
+    w: Vec3f                // its spin; of a drop, its pressure and more (see there)
+    id: int                 // its place for the program, -1 once removed
+    key: int                // its block and the cell in it
+    still: f32              // s, how long it has been slow
+    asleep: int             // 1 while its block is
+}
+
+// From grain `a` to a later one, `b`. Impulses by a grain's mass, m/s.
+struct Contact {
+    a: int
+    b: int
+    n: Vec3f                // from b to a
+    push: f32
+    rub: Vec3f
+    roll: Vec3f
+}
+
+// A grain at a plane.
+struct Side {
+    a: int
+    plane: int
+    push: f32
+    rub: Vec3f
+    roll: Vec3f
+}
+
+// A body near them, through a step.
+struct Mate {
+    body: BodyId
+    place: Transform        // as the step begins
+    center: Vec3
+    x: Vec3                 // how far it has gone in the step, and turned
+    turn: Vec3
+    v: Vec3
+    w: Vec3
+    gains: Vec3             // the acceleration the world gives it, by the step before
+    inv_mass: float         // 0 unless dynamic
+    inv_inertia: Matrix3
+    pushed: Vec3            // the impulse it got, N s, and N m s about its centre
+    turned: Vec3
+    leaves: Vec3            // its speed with that
+    asleep: bool            // until its load changes
+    bore_push: Vec3         // the force and torque it fell asleep under
+    bore_turn: Vec3
+    reach: float            // its farthest point from its centre
+    stirs: bool             // it is awake and not static
+    drops: int              // how many drops are near it
+    bears: float            // the part of their push by its planes it can take, 1 unless light
+}
+
+// A shape near them.
+struct Near {
+    id: ShapeId
+    mate: int
+    box: AABB               // that it may be in within the step
+    friction: float
+    fixed: bool             // its body is static
+}
+
+// A grain and a shape that may meet within the step, and up to four planes of
+// it, in `touches` from 4 times the pair's place on.
+struct Pair {
+    a: int
+    near: int
+    mate: int
+    count: int
+    from: Vec3              // the grain by the body, when they were looked for
+    slack: float            // how far it may go from there before they are again
+}
+
+struct Touch {
+    n: Vec3f                // out of the shape
+    arm: Vec3f              // from the body's centre to the plane
+    push: f32
+    rub: Vec3f
+    roll: Vec3f
+}
+
+struct Block {
+    key: int
+    from: int               // its grains
+    to: int
+    first: int              // its contacts
+    end: int
+    contacts: ptr           // where those are, Contact[]
+    calm: bool              // all in it have been slow for long enough
+    asleep: bool            // and all in those around it
+    edge: bool              // one of those is awake
+    cells: ptr              // int[cell_count + 1], where each of its cells begins
+}
+
+struct Grains {
+    radius: float
+    density: float
+    friction: float
+    rolling: float
+    liquid: bool
+    viscosity: float
+    reach: float            // how far from it others matter to one
+    play: float             // how far one may go before its neighbours are looked for again
+    edge: float             // of a cell
+    cut: int                // a block's cells along each axis, as a power of two
+    inside: int             // and in all of it
+    cell_count: int
+    most: int               // neighbours of one
+    weight: float           // kg, of one
+    links: ptr              // Link[link_room]
+    walls: ptr              // Wall[walls_room]
+    walls_room: int
+    spots: ptr              // f32[4 * room], where each drop is from the first of them
+    link_count: int
+    link_room: int
+    count: int              // in `grains`, those removed since the last step too
+    removed: int
+    room: int
+    sleep: float
+    asleep: bool            // all of them
+    awake_count: int
+    grains: ptr             // Grain[room], by place
+    spare: ptr              // Grain[room]
+    place_of: ptr           // int[room], where the grain of an id is
+    was: ptr                // int[room], where each was before the sort
+    near: ptr               // int[room * most]
+    firsts: ptr             // int[room + 1], each grain's contacts
+    contacts: ptr           // Contact[contact_room]
+    contact_count: int
+    contact_room: int
+    old: ptr                // those of the step before
+    old_firsts: ptr
+    old_count: int
+    old_room: int
+    sides: ptr              // Side[side_room]
+    side_count: int
+    side_room: int
+    planes: ptr             // Plane[8]
+    plane_count: int
+    blocks: ptr             // Block[block_room]
+    block_count: int
+    block_room: int
+    cells: ptr              // int[(cell_count + 1) * block_room]
+    turns: ptr              // int[block_room], the blocks by their turn
+    turn_firsts: ptr        // int[9]
+    // Of the step.
+    gravity: Vec3
+    h: float
+    rate: float
+    mass: float
+    soft: float
+    way: int
+    turn: int
+    sorting: Sort
+    counts: ptr             // int[pieces + 1], the sides of each piece
+    heads: ptr              // int[room], where each grain had sides, by where it was
+    old_sides: ptr
+    old_side_count: int
+    sums: ptr               // Vec3[pieces]
+    middle: Vec3            // the speed of them all
+    shift: Vec3             // how far that has taken them since the last sort
+    gone: ptr               // f32[2 * room], how far each has gone since, and by the others
+    by_middle: bool         // which of the two it is they are few by
+    fast: ptr               // int[fast_room]
+    fast_found: ptr         // int[(NEAR + 1) * fast_room], how many each found and which
+    fast_count: int
+    fast_room: int
+    extras: ptr             // Contact[extra_room]
+    extra_count: int
+    extra_room: int
+    kick: float             // m/s, how fast a body near may strike one
+    dt: float
+    team: ptr               // *Team
+    // The world's shapes and bodies near them.
+    filter: QueryFilter
+    nears: ptr              // Near[near_room]
+    near_count: int
+    near_room: int
+    mates: ptr              // Mate[mate_room]
+    mate_count: int
+    mate_room: int
+    old_mates: ptr
+    old_mate_count: int
+    old_mate_room: int
+    pairs: ptr              // Pair[pair_room], by grain
+    touches: ptr            // Touch[4 * pair_room]
+    pair_count: int
+    pair_room: int
+    old_pairs: ptr
+    old_touches: ptr
+    old_pair_count: int
+    old_nears: ptr
+    moved: ptr              // int[moved_count], the pairs with a dynamic body
+    moved_count: int
+    left: float             // s, of the step
+    statics: long           // the world's static version in the last step, and which world
+    of_world: WorldId
+    as_before: bool
+}
+
+const NEAR = 24
+// Pairs are looked for with this much between them, of the radius.
+const MARGIN = 0.25
+const STILL = 0.5           // s
+const FASTEST = 3.0         // m/s, how fast grains in each other are pushed apart
+
+create(d: *GrainsDef) -> *Grains {
+    if d.radius <= 0.0 || d.density <= 0.0 { return null }
+    g = basics.alloc(sizeof(Grains)) as *Grains
+    g.radius = d.radius
+    g.density = d.density
+    g.friction = math.max_float(d.friction, 0.0)
+    g.rolling = math.max_float(d.rolling, 0.0) * d.radius
+    g.sleep = math.max_float(d.sleep, 0.0)
+    g.filter = d.filter
+    g.reach = 2.0 * d.radius
+    g.play = 0.5 * MARGIN * d.radius
+    g.cut = 2
+    g.most = NEAR
+    g.weight = d.density * 4.0 / 3.0 * math.PI * d.radius * d.radius * d.radius
+    if d.liquid {
+        // Its own share of the volume, not a ball's.
+        g.liquid = true
+        g.viscosity = math.max_float(d.viscosity, 0.0)
+        g.friction = 0.0
+        g.rolling = 0.0
+        g.reach = 2.0 * WIDE * d.radius
+        g.cut = 1
+        g.most = DROPS_NEAR
+        g.weight = d.density * 8.0 * d.radius * d.radius * d.radius
+    }
+    g.edge = g.reach + 2.0 * g.play
+    g.inside = 3 * g.cut
+    g.cell_count = 1 << g.inside
+    g.planes = basics.alloc(8 * sizeof(Plane))
+    g.turn_firsts = basics.alloc(36)
+    return g
+}
+
+destroy(g: *Grains) {
+    if g == null { return }
+    leave_world(g)
+    forget_strays(g)
+    if g.extra_room > 0 { basics.free_bytes(g.extras, g.extra_room * sizeof(Contact)) }
+    make_room(g, 0)
+    basics.free_bytes(g.planes, 8 * sizeof(Plane))
+    basics.free_bytes(g.turn_firsts, 36)
+    if g.link_room > 0 { basics.free_bytes(g.links, g.link_room * sizeof(Link)) }
+    if g.walls_room > 0 { basics.free_bytes(g.walls, g.walls_room * sizeof(Wall)) }
+    basics.free_bytes(g.contacts, g.contact_room * sizeof(Contact))
+    basics.free_bytes(g.old, g.old_room * sizeof(Contact))
+    basics.free_bytes(g.sides, g.side_room * sizeof(Side))
+    basics.free_bytes(g.blocks, g.block_room * sizeof(Block))
+    basics.free_bytes(g.cells, 4 * (g.cell_count + 1) * g.block_room)
+    basics.free_bytes(g.turns, 4 * g.block_room)
+    basics.free_bytes(g as ptr, sizeof(Grains))
+}
+
+larger(old: ptr, had: int, size: int) -> ptr {
+    made = basics.alloc(size)
+    if had > 0 && size > 0 { memcpy(made, old, math.min_int(had, size)) }
+    basics.free_bytes(old, had)
+    return made
+}
+
+make_room(g: *Grains, room: int) {
+    was = g.room
+    g.grains = larger(g.grains, was * sizeof(Grain), room * sizeof(Grain))
+    g.spare = larger(g.spare, was * sizeof(Grain), room * sizeof(Grain))
+    g.place_of = larger(g.place_of, 4 * was, 4 * room)
+    g.was = larger(g.was, 4 * was, 4 * room)
+    g.gone = larger(g.gone, 8 * was, 8 * room)
+    g.near = larger(g.near, 4 * g.most * was, 4 * g.most * room)
+    wide = 0
+    if was > 0 { wide = 4 * (was + 1) }
+    after = 0
+    if room > 0 { after = 4 * (room + 1) }
+    g.firsts = larger(g.firsts, wide, after)
+    g.old_firsts = larger(g.old_firsts, wide, after)
+    g.room = room
+}
+
+// Its id: as many as there were before it.
+add(g: *Grains, at: Vec3, v: Vec3) -> int {
+    if g.count == g.room { make_room(g, math.max_int(64, 2 * g.room)) }
+    n = g.count
+    id = count(g)
+    (g.grains as Grain[])[n] = Grain { x: at, v: math.vec3f(v.x as f32, v.y as f32, v.z as f32), id: id }
+    (g.place_of as int[])[id] = n
+    // It had no contacts.
+    firsts = g.firsts as int[]
+    firsts[n] = g.contact_count
+    firsts[n + 1] = g.contact_count
+    g.count = n + 1
+    g.asleep = false
+    return id
+}
+
+// The last one gets its id, so they stay 0 to count - 1. It is only marked, and
+// the next step's sort leaves it behind: the others keep their forces.
+remove(g: *Grains, id: int) {
+    last = count(g) - 1
+    if id < 0 || id > last { return }
+    place_of = g.place_of as int[]
+    grains = g.grains as Grain[]
+    wake_by(g, grains[place_of[id]].x)
+    grains[place_of[id]].id = 0 - 1
+    if id != last {
+        place_of[id] = place_of[last]
+        grains[place_of[id]].id = id
+    }
+    g.removed = g.removed + 1
+    if last == 0 {
+        g.count = 0
+        g.removed = 0
+        g.contact_count = 0
+        g.side_count = 0
+        g.pair_count = 0
+        g.extra_count = 0
+        g.link_count = 0
+        g.block_count = 0
+        g.awake_count = 0
+    }
+}
+
+// Whether any is, and in the last step how many were.
+awake(g: *Grains) -> bool { return count(g) > 0 && g.asleep == false }
+awake_count(g: *Grains) -> int {
+    if awake(g) { return g.awake_count }
+    return 0
+}
+
+// All of them.
+wake(g: *Grains) {
+    grains = g.grains as Grain[]
+    i = 0
+    while i < g.count {
+        grains[i].still = 0.0
+        i = i + 1
+    }
+    g.asleep = false
+}
+
+// Those that touch one at `x`, by where they were sorted to last.
+wake_by(g: *Grains, x: Vec3) {
+    g.asleep = false
+    grains = g.grains as Grain[]
+    edge = g.edge
+    near = (g.edge + 2.0 * g.play) * (g.edge + 2.0 * g.play)
+    k = 0
+    while k < 27 {
+        n = block_at(g, block_key(g.cut, (cell_of(x.x, edge) >> g.cut) + k % 3 - 1, (cell_of(x.y, edge) >> g.cut) + k / 3 % 3 - 1, (cell_of(x.z, edge) >> g.cut) + k / 9 - 1))
+        k = k + 1
+        if n < 0 { continue }
+        one = &(g.blocks as Block[])[n]
+        i = one.from
+        while i < one.to {
+            if math.distance_squared(grains[i].x, x) < near { grains[i].still = 0.0 }
+            i = i + 1
+        }
+    }
+}
+
+add_plane(g: *Grains, p: Plane) -> bool {
+    if g.plane_count == 8 { return false }
+    (g.planes as Plane[])[g.plane_count] = p
+    g.plane_count = g.plane_count + 1
+    wake(g)
+    return true
+}
+
+count(g: *Grains) -> int { return g.count - g.removed }
+wide(v: Vec3f) -> Vec3 { return math.vec3(v.x as float, v.y as float, v.z as float) }
+// (A liquid's are the pairs within its reach.)
+contact_count(g: *Grains) -> int { return g.contact_count + g.link_count / 2 }
+grain_of(g: *Grains, id: int) -> *Grain { return &(g.grains as Grain[])[(g.place_of as int[])[id]] }
+place(g: *Grains, id: int) -> Vec3 {
+    p = grain_of(g, id)
+    return p.x
+}
+velocity(g: *Grains, id: int) -> Vec3 {
+    p = grain_of(g, id)
+    return wide(p.v)
+}
+spin(g: *Grains, id: int) -> Vec3 {
+    if g.liquid { return math.vec3_zero() }
+    p = grain_of(g, id)
+    return wide(p.w)
+}
+set_velocity(g: *Grains, id: int, v: Vec3) {
+    g.asleep = false
+    p = grain_of(g, id)
+    p.still = 0.0
+    p.v = math.vec3f(v.x as f32, v.y as f32, v.z as f32)
+}
+
+// --- who is near whom ---------------------------------------------------------------------------
+
+// The cell along one axis, 0 to 1023: farther ones come round again, and what
+// is in one cell by that alone is too far off to be a pair.
+cell_of(a: float, edge: float) -> int { return (a / edge + 1048576.0) as int & 1023 }
+
+// Blocks of 2 to the `cut` cells a side first, then the cells in one.
+key_of(cut: int, x: int, y: int, z: int) -> int {
+    return block_key(cut, x >> cut, y >> cut, z >> cut) << 3 * cut | inner(cut, x, y, z)
+}
+
+block_key(cut: int, x: int, y: int, z: int) -> int {
+    most = (1024 >> cut) - 1
+    return (z & most) << 20 - 2 * cut | (y & most) << 10 - cut | (x & most)
+}
+
+// A block's place, back from its key.
+block_place(cut: int, key: int) -> (int, int, int) {
+    most = (1024 >> cut) - 1
+    return key & most, key >> 10 - cut & most, key >> 20 - 2 * cut
+}
+
+inner(cut: int, x: int, y: int, z: int) -> int {
+    most = (1 << cut) - 1
+    return (z & most) << 2 * cut | (y & most) << cut | (x & most)
+}
+
+run(g: *Grains, body: fn(int, int, int, ptr) -> void, n: int, least: int) {
+    parallel.team_for(g.team as *Team, body, n, least, g as ptr)
+}
+
+key_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    edge = g.edge
+    i = start
+    while i < end {
+        // Those removed go last.
+        grains[i].key = 1 << 30
+        if grains[i].id >= 0 { grains[i].key = key_of(g.cut, cell_of(grains[i].x.x, edge), cell_of(grains[i].x.y, edge), cell_of(grains[i].x.z, edge)) }
+        i = i + 1
+    }
+}
+
+// One pass of the sort by place, over pieces of SHARE grains: each counts its
+// keys, and puts them where those of lower digits and of pieces before it end.
+const SHARE = 1024
+const DIGITS = 2048
+
+struct Sort {
+    from: ptr               // int[2 * count], keys and where their grains were
+    to: ptr
+    heads: ptr              // int[pieces * DIGITS]
+    shift: int
+}
+
+keys_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    keys = g.sorting.from as int[]
+    i = start * SHARE
+    while i < math.min_int(end * SHARE, g.count) {
+        keys[2 * i] = grains[i].key
+        keys[2 * i + 1] = i
+        i = i + 1
+    }
+}
+
+digits_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    keys = g.sorting.from as int[]
+    shift = g.sorting.shift
+    piece = start
+    while piece < end {
+        heads = (g.sorting.heads + 4 * DIGITS * piece) as int[]
+        memset(heads as ptr, 0, 4 * DIGITS)
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        while i < last {
+            at = keys[2 * i] >> shift & (DIGITS - 1)
+            heads[at] = heads[at] + 1
+            i = i + 1
+        }
+        piece = piece + 1
+    }
+}
+
+deal_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    keys = g.sorting.from as int[]
+    into = g.sorting.to as int[]
+    shift = g.sorting.shift
+    piece = start
+    while piece < end {
+        heads = (g.sorting.heads + 4 * DIGITS * piece) as int[]
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        while i < last {
+            at = keys[2 * i] >> shift & (DIGITS - 1)
+            to = heads[at]
+            heads[at] = to + 1
+            into[2 * to] = keys[2 * i]
+            into[2 * to + 1] = keys[2 * i + 1]
+            i = i + 1
+        }
+        piece = piece + 1
+    }
+}
+
+move_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    sorted = g.sorting.from as int[]
+    was = g.was as int[]
+    place_of = g.place_of as int[]
+    into = g.spare as Grain[]
+    i = start
+    while i < end {
+        was[i] = sorted[2 * i + 1]
+        into[i] = grains[was[i]]
+        if into[i].id >= 0 { place_of[into[i].id] = i }
+        i = i + 1
+    }
+}
+
+// By place, those of one cell in the order they had.
+sort(g: *Grains) {
+    run(g, key_range, g.count, 512)
+    pieces = (g.count + SHARE - 1) / SHARE
+    order = basics.alloc(16 * g.count)
+    g.sorting = Sort { from: order, to: order + 8 * g.count, heads: basics.alloc(4 * DIGITS * pieces) }
+    run(g, keys_range, pieces, 1)
+    turn = 0
+    while turn < 3 {
+        g.sorting.shift = 11 * turn
+        run(g, digits_range, pieces, 1)
+        heads = g.sorting.heads as int[]
+        sum = 0
+        digit = 0
+        while digit < DIGITS {
+            at = digit
+            while at < DIGITS * pieces {
+                had = heads[at]
+                heads[at] = sum
+                sum = sum + had
+                at = at + DIGITS
+            }
+            digit = digit + 1
+        }
+        run(g, deal_range, pieces, 1)
+        held = g.sorting.from
+        g.sorting.from = g.sorting.to
+        g.sorting.to = held
+        turn = turn + 1
+    }
+    run(g, move_range, g.count, 512)
+    held = g.grains
+    g.grains = g.spare
+    g.spare = held
+    basics.free_bytes(order, 16 * g.count)
+    basics.free_bytes(g.sorting.heads, 4 * DIGITS * pieces)
+    g.count = g.count - g.removed
+    g.removed = 0
+}
+
+lay_blocks(g: *Grains) {
+    grains = g.grains as Grain[]
+    total = 0
+    i = 0
+    while i < g.count {
+        if i == 0 || grains[i].key >> g.inside != grains[i - 1].key >> g.inside { total = total + 1 }
+        i = i + 1
+    }
+    if total > g.block_room {
+        room = 2 * total
+        g.blocks = larger(g.blocks, g.block_room * sizeof(Block), room * sizeof(Block))
+        g.cells = larger(g.cells, 4 * (g.cell_count + 1) * g.block_room, 4 * (g.cell_count + 1) * room)
+        g.turns = larger(g.turns, 4 * g.block_room, 4 * room)
+        g.block_room = room
+    }
+    g.block_count = total
+    blocks = g.blocks as Block[]
+    n = 0 - 1
+    i = 0
+    while i < g.count {
+        if i == 0 || grains[i].key >> g.inside != grains[i - 1].key >> g.inside {
+            n = n + 1
+            blocks[n].key = grains[i].key >> g.inside
+            blocks[n].from = i
+            blocks[n].cells = g.cells + 4 * (g.cell_count + 1) * n
+        }
+        blocks[n].to = i + 1
+        i = i + 1
+    }
+    // By whether each of its three places is odd.
+    firsts = g.turn_firsts as int[]
+    turns = g.turns as int[]
+    at = 0
+    turn = 0
+    while turn < 8 {
+        firsts[turn] = at
+        i = 0
+        while i < total {
+            if turn_of(g.cut, blocks[i].key) == turn {
+                turns[at] = i
+                at = at + 1
+            }
+            i = i + 1
+        }
+        turn = turn + 1
+    }
+    firsts[8] = at
+}
+
+turn_of(cut: int, key: int) -> int { return (key & 1) + (key >> 10 - cut & 1) * 2 + (key >> 20 - 2 * cut & 1) * 4 }
+
+cells_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    b = start
+    while b < end {
+        one = &(g.blocks as Block[])[b]
+        cells = one.cells as int[]
+        at = one.from
+        c = 0
+        while c < g.cell_count {
+            cells[c] = at
+            while at < one.to && (grains[at].key & g.cell_count - 1) == c { at = at + 1 }
+            c = c + 1
+        }
+        cells[g.cell_count] = one.to
+        b = b + 1
+    }
+}
+
+// The block of a key, or -1.
+block_at(g: *Grains, key: int) -> int {
+    blocks = g.blocks as Block[]
+    low = 0
+    high = g.block_count - 1
+    while low <= high {
+        middle = (low + high) / 2
+        if blocks[middle].key == key { return middle }
+        if blocks[middle].key < key { low = middle + 1 } else { high = middle - 1 }
+    }
+    return 0 - 1
+}
+
+// Into `near`, for each grain, those in its cell after it and in the 13 cells
+// on from there; into `firsts` how many.
+near_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    counts = g.firsts as int[]
+    reach = (g.edge * g.edge) as f32
+    most = g.most
+    cut = g.cut
+    wide = 1 << cut
+    // A drop has all of its neighbours listed, a grain those after it.
+    first = 13
+    if g.liquid { first = 0 }
+    beside_block = basics.alloc(4 * 27)
+    beside = beside_block as int[]
+    // Those a cell's may meet, by each other: where from its first, x, y and z
+    // apart, and which. Four are tried at a time.
+    room = 512
+    maybe = basics.alloc(16 * room)
+    row_block = basics.alloc(4 * (most + 4))
+    row = row_block as int[]
+    limit = lanes.splat4(reach)
+    b = start
+    while b < end {
+        one = &(g.blocks as Block[])[b]
+        bx, by, bz = block_place(cut, one.key)
+        i = 0
+        while i < 27 {
+            beside[i] = block_at(g, block_key(cut, bx + i % 3 - 1, by + i / 3 % 3 - 1, bz + i / 9 - 1))
+            i = i + 1
+        }
+        cells = one.cells as int[]
+        c = 0
+        while c < g.cell_count {
+            if cells[c + 1] > cells[c] {
+                // The rest of its cell and 13 cells, or all 27.
+                base = grains[cells[c]].x
+                total = 0
+                own = 0
+                k = first
+                while k < 27 {
+                    x = (c & wide - 1) + k % 3 - 1
+                    y = (c >> cut & wide - 1) + k / 3 % 3 - 1
+                    z = (c >> 2 * cut) + k / 9 - 1
+                    k = k + 1
+                    other = beside[(z + wide >> cut) * 9 + (y + wide >> cut) * 3 + (x + wide >> cut)]
+                    if other < 0 { continue }
+                    their = (g.blocks as Block[])[other].cells as int[]
+                    cell = inner(cut, x, y, z)
+                    j = their[cell]
+                    last = their[cell + 1]
+                    if k == 14 { own = total }
+                    if total + last - j + 4 > room {
+                        after = 2 * (total + last - j + 4)
+                        more = basics.alloc(16 * after)
+                        line = 0
+                        while line < 4 {
+                            memcpy(more + 4 * line * after, maybe + 4 * line * room, 4 * total)
+                            line = line + 1
+                        }
+                        basics.free_bytes(maybe, 16 * room)
+                        maybe = more
+                        room = after
+                    }
+                    xs = maybe as f32[]
+                    names = (maybe + 12 * room) as int[]
+                    while j < last {
+                        xs[total] = (grains[j].x.x - base.x) as f32
+                        xs[room + total] = (grains[j].x.y - base.y) as f32
+                        xs[2 * room + total] = (grains[j].x.z - base.z) as f32
+                        names[total] = j
+                        total = total + 1
+                        j = j + 1
+                    }
+                }
+                xs = maybe as f32[]
+                names = (maybe + 12 * room) as int[]
+                far = 1.0e18 as f32
+                k = total
+                while k < total + 3 {
+                    xs[k] = far
+                    k = k + 1
+                }
+                i = cells[c]
+                while i < cells[c + 1] {
+                    itself = own + i - cells[c]
+                    here = xs[itself]
+                    x0 = lanes.splat4(here)
+                    y0 = lanes.splat4(xs[room + itself])
+                    z0 = lanes.splat4(xs[2 * room + itself])
+                    xs[itself] = far
+                    n = 0
+                    k = 0
+                    if first == 13 { k = itself + 1 }
+                    while k < total && n < most {
+                        dx = x0 - lanes.load4(maybe, k as long)
+                        dy = y0 - lanes.load4(maybe, (room + k) as long)
+                        dz = z0 - lanes.load4(maybe, (2 * room + k) as long)
+                        hit = dx * dx + dy * dy + dz * dz < limit
+                        // Each put down whether it is near or not, and kept if it
+                        // is: no guess goes wrong, as six in seven are not.
+                        row[n] = names[k]
+                        n = n - (lanes.i32lane(hit, 0) as int)
+                        row[n] = names[k + 1]
+                        n = n - (lanes.i32lane(hit, 1) as int)
+                        row[n] = names[k + 2]
+                        n = n - (lanes.i32lane(hit, 2) as int)
+                        row[n] = names[k + 3]
+                        n = n - (lanes.i32lane(hit, 3) as int)
+                        k = k + 4
+                    }
+                    xs[itself] = here
+                    n = math.min_int(n, most)
+                    memcpy(g.near + 4 * most * i, row_block, 4 * n)
+                    counts[i] = n
+                    i = i + 1
+                }
+            }
+            c = c + 1
+        }
+        b = b + 1
+    }
+    basics.free_bytes(beside_block, 4 * 27)
+    basics.free_bytes(maybe, 16 * room)
+    basics.free_bytes(row_block, 4 * (most + 4))
+}
+
+normal_of(a: *Grain, b: *Grain) -> Vec3f {
+    n = math.normalize(math.sub(a.x, b.x))
+    return math.vec3f(n.x as f32, n.y as f32, n.z as f32)
+}
+
+// Each contact with the forces it had, whichever of the two came first then.
+fill_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    contacts = g.contacts as Contact[]
+    old = g.old as Contact[]
+    old_firsts = g.old_firsts as int[]
+    firsts = g.firsts as int[]
+    near = g.near as int[]
+    was = g.was as int[]
+    i = start
+    while i < end {
+        n = firsts[i]
+        while n < firsts[i + 1] {
+            j = near[g.most * i + n - firsts[i]]
+            one = Contact { a: i, b: j, n: normal_of(&grains[i], &grains[j]) }
+            m = old_firsts[was[i]]
+            while m < old_firsts[was[i] + 1] {
+                if old[m].b == was[j] {
+                    one.push = old[m].push
+                    one.rub = old[m].rub
+                    one.roll = old[m].roll
+                }
+                m = m + 1
+            }
+            m = old_firsts[was[j]]
+            while m < old_firsts[was[j] + 1] {
+                if old[m].b == was[i] {
+                    one.push = old[m].push
+                    one.rub = math.negf(old[m].rub)
+                    one.roll = math.negf(old[m].roll)
+                }
+                m = m + 1
+            }
+            contacts[n] = one
+            n = n + 1
+        }
+        i = i + 1
+    }
+}
+
+find(g: *Grains) {
+    held = g.old
+    g.old = g.contacts
+    g.contacts = held
+    held = g.old_firsts
+    g.old_firsts = g.firsts
+    g.firsts = held
+    wide = g.old_room
+    g.old_room = g.contact_room
+    g.contact_room = wide
+    g.old_count = g.contact_count
+    name_extras(g)
+    sort(g)
+    g.shift = math.vec3_zero()
+    memset(g.gone, 0, 8 * g.count)
+    lay_blocks(g)
+    run(g, cells_range, g.block_count, 8)
+    memset(g.firsts, 0, 4 * (g.count + 1))
+    run(g, near_range, g.block_count, 2)
+    firsts = g.firsts as int[]
+    sum = 0
+    i = 0
+    while i <= g.count {
+        had = firsts[i]
+        firsts[i] = sum
+        sum = sum + had
+        i = i + 1
+    }
+    if g.liquid {
+        link_up(g, sum)
+        find_sides(g)
+        return
+    }
+    g.contact_count = sum
+    if sum > g.contact_room {
+        basics.free_bytes(g.contacts, g.contact_room * sizeof(Contact))
+        g.contact_room = sum + sum / 2
+        g.contacts = basics.alloc(g.contact_room * sizeof(Contact))
+    }
+    run(g, fill_range, g.count, 256)
+    blocks = g.blocks as Block[]
+    i = 0
+    while i < g.block_count {
+        blocks[i].first = firsts[blocks[i].from]
+        blocks[i].end = firsts[blocks[i].to]
+        blocks[i].contacts = g.contacts
+        i = i + 1
+    }
+    take_extras(g)
+    find_sides(g)
+}
+
+heads_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    old = g.old_sides as Side[]
+    heads = g.heads as int[]
+    i = start
+    while i < end {
+        if i == 0 || old[i].a != old[i - 1].a { heads[old[i].a] = i + 1 }
+        i = i + 1
+    }
+}
+
+// How far any of a piece may come within the step: as the fastest of them, that
+// may strike the others, or as a body that does.
+piece_goes(g: *Grains, piece: int, kick: float) -> float {
+    grains = g.grains as Grain[]
+    fastest = 0.0 as f32
+    i = piece * SHARE
+    last = math.min_int(i + SHARE, g.count)
+    while i < last {
+        fastest = math.max_f32(fastest, math.length_squaredf(grains[i].v))
+        i = i + 1
+    }
+    return (math.sqrt_f32(fastest) as float + kick) * g.left + math.length(g.gravity) * g.left * g.left
+}
+
+at_plane(g: *Grains, i: int, p: int, goes: float) -> bool {
+    one = &(g.planes as Plane[])[p]
+    a = &(g.grains as Grain[])[i]
+    return math.dot(one.normal, a.x) - one.offset < g.edge - g.radius + goes
+}
+
+count_sides_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    piece = start
+    while piece < end {
+        total = 0
+        goes = piece_goes(g, piece, g.kick)
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        while i < last {
+            p = 0
+            while p < g.plane_count {
+                if at_plane(g, i, p, goes) { total = total + 1 }
+                p = p + 1
+            }
+            i = i + 1
+        }
+        (g.counts as int[])[piece] = total
+        piece = piece + 1
+    }
+}
+
+fill_sides_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    was = g.was as int[]
+    heads = g.heads as int[]
+    old = g.old_sides as Side[]
+    sides = g.sides as Side[]
+    piece = start
+    while piece < end {
+        at = (g.counts as int[])[piece]
+        goes = piece_goes(g, piece, g.kick)
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        while i < last {
+            p = 0
+            while p < g.plane_count {
+                if at_plane(g, i, p, goes) {
+                    one = Side { a: i, plane: p }
+                    m = heads[was[i]] - 1
+                    while m >= 0 && m < g.old_side_count && old[m].a == was[i] {
+                        if old[m].plane == p {
+                            one.push = old[m].push
+                            one.rub = old[m].rub
+                            one.roll = old[m].roll
+                        }
+                        m = m + 1
+                    }
+                    sides[at] = one
+                    at = at + 1
+                }
+                p = p + 1
+            }
+            i = i + 1
+        }
+        piece = piece + 1
+    }
+}
+
+find_sides(g: *Grains) {
+    if g.plane_count == 0 { return }
+    pieces = (g.count + SHARE - 1) / SHARE
+    old_room = g.side_room
+    g.old_sides = g.sides
+    g.old_side_count = g.side_count
+    had_heads = 4 * g.room
+    g.heads = basics.alloc(had_heads)
+    g.counts = basics.alloc(4 * pieces)
+    run(g, heads_range, g.old_side_count, 1024)
+    run(g, count_sides_range, pieces, 1)
+    counts = g.counts as int[]
+    total = 0
+    i = 0
+    while i < pieces {
+        had = counts[i]
+        counts[i] = total
+        total = total + had
+        i = i + 1
+    }
+    g.side_count = total
+    g.side_room = math.max_int(total, 1)
+    g.sides = basics.alloc(g.side_room * sizeof(Side))
+    run(g, fill_sides_range, pieces, 1)
+    basics.free_bytes(g.heads, had_heads)
+    basics.free_bytes(g.counts, 4 * pieces)
+    basics.free_bytes(g.old_sides, old_room * sizeof(Side))
+}
+
+// --- solving ------------------------------------------------------------------------------------
+
+fall_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    by = math.vec3f((g.h * g.gravity.x) as f32, (g.h * g.gravity.y) as f32, (g.h * g.gravity.z) as f32)
+    i = start
+    while i < end {
+        if grains[i].asleep == 0 { grains[i].v = math.addf(grains[i].v, by) }
+        i = i + 1
+    }
+}
+
+go_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    i = start
+    while i < end {
+        if grains[i].asleep == 0 { grains[i].x = math.mul_add(grains[i].x, g.h, wide(grains[i].v)) }
+        i = i + 1
+    }
+}
+
+// What a rub and a roll at the contact turn a grain by: a ball's inertia is
+// two fifths of its mass by the radius squared.
+turned(n: Vec3f, rub: Vec3f, by: f32) -> Vec3f { return math.mul_svf(by, math.crossf(n, rub)) }
+
+warm(g: *Grains, one: *Block) {
+    grains = g.grains as Grain[]
+    contacts = one.contacts as Contact[]
+    by_roll = (2.5 / (g.radius * g.radius)) as f32
+    by_rub = (0.0 - 2.5 / g.radius) as f32
+    i = one.first
+    while i < one.end {
+        c = &contacts[i]
+        i = i + 1
+        if c.push == 0.0 { continue }
+        a = &grains[c.a]
+        b = &grains[c.b]
+        if a.asleep + b.asleep == 2 { continue }
+        push = math.mul_addf(c.rub, c.push, c.n)
+        turn = turned(c.n, c.rub, by_rub)
+        roll = math.mul_svf(by_roll, c.roll)
+        if a.asleep == 0 {
+            a.v = math.addf(a.v, push)
+            a.w = math.addf(a.w, math.addf(turn, roll))
+        }
+        if b.asleep == 0 {
+            b.v = math.subf(b.v, push)
+            b.w = math.addf(b.w, math.subf(turn, roll))
+        }
+    }
+}
+
+solve(g: *Grains, one: *Block) {
+    grains = g.grains as Grain[]
+    contacts = one.contacts as Contact[]
+    by_roll = (2.5 / (g.radius * g.radius)) as f32
+    by_rub = (0.0 - 2.5 / g.radius) as f32
+    radius = g.radius as f32
+    h = g.h as f32
+    each = (1.0 / g.h) as f32
+    rate = g.rate as f32
+    friction = g.friction as f32
+    rolling = g.rolling as f32
+    against = g.mass as f32
+    softly = g.soft as f32
+    zero = 0.0 as f32
+    i = one.first
+    while i < one.end {
+        c = &contacts[i]
+        i = i + 1
+        a = &grains[c.a]
+        b = &grains[c.b]
+        slept = a.asleep + b.asleep
+        if slept == 2 { continue }
+        // The places in full: far from the origin a float has too few digits.
+        apart = math.vec3f((a.x.x - b.x.x) as f32, (a.x.y - b.x.y) as f32, (a.x.z - b.x.z) as f32)
+        far = math.lengthf(apart)
+        if far > 0.0 { c.n = math.mul_svf(1.0 / far, apart) } else { c.n = math.vec3f(0.0, 1.0, zero) }
+        off = far - radius - radius
+        goes = math.subf(a.v, b.v)
+        closing = math.dotf(goes, c.n)
+        // Not there within the sub-step.
+        if off > 0.0 && c.push == 0.0 && closing * h + off >= 0.0 { continue }
+        bias = zero
+        mass = 1.0 as f32
+        soft = zero
+        if off > 0.0 { bias = off * each } else if g.way == 0 {
+            bias = math.max_f32(rate * off, (0.0 - FASTEST) as f32)
+            mass = against
+            soft = softly
+        }
+        all = math.max_f32(c.push - 0.5 * mass * (closing + bias) - soft * c.push, zero)
+        push = math.mul_svf(all - c.push, c.n)
+        c.push = all
+        a.v = math.addf(a.v, push)
+        b.v = math.subf(b.v, push)
+        // Along the contact, their spins in it.
+        both = math.addf(a.w, b.w)
+        goes = math.mul_subf(math.subf(a.v, b.v), radius, math.crossf(both, c.n))
+        goes = math.mul_subf(goes, math.dotf(goes, c.n), c.n)
+        rub = math.mul_subf(c.rub, 0.5 / 3.5, goes)
+        rub = math.mul_subf(rub, math.dotf(rub, c.n), c.n)
+        size = math.length_squaredf(rub)
+        may = friction * all
+        if size > may * may { rub = math.mul_svf(may / math.sqrt_f32(size), rub) }
+        more = math.subf(rub, c.rub)
+        c.rub = rub
+        a.v = math.addf(a.v, more)
+        b.v = math.subf(b.v, more)
+        turn = turned(c.n, more, by_rub)
+        a.w = math.addf(a.w, turn)
+        b.w = math.addf(b.w, turn)
+        if g.rolling > 0.0 {
+            roll = math.mul_subf(c.roll, 0.5 / by_roll, math.subf(a.w, b.w))
+            size = math.length_squaredf(roll)
+            may = rolling * all
+            if size > may * may { roll = math.mul_svf(may / math.sqrt_f32(size), roll) }
+            turn = math.mul_svf(by_roll, math.subf(roll, c.roll))
+            c.roll = roll
+            a.w = math.addf(a.w, turn)
+            b.w = math.subf(b.w, turn)
+        }
+        // One asleep takes nothing. (Were it for that solved for as twice as
+        // hard to move, the other would be pushed off as it fell asleep.)
+        if slept == 1 {
+            if a.asleep == 1 {
+                a.v = math.vec3f(zero, zero, zero)
+                a.w = a.v
+            } else {
+                b.v = math.vec3f(zero, zero, zero)
+                b.w = b.v
+            }
+        }
+    }
+}
+
+turn_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    turns = g.turns as int[]
+    first = (g.turn_firsts as int[])[g.turn]
+    i = start
+    while i < end {
+        one = &(g.blocks as Block[])[turns[first + i]]
+        if one.asleep == false || one.edge {
+            if g.liquid { if g.way < 0 { press_on(g, one) } else { press(g, one) } } else if g.way < 0 { warm(g, one) } else { solve(g, one) }
+        }
+        i = i + 1
+    }
+}
+
+go_turns(g: *Grains, way: int) {
+    firsts = g.turn_firsts as int[]
+    g.way = way
+    t = 0
+    while t < 8 {
+        g.turn = t
+        run(g, turn_range, firsts[t + 1] - firsts[t], 1)
+        t = t + 1
+    }
+}
+
+side_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    planes = g.planes as Plane[]
+    sides = g.sides as Side[]
+    by_roll = (2.5 / (g.radius * g.radius)) as f32
+    by_rub = (0.0 - 2.5 / g.radius) as f32
+    radius = g.radius as f32
+    each = (1.0 / g.h) as f32
+    rate = g.rate as f32
+    friction = g.friction as f32
+    rolling = g.rolling as f32
+    against = g.mass as f32
+    softly = g.soft as f32
+    zero = 0.0 as f32
+    // Those of one grain are one worker's: whoever has the first has them all.
+    i = start
+    while i > 0 && i < end && sides[i].a == sides[i - 1].a { i = i + 1 }
+    while i < g.side_count && (i < end || sides[i].a == sides[i - 1].a) {
+        c = &sides[i]
+        i = i + 1
+        a = &grains[c.a]
+        if a.asleep == 1 { continue }
+        up = planes[c.plane].normal
+        n = math.vec3f(up.x as f32, up.y as f32, up.z as f32)
+        if g.way < 0 {
+            a.v = math.addf(a.v, math.mul_addf(c.rub, c.push, n))
+            if g.liquid { continue }
+            a.w = math.addf(a.w, math.addf(turned(n, c.rub, by_rub), math.mul_svf(by_roll, c.roll)))
+            continue
+        }
+        off = (math.dot(up, a.x) - planes[c.plane].offset - g.radius) as f32
+        bias = zero
+        mass = 1.0 as f32
+        soft = zero
+        if off > 0.0 { bias = off * each } else if g.way == 0 {
+            bias = math.max_f32(rate * off, (0.0 - FASTEST) as f32)
+            mass = against
+            soft = softly
+        }
+        all = math.max_f32(c.push - mass * (math.dotf(a.v, n) + bias) - soft * c.push, zero)
+        a.v = math.mul_addf(a.v, all - c.push, n)
+        c.push = all
+        if g.liquid { continue }
+        goes = math.mul_subf(a.v, radius, math.crossf(a.w, n))
+        goes = math.mul_subf(goes, math.dotf(goes, n), n)
+        rub = math.mul_subf(c.rub, 1.0 / 3.5, goes)
+        size = math.lengthf(rub)
+        if size > friction * all { rub = math.mul_svf(friction * all / size, rub) }
+        more = math.subf(rub, c.rub)
+        c.rub = rub
+        a.v = math.addf(a.v, more)
+        a.w = math.addf(a.w, turned(n, more, by_rub))
+        if g.rolling > 0.0 {
+            roll = math.mul_subf(c.roll, 1.0 / by_roll, a.w)
+            size = math.lengthf(roll)
+            if size > rolling * all { roll = math.mul_svf(rolling * all / size, roll) }
+            a.w = math.mul_addf(a.w, by_roll, math.subf(roll, c.roll))
+            c.roll = roll
+        }
+    }
+}
+
+go_sides(g: *Grains, way: int) {
+    g.way = way
+    run(g, side_range, g.side_count, 128)
+}
+
+sums_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    piece = start
+    while piece < end {
+        sum = math.vec3_zero()
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        while i < last {
+            sum = math.add(sum, wide(grains[i].v))
+            i = i + 1
+        }
+        (g.sums as Vec3[])[piece] = sum
+        piece = piece + 1
+    }
+}
+
+// How far each goes from where it was sorted to, as the ground lies and as they
+// all go on the mean: a bed that falls as one has not moved in itself, nor has
+// one at rest that others fall on.
+gone_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    gone = g.gone as f32[]
+    h = g.h as f32
+    middle = math.vec3f(g.middle.x as f32, g.middle.y as f32, g.middle.z as f32)
+    most = g.play as f32
+    piece = start
+    while piece < end {
+        far = 0
+        far_by = 0
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        while i < last {
+            gone[2 * i] = gone[2 * i] + h * math.lengthf(grains[i].v)
+            gone[2 * i + 1] = gone[2 * i + 1] + h * math.lengthf(math.subf(grains[i].v, middle))
+            if gone[2 * i] > most { far = far + 1 }
+            if gone[2 * i + 1] > most { far_by = far_by + 1 }
+            i = i + 1
+        }
+        (g.sums as Vec3[])[piece] = math.vec3(far as float, far_by as float, 0.0)
+        piece = piece + 1
+    }
+}
+
+// How many go farther by the end of the sub-step than their neighbours were
+// looked for, half of the margin each. Summed by pieces of one size, not a
+// worker's each: the bits are to be the same by any number.
+strays(g: *Grains) -> int {
+    pieces = (g.count + SHARE - 1) / SHARE
+    g.sums = basics.alloc(pieces * sizeof(Vec3))
+    sums = g.sums as Vec3[]
+    run(g, sums_range, pieces, 1)
+    sum = math.vec3_zero()
+    i = 0
+    while i < pieces {
+        sum = math.add(sum, sums[i])
+        i = i + 1
+    }
+    g.middle = math.mul_sv(1.0 / (g.count as float), sum)
+    run(g, gone_range, pieces, 1)
+    sum = math.vec3_zero()
+    i = 0
+    while i < pieces {
+        sum = math.add(sum, sums[i])
+        i = i + 1
+    }
+    basics.free_bytes(g.sums, pieces * sizeof(Vec3))
+    g.by_middle = sum.y < sum.x
+    return math.min_float(sum.x, sum.y) as int
+}
+
+// Those asleep: the grains of a block that has been still for half a second, as
+// have those about it, so none asleep touches one that has not.
+calm_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    n = start
+    while n < end {
+        one = &(g.blocks as Block[])[n]
+        calm = g.sleep > 0.0
+        i = one.from
+        while i < one.to && calm {
+            if grains[i].still < STILL { calm = false }
+            i = i + 1
+        }
+        one.calm = calm
+        n = n + 1
+    }
+}
+
+// Whether all about it are, by their being calm, or asleep.
+all_about(g: *Grains, one: *Block, asleep: bool) -> bool {
+    x, y, z = block_place(g.cut, one.key)
+    k = 0
+    while k < 27 {
+        m = block_at(g, block_key(g.cut, x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1))
+        if m >= 0 {
+            other = &(g.blocks as Block[])[m]
+            if (asleep && other.asleep == false) || other.calm == false { return false }
+        }
+        k = k + 1
+    }
+    return true
+}
+
+sleep_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    n = start
+    while n < end {
+        one = &(g.blocks as Block[])[n]
+        one.asleep = one.calm && all_about(g, one, false)
+        i = one.from
+        while i < one.to {
+            grains[i].asleep = 0
+            if one.asleep {
+                grains[i].asleep = 1
+                grains[i].v = math.vec3f(0.0, 0.0, 0.0)
+                if g.liquid == false { grains[i].w = grains[i].v }
+            }
+            i = i + 1
+        }
+        n = n + 1
+    }
+}
+
+edge_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    n = start
+    while n < end {
+        one = &(g.blocks as Block[])[n]
+        one.edge = one.asleep && all_about(g, one, true) == false
+        n = n + 1
+    }
+}
+
+lay_down(g: *Grains) {
+    // One that a moving body may come to is not still.
+    pairs = g.pairs as Pair[]
+    mates = g.mates as Mate[]
+    grains = g.grains as Grain[]
+    i = 0
+    while i < g.pair_count {
+        if mates[pairs[i].mate].stirs { grains[pairs[i].a].still = 0.0 }
+        i = i + 1
+    }
+    run(g, calm_range, g.block_count, 8)
+    run(g, sleep_range, g.block_count, 4)
+    run(g, edge_range, g.block_count, 4)
+}
+
+// How long each has been slow, once the step is done.
+tire_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    slow = (g.sleep * g.sleep) as f32
+    by = (g.radius * g.radius) as f32
+    step = g.dt as f32
+    piece = start
+    while piece < end {
+        i = piece * SHARE
+        last = math.min_int(i + SHARE, g.count)
+        tired = 0
+        up = 0
+        while i < last {
+            a = &grains[i]
+            i = i + 1
+            if a.asleep == 0 {
+                up = up + 1
+                if math.length_squaredf(a.v) < slow && (g.liquid || by * math.length_squaredf(a.w) < slow) { a.still = a.still + step } else { a.still = 0.0 }
+            }
+            if a.still >= STILL { tired = tired + 1 }
+        }
+        (g.counts as int[])[2 * piece] = tired
+        (g.counts as int[])[2 * piece + 1] = up
+        piece = piece + 1
+    }
+}
+
+tire(g: *Grains) {
+    pieces = (g.count + SHARE - 1) / SHARE
+    g.counts = basics.alloc(8 * pieces)
+    run(g, tire_range, pieces, 1)
+    counts = g.counts as int[]
+    tired = 0
+    up = 0
+    i = 0
+    while i < pieces {
+        tired = tired + counts[2 * i]
+        up = up + counts[2 * i + 1]
+        i = i + 1
+    }
+    basics.free_bytes(g.counts, 8 * pieces)
+    g.awake_count = up
+    if g.sleep == 0.0 || tired < g.count { return }
+    g.asleep = true
+    grains = g.grains as Grain[]
+    i = 0
+    while i < g.count {
+        grains[i].asleep = 1
+        grains[i].v = math.vec3f(0.0, 0.0, 0.0)
+        if g.liquid == false { grains[i].w = grains[i].v }
+        i = i + 1
+    }
+}
+
+// --- a liquid -----------------------------------------------------------------------------------
+//
+// Each drop has a sum over those about it that is 1 where they lie as close as
+// they do at rest, and may not be more: one soft constraint a drop, solved for
+// one after another as the contacts are, with an impulse, its pressure, kept
+// from step to step. PhysX puts places right by the same sum, all at once and by
+// halves, and lets them sink together the more the fewer passes it is given.
+//
+// The sum is of (1 - r / reach)^3, to two of how far apart they lie. PhysX's is of
+// the square, to 1.67, and changes so much by how those about a drop lie that a
+// liquid under pressure bore a load as a solid does: a crate of wood hung in it a
+// metre down. What is left is a third of that (#553). (Pushes evened out by the
+// inverse of the moments, as Bonet and Lok do, leave none, but come from no energy: the
+// liquid boils. Kernels flatter at 0 let drops go in pairs, and are the stiffer.)
+//
+// A plane is the liquid there would be behind it, that integral over all of the
+// half space, by a drop's distance from it. It pushes the drop by how that falls
+// with the distance, and by the contact with it, half a drop off, and a body gets
+// all of both back, so it floats by what holds the drops out of it. (Counted and
+// not pushed by, it gave them energy: a pool with crates in it never slept.)
+//
+// Of a drop `w` is not its spin: `w.x` is its pressure, an impulse by its mass
+// and per unit of the slope of the sum, `w.y` how much more than 1 the sum is,
+// and `w.z` how hard it is to change.
+
+const WIDE = 2.0            // how far drops matter to each other, by how far apart they lie
+const DROPS_NEAR = 96
+// The sum at rest with none for the drop itself, for as many in a volume as
+// `density` says, in a bed 40 deep.
+const REST = 0.61
+// By how much less than the sum's slopes say speeds are shared out, for a wave of
+// shear in a block of drops to die down as fast as `viscosity` has it.
+const LAYERS = 0.7
+
+// From a drop to another, and how its sum changes with where it is by that one.
+// (Four floats at once, as a drop's speed and its pressure are.)
+struct Link {
+    s: Vec3f
+    none: f32               // 0
+    b: int
+    thick: f32              // the share of their speeds' difference the viscosity takes
+}
+
+link_up(g: *Grains, sum: int) {
+    if sum > g.link_room {
+        if g.link_room > 0 { basics.free_bytes(g.links, g.link_room * sizeof(Link)) }
+        g.link_room = sum + sum / 2
+        g.links = basics.alloc(g.link_room * sizeof(Link))
+    }
+    g.link_count = sum
+    run(g, link_range, g.count, 256)
+}
+
+link_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    links = g.links as Link[]
+    firsts = g.firsts as int[]
+    near = g.near as int[]
+    i = start
+    while i < end {
+        n = firsts[i]
+        while n < firsts[i + 1] {
+            links[n] = Link { b: near[g.most * i + n - firsts[i]] }
+            n = n + 1
+        }
+        i = i + 1
+    }
+}
+
+// It gets its side of their push a turn late, so one lighter than the drops near
+// it by more than this is given less, and they are too: of crates of 0.7 to 6
+// kg/m3 let go under water some stayed there and some leapt 6 m out.
+const LIGHT = 100.0
+
+// What is behind planes, of a drop.
+struct Wall {
+    s: Vec3f                // how the sum changes with where it is by them
+    none: f32               // 0
+    goes: f32               // and by how the bodies they are of go
+    open: f32               // the share that is behind none
+    hard: f32               // how hard those bodies are to push
+    spare: f32
+}
+
+// The share of all about a drop that is behind a plane `far` from it, by the
+// reach, and how fast that falls with it, by the share that is not behind it.
+// What is behind two is so but once: in a corner each added in full came to
+// more than 1, which no push at others puts right, and they grew without end.
+behind(far: float) -> (float, float) {
+    o = 1.0 - math.min_float(math.abs_float(far), 1.0)
+    o4 = o * o * o * o
+    part = o4 * o * (1.5 - o)
+    if far < 0.0 { part = 1.0 - part }
+    if part > 0.9 { return 0.9, 0.0 }
+    return part, o4 * (7.5 - 6.0 * o) / (1.0 - part)
+}
+
+spots_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    base = grains[0].x
+    walls = g.walls as Wall[]
+    i = start
+    while i < end {
+        a = &grains[i]
+        walls[i] = Wall { open: 1.0 }
+        lanes.store4(g.spots, (4 * i) as long, lanes.f32x4((a.x.x - base.x) as f32, (a.x.y - base.y) as f32, (a.x.z - base.z) as f32, 0.0))
+        a.w.y = 0.0
+        i = i + 1
+    }
+}
+
+// The planes' part, a drop's all by one worker.
+side_sum_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    planes = g.planes as Plane[]
+    sides = g.sides as Side[]
+    walls = g.walls as Wall[]
+    i = start
+    while i > 0 && i < end && sides[i].a == sides[i - 1].a { i = i + 1 }
+    while i < g.side_count && (i < end || (i > start && sides[i].a == sides[i - 1].a)) {
+        a = &grains[sides[i].a]
+        p = &planes[sides[i].plane]
+        share, falls = behind((math.dot(p.normal, a.x) - p.offset) / g.reach)
+        a.w.y = a.w.y + (share * (1.0 - a.w.y)) as f32
+        w = &walls[sides[i].a]
+        w.s = math.mul_subf(w.s, (falls / g.reach) as f32, math.vec3f(p.normal.x as f32, p.normal.y as f32, p.normal.z as f32))
+        i = i + 1
+    }
+}
+
+pair_sum_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    walls = g.walls as Wall[]
+    grains = g.grains as Grain[]
+    pairs = g.pairs as Pair[]
+    mates = g.mates as Mate[]
+    i = start
+    while i > 0 && i < end && pairs[i].a == pairs[i - 1].a { i = i + 1 }
+    while i < g.pair_count && (i < end || (i > start && pairs[i].a == pairs[i - 1].a)) {
+        a = &grains[pairs[i].a]
+        b = &mates[pairs[i].mate]
+        w = &walls[pairs[i].a]
+        touches = (g.touches + 4 * i * sizeof(Touch)) as Touch[]
+        k = 0
+        while k < pairs[i].count {
+            arm = math.add(wide(touches[k].arm), math.cross(b.turn, wide(touches[k].arm)))
+            gap = math.dot(wide(touches[k].n), math.sub(a.x, math.add(math.add(b.center, b.x), arm)))
+            share, falls = behind(gap / g.reach)
+            a.w.y = a.w.y + (share * (1.0 - a.w.y)) as f32
+            falls = b.bears * falls / g.reach
+            w.s = math.mul_subf(w.s, falls as f32, touches[k].n)
+            // All of them push it at once: each as if it had but its share.
+            if b.inv_mass > 0.0 { w.hard = w.hard + (falls * falls * b.drops * eases(b, g.weight, arm, wide(touches[k].n))) as f32 }
+            touches[k].rub = math.vec3f(falls as f32, 0.0, 0.0)
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+sum_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    links = g.links as Link[]
+    firsts = g.firsts as int[]
+    walls = g.walls as Wall[]
+    each = (1.0 / g.reach) as f32
+    size = (15.0 / (math.PI * REST * WIDE * WIDE * WIDE)) as f32
+    slope = 0.0 - 3.0 * size * each
+    thick = (0.0 - 2.0 * LAYERS * g.viscosity * g.h) as f32
+    reach = (g.reach * g.reach) as f32
+    one = 1.0 as f32
+    zero = 0.0 as f32
+    i = start
+    while i < end {
+        sum = zero
+        hard = zero
+        all = lanes.splat4(0.0)
+        at = lanes.load4(g.spots, (4 * i) as long)
+        n = firsts[i]
+        last = firsts[i + 1]
+        while n < last {
+            c = &links[n]
+            n = n + 1
+            apart = at - lanes.load4(g.spots, (4 * c.b) as long)
+            far = lanes.sum4(apart * apart)
+            by = zero
+            if far < reach && far > 0.0 {
+                far = math.sqrt_f32(far)
+                near = one - far * each
+                sum = sum + size * near * near * near
+                near = slope * near * near
+                by = near / far
+                hard = hard + near * near
+            }
+            push = lanes.splat4(by) * apart
+            all = all + push
+            lanes.store4(c as ptr, 0, push)
+            by = thick * by
+            c.thick = by / (1.0 + 2.0 * by)
+        }
+        a = &grains[i]
+        w = &walls[i]
+        w.open = one - a.w.y
+        w.s = math.mul_svf(w.open, w.s)
+        all = all + lanes.load4(w as ptr, 0)
+        a.w.y = a.w.y + sum - one
+        a.w.z = hard + lanes.sum4(all * all) + w.open * w.open * w.hard
+        i = i + 1
+    }
+}
+
+weigh(g: *Grains) {
+    g.spots = basics.alloc(16 * g.count)
+    if g.walls_room < g.count {
+        if g.walls_room > 0 { basics.free_bytes(g.walls, g.walls_room * sizeof(Wall)) }
+        g.walls_room = g.count + g.count / 4
+        g.walls = basics.alloc(g.walls_room * sizeof(Wall))
+    }
+    mates = g.mates as Mate[]
+    pairs = g.pairs as Pair[]
+    moved = g.moved as int[]
+    i = 0
+    while i < g.mate_count {
+        mates[i].drops = 0
+        i = i + 1
+    }
+    i = 0
+    while i < g.moved_count {
+        if pairs[moved[i]].count > 0 { mates[pairs[moved[i]].mate].drops = mates[pairs[moved[i]].mate].drops + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < g.mate_count {
+        mates[i].bears = math.min_float(1.0, LIGHT / math.max_float(mates[i].drops * g.weight * mates[i].inv_mass, 1.0))
+        i = i + 1
+    }
+    run(g, spots_range, g.count, 1024)
+    run(g, side_sum_range, g.side_count, 256)
+    run(g, pair_sum_range, g.pair_count, 128)
+    run(g, sum_range, g.count, 128)
+    basics.free_bytes(g.spots, 16 * g.count)
+}
+
+// A drop's speed is loaded with its pressure behind it, and stored with it as
+// it was: no link changes that.
+speed_of(a: *Grain) -> f32x4 { return lanes.load4((&a.v) as ptr, 0) }
+speed_to(a: *Grain, v: f32x4) { lanes.store4((&a.v) as ptr, 0, v) }
+
+// The pressures there were, and the speeds shared out by the viscosity.
+press_on(g: *Grains, one: *Block) {
+    grains = g.grains as Grain[]
+    links = g.links as Link[]
+    firsts = g.firsts as int[]
+    walls = g.walls as Wall[]
+    speeds = lanes.i32x4(0 - 1, 0 - 1, 0 - 1, 0)
+    i = one.from
+    while i < one.to {
+        a = &grains[i]
+        p = lanes.splat4(a.w.x)
+        va = speed_of(a)
+        w = &walls[i]
+        n = firsts[i]
+        last = firsts[i + 1]
+        i = i + 1
+        while n < last {
+            c = &links[n]
+            n = n + 1
+            b = &grains[c.b]
+            vb = speed_of(b)
+            push = p * lanes.load4(c as ptr, 0)
+            // Each pair but once.
+            if c.b >= i { push = push + lanes.splat4(c.thick) * lanes.from_bits4(lanes.mask_and(lanes.bits4(va - vb), speeds)) }
+            if a.asleep == 0 { va = va - push }
+            if b.asleep == 0 { speed_to(b, vb + push) }
+        }
+        if a.asleep == 0 { va = va - p * lanes.load4(w as ptr, 0) }
+        speed_to(a, va)
+    }
+}
+
+press(g: *Grains, one: *Block) {
+    grains = g.grains as Grain[]
+    links = g.links as Link[]
+    firsts = g.firsts as int[]
+    walls = g.walls as Wall[]
+    each = (1.0 / g.h) as f32
+    rate = g.rate as f32
+    against = g.mass as f32
+    softly = g.soft as f32
+    zero = 0.0 as f32
+    i = one.from
+    while i < one.to {
+        a = &grains[i]
+        w = &walls[i]
+        first = firsts[i]
+        last = firsts[i + 1]
+        i = i + 1
+        // Those in the air have no pressure, nor any to come.
+        if a.asleep == 1 || a.w.z <= 0.0 || (a.w.x == 0.0 && a.w.y < 0.0 - 0.5) { continue }
+        va = speed_of(a)
+        sum = lanes.load4(w as ptr, 0) * va
+        n = first
+        while n < last {
+            c = &links[n]
+            sum = sum + lanes.load4(c as ptr, 0) * (va - speed_of(&grains[c.b]))
+            n = n + 1
+        }
+        bias = zero
+        mass = 1.0 as f32
+        soft = zero
+        if a.w.y < 0.0 { bias = a.w.y * each } else if g.way == 0 {
+            bias = rate * a.w.y
+            mass = against
+            soft = softly
+        }
+        all = math.max_f32(a.w.x + mass * (lanes.sum4(sum) - w.goes + bias) / a.w.z - soft * a.w.x, zero)
+        more = all - a.w.x
+        if more == 0.0 { continue }
+        by = lanes.splat4(more)
+        n = first
+        while n < last {
+            c = &links[n]
+            n = n + 1
+            push = by * lanes.load4(c as ptr, 0)
+            va = va - push
+            b = &grains[c.b]
+            if b.asleep == 0 { speed_to(b, speed_of(b) + push) }
+        }
+        va = va - by * lanes.load4(w as ptr, 0)
+        speed_to(a, va)
+        a.w.x = all
+    }
+}
+
+// --- the few that are fast ----------------------------------------------------------------------
+
+// One that has gone too far has its neighbours looked for by itself, in the cells
+// of the last sort: the slow ones are still by theirs, and the fast ones are
+// few enough to try each with each. One stone in the air had all of them sorted
+// again in every sub-step, half of the time of a step. What is found is solved
+// for after the blocks, in order, by one worker.
+const FEW = 1024
+
+forget_strays(g: *Grains) {
+    if g.fast_room > 0 {
+        basics.free_bytes(g.fast, 4 * g.fast_room)
+        basics.free_bytes(g.fast_found, 4 * (NEAR + 1) * g.fast_room)
+    }
+    g.fast_room = 0
+    g.fast_count = 0
+}
+
+is_near(g: *Grains, i: int, j: int) -> bool {
+    a = math.min_int(i, j)
+    b = math.max_int(i, j)
+    firsts = g.firsts as int[]
+    contacts = g.contacts as Contact[]
+    n = firsts[a]
+    while n < firsts[a + 1] {
+        if contacts[n].b == b { return true }
+        n = n + 1
+    }
+    return false
+}
+
+fast_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    gone = g.gone as f32[]
+    fast = g.fast as int[]
+    side = 0
+    if g.by_middle { side = 1 }
+    most = g.play as f32
+    edge = g.edge
+    cut = g.cut
+    reach = edge * edge
+    // The slow ones may be half a margin from where they were sorted to.
+    far = edge + g.play
+    k = start
+    while k < end {
+        i = fast[k]
+        found = (g.fast_found + 4 * (NEAR + 1) * k) as int[]
+        count = 0
+        x = grains[i].x
+        at = x
+        if g.by_middle { at = math.sub(x, g.shift) }
+        lx = cell_of(at.x - far, edge)
+        ly = cell_of(at.y - far, edge)
+        lz = cell_of(at.z - far, edge)
+        nx = (cell_of(at.x + far, edge) - lx & 1023) + 1
+        ny = (cell_of(at.y + far, edge) - ly & 1023) + 1
+        nz = (cell_of(at.z + far, edge) - lz & 1023) + 1
+        was = 0 - 1
+        block = 0 - 1
+        c = 0
+        while c < nx * ny * nz {
+            cx = lx + c % nx
+            cy = ly + c / nx % ny
+            cz = lz + c / nx / ny
+            c = c + 1
+            key = block_key(cut, cx >> cut, cy >> cut, cz >> cut)
+            if key != was {
+                was = key
+                block = block_at(g, key)
+            }
+            if block < 0 { continue }
+            cells = (g.blocks as Block[])[block].cells as int[]
+            j = cells[inner(cut, cx, cy, cz)]
+            last = cells[inner(cut, cx, cy, cz) + 1]
+            while j < last {
+                if gone[2 * j + side] <= most && count < NEAR && math.distance_squared(x, grains[j].x) < reach && is_near(g, i, j) == false {
+                    count = count + 1
+                    found[count] = j
+                }
+                j = j + 1
+            }
+        }
+        m = k + 1
+        while m < g.fast_count {
+            j = fast[m]
+            if count < NEAR && math.distance_squared(x, grains[j].x) < reach && is_near(g, i, j) == false {
+                count = count + 1
+                found[count] = j
+            }
+            m = m + 1
+        }
+        found[0] = count
+        k = k + 1
+    }
+}
+
+// The contacts of the fast ones that no block has, with what they had before.
+find_fast(g: *Grains, count: int) {
+    forget_strays(g)
+    old = g.extras
+    old_count = g.extra_count
+    old_room = g.extra_room
+    g.extras = null
+    g.extra_count = 0
+    g.extra_room = 0
+    if count > 0 {
+        g.fast_room = count
+        g.fast = basics.alloc(4 * count)
+        g.fast_found = basics.alloc(4 * (NEAR + 1) * count)
+        fast = g.fast as int[]
+        gone = g.gone as f32[]
+        side = 0
+        if g.by_middle { side = 1 }
+        most = g.play as f32
+        n = 0
+        i = 0
+        while i < g.count {
+            if gone[2 * i + side] > most {
+                fast[n] = i
+                n = n + 1
+            }
+            i = i + 1
+        }
+        g.fast_count = n
+        run(g, fast_range, n, 16)
+        found = g.fast_found as int[]
+        total = 0
+        k = 0
+        while k < n {
+            total = total + found[(NEAR + 1) * k]
+            k = k + 1
+        }
+        if total > 0 {
+            g.extra_room = total
+            g.extras = basics.alloc(total * sizeof(Contact))
+            extras = g.extras as Contact[]
+            grains = g.grains as Grain[]
+            before = old as Contact[]
+            k = 0
+            while k < n {
+                m = 1
+                while m <= found[(NEAR + 1) * k] {
+                    a = math.min_int(fast[k], found[(NEAR + 1) * k + m])
+                    b = math.max_int(fast[k], found[(NEAR + 1) * k + m])
+                    one = Contact { a: a, b: b, n: normal_of(&grains[a], &grains[b]) }
+                    i = 0
+                    while i < old_count {
+                        if before[i].a == a && before[i].b == b {
+                            one.push = before[i].push
+                            one.rub = before[i].rub
+                            one.roll = before[i].roll
+                        }
+                        i = i + 1
+                    }
+                    extras[g.extra_count] = one
+                    g.extra_count = g.extra_count + 1
+                    m = m + 1
+                }
+                k = k + 1
+            }
+        }
+    }
+    if old_room > 0 { basics.free_bytes(old, old_room * sizeof(Contact)) }
+}
+
+// Before a sort, the extra contacts by their grains' ids, which stay; after it, what
+// they had given to those that are the blocks' now.
+name_extras(g: *Grains) {
+    grains = g.grains as Grain[]
+    extras = g.extras as Contact[]
+    i = 0
+    while i < g.extra_count {
+        extras[i].a = grains[extras[i].a].id
+        extras[i].b = grains[extras[i].b].id
+        i = i + 1
+    }
+}
+
+take_extras(g: *Grains) {
+    place_of = g.place_of as int[]
+    extras = g.extras as Contact[]
+    contacts = g.contacts as Contact[]
+    firsts = g.firsts as int[]
+    i = 0
+    while i < g.extra_count {
+        one = &extras[i]
+        i = i + 1
+        if one.a < 0 || one.b < 0 || one.push == 0.0 { continue }
+        a = place_of[one.a]
+        b = place_of[one.b]
+        way = 1.0 as f32
+        if a > b {
+            held = a
+            a = b
+            b = held
+            way = 0.0 - way
+        }
+        n = firsts[a]
+        while n < firsts[a + 1] {
+            if contacts[n].b == b {
+                contacts[n].push = one.push
+                contacts[n].rub = math.mul_svf(way, one.rub)
+                contacts[n].roll = math.mul_svf(way, one.roll)
+            }
+            n = n + 1
+        }
+    }
+    g.extra_count = 0
+}
+
+go_extras(g: *Grains, way: int) {
+    if g.extra_count == 0 { return }
+    g.way = way
+    all = Block { first: 0, end: g.extra_count, contacts: g.extras }
+    if way < 0 { warm(g, &all) } else { solve(g, &all) }
+}
+
+// --- a world's shapes and bodies ----------------------------------------------------------------
+
+// A plane found holds past the end of its face, so they are looked for again once
+// the grain has gone this much by the body, of the radius.
+const PAST = 0.5
+const AROUND = 64           // planes of one shape looked at to find them
+const DEEP = 0.2            // of the radius
+const AT_ONCE = 4           // planes of one shape a grain is held to
+
+// Room for one more of `size` bytes: the block, twice as long when full.
+one_more(block: @into ptr, count: int, room: int, size: int) -> (ptr, int) {
+    if count < room { return block, room }
+    after = math.max_int(16, 2 * room)
+    return larger(block, room * size, after * size), after
+}
+
+near_visitor(id: ShapeId, context: ptr) -> bool {
+    g = context as *Grains
+    if dynamics.shape_is_sensor(id) { return true }
+    block, room = one_more(g.nears, g.near_count, g.near_room, sizeof(Near))
+    g.nears = block
+    g.near_room = room
+    (g.nears as Near[])[g.near_count] = Near { id: id }
+    g.near_count = g.near_count + 1
+    return true
+}
+
+// The body's place in the list, or -1.
+mate_in(list: Mate[], count: int, body: BodyId) -> int {
+    i = 0
+    while i < count {
+        if list[i].body.index1 == body.index1 && list[i].body.generation == body.generation { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// As it stands, with what the world gave it in the last step: gravity, and
+// what else holds it. (A cloth sees a body the same way.)
+mate_of(g: *Grains, body: BodyId, gravity: Vec3, dt: float) -> int {
+    n = mate_in(g.mates as Mate[], g.mate_count, body)
+    if n >= 0 { return n }
+    block, room = one_more(g.mates, g.mate_count, g.mate_room, sizeof(Mate))
+    g.mates = block
+    g.mate_room = room
+    p = Mate { body: body, place: dynamics.body_get_transform(body), center: dynamics.body_get_world_center(body), inv_inertia: math.mat3_zero(), reach: dynamics.body_get_max_reach(body) }
+    kind = dynamics.body_get_type(body)
+    p.stirs = kind != dynamics.BODY_STATIC && dynamics.body_is_awake(body)
+    p.asleep = kind != dynamics.BODY_STATIC && !dynamics.body_is_awake(body)
+    if kind != dynamics.BODY_STATIC && p.asleep == false {
+        p.v = dynamics.body_get_linear_velocity(body)
+        p.w = dynamics.body_get_angular_velocity(body)
+    }
+    if kind == dynamics.BODY_DYNAMIC {
+        p.inv_mass = dynamics.body_get_inverse_mass(body)
+        p.inv_inertia = dynamics.body_get_world_inverse_rotational_inertia(body)
+        old = g.old_mates as Mate[]
+        was = mate_in(old, g.old_mate_count, body)
+        if p.asleep {
+            if was >= 0 {
+                p.bore_push = old[was].bore_push
+                p.bore_turn = old[was].bore_turn
+                p.gains = math.mul_sv(0.0 - p.inv_mass, p.bore_push)
+            }
+        } else {
+            p.gains = math.mul_sv(dynamics.body_get_gravity_scale(body), gravity)
+            if was >= 0 {
+                gained = math.mul_sv(1.0 / dt, math.sub(p.v, old[was].leaves))
+                if old[was].asleep { gained = math.mul_sv(0.0 - p.inv_mass, old[was].bore_push) }
+                // A blow comes but once.
+                if math.length(gained) < 2.0 * math.length(gravity) { p.gains = gained }
+            }
+        }
+    }
+    (g.mates as Mate[])[g.mate_count] = p
+    g.mate_count = g.mate_count + 1
+    return g.mate_count - 1
+}
+
+// The shapes any may come to within the step, and their bodies.
+find_nears(g: *Grains, world: WorldId, gravity: Vec3, dt: float) {
+    held = g.old_mates
+    room = g.old_mate_room
+    g.old_mates = g.mates
+    g.old_mate_count = g.mate_count
+    g.old_mate_room = g.mate_room
+    g.mates = held
+    g.mate_room = room
+    g.mate_count = 0
+    g.old_nears = null
+    if g.near_count > 0 {
+        g.old_nears = basics.alloc(g.near_count * sizeof(Near))
+        memcpy(g.old_nears, g.nears, g.near_count * sizeof(Near))
+    }
+    had = g.near_count
+    g.near_count = 0
+    grains = g.grains as Grain[]
+    box = AABB { lower: grains[0].x, upper: grains[0].x }
+    fastest = 0.0
+    i = 0
+    while i < g.count {
+        box.lower = math.min_vec3(box.lower, grains[i].x)
+        box.upper = math.max_vec3(box.upper, grains[i].x)
+        fastest = math.max_float(fastest, math.length_squaredf(grains[i].v) as float)
+        i = i + 1
+    }
+    fall = math.length(gravity) * dt * dt
+    // (One struck by a body goes as fast as that.)
+    far = (math.sqrt_float(fastest) + dynamics.world_fastest(world)) * dt + fall + g.edge - g.radius + PAST * g.radius + dynamics.world_fastest(world) * dt
+    around = math.vec3(far, far, far)
+    physics_world.overlap_aabb(world, AABB { lower: math.sub(box.lower, around), upper: math.add(box.upper, around) }, g.filter, near_visitor, g as ptr)
+    nears = g.nears as Near[]
+    g.kick = 0.0
+    i = 0
+    while i < g.near_count {
+        body = dynamics.shape_get_body(nears[i].id)
+        n = mate_of(g, body, gravity, dt)
+        b = &(g.mates as Mate[])[n]
+        fast = math.length(b.v) + math.length(b.w) * b.reach
+        g.kick = math.max_float(g.kick, fast)
+        goes = fast * dt + fall
+        around = math.vec3(goes, goes, goes)
+        box = dynamics.shape_get_aabb(nears[i].id)
+        nears[i].mate = n
+        nears[i].fixed = dynamics.body_get_type(body) == dynamics.BODY_STATIC
+        nears[i].box = AABB { lower: math.sub(box.lower, around), upper: math.add(box.upper, around) }
+        nears[i].friction = math.sqrt_float(g.friction * dynamics.shape_get_friction(nears[i].id))
+        i = i + 1
+    }
+    // The pairs before, by the shapes' places now.
+    old = g.old_nears as Near[]
+    pairs = g.pairs as Pair[]
+    i = 0
+    while i < had {
+        n = 0
+        while n < g.near_count && (nears[n].id.index1 != old[i].id.index1 || nears[n].id.generation != old[i].id.generation) { n = n + 1 }
+        old[i].mate = n
+        i = i + 1
+    }
+    i = 0
+    while i < g.pair_count {
+        pairs[i].near = old[pairs[i].near].mate
+        i = i + 1
+    }
+    if had > 0 { basics.free_bytes(g.old_nears, had * sizeof(Near)) }
+    g.old_nears = null
+}
+
+meets(a: AABB, x: Vec3, far: float) -> bool {
+    return x.x > a.lower.x - far && x.x < a.upper.x + far && x.y > a.lower.y - far && x.y < a.upper.y + far && x.z > a.lower.z - far && x.z < a.upper.z + far
+}
+
+// The pairs of a piece, counted; or put down with what they had, from `into` on.
+pairs_of(g: *Grains, piece: int, into: int) -> int {
+    grains = g.grains as Grain[]
+    nears = g.nears as Near[]
+    pairs = g.pairs as Pair[]
+    heads = g.heads as int[]
+    was = g.was as int[]
+    old = g.old_pairs as Pair[]
+    first = piece * SHARE
+    last = math.min_int(first + SHARE, g.count)
+    // Grains of a piece are by each other: most shapes are near none of them.
+    box = AABB { lower: grains[first].x, upper: grains[first].x }
+    i = first
+    while i < last {
+        box.lower = math.min_vec3(box.lower, grains[i].x)
+        box.upper = math.max_vec3(box.upper, grains[i].x)
+        i = i + 1
+    }
+    far = piece_goes(g, piece, g.kick) + g.reach - g.radius + PAST * g.radius
+    some_block = basics.alloc(4 * g.near_count)
+    some = some_block as int[]
+    some_count = 0
+    n = 0
+    while n < g.near_count {
+        b = &nears[n].box
+        if box.lower.x - far < b.upper.x && b.lower.x < box.upper.x + far && box.lower.y - far < b.upper.y && b.lower.y < box.upper.y + far && box.lower.z - far < b.upper.z && b.lower.z < box.upper.z + far {
+            some[some_count] = n
+            some_count = some_count + 1
+        }
+        n = n + 1
+    }
+    total = 0
+    i = first
+    while i < last && some_count > 0 {
+        k = 0
+        while k < some_count {
+            n = some[k]
+            k = k + 1
+            if meets(nears[n].box, grains[i].x, far) == false { continue }
+            if into >= 0 {
+                at = into + total
+                pairs[at] = Pair { a: i, near: n, mate: nears[n].mate, count: 0, slack: 0.0 - 1.0 }
+                // What it had, by the planes it had them at.
+                m = heads[was[i]] - 1
+                while m >= 0 && m < g.old_pair_count && old[m].a == was[i] {
+                    if old[m].near == n {
+                        pairs[at].count = old[m].count
+                        if g.as_before && nears[n].fixed {
+                            pairs[at].from = old[m].from
+                            pairs[at].slack = old[m].slack
+                        }
+                        memcpy(g.touches + 4 * at * sizeof(Touch), g.old_touches + 4 * m * sizeof(Touch), old[m].count * sizeof(Touch))
+                    }
+                    m = m + 1
+                }
+            }
+            total = total + 1
+        }
+        i = i + 1
+    }
+    basics.free_bytes(some_block, 4 * g.near_count)
+    return total
+}
+
+count_pairs_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    piece = start
+    while piece < end {
+        (g.counts as int[])[piece] = pairs_of(g, piece, 0 - 1)
+        piece = piece + 1
+    }
+}
+
+fill_pairs_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    piece = start
+    while piece < end {
+        _n = pairs_of(g, piece, (g.counts as int[])[piece])
+        piece = piece + 1
+    }
+}
+
+old_heads_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    old = g.old_pairs as Pair[]
+    heads = g.heads as int[]
+    i = start
+    while i < end {
+        if i == 0 || old[i].a != old[i - 1].a { heads[old[i].a] = i + 1 }
+        i = i + 1
+    }
+}
+
+// Which grains may come to which shapes in the step, after the first sort in it.
+find_pairs(g: *Grains) {
+    pieces = (g.count + SHARE - 1) / SHARE
+    room = g.pair_room
+    g.old_pairs = g.pairs
+    g.old_touches = g.touches
+    g.old_pair_count = g.pair_count
+    g.pair_count = 0
+    g.pairs = null
+    g.touches = null
+    g.pair_room = 0
+    if g.near_count > 0 && g.count > 0 {
+        g.heads = basics.alloc(4 * g.room)
+        g.counts = basics.alloc(4 * pieces)
+        run(g, old_heads_range, g.old_pair_count, 1024)
+        run(g, count_pairs_range, pieces, 1)
+        counts = g.counts as int[]
+        total = 0
+        i = 0
+        while i < pieces {
+            had = counts[i]
+            counts[i] = total
+            total = total + had
+            i = i + 1
+        }
+        g.pair_count = total
+        g.pair_room = total
+        if total > 0 {
+            g.pairs = basics.alloc(total * sizeof(Pair))
+            g.touches = basics.alloc(4 * total * sizeof(Touch))
+            run(g, fill_pairs_range, pieces, 1)
+        }
+        basics.free_bytes(g.heads, 4 * g.room)
+        basics.free_bytes(g.counts, 4 * pieces)
+    }
+    if room > 0 {
+        basics.free_bytes(g.old_pairs, room * sizeof(Pair))
+        basics.free_bytes(g.old_touches, 4 * room * sizeof(Touch))
+    }
+    g.old_pairs = null
+    g.old_touches = null
+    list_moved(g)
+}
+
+// Those with a body that is pushed, in their order: one worker has them all.
+list_moved(g: *Grains) {
+    if g.moved != null { basics.free_bytes(g.moved, 4 * g.moved_count) }
+    g.moved = null
+    pairs = g.pairs as Pair[]
+    mates = g.mates as Mate[]
+    n = 0
+    i = 0
+    while i < g.pair_count {
+        if mates[pairs[i].mate].inv_mass > 0.0 { n = n + 1 }
+        i = i + 1
+    }
+    g.moved_count = n
+    if n == 0 { return }
+    g.moved = basics.alloc(4 * n)
+    moved = g.moved as int[]
+    n = 0
+    i = 0
+    while i < g.pair_count {
+        if mates[pairs[i].mate].inv_mass > 0.0 {
+            moved[n] = i
+            n = n + 1
+        }
+        i = i + 1
+    }
+}
+
+// Sorted anew within the step: the pairs go with their grains, and stay in the
+// order they are in, those of one grain by each other.
+follow(g: *Grains) {
+    before = g.spare as Grain[]
+    place_of = g.place_of as int[]
+    pairs = g.pairs as Pair[]
+    i = 0
+    while i < g.pair_count {
+        pairs[i].a = place_of[before[pairs[i].a].id]
+        i = i + 1
+    }
+}
+
+// The grain's place by the body, as far as it matters how far it goes there.
+by_mate(b: *Mate, x: Vec3) -> Vec3 {
+    arm = math.sub(math.sub(x, b.center), b.x)
+    return math.sub(arm, math.cross(b.turn, arm))
+}
+
+// The planes of the shapes near, where a grain has gone too far for those it has.
+ready_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    pairs = g.pairs as Pair[]
+    grains = g.grains as Grain[]
+    mates = g.mates as Mate[]
+    nears = g.nears as Near[]
+    planes_block = basics.alloc(AROUND * sizeof(PlaneResult))
+    planes = planes_block as PlaneResult[]
+    was_block = basics.alloc(AT_ONCE * sizeof(Touch))
+    was = was_block as Touch[]
+    i = start
+    while i < end {
+        p = &pairs[i]
+        touches = (g.touches + 4 * i * sizeof(Touch)) as Touch[]
+        i = i + 1
+        b = &mates[p.mate]
+        if grains[p.a].asleep == 1 && b.inv_mass == 0.0 && p.slack >= 0.0 { continue }
+        x = grains[p.a].x
+        by = by_mate(b, x)
+        // It must do for the sub-step to come too.
+        v = wide(grains[p.a].v)
+        arm = math.sub(math.sub(x, b.center), b.x)
+        goes = math.length(math.sub(v, math.add(b.v, math.cross(b.w, arm)))) * g.h + 0.1 * g.radius
+        // Struck by a body in this very sub-step it goes as fast as that.
+        if b.stirs == false { goes = math.max_float(goes, g.kick * g.h) }
+        if p.slack >= 0.0 && math.distance(by, p.from) + goes <= p.slack { continue }
+        // Held to none, it may go as far as they were looked for.
+        reach = g.reach - g.radius + math.max_float(PAST * g.radius, 4.0 * goes)
+        s = dynamics.get_shape_full_id(dynamics.world_at(nears[p.near].id.world0), nears[p.near].id)
+        q = math.integrate_rotation(b.place.q, b.turn)
+        origin = math.sub(math.add(b.center, b.x), math.rotate_vector(q, math.inv_rotate_vector(b.place.q, math.sub(b.center, b.place.p))))
+        found = shape.collide_mover(planes, AROUND, &s.geometry, Transform { p: math.sub(origin, x), q: q }, manifold.capsule(math.vec3_zero(), math.vec3_zero(), reach))
+        // Too many triangles so far around: any might be the one left out, and it
+        // would go through that. So not as far, and again the sooner.
+        least = g.reach - g.radius + math.max_float(0.5 * PAST * g.radius, goes)
+        while found == AROUND && reach > least {
+            reach = math.max_float(least, 0.5 * reach)
+            found = shape.collide_mover(planes, AROUND, &s.geometry, Transform { p: math.sub(origin, x), q: q }, manifold.capsule(math.vec3_zero(), math.vec3_zero(), reach))
+        }
+        had = p.count
+        memcpy(was_block, touches as ptr, had * sizeof(Touch))
+        p.from = by
+        p.slack = reach - (g.reach - g.radius)
+        p.count = 0
+        // The nearest first, and none whose point is on or behind one taken: of
+        // a floor of triangles the next one's edge is no step, and a ball that
+        // rolled over it was held up by it. A wall's is before the floor.
+        while p.count < AT_ONCE {
+            best = 0 - 1
+            j = 0
+            while j < found {
+                if planes[j].plane.offset > 0.0 && (best < 0 || planes[j].plane.offset > planes[best].plane.offset) { best = j }
+                j = j + 1
+            }
+            if best < 0 { break }
+            n = planes[best].plane.normal
+            gap = reach - planes[best].plane.offset
+            planes[best].plane.offset = 0.0 - 1.0
+            one = Touch { n: math.vec3f(n.x as f32, n.y as f32, n.z as f32) }
+            at = math.sub(math.mul_sub(x, gap, n), math.add(b.center, b.x))
+            hidden = false
+            j = 0
+            while j < p.count {
+                if math.dot(wide(touches[j].n), math.sub(at, wide(touches[j].arm))) < 0.01 * g.radius { hidden = true }
+                j = j + 1
+            }
+            if hidden { continue }
+            one.arm = math.vec3f(at.x as f32, at.y as f32, at.z as f32)
+            // The forces of the one before that looks the most as it does.
+            most = 0.9 as f32
+            like = 0 - 1
+            j = 0
+            while j < had {
+                if math.dotf(was[j].n, one.n) > most {
+                    most = math.dotf(was[j].n, one.n)
+                    like = j
+                }
+                j = j + 1
+            }
+            if like >= 0 {
+                one.push = was[like].push
+                one.rub = math.mul_subf(was[like].rub, math.dotf(was[like].rub, one.n), one.n)
+                one.roll = was[like].roll
+                was[like].n = math.vec3f(0.0, 0.0, 0.0)
+            }
+            touches[p.count] = one
+            p.count = p.count + 1
+        }
+        if p.count > 0 { p.slack = math.min_float(p.slack, math.max_float(PAST * g.radius, goes)) }
+    }
+    basics.free_bytes(planes_block, AROUND * sizeof(PlaneResult))
+    basics.free_bytes(was_block, AT_ONCE * sizeof(Touch))
+}
+
+// Before a sub-step: the bodies sped up by the world, and the planes looked for.
+ready(g: *Grains) {
+    mates = g.mates as Mate[]
+    n = 0
+    while n < g.mate_count {
+        if mates[n].inv_mass > 0.0 { mates[n].v = math.mul_add(mates[n].v, g.h, mates[n].gains) }
+        n = n + 1
+    }
+    run(g, ready_range, g.pair_count, 64)
+}
+
+mates_go(g: *Grains) {
+    mates = g.mates as Mate[]
+    n = 0
+    while n < g.mate_count {
+        b = &mates[n]
+        b.x = math.mul_add(b.x, g.h, b.v)
+        b.turn = math.mul_add(b.turn, g.h, b.w)
+        n = n + 1
+    }
+}
+
+// The impulse, by a grain's mass, taken by the body at `arm`, and `roll` the
+// other way too.
+to_mate(b: *Mate, mass: float, arm: Vec3, push: Vec3, roll: Vec3) {
+    all = math.mul_sv(0.0 - mass, push)
+    spun = math.mul_sub(math.cross(arm, all), mass, roll)
+    b.pushed = math.add(b.pushed, all)
+    b.turned = math.add(b.turned, spun)
+    b.v = math.mul_add(b.v, b.inv_mass, all)
+    b.w = math.add(b.w, math.mul_mv(b.inv_inertia, spun))
+}
+
+// How easily the body gives way at `arm` along `way`, by a grain's own ease.
+eases(b: *Mate, mass: float, arm: Vec3, way: Vec3) -> float {
+    spun = math.cross(arm, way)
+    return mass * (b.inv_mass + math.dot(spun, math.mul_mv(b.inv_inertia, spun)))
+}
+
+solve_pair(g: *Grains, i: int) {
+    p = &(g.pairs as Pair[])[i]
+    if p.count == 0 { return }
+    a = &(g.grains as Grain[])[p.a]
+    if a.asleep == 1 && (g.mates as Mate[])[p.mate].inv_mass == 0.0 { return }
+    b = &(g.mates as Mate[])[p.mate]
+    touches = (g.touches + 4 * i * sizeof(Touch)) as Touch[]
+    weight = g.weight
+    friction = (g.nears as Near[])[p.near].friction
+    by_roll = 2.5 / (g.radius * g.radius)
+    by_rub = 0.0 - 2.5 / g.radius
+    pushed = b.inv_mass > 0.0
+    v = wide(a.v)
+    w = wide(a.w)
+    // One asleep bears a body that is, and stays.
+    k = 0
+    while k < p.count {
+        c = &touches[k]
+        k = k + 1
+        n = wide(c.n)
+        arm = math.add(wide(c.arm), math.cross(b.turn, wide(c.arm)))
+        if g.liquid && pushed {
+            // The body's side of what the drop's pressure gave the drop since.
+            to_mate(b, weight, arm, math.mul_sv((a.w.x - c.rub.y) * c.rub.x * (g.walls as Wall[])[p.a].open, n), math.vec3_zero())
+            c.rub.y = a.w.x
+        }
+        had = c.push as float
+        rubbed = wide(c.rub)
+        rolled = wide(c.roll)
+        if g.way < 0 {
+            all_of = math.mul_sv(had, n)
+            if g.liquid == false { all_of = math.add(all_of, rubbed) }
+            v = math.add(v, all_of)
+            if g.liquid == false { w = math.add(w, math.mul_add(math.mul_sv(by_rub, math.cross(n, rubbed)), by_roll, rolled)) }
+            if pushed { to_mate(b, weight, arm, all_of, rolled) }
+            continue
+        }
+        at = math.add(math.add(b.center, b.x), arm)
+        off = math.dot(n, math.sub(a.x, at)) - g.radius
+        bias = 0.0
+        mass = 1.0
+        soft = 0.0
+        if off > 0.0 { bias = off / g.h } else if g.way == 0 {
+            bias = math.max_float(g.rate * off, 0.0 - FASTEST)
+            mass = g.mass
+            soft = g.soft
+        }
+        ease = 1.0
+        if pushed { ease = 1.0 + eases(b, weight, arm, n) }
+        goes = math.sub(v, math.add(b.v, math.cross(b.w, arm)))
+        all = math.max_float(had - mass / ease * (math.dot(goes, n) + bias) - soft * had, 0.0)
+        // No spring lets one farther than that into what stands still, by the end of
+        // the sub-step: pressed by a ton it came out on the other side of a floor.
+        if pushed == false && g.way == 0 { all = math.max_float(all, had - math.dot(goes, n) - (off + DEEP * g.radius) / g.h) }
+        more = math.mul_sv(all - had, n)
+        c.push = all as f32
+        v = math.add(v, more)
+        if pushed { to_mate(b, weight, arm, more, math.vec3_zero()) }
+        if g.liquid { continue }
+        goes = math.mul_sub(math.sub(v, math.add(b.v, math.cross(b.w, arm))), g.radius, math.cross(w, n))
+        goes = math.mul_sub(goes, math.dot(goes, n), n)
+        slip = math.length(goes)
+        ease = 3.5
+        if pushed && slip > 0.0 { ease = 3.5 + eases(b, weight, arm, math.mul_sv(1.0 / slip, goes)) }
+        rub = math.mul_sub(rubbed, 1.0 / ease, goes)
+        size = math.length(rub)
+        if size > friction * all { rub = math.mul_sv(friction * all / size, rub) }
+        more = math.sub(rub, rubbed)
+        c.rub = math.vec3f(rub.x as f32, rub.y as f32, rub.z as f32)
+        v = math.add(v, more)
+        w = math.mul_add(w, by_rub, math.cross(n, more))
+        if pushed { to_mate(b, weight, arm, more, math.vec3_zero()) }
+        if g.rolling > 0.0 {
+            goes = math.sub(w, b.w)
+            slip = math.length(goes)
+            ease = by_roll
+            if pushed && slip > 0.0 { ease = by_roll + weight * math.dot(goes, math.mul_mv(b.inv_inertia, goes)) / (slip * slip) }
+            roll = math.mul_sub(rolled, 1.0 / ease, goes)
+            size = math.length(roll)
+            if size > g.rolling * all { roll = math.mul_sv(g.rolling * all / size, roll) }
+            more = math.sub(roll, rolled)
+            w = math.mul_add(w, by_roll, more)
+            c.roll = math.vec3f(roll.x as f32, roll.y as f32, roll.z as f32)
+            if pushed { to_mate(b, weight, arm, math.vec3_zero(), more) }
+        }
+    }
+    if a.asleep == 1 { return }
+    a.v = math.vec3f(v.x as f32, v.y as f32, v.z as f32)
+    a.w = math.vec3f(w.x as f32, w.y as f32, w.z as f32)
+}
+
+// Those with what is not pushed, a grain's all by one worker.
+pair_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    pairs = g.pairs as Pair[]
+    mates = g.mates as Mate[]
+    i = start
+    while i > 0 && i < end && pairs[i].a == pairs[i - 1].a { i = i + 1 }
+    while i < g.pair_count && (i < end || (i > start && pairs[i].a == pairs[i - 1].a)) {
+        b = &mates[pairs[i].mate]
+        if b.inv_mass == 0.0 { solve_pair(g, i) }
+        if g.liquid {
+            // How their planes go now, for the drop's next turn.
+            w = &(g.walls as Wall[])[pairs[i].a]
+            if i == 0 || pairs[i].a != pairs[i - 1].a { w.goes = 0.0 }
+            touches = (g.touches + 4 * i * sizeof(Touch)) as Touch[]
+            k = 0
+            while b.stirs && k < pairs[i].count {
+                arm = math.add(wide(touches[k].arm), math.cross(b.turn, wide(touches[k].arm)))
+                w.goes = w.goes - (w.open * touches[k].rub.x * math.dot(wide(touches[k].n), math.add(b.v, math.cross(b.w, arm)))) as f32
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+go_pairs(g: *Grains, way: int) {
+    if g.pair_count == 0 { return }
+    g.way = way
+    moved = g.moved as int[]
+    i = 0
+    while i < g.moved_count {
+        solve_pair(g, moved[i])
+        i = i + 1
+    }
+    // What stands still has the last word, or a heavy block presses them
+    // through the floor.
+    run(g, pair_range, g.pair_count, 128)
+}
+
+// How much a sleeping body's load may change, as the acceleration it would
+// give, before it wakes, m/s2.
+const STIRS = 1.0
+
+stirs(b: *Mate, push: Vec3, turn: Vec3) -> bool {
+    more = math.length(math.sub(push, b.bore_push)) * dynamics.body_get_inverse_mass(b.body)
+    spun = math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(b.body), math.sub(turn, b.bore_turn))
+    return more + math.length(spun) * b.reach > STIRS
+}
+
+// Wakes a body that slept by what they bore of it.
+leave(b: *Mate) {
+    if dynamics.body_is_valid(b.body) == false { return }
+    if dynamics.body_get_type(b.body) != dynamics.BODY_DYNAMIC || dynamics.body_is_awake(b.body) { return }
+    if stirs(b, math.vec3_zero(), math.vec3_zero()) { dynamics.body_set_awake(b.body, true) }
+}
+
+// The bodies' part of a step: what the grains gave them in it, as a force.
+bear(g: *Grains, dt: float) {
+    mates = g.mates as Mate[]
+    i = 0
+    while i < g.mate_count {
+        b = &mates[i]
+        push = math.mul_sv(1.0 / dt, b.pushed)
+        turn = math.mul_sv(1.0 / dt, b.turned)
+        if b.inv_mass > 0.0 && (b.asleep == false || stirs(b, push, turn)) {
+            dynamics.body_apply_force_to_center(b.body, push, true)
+            dynamics.body_apply_torque(b.body, turn, true)
+        }
+        if b.asleep == false {
+            b.bore_push = push
+            b.bore_turn = turn
+        }
+        b.leaves = math.mul_add(dynamics.body_get_linear_velocity(b.body), b.inv_mass, b.pushed)
+        i = i + 1
+    }
+    old = g.old_mates as Mate[]
+    i = 0
+    while i < g.old_mate_count {
+        if mate_in(mates, g.mate_count, old[i].body) < 0 { leave(&old[i]) }
+        i = i + 1
+    }
+}
+
+// Nothing of a world is by them any more.
+leave_world(g: *Grains) {
+    mates = g.mates as Mate[]
+    i = 0
+    while i < g.mate_count {
+        leave(&mates[i])
+        i = i + 1
+    }
+    g.of_world = WorldId {}
+    g.kick = 0.0
+    if g.moved != null { basics.free_bytes(g.moved, 4 * g.moved_count) }
+    if g.pair_room > 0 {
+        basics.free_bytes(g.pairs, g.pair_room * sizeof(Pair))
+        basics.free_bytes(g.touches, 4 * g.pair_room * sizeof(Touch))
+    }
+    basics.free_bytes(g.nears, g.near_room * sizeof(Near))
+    basics.free_bytes(g.mates, g.mate_room * sizeof(Mate))
+    basics.free_bytes(g.old_mates, g.old_mate_room * sizeof(Mate))
+    g.moved = null
+    g.moved_count = 0
+    g.pairs = null
+    g.touches = null
+    g.pair_count = 0
+    g.pair_room = 0
+    g.nears = null
+    g.near_count = 0
+    g.near_room = 0
+    g.mates = null
+    g.mate_count = 0
+    g.mate_room = 0
+    g.old_mates = null
+    g.old_mate_count = 0
+    g.old_mate_room = 0
+}
+
+// Whether a body that moves is by them.
+is_stirred(g: *Grains) -> bool {
+    mates = g.mates as Mate[]
+    i = 0
+    while i < g.mate_count {
+        if dynamics.body_get_type(mates[i].body) != dynamics.BODY_STATIC && mates[i].asleep == false { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Just before the world's step of `dt`: they go the same time on in its gravity,
+// against its shapes, each body going on as it moves now. What they give a
+// dynamic one is a force on it in that step. By the world's own workers.
+step_in(world: WorldId, g: *Grains, dt: float, substeps: int) {
+    if count(g) == 0 || dt <= 0.0 || substeps < 1 || physics_world.is_valid(world) == false { return }
+    gravity = physics_world.get_gravity(world)
+    w = dynamics.world_at(world.index1 - 1)
+    caller = dynamics.enter_world(w)
+    find_nears(g, world, gravity, dt)
+    version = physics_world.world_static_version(world)
+    g.as_before = g.of_world.index1 == world.index1 && g.of_world.generation == world.generation && g.statics == version
+    g.of_world = world
+    g.statics = version
+    if g.as_before == false { wake(g) }
+    asleep = awake(g) == false && is_stirred(g) == false
+    if asleep == false { g.asleep = false }
+    if asleep == false { advance(g, gravity, dt, substeps, w.scheduler as *Scheduler, true) }
+    dynamics.leave_world(caller)
+    if asleep == false { bear(g, dt) }
+}
+
+// By `crew`, or null for the calling thread alone; it must not be in use, by a
+// world's step for one. A bed asleep is left as it is.
+step(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler) {
+    leave_world(g)
+    advance(g, gravity, dt, substeps, crew, false)
+}
+
+advance(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler, near: bool) {
+    if awake(g) == false || dt <= 0.0 || substeps < 1 { return }
+    h = dt / (substeps as float)
+    g.h = h
+    g.dt = dt
+    g.gravity = gravity
+    team = parallel.start_team(crew)
+    g.team = team as ptr
+    omega = 0.5 * math.PI / h
+    a1 = 20.0 + h * omega
+    a2 = h * omega * a1
+    g.soft = 1.0 / (1.0 + a2)
+    g.mass = a2 * g.soft
+    g.rate = omega / a1
+    s = 0
+    while s < substeps {
+        if s == 0 {
+            g.left = dt
+            find(g)
+            if near { find_pairs(g) }
+            lay_down(g)
+        }
+        // Before any two can have come together that were not near: again for the
+        // few that may, or for all. (Just found, there is nothing to add.)
+        far = strays(g)
+        if s > 0 {
+            // (A liquid splashes in bulk, and its solving takes longer than a sort.)
+            if far > math.min_int(FEW, g.count / 4) || (g.liquid && far > 0) {
+                find(g)
+                if near { follow(g) }
+                lay_down(g)
+                _far = strays(g)
+            } else if g.liquid == false { find_fast(g, far) }
+        }
+        g.shift = math.mul_add(g.shift, h, g.middle)
+        run(g, fall_range, g.count, 1024)
+        if near { ready(g) }
+        if g.liquid { weigh(g) }
+        go_turns(g, 0 - 1)
+        go_extras(g, 0 - 1)
+        go_sides(g, 0 - 1)
+        go_pairs(g, 0 - 1)
+        go_turns(g, 0)
+        go_extras(g, 0)
+        go_pairs(g, 0)
+        go_sides(g, 0)
+        run(g, go_range, g.count, 1024)
+        if near { mates_go(g) }
+        go_turns(g, 1)
+        go_extras(g, 1)
+        go_pairs(g, 1)
+        go_sides(g, 1)
+        if g.liquid {
+            // Once more, or 60 layers never come to rest: they spring by turns.
+            go_turns(g, 1)
+            go_pairs(g, 1)
+            go_sides(g, 1)
+        }
+        g.left = g.left - h
+        s = s + 1
+    }
+    tire(g)
+    parallel.stop_team(team)
+    g.team = null
+}
+
+// --- saved and loaded -----------------------------------------------------------------------------
+
+const STATE_MAGIC = 0x4E415247   // "GRAN"
+const STATE_VERSION = 1
+
+struct State {
+    magic: int
+    version: int
+    count: int
+    removed: int
+    contact_count: int
+    extra_count: int
+    side_count: int
+    plane_count: int
+    block_count: int
+    near_count: int
+    mate_count: int
+    pair_count: int
+    awake_count: int
+    asleep: bool
+    as_before: bool         // what stands still, since their last step
+    radius: float           // which have to be the same
+    density: float
+    friction: float
+    rolling: float
+    sleep: float
+    liquid: bool
+    viscosity: float
+    sum: long
+}
+
+put(data: ptr, at: int, from: ptr, size: int) -> int {
+    if size > 0 { memcpy(data + at, from, size) }
+    return at + size
+}
+
+taken(data: ptr, at: int, size: int) -> ptr {
+    if size == 0 { return null }
+    made = basics.alloc(size)
+    memcpy(made, data + at, size)
+    return made
+}
+
+state_size(g: *Grains, s: *State) -> long {
+    size = sizeof(State) as long
+    size = size + (s.count as long) * ((sizeof(Grain) + 4) as long) + (4 as long)
+    size = size + ((s.contact_count as long) + (s.extra_count as long)) * (sizeof(Contact) as long)
+    size = size + (s.side_count as long) * (sizeof(Side) as long) + ((8 * sizeof(Plane)) as long)
+    size = size + (s.block_count as long) * ((sizeof(Block) + 4 * (g.cell_count + 1)) as long)
+    size = size + (s.near_count as long) * (sizeof(Near) as long) + (s.mate_count as long) * (sizeof(Mate) as long)
+    return size + (s.pair_count as long) * ((sizeof(Pair) + 4 * sizeof(Touch)) as long)
+}
+
+sum_of(data: ptr, size: int) -> long {
+    head = State { magic: 0 }
+    memcpy((&head) as ptr, data, sizeof(State))
+    head.sum = 0
+    return basics.hash_bytes((&head) as ptr, sizeof(State)) ^ (basics.hash_bytes(data + sizeof(State), size - sizeof(State)) * 31)
+}
+
+// All that their next step goes by, between two steps, to be given back with
+// `free_state`. The settings are not in it, but which they were.
+save_state(g: *Grains) -> (ptr, int) {
+    head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: g.count, removed: g.removed, contact_count: g.contact_count, extra_count: g.extra_count, side_count: g.side_count,
+                   plane_count: g.plane_count, block_count: g.block_count, near_count: g.near_count, mate_count: g.mate_count, pair_count: g.pair_count, awake_count: g.awake_count,
+                   asleep: g.asleep, as_before: false, radius: g.radius, density: g.density, friction: g.friction, rolling: g.rolling, sleep: g.sleep, liquid: g.liquid, viscosity: g.viscosity, sum: 0 as long }
+    if physics_world.is_valid(g.of_world) { head.as_before = physics_world.world_static_version(g.of_world) == g.statics }
+    size = state_size(g, &head) as int
+    data = basics.alloc(size)
+    at = put(data, sizeof(State), g.grains, g.count * sizeof(Grain))
+    // (Before any is put in there are no such lists.)
+    if g.count > 0 { _f = put(data, at, g.firsts, 4 * (g.count + 1)) }
+    at = at + 4 * (g.count + 1)
+    at = put(data, at, g.contacts, g.contact_count * sizeof(Contact))
+    at = put(data, at, g.extras, g.extra_count * sizeof(Contact))
+    at = put(data, at, g.sides, g.side_count * sizeof(Side))
+    at = put(data, at, g.planes, 8 * sizeof(Plane))
+    blocks = (data + at) as Block[]
+    at = put(data, at, g.blocks, g.block_count * sizeof(Block))
+    i = 0
+    while i < g.block_count {
+        // Where they are in memory is no part of it.
+        blocks[i].cells = null
+        blocks[i].contacts = null
+        i = i + 1
+    }
+    at = put(data, at, g.cells, 4 * (g.cell_count + 1) * g.block_count)
+    at = put(data, at, g.nears, g.near_count * sizeof(Near))
+    at = put(data, at, g.mates, g.mate_count * sizeof(Mate))
+    at = put(data, at, g.pairs, g.pair_count * sizeof(Pair))
+    at = put(data, at, g.touches, 4 * g.pair_count * sizeof(Touch))
+    memcpy(data, (&head) as ptr, sizeof(State))
+    (data as *State).sum = sum_of(data, size)
+    return data, size
+}
+free_state(data: ptr, size: int) { basics.free_bytes(data, size) }
+
+// The state into grains of the same settings, which go on bit for bit as those
+// saved do. `world` holds the same bodies under the same ids: the world itself,
+// or one loaded from a snapshot of it; for those that are in none it is not
+// looked at. False, and nothing changed, for bytes that are damaged or of
+// others.
+load_state(g: *Grains, world: WorldId, data: ptr, size: int) -> bool {
+    if g == null || data == null || size < sizeof(State) { return false }
+    s = data as *State
+    if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
+    if s.count < 0 || s.removed < 0 || s.removed > s.count || s.contact_count < 0 || s.extra_count < 0 || s.side_count < 0 || s.plane_count < 0 || s.plane_count > 8 || s.block_count < 0 || s.near_count < 0 || s.mate_count < 0 || s.pair_count < 0 { return false }
+    if s.liquid != g.liquid || s.viscosity != g.viscosity { return false }
+    if state_size(g, s) != (size as long) || sum_of(data, size) != s.sum { return false }
+    if s.radius != g.radius || s.density != g.density || s.friction != g.friction || s.rolling != g.rolling || s.sleep != g.sleep { return false }
+    if s.near_count > 0 && physics_world.is_valid(world) == false { return false }
+    // The world is as it was saved: what they bore of it is not let go.
+    g.mate_count = 0
+    leave_world(g)
+    if g.extra_room > 0 { basics.free_bytes(g.extras, g.extra_room * sizeof(Contact)) }
+    basics.free_bytes(g.contacts, g.contact_room * sizeof(Contact))
+    basics.free_bytes(g.sides, g.side_room * sizeof(Side))
+    basics.free_bytes(g.blocks, g.block_room * sizeof(Block))
+    basics.free_bytes(g.cells, 4 * (g.cell_count + 1) * g.block_room)
+    basics.free_bytes(g.turns, 4 * g.block_room)
+    if s.count > g.room { make_room(g, s.count) }
+    g.count = s.count
+    g.removed = s.removed
+    g.awake_count = s.awake_count
+    g.asleep = s.asleep
+    at = sizeof(State)
+    if g.count > 0 {
+        memcpy(g.grains, data + at, g.count * sizeof(Grain))
+        memcpy(g.firsts, data + at + g.count * sizeof(Grain), 4 * (g.count + 1))
+    }
+    grains = g.grains as Grain[]
+    place_of = g.place_of as int[]
+    i = 0
+    while i < g.count {
+        if grains[i].id >= 0 { place_of[grains[i].id] = i }
+        i = i + 1
+    }
+    at = at + g.count * sizeof(Grain) + 4 * (g.count + 1)
+    g.contact_count = s.contact_count
+    g.contact_room = s.contact_count
+    g.contacts = taken(data, at, s.contact_count * sizeof(Contact))
+    at = at + s.contact_count * sizeof(Contact)
+    g.extra_count = s.extra_count
+    g.extra_room = s.extra_count
+    g.extras = taken(data, at, s.extra_count * sizeof(Contact))
+    at = at + s.extra_count * sizeof(Contact)
+    g.link_count = 0
+    g.side_count = s.side_count
+    g.side_room = s.side_count
+    g.sides = taken(data, at, s.side_count * sizeof(Side))
+    at = at + s.side_count * sizeof(Side)
+    g.plane_count = s.plane_count
+    memcpy(g.planes, data + at, 8 * sizeof(Plane))
+    at = at + 8 * sizeof(Plane)
+    g.block_count = s.block_count
+    g.block_room = s.block_count
+    g.blocks = taken(data, at, s.block_count * sizeof(Block))
+    at = at + s.block_count * sizeof(Block)
+    g.cells = taken(data, at, 4 * (g.cell_count + 1) * s.block_count)
+    at = at + 4 * (g.cell_count + 1) * s.block_count
+    g.turns = null
+    if s.block_count > 0 { g.turns = basics.alloc(4 * s.block_count) }
+    blocks = g.blocks as Block[]
+    i = 0
+    while i < g.block_count {
+        blocks[i].cells = g.cells + 4 * (g.cell_count + 1) * i
+        blocks[i].contacts = g.contacts
+        i = i + 1
+    }
+    g.near_count = s.near_count
+    g.near_room = s.near_count
+    g.nears = taken(data, at, s.near_count * sizeof(Near))
+    at = at + s.near_count * sizeof(Near)
+    g.mate_count = s.mate_count
+    g.mate_room = s.mate_count
+    g.mates = taken(data, at, s.mate_count * sizeof(Mate))
+    at = at + s.mate_count * sizeof(Mate)
+    g.pair_count = s.pair_count
+    g.pair_room = s.pair_count
+    g.pairs = taken(data, at, s.pair_count * sizeof(Pair))
+    at = at + s.pair_count * sizeof(Pair)
+    g.touches = taken(data, at, 4 * s.pair_count * sizeof(Touch))
+    nears = g.nears as Near[]
+    i = 0
+    while i < g.near_count {
+        nears[i].id.world0 = world.index1 - 1
+        i = i + 1
+    }
+    mates = g.mates as Mate[]
+    i = 0
+    while i < g.mate_count {
+        mates[i].body.world0 = world.index1 - 1
+        i = i + 1
+    }
+    if s.as_before && physics_world.is_valid(world) {
+        g.of_world = world
+        g.statics = physics_world.world_static_version(world)
+    }
+    return true
+}

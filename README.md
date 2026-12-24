@@ -109,6 +109,15 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   their stiffness says, come back from being crushed flat or, as foam, keep the dent
   for as long as told, and meet, sleep
   and save as cloth does (#515). See [Soft solids](docs/guide.md#soft-solids).
+- **Grains** (`aephysics.grains`): gravel and sand, PhysX's granular particles
+  but on the CPU, and turning: thousands of balls that roll, heap, rest and
+  sleep, push a world's bodies and are pushed, to the same bits on any number of
+  workers; 10,000 take 2.1 ms a step on 8 (#551). See
+  [Grains](docs/guide.md#grains).
+- **Liquids** (`grains.liquid_def`): PhysX's PBD fluids, on the CPU: dams that
+  break, water that finds its level, crates that float as deep as Archimedes
+  says; 10,000 drops take 7.2 ms a step on 8 workers as they splash, 5.3 at rest
+  (#551). See [Liquids](docs/guide.md#liquids).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.
 - **Speed caps** (`max_linear_velocity`, `max_angular_velocity` on a

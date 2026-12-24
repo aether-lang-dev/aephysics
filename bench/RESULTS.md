@@ -5021,6 +5021,61 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Grains (2026-12-24, #551)
+
+bench/grains.ae: 10 cm balls poured in a bin 21 layers deep, `grains.step` at
+1/60 s and 4 sub-steps, kept awake. Settling is steps 40 to 100, lying 140 to
+180. An i7-13700K with other work on it; ms a step, the median and range of 3
+runs:
+
+| grains | pairs | | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 10,164 | 32,000 | lying | 9.5 (9.4 to 9.5) | 5.3 (5.3 to 5.6) | 3.1 (3.1 to 3.4) | 2.1 (2.1 to 2.2) |
+| | | settling | 11.1 (10.9 to 11.3) | 6.2 (6.1 to 6.3) | 3.6 (3.5 to 3.8) | 2.4 (2.4 to 2.8) |
+| 40,656 | 132,000 | lying | 41.3 (39.7 to 42.3) | 22.0 (21.2 to 22.8) | 12.6 (12.0 to 13.0) | 8.5 (8.2 to 8.6) |
+| | | settling | 50.0 (48.8 to 50.2) | 27.2 (25.6 to 27.5) | 15.1 (14.5 to 16.4) | 9.8 (9.6 to 10.5) |
+
+Asleep a step takes under 0.02 us. The bits are the same at every count.
+
+A ball of 270 kg thrown at 15 m/s through 10,000 on a floor of 12,800 triangles,
+`grains.step_in` over 2 s, the same runs: it goes 7.2 m.
+
+| 1 worker | 2 | 4 | 8 |
+|---|---|---|---|
+| 11.2 (11.0 to 11.7) | 6.5 (6.4 to 6.7) | 4.2 (4.0 to 4.3) | 3.0 (2.9 to 3.1) |
+
+One fast grain used to have the neighbours of all looked for again, up to four
+times a step and half of its time. Now the fast ones look by themselves, up to
+1,024 of them. On 8 workers, 3 runs of each build in turn:
+
+| | all look again | the fast ones |
+|---|---|---|
+| settling | 3.68 (3.47 to 3.75) | 2.53 (2.52 to 2.70) |
+| lying | 2.25 (2.13 to 2.41) | 2.30 (2.18 to 2.39) |
+| the ball | 3.11 (3.08 to 3.32) | 2.86 (2.74 to 3.39) |
+
+What made it so, the 10,164 on 8 workers, steps 80 to 160:
+
+| | ms a step |
+|---|---|
+| the first version, in doubles | 4.8 to 5.0 |
+| speeds and contacts in single precision, places still in double | 4.2 to 4.5 |
+| a team of workers in place of `parallel_for` | 3.1 to 3.2 |
+| the sort, the planes and the check of how far they went shared too | 2.5 to 2.7 |
+
+`parallel_for` wakes its threads through a semaphore, and a step has over a
+hundred short ranges. 16 pieces of work of a set length, us a range on 8
+workers, one run:
+
+| a piece | `parallel_for` | a team | work alone |
+|---|---|---|---|
+| nothing | 12.2 | 0.8 | 0 |
+| 2 us | 16.9 | 6.6 | 4 |
+| 4 us | 23.3 | 12.0 | 8 |
+
+The shape of a block, from 2 x 2 x 2 to 4 x 4 x 4 cells, made no difference
+beyond the noise.
+
 ## Cloths on each other (2026-12-24, #537)
 
 bench/soft.ae: two sheets of 1.2 m and 0.5 kg/m2, one 5 cm over the other, fall on
@@ -5666,3 +5721,32 @@ median of 3:
 | 257 x 257 | 0.015 | 0.050 | 2.9 |
 | 1025 x 1025 | 0.015 | 0.90 | 47 |
 | 2049 x 2049 | 0.014 | 3.4 | 178 |
+
+## Liquids (2026-12-24, #551)
+
+bench/liquid.ae: 10 cm drops at 1/60 s and 4 sub-steps, kept awake. The dam is a
+block 22 x 21 x 22 let go in a tank three times as long, its first 2 s; at rest
+is the same block in a tank of its size, steps 300 to 360. An i7-13700K with
+other work on it; ms a step, the median and range of 3 runs:
+
+| drops | pairs | | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 10,164 | 169,000 | dam | 34.9 (30.3 to 36.4) | 17.2 (16.4 to 19.5) | 9.8 (9.0 to 11.1) | 7.2 (5.9 to 7.7) |
+| | | at rest | 25.5 (20.1 to 27.1) | 12.7 (10.9 to 13.6) | 7.3 (6.2 to 8.7) | 5.3 (4.7 to 5.3) |
+| 40,656 | 700,000 | dam | | | | 32.9 (31.8 to 36.9) |
+| | | at rest | | | | 24.1 (21.3 to 25.9) |
+
+Two crates that fall into 10,164 drops in a pool of static boxes, `grains.step_in`
+over 3 s: 33.4 (32.3 to 37.5) on 1 worker, 8.6 (7.9 to 8.9) on 8. Asleep a step
+takes under 0.01 us; 10,164 were, 30 s after they were let go.
+
+Each drop looks two spacings far, at some 34 others. PhysX's kernel looks 1.67 far,
+at 20, and by that a crate of wood let go a metre under hung there. In turn with
+it, 3 runs of each: a dam 7.2 ms to its 6.2 on 8 workers and 34.9 to 27.0 on one,
+40,656 drops 32.9 to 28.8, two crates 8.6 to 7.2.
+
+In a splash the neighbours of all are looked for in every sub-step, 40% of the
+time. Four candidates are now tried at once and none guessed at, and a link's
+sums are done four floats at a time. Grains gained by the first too, on the same
+bin, 5 runs of each build in turn: 2.03 to 1.89 ms on 8 workers, 8.22 to 7.39 on
+one.

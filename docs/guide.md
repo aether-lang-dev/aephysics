@@ -34,10 +34,11 @@ case, and a test or sample written against Box3D reads the same here:
 13. [Articulations](#articulations)
 14. [Cloth](#cloth)
 15. [Soft solids](#soft-solids)
-16. [Snapshots, recording and replay](#snapshots-recording-and-replay)
-17. [Debug drawing](#debug-drawing)
-18. [Fitting into a host engine](#fitting-into-a-host-engine)
-19. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
+16. [Grains](#grains)
+17. [Snapshots, recording and replay](#snapshots-recording-and-replay)
+18. [Debug drawing](#debug-drawing)
+19. [Fitting into a host engine](#fitting-into-a-host-engine)
+20. [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)
 
 ## Modules a program imports
 
@@ -52,6 +53,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.character` | a character controller: a capsule that walks, climbs steps, rides platforms and pushes |
 | `aephysics.cloth` | cloth: flags, nets, covers and sheets that hang from bodies and rest on them |
 | `aephysics.soft` | soft solids: cushions, foam blocks, anything of cube cells |
+| `aephysics.grains` | gravel, sand, shingle: thousands of small balls that heap; and liquids, that flow and float things |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -2106,6 +2108,16 @@ slots. Each runs as a worker index of the lane's own. With one worker there
 are no threads, and a background task runs on the caller as it is
 submitted.
 
+For many short ranges one after another, keep a team: `parallel_for` wakes its
+threads each time, 12 us for 8 workers, and a team's stay awake, 1 us.
+
+```aether
+team = parallel.start_team(scheduler)      // null is the caller alone
+parallel.team_for(team, body, count, least, context)
+// ... more of them; the scheduler does nothing else meanwhile ...
+parallel.stop_team(team)
+```
+
 Rays on the static geometry may be cast from such a task while the world
 steps. `build_static_scene(world)`, on the world's thread and outside a
 step, copies what a static ray reads. `static_cast_ray` and
@@ -3416,6 +3428,161 @@ What it touches, and what is too small or too fast for it, is as for a
 0.6 ms a step for 8 x 3 x 3 cells, 13 ms for 8 x 8 x 8, and under 1 us asleep
 ([times](../bench/RESULTS.md#soft-solids-2026-12-23-515)). `step_all` steps
 several side by side on the world's workers.
+
+## Grains
+
+`aephysics.grains` is for gravel, sand and shingle: many balls of one size that
+push each other, roll, and rest in heaps. PhysX has them as particles, on a GPU
+only and without turning.
+
+```aether
+import aephysics.grains
+import aephysics.parallel
+
+def = grains.def()
+def.radius = 0.05
+gravel = grains.create(&def)               // null for a radius or density not above 0
+grains.add_plane(gravel, Plane { normal: math.vec3(0.0, 1.0, 0.0), offset: 0.0 })
+id = grains.add(gravel, math.vec3(0.0, 2.0, 0.0), math.vec3_zero())
+
+crew = parallel.create_scheduler(8)        // or null, for the calling thread alone
+while running {
+    grains.step(gravel, gravity, 1.0 / 60.0, 4, crew)
+    // draw each from 0 to count - 1 at grains.place(gravel, i)
+}
+grains.destroy(gravel)
+```
+
+**In a world.** `step_in(world, gravel, dt, substeps)`, just before the world's
+own step, takes the world's gravity and its workers. The grains meet every kind
+of shape its `filter` lets through, except sensors. They push the bodies and are
+pushed by them:
+
+```aether
+while running {
+    grains.step_in(world, gravel, 1.0 / 60.0, 4)
+    physics_world.step(world, 1.0 / 60.0, 4)
+}
+```
+
+A crate lands on a bed, sinks by its weight, and sleeps with it; what is thrown
+at a free body keeps its momentum with it; a wheel or a blade ploughs. The
+planes of `add_plane` still hold beside a world's shapes, and cost less than a
+box or a mesh. They do not meet cloths or soft solids.
+
+A blade or a wheel arch that ends at the height of a grain's middle over a hard
+floor wedges grains under its edge, as a real one does. Let it end lower.
+
+| field | default | |
+|---|---|---|
+| `radius` | 0.05 | m, of all of them |
+| `density` | 2600 | kg/m3, of a grain itself; for when they push bodies |
+| `friction` | 0.5 | between two, and at a plane |
+| `rolling` | 0.1 | the lever rolling is held back by, of the radius, as a real grain's flats and corners do: one alone stays on a slope up to this much. At 0 there is no heap on a flat floor |
+| `sleep` | 0.02 | m/s; those slower than this for half a second sleep. 0 is never |
+| `filter` | all | which of a world's shapes they meet |
+| `liquid` | false | drops of a liquid, not grains: see [below](#liquids) |
+| `viscosity` | 0 | of a liquid, m2/s |
+
+**Ids.** They are 0 to `count - 1`. `add` gives the next. `remove(g, id)` gives
+the last one's grain the id that is free, so a list of your own beside them
+does the same: move its last entry there. Those left keep the forces they had,
+and a heap does not jump.
+
+**Asleep.** They sleep by regions, blocks of about 9 radii: one does when it and
+those about it have been still for half a second. A body that moves by them,
+a grain that comes, one put in or taken out wakes those near, and a change to
+what stands still wakes all. A change of gravity does not, so call `wake` with
+it. `awake_count` says how many were awake in the last step, and `awake`
+whether any is; with none, a step costs next to nothing. One that has rolled off
+the edge of the world falls for ever and never sleeps, and as fast as it is
+costs some 1.2 ms a step with 10,000 others, so `remove` those that fall out.
+
+**Saving them.** They are the program's and not the world's, so a world
+snapshot does not hold them. Save them beside it, between two steps:
+
+```aether
+state, size = grains.save_state(gravel)
+// ... later, with the world restored, or loaded into a new one
+ok = grains.load_state(gravel, world, state, size)
+grains.free_state(state, size)
+```
+
+Those loaded into are the same ones, for a rewind, or others created with the
+same settings, however many they hold. The planes come back too, and they run on
+to the same bits. `load_state` returns false and changes nothing for bytes that
+are damaged or of other settings. 10,000 take some 4 MB.
+
+**How stiff.** As stiff as the sub-steps bear: a grain with the weight of `N`
+others on one contact lies `2 N g (2 h / pi)^2` in the next, `h` a sub-step's
+time. With 10 cm balls and 4 sub-steps, 20 layers lie 1.9% of a radius in each
+other on the mean, and 13% where the most weight goes through one contact; with
+8 sub-steps, 0.5% and 5%. Smaller grains are softer by their size, so give them
+more sub-steps.
+
+**How far they are right.** A column 0.83 times as high as its radius, let go,
+runs out 0.90 of its radius where experiments give 1.03 (Lube et al. 2004), with
+a radius of 42 grain radii. With 19 it is 0.68: thin columns spread less, in
+experiments too (Man et al. 2020).
+
+**Threads.** The result is the same to the last bit with any number of workers.
+The scheduler may be the one a world steps with, but not while it does.
+
+**Cost.** On 8 workers 10,000 take 2.1 ms a step where they lie, kept awake, and
+2.4 ms as they pour; 40,000 four times that. A ball of 270 kg thrown through
+10,000 on a floor of triangles takes 3.0 ms
+([times](../bench/RESULTS.md#grains-2026-12-24-551)).
+
+### Liquids
+
+With `grains.liquid_def()` the same calls make a liquid: water in a tank, a dam
+that breaks, a crate that floats.
+
+```aether
+def = grains.liquid_def()
+def.radius = 0.05                          // drops 0.1 m apart: 1,000 to a cubic metre
+water = grains.create(&def)
+grains.add(water, at, math.vec3_zero())    // each, 2 * radius from the next
+while running {
+    grains.step_in(world, water, 1.0 / 60.0, 4)
+    physics_world.step(world, 1.0 / 60.0, 4)
+}
+```
+
+Put them in `2 * radius` apart in rows, and they are as dense as `density` from
+the first step on. Ids, planes, sleep and saving are as for grains. What differs:
+
+| field | `liquid_def` | |
+|---|---|---|
+| `radius` | 0.05 | m, half of how far apart they lie; a drop is a cube of its share, not a ball |
+| `density` | 1000 | kg/m3, of the liquid |
+| `viscosity` | 0.002 | m2/s. Water's is 0.000001, which drops of centimetres cannot show; this much calms them. 0.01 is honey, 0.1 creeps |
+| `sleep` | 0.05 | m/s |
+
+`friction` and `rolling` do nothing in one: it slides along walls.
+
+How true it is, by [its test](testing.md):
+
+- 60 layers deep it is as dense at the bottom as at the top within 3%, and still.
+- Bodies float as deep as Archimedes says, to half a drop, and sleep there. So a
+  body should be five drops wide or more, and a gap it is to flow through four.
+- Let go a metre under, a crate of 600 kg/m3 comes up in 2 s and one of 1200 goes
+  down. One within a fifth of the liquid's density may stay where it is: under
+  pressure the drops still bear a little, as no real liquid does (#553). For the
+  same reason it holds back what is slow too much: a 0.6 m cube is towed with 6
+  times water's drag at 1 m/s, 3 times at 2 m/s.
+- A dam's front runs out 7% faster than in Martin and Moyce's experiment, whose
+  floor had friction.
+- What it gives to a body it loses itself, to one part in a million.
+
+Not in it: surface tension, so a splash falls apart into drops; two liquids, or a
+liquid and grains, that meet; cloths and soft solids; and a surface to draw,
+which is the renderer's to make from the places.
+
+A drop costs about three times what a grain does
+([times](../bench/RESULTS.md#liquids-2026-12-24-551)), as each has some 34 others
+about it to a grain's 6. One that has been stirred takes 10 to 50 s to fall
+asleep.
 
 ## Snapshots, recording and replay
 
