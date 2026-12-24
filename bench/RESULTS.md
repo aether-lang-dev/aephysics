@@ -5731,14 +5731,19 @@ other work on it; ms a step, the median and range of 3 runs:
 
 | drops | pairs | | 1 worker | 2 | 4 | 8 |
 |---|---|---|---|---|---|---|
-| 10,164 | 116,000 | dam | 20.5 (20.3 to 22.5) | 11.6 (11.5 to 12.3) | 7.9 (7.3 to 8.7) | 5.1 (5.0 to 5.3) |
-| | | at rest | 14.0 (13.8 to 14.2) | 8.7 (8.3 to 10.4) | 5.3 (4.9 to 6.3) | 3.9 (3.6 to 4.0) |
-| 40,656 | 476,000 | dam | | | | 23.7 (23.6 to 25.5) |
-| | | at rest | | | | 15.4 (14.9 to 15.7) |
+| 10,164 | 169,000 | dam | 34.9 (30.3 to 36.4) | 17.2 (16.4 to 19.5) | 9.8 (9.0 to 11.1) | 7.2 (5.9 to 7.7) |
+| | | at rest | 25.5 (20.1 to 27.1) | 12.7 (10.9 to 13.6) | 7.3 (6.2 to 8.7) | 5.3 (4.7 to 5.3) |
+| 40,656 | 700,000 | dam | | | | 32.9 (31.8 to 36.9) |
+| | | at rest | | | | 24.1 (21.3 to 25.9) |
 
 Two crates that fall into 10,164 drops in a pool of static boxes, `grains.step_in`
-over 3 s: 20.0 (19.5 to 24.4) on 1 worker, 5.3 (5.1 to 6.8) on 8. Asleep a step
+over 3 s: 33.4 (32.3 to 37.5) on 1 worker, 8.6 (7.9 to 8.9) on 8. Asleep a step
 takes under 0.01 us; 10,164 were, 30 s after they were let go.
+
+Each drop looks two spacings far, at some 34 others. PhysX's kernel looks 1.67 far,
+at 20, and by that a crate of wood let go a metre under hung there. In turn with
+it, 3 runs of each: a dam 7.2 ms to its 6.2 on 8 workers and 34.9 to 27.0 on one,
+40,656 drops 32.9 to 28.8, two crates 8.6 to 7.2.
 
 In a splash the neighbours of all are looked for in every sub-step, 40% of the
 time. Four candidates are now tried at once and none guessed at, and a link's

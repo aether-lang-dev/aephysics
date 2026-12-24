@@ -116,7 +116,7 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   [Grains](docs/guide.md#grains).
 - **Liquids** (`grains.liquid_def`): PhysX's PBD fluids, on the CPU: dams that
   break, water that finds its level, crates that float as deep as Archimedes
-  says; 10,000 drops take 5.1 ms a step on 8 workers as they splash, 3.9 at rest
+  says; 10,000 drops take 7.2 ms a step on 8 workers as they splash, 5.3 at rest
   (#551). See [Liquids](docs/guide.md#liquids).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.

@@ -3566,6 +3566,11 @@ How true it is, by [its test](testing.md):
 - 60 layers deep it is as dense at the bottom as at the top within 3%, and still.
 - Bodies float as deep as Archimedes says, to half a drop, and sleep there. So a
   body should be five drops wide or more, and a gap it is to flow through four.
+- Let go a metre under, a crate of 600 kg/m3 comes up in 2 s and one of 1200 goes
+  down. One within a fifth of the liquid's density may stay where it is: under
+  pressure the drops still bear a little, as no real liquid does (#553). For the
+  same reason it holds back what is slow too much: a 0.6 m cube is towed with 6
+  times water's drag at 1 m/s, 3 times at 2 m/s.
 - A dam's front runs out 7% faster than in Martin and Moyce's experiment, whose
   floor had friction.
 - What it gives to a body it loses itself, to one part in a million.
@@ -3574,9 +3579,10 @@ Not in it: surface tension, so a splash falls apart into drops; two liquids, or 
 liquid and grains, that meet; cloths and soft solids; and a surface to draw,
 which is the renderer's to make from the places.
 
-A drop costs two to three times what a grain does
-([times](../bench/RESULTS.md#liquids-2026-12-24-551)), as each has some 18 others
-about it to a grain's 6.
+A drop costs about three times what a grain does
+([times](../bench/RESULTS.md#liquids-2026-12-24-551)), as each has some 34 others
+about it to a grain's 6. One that has been stirred takes 10 to 50 s to fall
+asleep.
 
 ## Snapshots, recording and replay
 
