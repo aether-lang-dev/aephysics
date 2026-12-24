@@ -5119,6 +5119,65 @@ The joint matrix of two large sheets is filled by the crew (#541): a step with 4
 workers takes 8% less for 1,681 on 1,764 vertices and 13% less for 169 on 196, with 8
 workers 12% less for the large pair, with one worker the same.
 
+## A body standing on sheets that meet (2026-12-24, #545)
+
+Two sheets of 1 m and 0.5 kg/m2, 9 x 9 vertices, sewn round the rim 10 mm over each
+other, dropped flat on a floor with a post and a lid of 5 kg standing on them and a
+soft block beside (`test_stood_on` in tests/test_sheets.ae). Drops from 0.33 to
+1.35 m with posts of 2, 5 and 20 kg that end with an edge of one through the other:
+
+| | before | now |
+|---|---|---|
+| 4 sub-steps | 40 of 54 | 5 of 54 |
+| 4 sub-steps, from below 1 m | 29 of 36 | 0 of 36 |
+| 8 sub-steps | 35 of 54 | 12 of 54 |
+
+What is left is the seam's doing (#549, below).
+
+ms a step over the first second, pinned to one core, best of 3 taken in turn. Before,
+the sheets were through each other in all seven:
+
+| drop | before | now | slowest step before | now |
+|---|---|---|---|---|
+| 0.45 m, 5 kg | 7.0 | 9.9 | 32.2 | 21.9 |
+| 0.75 m, 5 kg | 6.6 | 10.1 | 28.9 | 31.2 |
+| 1.05 m, 5 kg | 6.6 | 10.0 | 33.5 | 44.3 |
+| 0.51 m, 20 kg | 6.5 | 10.0 | 42.2 | 32.4 |
+| 0.87 m, 20 kg | 6.5 | 8.8 | 35.0 | 23.9 |
+| 0.87 m, 2 kg | 8.4 | 10.6 | 34.6 | 32.6 |
+| 0.45 m, 20 kg, 8 sub-steps | 9.5 | 16.2 | 46.3 | 35.2 |
+
+So 1.3 to 1.7 times the time: contacts are solved again as hard as they bear. Sheets
+that meet with nothing on them (bench/soft.ae) move the same and took -4% to +5%,
+which is the noise of these runs.
+
+## A seam that holds sheets off each other (2026-12-24, #549)
+
+What held a vertex 10 mm off another sheet gave its force back on that sheet's
+surface, without the turn of the 10 mm lever. So it made energy: two sheets of 1 m,
+sewn round the rim, and a post of 5 kg let go together with no air and no floor, the
+most the sheets move against free fall within 1 s, mJ (tests/test_sheets.ae):
+
+| sub-steps | before | now |
+|---|---|---|
+| 4 | 252 | 22 |
+| 8 | 508 | 23 |
+
+In long drops a corner fluttered until it folded under, and its flaps crossed. Drops
+that end with an edge of one sheet through the other:
+
+| | before #545 | with #545 | now |
+|---|---|---|---|
+| 4 sub-steps | 40 of 54 | 5 of 54 | 0 of 54 |
+| 8 sub-steps | 35 of 54 | 12 of 54 | 0 of 54 |
+
+And none of 780 closer together (0.33 to 1.35 m by 0.02 m, posts of 2, 5 and 20 kg;
+4 and 8 sub-steps with air and without, and 8 without the lid).
+
+What it costs: the seven drops above take 0.95 to 1.18 times as long (best of 4, in
+turn). Rows of barriers and a block of 729 vertices, 36 runs each in turn: the best
+of each within 0.5%.
+
 ## Soft solids sewn together (2026-12-23, #536)
 
 Five barriers of 99 cells in a row, scraped by a car of 600 kg at 30 m/s and 25
