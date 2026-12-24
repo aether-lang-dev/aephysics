@@ -111,8 +111,8 @@ of [ae3d](https://github.com/aether-lang-dev/ae3d).
   and save as cloth does (#515). See [Soft solids](docs/guide.md#soft-solids).
 - **Grains** (`aephysics.grains`): gravel and sand, PhysX's granular particles
   but on the CPU, and turning: thousands of balls that roll, heap, rest and
-  sleep, to the same bits on any number of workers; 10,000 take 2.4 ms a step
-  on 8 (#551). They meet planes so far, not yet bodies. See
+  sleep, push a world's bodies and are pushed, to the same bits on any number of
+  workers; 10,000 take 2.4 ms a step on 8 (#551). See
   [Grains](docs/guide.md#grains).
 - **Events:** contacts beginning and ending, hits, sensors, bodies moving and
   joints under load; pre-solve and custom filter callbacks.

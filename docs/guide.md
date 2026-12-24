@@ -3453,8 +3453,26 @@ while running {
 grains.destroy(gravel)
 ```
 
-For now they meet each other and up to eight planes, and not a world's shapes
-and bodies, which come next (#551).
+**In a world.** `step_in(world, gravel, dt, substeps)`, just before the world's
+own step, takes the world's gravity and its workers. The grains meet every kind
+of shape its `filter` lets through, except sensors. They push the bodies and are
+pushed by them:
+
+```aether
+while running {
+    grains.step_in(world, gravel, 1.0 / 60.0, 4)
+    physics_world.step(world, 1.0 / 60.0, 4)
+}
+```
+
+A crate lands on a bed, sinks by its weight, and sleeps with it; what is thrown
+at a free body keeps its momentum with it; a wheel or a blade ploughs. The
+planes of `add_plane` still hold beside a world's shapes, and cost less than a
+box or a mesh. They do not meet cloths or soft solids. A
+[snapshot](#snapshots-recording-and-replay) of the world does not have them.
+
+A blade or a wheel arch that ends at the height of a grain's middle over a hard
+floor wedges grains under its edge, as a real one does. Let it end lower.
 
 | field | default | |
 |---|---|---|
@@ -3462,16 +3480,22 @@ and bodies, which come next (#551).
 | `density` | 2600 | kg/m3, of a grain itself; for when they push bodies |
 | `friction` | 0.5 | between two, and at a plane |
 | `rolling` | 0.1 | the lever rolling is held back by, of the radius, as a real grain's flats and corners do: one alone stays on a slope up to this much. At 0 there is no heap on a flat floor |
-| `sleep` | 0.02 | m/s; all slower than this for half a second sleep. 0 is never |
+| `sleep` | 0.02 | m/s; those slower than this for half a second sleep. 0 is never |
+| `filter` | all | which of a world's shapes they meet |
 
 **Ids.** They are 0 to `count - 1`. `add` gives the next. `remove(g, id)` gives
 the last one's grain the id that is free, so a list of your own beside them
 does the same: move its last entry there. Those left keep the forces they had,
 and a heap does not jump.
 
-**Asleep.** All of them sleep or none does. `awake` says which, and a step
-asleep costs nothing. `add`, `remove`, `set_velocity`, `add_plane` and `wake`
-wake them; a change of gravity does not, so call `wake` with it.
+**Asleep.** They sleep by regions, blocks of about 9 radii: one does when it and
+those about it have been still for half a second. A body that moves by them,
+a grain that comes, one put in or taken out wakes those near, and a change to
+what stands still wakes all. A change of gravity does not, so call `wake` with
+it. `awake_count` says how many were awake in the last step, and `awake`
+whether any is; with none, a step costs next to nothing. One that has rolled off
+the edge of the world falls for ever and never sleeps, and as fast as it is
+costs some 2.5 ms a step with 10,000 others, so `remove` those that fall out.
 
 **How stiff.** As stiff as the sub-steps bear: a grain with the weight of `N`
 others on one contact lies `2 N g (2 h / pi)^2` in the next, `h` a sub-step's
@@ -3489,7 +3513,8 @@ experiments too (Man et al. 2020).
 The scheduler may be the one a world steps with, but not while it does.
 
 **Cost.** On 8 workers 10,000 take 2.4 ms a step where they lie, kept awake, and
-3.8 ms as they pour; 40,000 four times that
+3.8 ms as they pour; 40,000 four times that. A ball of 270 kg thrown through
+10,000 on a floor of triangles takes 3.3 ms
 ([times](../bench/RESULTS.md#grains-2026-12-24-551)).
 
 ## Snapshots, recording and replay

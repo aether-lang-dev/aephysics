@@ -5037,6 +5037,16 @@ runs:
 
 Asleep a step takes under 0.02 us. The bits are the same at every count.
 
+A ball of 270 kg thrown at 15 m/s through 10,000 on a floor of 12,800 triangles,
+`grains.step_in` over 2 s, the same runs: it goes 7.1 m.
+
+| 1 worker | 2 | 4 | 8 |
+|---|---|---|---|
+| 14.4 (13.9 to 14.5) | 8.2 (8.2 to 8.4) | 5.1 (5.0 to 5.1) | 3.3 (3.3 to 3.5) |
+
+Half of that is looking for neighbours. One fast grain has it done again for all,
+in nearly every sub-step.
+
 What made it so, the 10,164 on 8 workers, steps 80 to 160:
 
 | | ms a step |
