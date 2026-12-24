@@ -5750,3 +5750,16 @@ time. Four candidates are now tried at once and none guessed at, and a link's
 sums are done four floats at a time. Grains gained by the first too, on the same
 bin, 5 runs of each build in turn: 2.03 to 1.89 ms on 8 workers, 8.22 to 7.39 on
 one.
+
+## A liquid's surface (2026-12-24, #556)
+
+bench/surface.ae: `surface.of_liquid` for a dam of 10 cm drops a second after it is
+let go, the mesh's cell a drop's radius. An i7-13700K; ms a build, the median of 21:
+
+| drops | triangles | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| 10,164 | 41,644 | 42.2 | 21.8 | 11.5 | 6.7 |
+| 40,425 | 95,248 | 169 | 87.6 | 46.8 | 29.0 |
+
+On 8 workers that is about what a step of the same liquid costs. The sum is worked out
+in the midst of the liquid too, where no surface is.

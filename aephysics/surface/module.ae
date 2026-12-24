@@ -1,0 +1,831 @@
+// aephysics.surface -- the surface of a liquid, as a closed mesh with normals: from
+// drops, or any points, to what a renderer draws (#556).
+//
+// The liquid is where the drops' kernels sum to more than a half. Round kernels
+// show each drop as a bump, so, after Yu and Turk ("Reconstructing Surfaces of
+// Particle-Based Fluids Using Anisotropic Kernels", 2013), a drop's place is
+// smoothed by its neighbours', and its kernel is stretched as they lie: flat along
+// a surface, long along a jet, round and small for a drop alone. They take the
+// stretch from the eigenvectors of the neighbours' covariance; here its inverse is
+// the kernel's own quadratic form, with a part of its trace added for the most it
+// may stretch, and there are none to find.
+//
+// The mesh is by surface nets: a vertex in each cell the surface goes through, and
+// a quad about each edge of the grid it cuts. Only the grid near drops is ever
+// looked at, in blocks of 8 x 8 x 8 cells, each worked out by one worker from all
+// the drops that reach it in one order, so the bits do not depend on how many
+// workers there are, and two blocks agree on the points they share.
+import std.lanes
+import aephysics.math
+import aephysics.basics
+import aephysics.parallel
+import aephysics.grains
+
+exports (Surface, create, destroy, build, of_liquid, vertices, normals, indices)
+
+extern floor(x: float) -> float
+extern memset(to: ptr, value: int, size: int) -> ptr
+extern memcpy(to: ptr, from: ptr, size: int) -> ptr
+
+const LEVEL = 0.5           // of the sum in the midst of the liquid
+const REACH = 2.0           // of a round kernel, by how far apart the drops lie
+const SMOOTH = 0.9          // of the way from a drop's place to its neighbours' middle
+const ROUND = 0.286         // of the covariance's mean, added: no axis is more than 2.5 of another
+const ALONE = 0.6           // a kernel's size with no neighbours
+const CROWD = 2.5           // the neighbours' weight from which it is whole (6.9 in the midst)
+const NOWHERE = 1073741824
+const FAR = 4000000.0       // cells from the first point: past it one is left out
+const LINE = 12             // a block's 9 points along x, in whole lanes
+const POINTS = 972          // LINE * 9 * 9
+
+struct Surface {
+    vertex_count: int
+    triangle_count: int
+    points: ptr             // Vec3[vertex_room]
+    slopes: ptr             // Vec3f[vertex_room], unit, outward
+    corners: ptr            // int[3 * triangle_room], counter-clockwise from outside
+    vertex_room: int
+    triangle_room: int
+    // Of the build.
+    from: ptr               // Vec3[count]
+    count: int
+    base: Vec3
+    spacing: float
+    cell: float
+    kernels: ptr            // Kernel[kernel_room]
+    kernel_room: int
+    heads: ptr              // int[head_count + 1], the drops of each bucket
+    order: ptr              // int[kernel_room]
+    head_count: int
+    head_room: int
+    blocks: ptr             // Block[block_room]
+    block_count: int
+    block_room: int
+    table: ptr              // int[table_room], a block and 1, by its key
+    table_room: int
+    entries: ptr            // int[2 * entry_room], a drop and its block, then the drops by block
+    entry_count: int
+    entry_room: int
+    cells: ptr              // int[512 * cells_room], each cell's vertex in its block, and the edges cut
+    cells_room: int
+    bins: ptr               // Bin[MAX_WORKERS]
+}
+
+struct Kernel {
+    x: Vec3f                // smoothed, from the first point
+    inverse: Vec3f          // the form's diagonal
+    beside: Vec3f           // xy, xz, yz
+    half: Vec3f             // of its box
+    weight: f32
+    out: bool
+}
+
+struct Block {
+    x: int
+    y: int
+    z: int
+    first: int              // of its drops
+    count: int
+    worker: int
+    at: int                 // its vertices in the worker's bin
+    vertices: int
+    quads: int
+    vertex: int             // and in the mesh
+    quad: int
+}
+
+struct Dot {
+    x: Vec3f
+    n: Vec3f
+}
+
+struct Bin {
+    dots: ptr               // Dot[room]
+    count: int
+    room: int
+    field: ptr              // f32[4 * POINTS]: the sum, then its slope's x, y and z
+}
+
+create() -> *Surface {
+    s = basics.alloc(sizeof(Surface)) as *Surface
+    s.bins = basics.alloc(parallel.MAX_WORKERS * sizeof(Bin))
+    return s
+}
+
+destroy(s: *Surface) {
+    if s == null { return }
+    give(s.points, s.vertex_room * sizeof(Vec3))
+    give(s.slopes, s.vertex_room * sizeof(Vec3f))
+    give(s.corners, 12 * s.triangle_room)
+    give(s.from, s.kernel_room * sizeof(Vec3))
+    give(s.kernels, s.kernel_room * sizeof(Kernel))
+    give(s.order, 4 * s.kernel_room)
+    give(s.heads, 4 * s.head_room)
+    give(s.blocks, s.block_room * sizeof(Block))
+    give(s.table, 4 * s.table_room)
+    give(s.entries, 8 * s.entry_room)
+    give(s.cells, 2048 * s.cells_room)
+    bins = s.bins as Bin[]
+    i = 0
+    while i < parallel.MAX_WORKERS {
+        give(bins[i].dots, bins[i].room * sizeof(Dot))
+        give(bins[i].field, 16 * POINTS)
+        i = i + 1
+    }
+    basics.free_bytes(s.bins, parallel.MAX_WORKERS * sizeof(Bin))
+    basics.free_bytes(s as ptr, sizeof(Surface))
+}
+
+vertices(s: *Surface) -> Vec3[] { return s.points as Vec3[] }
+normals(s: *Surface) -> Vec3f[] { return s.slopes as Vec3f[] }
+indices(s: *Surface) -> int[] { return s.corners as int[] }
+
+give(block: ptr, size: int) {
+    if block != null { basics.free_bytes(block, size) }
+}
+
+// Room for `size` bytes and a copy of the first `kept`.
+grown(old: ptr, had: int, size: int, kept: int) -> ptr {
+    new = basics.alloc(size)
+    if kept > 0 { memcpy(new, old, kept) }
+    give(old, had)
+    return new
+}
+
+room_for(had: int, count: int) -> int {
+    room = had + had / 2
+    if room < count { room = count }
+    if room < 64 { room = 64 }
+    return room
+}
+
+run(crew: *Scheduler, body: fn(int, int, int, ptr) -> void, count: int, least: int, context: @keep ptr) {
+    if count <= 0 { return }
+    if crew == null { body(0, count, 0, context) } else { _n = parallel.parallel_for(crew, body, count, least, context) }
+}
+
+// The surface of a liquid as it is now. `cell` is the mesh's, in m; 0 is a drop's
+// radius. `crew` as for grains.step.
+of_liquid(s: *Surface, g: *Grains, cell: float, crew: *Scheduler) {
+    n = grains.count(g)
+    hold(s, n)
+    from = s.from as Vec3[]
+    i = 0
+    while i < n {
+        from[i] = grains.place(g, i)
+        i = i + 1
+    }
+    lay_out(s, n, 2.0 * g.radius, cell, crew)
+}
+
+// About `count` points that lie `spacing` from each other where they are dense.
+build(s: *Surface, points: Vec3[], count: int, spacing: float, cell: float, crew: *Scheduler) {
+    hold(s, count)
+    from = s.from as Vec3[]
+    i = 0
+    while i < count {
+        from[i] = points[i]
+        i = i + 1
+    }
+    lay_out(s, count, spacing, cell, crew)
+}
+
+hold(s: *Surface, count: int) {
+    if count <= s.kernel_room { return }
+    room = room_for(s.kernel_room, count)
+    s.from = grown(s.from, s.kernel_room * sizeof(Vec3), room * sizeof(Vec3), 0)
+    s.kernels = grown(s.kernels, s.kernel_room * sizeof(Kernel), room * sizeof(Kernel), 0)
+    s.order = grown(s.order, 4 * s.kernel_room, 4 * room, 0)
+    s.kernel_room = room
+}
+
+lay_out(s: *Surface, count: int, spacing: float, cell: float, crew: *Scheduler) {
+    s.vertex_count = 0
+    s.triangle_count = 0
+    s.block_count = 0
+    s.entry_count = 0
+    s.count = count
+    if count <= 0 || (spacing > 0.0) == false { return }
+    s.spacing = spacing
+    s.cell = if cell > 0.0 { cell } else { 0.5 * spacing }
+    from = s.from as Vec3[]
+    i = 0
+    while i < count && math.is_valid_vec3(from[i]) == false { i = i + 1 }
+    if i == count { return }
+    s.base = from[i]
+    sort(s)
+    run(crew, kernels_range, count, 64, s as ptr)
+    find_blocks(s)
+    bins = s.bins as Bin[]
+    i = 0
+    while i < parallel.MAX_WORKERS {
+        bins[i].count = 0
+        i = i + 1
+    }
+    run(crew, blocks_range, s.block_count, 1, s as ptr)
+    blocks = s.blocks as Block[]
+    quads = 0
+    i = 0
+    while i < s.block_count {
+        blocks[i].vertex = s.vertex_count
+        blocks[i].quad = quads
+        s.vertex_count = s.vertex_count + blocks[i].vertices
+        quads = quads + blocks[i].quads
+        i = i + 1
+    }
+    s.triangle_count = 2 * quads
+    if s.vertex_count > s.vertex_room {
+        room = room_for(s.vertex_room, s.vertex_count)
+        s.points = grown(s.points, s.vertex_room * sizeof(Vec3), room * sizeof(Vec3), 0)
+        s.slopes = grown(s.slopes, s.vertex_room * sizeof(Vec3f), room * sizeof(Vec3f), 0)
+        s.vertex_room = room
+    }
+    if s.triangle_count > s.triangle_room {
+        room = room_for(s.triangle_room, s.triangle_count)
+        s.corners = grown(s.corners, 12 * s.triangle_room, 12 * room, 0)
+        s.triangle_room = room
+    }
+    run(crew, vertices_range, s.block_count, 4, s as ptr)
+    run(crew, quads_range, s.block_count, 4, s as ptr)
+}
+
+// ---- The drops' neighbours --------------------------------------------------
+
+cell_at(a: float, base: float, edge: float) -> int {
+    x = (a - base) / edge
+    if (x > 0.0 - FAR) == false || (x < FAR) == false { return NOWHERE }
+    return floor(x) as int
+}
+
+// (Teschner and others, 2003.)
+mixed(x: int, y: int, z: int) -> int {
+    return ((((x as long) * 73856093) ^ ((y as long) * 19349663) ^ ((z as long) * 83492791)) & 1073741823) as int
+}
+
+bucket_of(s: *Surface, x: int, y: int, z: int) -> int {
+    return mixed(x, y, z) & (s.head_count - 1)
+}
+
+sort(s: *Surface) {
+    n = 64
+    while n < s.count { n = 2 * n }
+    s.head_count = n
+    if n + 2 > s.head_room {
+        s.heads = grown(s.heads, 4 * s.head_room, 4 * (n + 2), 0)
+        s.head_room = n + 2
+    }
+    memset(s.heads, 0, 4 * (n + 2))
+    heads = s.heads as int[]
+    order = s.order as int[]
+    from = s.from as Vec3[]
+    edge = REACH * s.spacing
+    // Each bucket's first is counted two along, and is one along once it is filled.
+    i = 0
+    while i < s.count {
+        b = bucket_of(s, cell_at(from[i].x, s.base.x, edge), cell_at(from[i].y, s.base.y, edge), cell_at(from[i].z, s.base.z, edge))
+        heads[b + 2] = heads[b + 2] + 1
+        i = i + 1
+    }
+    i = 2
+    while i < n + 2 {
+        heads[i] = heads[i] + heads[i - 1]
+        i = i + 1
+    }
+    i = 0
+    while i < s.count {
+        b = bucket_of(s, cell_at(from[i].x, s.base.x, edge), cell_at(from[i].y, s.base.y, edge), cell_at(from[i].z, s.base.z, edge))
+        order[heads[b + 1]] = i
+        heads[b + 1] = heads[b + 1] + 1
+        i = i + 1
+    }
+}
+
+kernels_range(start: int, end: int, worker: int, context: ptr) {
+    s = context as *Surface
+    from = s.from as Vec3[]
+    kernels = s.kernels as Kernel[]
+    heads = s.heads as int[]
+    order = s.order as int[]
+    edge = REACH * s.spacing
+    per = 1.0 / s.spacing
+    i = start
+    while i < end {
+        k = &kernels[i]
+        x = cell_at(from[i].x, s.base.x, edge)
+        y = cell_at(from[i].y, s.base.y, edge)
+        z = cell_at(from[i].z, s.base.z, edge)
+        k.out = x == NOWHERE || y == NOWHERE || z == NOWHERE
+        if k.out {
+            i = i + 1
+            continue
+        }
+        // In drops' spacings, and from this one.
+        all = 0.0
+        mx = 0.0
+        my = 0.0
+        mz = 0.0
+        xx = 0.0
+        yy = 0.0
+        zz = 0.0
+        xy = 0.0
+        xz = 0.0
+        yz = 0.0
+        c = 0
+        while c < 27 {
+            cx = x + c % 3 - 1
+            cy = y + c / 3 % 3 - 1
+            cz = z + c / 9 - 1
+            c = c + 1
+            b = bucket_of(s, cx, cy, cz)
+            n = heads[b]
+            while n < heads[b + 1] {
+                j = order[n]
+                n = n + 1
+                dx = (from[j].x - from[i].x) * per
+                dy = (from[j].y - from[i].y) * per
+                dz = (from[j].z - from[i].z) * per
+                w = 1.0 - (dx * dx + dy * dy + dz * dz) * (1.0 / (REACH * REACH))
+                if (w > 0.0) == false { continue }
+                // Another cell's in the same bucket is met in its own turn.
+                if cell_at(from[j].x, s.base.x, edge) != cx || cell_at(from[j].y, s.base.y, edge) != cy || cell_at(from[j].z, s.base.z, edge) != cz { continue }
+                w = w * w
+                all = all + w
+                mx = mx + w * dx
+                my = my + w * dy
+                mz = mz + w * dz
+                xx = xx + w * dx * dx
+                yy = yy + w * dy * dy
+                zz = zz + w * dz * dz
+                xy = xy + w * dx * dy
+                xz = xz + w * dx * dz
+                yz = yz + w * dy * dz
+            }
+        }
+        per_all = 1.0 / all
+        mx = mx * per_all
+        my = my * per_all
+        mz = mz * per_all
+        xx = xx * per_all - mx * mx
+        yy = yy * per_all - my * my
+        zz = zz * per_all - mz * mz
+        xy = xy * per_all - mx * my
+        xz = xz * per_all - mx * mz
+        yz = yz * per_all - my * mz
+        // Its shape: the covariance by its trace, made rounder. A drop alone is round.
+        trace = math.max_float(xx + yy + zz, 0.0) + 0.02
+        more = (ROUND * trace + 0.02) / 3.0
+        xx = (xx + more) / trace
+        yy = (yy + more) / trace
+        zz = (zz + more) / trace
+        xy = xy / trace
+        xz = xz / trace
+        yz = yz / trace
+        ix = yy * zz - yz * yz
+        iy = xx * zz - xz * xz
+        iz = xx * yy - xy * xy
+        ixy = xz * yz - xy * zz
+        ixz = xy * yz - xz * yy
+        iyz = xy * xz - yz * xx
+        det = xx * ix + xy * ixy + xz * ixz
+        // The cube root of det, which is between 0.0001 and 0.08: as large as a round one's.
+        root = 0.43
+        n = 0
+        while n < 7 {
+            root = (2.0 * root + det / (root * root)) / 3.0
+            n = n + 1
+        }
+        size = ALONE + (1.0 - ALONE) * math.min_float((all - 1.0) / CROWD, 1.0)
+        size = REACH * size * s.spacing
+        scale = root / (det * size * size)
+        k.x = math.vec3f((from[i].x - s.base.x + SMOOTH * mx * s.spacing) as f32, (from[i].y - s.base.y + SMOOTH * my * s.spacing) as f32, (from[i].z - s.base.z + SMOOTH * mz * s.spacing) as f32)
+        k.inverse = math.vec3f((ix * scale) as f32, (iy * scale) as f32, (iz * scale) as f32)
+        k.beside = math.vec3f((ixy * scale) as f32, (ixz * scale) as f32, (iyz * scale) as f32)
+        far = size * size / root
+        k.half = math.vec3f(math.sqrt_float(xx * far) as f32, math.sqrt_float(yy * far) as f32, math.sqrt_float(zz * far) as f32)
+        // (1 - q)^3 over a ball of `size` sums to 64 pi / 315 of its cube.
+        by = s.spacing / size
+        k.weight = (315.0 / (64.0 * math.PI) * by * by * by) as f32
+        i = i + 1
+    }
+}
+
+// ---- The blocks they reach --------------------------------------------------
+
+place_in_table(s: *Surface, x: int, y: int, z: int) -> int {
+    return mixed(x, y, z) & (s.table_room - 1)
+}
+
+// The block of a place, or -1.
+block_at(s: *Surface, x: int, y: int, z: int) -> int {
+    table = s.table as int[]
+    blocks = s.blocks as Block[]
+    at = place_in_table(s, x, y, z)
+    while table[at] != 0 {
+        b = &blocks[table[at] - 1]
+        if b.x == x && b.y == y && b.z == z { return table[at] - 1 }
+        at = (at + 1) & (s.table_room - 1)
+    }
+    return 0 - 1
+}
+
+put_in_table(s: *Surface, block: int) {
+    table = s.table as int[]
+    b = &(s.blocks as Block[])[block]
+    at = place_in_table(s, b.x, b.y, b.z)
+    while table[at] != 0 { at = (at + 1) & (s.table_room - 1) }
+    table[at] = block + 1
+}
+
+// The first and last grid point a kernel can reach along an axis.
+first_point(x: f32, half: f32, cell: float) -> int { return floor(((x - half) as float) / cell) as int }
+last_point(x: f32, half: f32, cell: float) -> int { return floor(((x + half) as float) / cell) as int + 1 }
+
+find_blocks(s: *Surface) {
+    if s.table_room == 0 {
+        s.table = basics.alloc(4 * 1024)
+        s.table_room = 1024
+    }
+    memset(s.table, 0, 4 * s.table_room)
+    kernels = s.kernels as Kernel[]
+    i = 0
+    while i < s.count {
+        k = &kernels[i]
+        i = i + 1
+        if k.out { continue }
+        // A block has its first points to the next one's, both ends.
+        x0 = (first_point(k.x.x, k.half.x, s.cell) - 1) >> 3
+        y0 = (first_point(k.x.y, k.half.y, s.cell) - 1) >> 3
+        z0 = (first_point(k.x.z, k.half.z, s.cell) - 1) >> 3
+        x1 = last_point(k.x.x, k.half.x, s.cell) >> 3
+        y1 = last_point(k.x.y, k.half.y, s.cell) >> 3
+        z1 = last_point(k.x.z, k.half.z, s.cell) >> 3
+        z = z0
+        while z <= z1 {
+            y = y0
+            while y <= y1 {
+                x = x0
+                while x <= x1 {
+                    enter(s, i - 1, x, y, z)
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            z = z + 1
+        }
+    }
+    // The drops by block, each block's in their own order.
+    blocks = s.blocks as Block[]
+    n = 0
+    i = 0
+    while i < s.block_count {
+        blocks[i].first = n
+        n = n + blocks[i].count
+        blocks[i].count = 0
+        i = i + 1
+    }
+    pairs = s.entries as int[]
+    if s.entry_count > 0 {
+        sorted = basics.alloc(8 * s.entry_room)
+        list = sorted as int[]
+        i = 0
+        while i < s.entry_count {
+            b = &blocks[pairs[2 * i + 1]]
+            list[b.first + b.count] = pairs[2 * i]
+            b.count = b.count + 1
+            i = i + 1
+        }
+        basics.free_bytes(s.entries, 8 * s.entry_room)
+        s.entries = sorted
+    }
+    if s.block_count > s.cells_room {
+        room = room_for(s.cells_room, s.block_count)
+        s.cells = grown(s.cells, 2048 * s.cells_room, 2048 * room, 0)
+        s.cells_room = room
+    }
+}
+
+enter(s: *Surface, drop: int, x: int, y: int, z: int) {
+    n = block_at(s, x, y, z)
+    if n < 0 {
+        if s.block_count == s.block_room {
+            room = room_for(s.block_room, s.block_count + 1)
+            s.blocks = grown(s.blocks, s.block_room * sizeof(Block), room * sizeof(Block), s.block_count * sizeof(Block))
+            s.block_room = room
+        }
+        n = s.block_count
+        s.block_count = n + 1
+        (s.blocks as Block[])[n] = Block { x: x, y: y, z: z }
+        if 2 * s.block_count > s.table_room {
+            basics.free_bytes(s.table, 4 * s.table_room)
+            s.table_room = 2 * s.table_room
+            s.table = basics.alloc(4 * s.table_room)
+            i = 0
+            while i < s.block_count {
+                put_in_table(s, i)
+                i = i + 1
+            }
+        } else {
+            put_in_table(s, n)
+        }
+    }
+    if s.entry_count == s.entry_room {
+        room = room_for(s.entry_room, s.entry_count + 1)
+        s.entries = grown(s.entries, 8 * s.entry_room, 8 * room, 8 * s.entry_count)
+        s.entry_room = room
+    }
+    pairs = s.entries as int[]
+    pairs[2 * s.entry_count] = drop
+    pairs[2 * s.entry_count + 1] = n
+    s.entry_count = s.entry_count + 1
+    b = &(s.blocks as Block[])[n]
+    b.count = b.count + 1
+}
+
+// ---- The sum in a block, and its cells --------------------------------------
+
+add_kernel(s: *Surface, b: *Block, k: *Kernel, field: ptr) {
+    x0 = math.max_int(first_point(k.x.x, k.half.x, s.cell) - 8 * b.x, 0) & 12
+    y0 = math.max_int(first_point(k.x.y, k.half.y, s.cell) - 8 * b.y, 0)
+    z0 = math.max_int(first_point(k.x.z, k.half.z, s.cell) - 8 * b.z, 0)
+    x1 = math.min_int(last_point(k.x.x, k.half.x, s.cell) - 8 * b.x, 8)
+    y1 = math.min_int(last_point(k.x.y, k.half.y, s.cell) - 8 * b.y, 8)
+    z1 = math.min_int(last_point(k.x.z, k.half.z, s.cell) - 8 * b.z, 8)
+    zero = lanes.splat4(0.0)
+    one = lanes.splat4(1.0)
+    weight = lanes.splat4(k.weight)
+    slope = lanes.splat4(6.0 * k.weight)
+    xx = lanes.splat4(k.inverse.x)
+    xy = lanes.splat4(k.beside.x)
+    xz = lanes.splat4(k.beside.y)
+    z = z0
+    while z <= z1 {
+        dz = (((8 * b.z + z) as float) * s.cell) as f32 - k.x.z
+        y = y0
+        while y <= y1 {
+            dy = (((8 * b.y + y) as float) * s.cell) as f32 - k.x.y
+            // The form's rows but for what x brings.
+            rx = lanes.splat4(k.beside.x * dy + k.beside.y * dz)
+            ry = lanes.splat4(k.inverse.y * dy + k.beside.z * dz)
+            rz = lanes.splat4(k.beside.z * dy + k.inverse.z * dz)
+            ly = lanes.splat4(dy)
+            lz = lanes.splat4(dz)
+            x = x0
+            while x <= x1 {
+                n = 8 * b.x + x
+                dx = lanes.f32x4(((n as float) * s.cell) as f32 - k.x.x, (((n + 1) as float) * s.cell) as f32 - k.x.x, (((n + 2) as float) * s.cell) as f32 - k.x.x, (((n + 3) as float) * s.cell) as f32 - k.x.x)
+                gx = xx * dx + rx
+                gy = xy * dx + ry
+                gz = xz * dx + rz
+                t = lanes.max4(one - (dx * gx + ly * gy + lz * gz), zero)
+                at = ((z * 9 + y) * LINE + x) as long
+                t2 = t * t
+                lanes.store4(field, at, lanes.load4(field, at) + weight * t2 * t)
+                t2 = t2 * slope
+                lanes.store4(field, at + POINTS, lanes.load4(field, at + POINTS) + t2 * gx)
+                lanes.store4(field, at + 2 * POINTS, lanes.load4(field, at + 2 * POINTS) + t2 * gy)
+                lanes.store4(field, at + 3 * POINTS, lanes.load4(field, at + 3 * POINTS) + t2 * gz)
+                x = x + 4
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+}
+
+// Between a cell's eight points.
+between(field: f32[], at: int, x: float, y: float, z: float) -> float {
+    a = field[at] + (field[at + 1] - field[at]) * x
+    b = field[at + LINE] + (field[at + LINE + 1] - field[at + LINE]) * x
+    far = at + 9 * LINE
+    c = field[far] + (field[far + 1] - field[far]) * x
+    d = field[far + LINE] + (field[far + LINE + 1] - field[far + LINE]) * x
+    a = a + (b - a) * y
+    c = c + (d - c) * y
+    return a + (c - a) * z
+}
+
+blocks_range(start: int, end: int, worker: int, context: ptr) {
+    s = context as *Surface
+    bin = &(s.bins as Bin[])[worker]
+    if bin.field == null { bin.field = basics.alloc(16 * POINTS) }
+    kernels = s.kernels as Kernel[]
+    drops = s.entries as int[]
+    n = start
+    while n < end {
+        b = &(s.blocks as Block[])[n]
+        memset(bin.field, 0, 16 * POINTS)
+        i = 0
+        while i < b.count {
+            add_kernel(s, b, &kernels[drops[b.first + i]], bin.field)
+            i = i + 1
+        }
+        net(s, b, bin, (s.cells + 2048 * n) as int[], worker)
+        n = n + 1
+    }
+}
+
+net(s: *Surface, b: *Block, bin: *Bin, cells: int[], worker: int) {
+    field = bin.field as f32[]
+    b.worker = worker
+    b.vertices = 0
+    b.quads = 0
+    level = LEVEL as f32
+    c = 0
+    while c < 512 {
+        x = c & 7
+        y = (c >> 3) & 7
+        z = c >> 6
+        at = (z * 9 + y) * LINE + x
+        in0 = field[at] > level
+        in1 = field[at + 1] > level
+        in2 = field[at + LINE] > level
+        in3 = field[at + LINE + 1] > level
+        up = at + 9 * LINE
+        in4 = field[up] > level
+        in5 = field[up + 1] > level
+        in6 = field[up + LINE] > level
+        in7 = field[up + LINE + 1] > level
+        cells[c] = 0 - 1
+        c = c + 1
+        if in0 == in1 && in0 == in2 && in0 == in3 && in0 == in4 && in0 == in5 && in0 == in6 && in0 == in7 { continue }
+        // The middle of where its edges are cut.
+        px = 0.0
+        py = 0.0
+        pz = 0.0
+        cuts = 0
+        e = 0
+        while e < 12 {
+            axis = e >> 2
+            i = e & 1
+            j = (e >> 1) & 1
+            lo = at
+            ex = 0.0
+            ey = 0.0
+            ez = 0.0
+            step = 1
+            if axis == 0 {
+                lo = at + i * LINE + j * 9 * LINE
+                ey = i as float
+                ez = j as float
+            }
+            if axis == 1 {
+                lo = at + i + j * 9 * LINE
+                ex = i as float
+                ez = j as float
+                step = LINE
+            }
+            if axis == 2 {
+                lo = at + i + j * LINE
+                ex = i as float
+                ey = j as float
+                step = 9 * LINE
+            }
+            e = e + 1
+            v0 = field[lo] as float
+            v1 = field[lo + step] as float
+            if (field[lo] > level) == (field[lo + step] > level) { continue }
+            t = (LEVEL - v0) / (v1 - v0)
+            if axis == 0 { ex = t }
+            if axis == 1 { ey = t }
+            if axis == 2 { ez = t }
+            px = px + ex
+            py = py + ey
+            pz = pz + ez
+            cuts = cuts + 1
+        }
+        px = px / cuts
+        py = py / cuts
+        pz = pz / cuts
+        // And from there on to the surface itself, along the slope. (It points out.)
+        gx = between(field, at + POINTS, px, py, pz)
+        gy = between(field, at + 2 * POINTS, px, py, pz)
+        gz = between(field, at + 3 * POINTS, px, py, pz)
+        steep = gx * gx + gy * gy + gz * gz
+        if steep > 0.0 {
+            go = (between(field, at, px, py, pz) - LEVEL) / (steep * s.cell)
+            px = math.clamp_float(px + go * gx, 0.0, 1.0)
+            py = math.clamp_float(py + go * gy, 0.0, 1.0)
+            pz = math.clamp_float(pz + go * gz, 0.0, 1.0)
+            gx = between(field, at + POINTS, px, py, pz)
+            gy = between(field, at + 2 * POINTS, px, py, pz)
+            gz = between(field, at + 3 * POINTS, px, py, pz)
+        }
+        length = math.sqrt_float(gx * gx + gy * gy + gz * gz)
+        normal = math.vec3f(0.0, 1.0, 0.0)
+        if length > 0.0 { normal = math.vec3f((gx / length) as f32, (gy / length) as f32, (gz / length) as f32) }
+        if bin.count == bin.room {
+            room = room_for(bin.room, bin.count + 1)
+            bin.dots = grown(bin.dots, bin.room * sizeof(Dot), room * sizeof(Dot), bin.count * sizeof(Dot))
+            bin.room = room
+        }
+        if b.vertices == 0 { b.at = bin.count }
+        (bin.dots as Dot[])[bin.count] = Dot { x: math.vec3f((((8 * b.x + x) as float + px) * s.cell) as f32, (((8 * b.y + y) as float + py) * s.cell) as f32, (((8 * b.z + z) as float + pz) * s.cell) as f32), n: normal }
+        bin.count = bin.count + 1
+        // Its number, and which of the three edges from its first point are cut, and which way.
+        code = b.vertices << 4
+        if in0 { code = code | 8 }
+        if in0 != in1 {
+            code = code | 1
+            b.quads = b.quads + 1
+        }
+        if in0 != in2 {
+            code = code | 2
+            b.quads = b.quads + 1
+        }
+        if in0 != in4 {
+            code = code | 4
+            b.quads = b.quads + 1
+        }
+        cells[c - 1] = code
+        b.vertices = b.vertices + 1
+    }
+}
+
+// ---- The mesh ---------------------------------------------------------------
+
+vertices_range(start: int, end: int, worker: int, context: ptr) {
+    s = context as *Surface
+    points = s.points as Vec3[]
+    slopes = s.slopes as Vec3f[]
+    n = start
+    while n < end {
+        b = &(s.blocks as Block[])[n]
+        dots = (s.bins as Bin[])[b.worker].dots as Dot[]
+        i = 0
+        while i < b.vertices {
+            d = &dots[b.at + i]
+            points[b.vertex + i] = math.vec3(s.base.x + d.x.x, s.base.y + d.x.y, s.base.z + d.x.z)
+            slopes[b.vertex + i] = d.n
+            i = i + 1
+        }
+        n = n + 1
+    }
+}
+
+// The mesh's vertex in a cell of this block, or of one before it.
+vertex_in(s: *Surface, n: int, x: int, y: int, z: int) -> int {
+    blocks = s.blocks as Block[]
+    of = n
+    if x < 0 || y < 0 || z < 0 { of = block_at(s, blocks[n].x + (x >> 3), blocks[n].y + (y >> 3), blocks[n].z + (z >> 3)) }
+    code = ((s.cells + 2048 * of) as int[])[((z & 7) << 6) + ((y & 7) << 3) + (x & 7)]
+    return blocks[of].vertex + (code >> 4)
+}
+
+quads_range(start: int, end: int, worker: int, context: ptr) {
+    s = context as *Surface
+    points = s.points as Vec3[]
+    corners = s.corners as int[]
+    n = start
+    while n < end {
+        b = &(s.blocks as Block[])[n]
+        cells = (s.cells + 2048 * n) as int[]
+        at = 6 * b.quad
+        c = 0
+        while c < 512 {
+            code = cells[c]
+            x = c & 7
+            y = (c >> 3) & 7
+            z = c >> 6
+            c = c + 1
+            if code < 0 || (code & 7) == 0 { continue }
+            axis = 0
+            while axis < 3 {
+                if ((code >> axis) & 1) == 1 {
+                    // The four cells about the edge, by the right hand from its first point on.
+                    ux = if axis == 2 { 1 } else { 0 }
+                    uy = if axis == 0 { 1 } else { 0 }
+                    uz = if axis == 1 { 1 } else { 0 }
+                    vx = if axis == 1 { 1 } else { 0 }
+                    vy = if axis == 2 { 1 } else { 0 }
+                    vz = if axis == 0 { 1 } else { 0 }
+                    p0 = vertex_in(s, n, x - ux - vx, y - uy - vy, z - uz - vz)
+                    p1 = vertex_in(s, n, x - vx, y - vy, z - vz)
+                    p2 = b.vertex + (code >> 4)
+                    p3 = vertex_in(s, n, x - ux, y - uy, z - uz)
+                    if (code & 8) == 0 {
+                        other = p1
+                        p1 = p3
+                        p3 = other
+                    }
+                    // Cut along the shorter way.
+                    if math.distance_squared(points[p0], points[p2]) <= math.distance_squared(points[p1], points[p3]) {
+                        put(corners, at, p0, p1, p2)
+                        put(corners, at + 3, p0, p2, p3)
+                    } else {
+                        put(corners, at, p1, p2, p3)
+                        put(corners, at + 3, p1, p3, p0)
+                    }
+                    at = at + 6
+                }
+                axis = axis + 1
+            }
+        }
+        n = n + 1
+    }
+}
+
+put(corners: int[], at: int, a: int, b: int, c: int) {
+    corners[at] = a
+    corners[at + 1] = b
+    corners[at + 2] = c
+}
