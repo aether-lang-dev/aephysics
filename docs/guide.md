@@ -3468,8 +3468,7 @@ while running {
 A crate lands on a bed, sinks by its weight, and sleeps with it; what is thrown
 at a free body keeps its momentum with it; a wheel or a blade ploughs. The
 planes of `add_plane` still hold beside a world's shapes, and cost less than a
-box or a mesh. They do not meet cloths or soft solids. A
-[snapshot](#snapshots-recording-and-replay) of the world does not have them.
+box or a mesh. They do not meet cloths or soft solids.
 
 A blade or a wheel arch that ends at the height of a grain's middle over a hard
 floor wedges grains under its edge, as a real one does. Let it end lower.
@@ -3496,6 +3495,21 @@ it. `awake_count` says how many were awake in the last step, and `awake`
 whether any is; with none, a step costs next to nothing. One that has rolled off
 the edge of the world falls for ever and never sleeps, and as fast as it is
 costs some 1.2 ms a step with 10,000 others, so `remove` those that fall out.
+
+**Saving them.** They are the program's and not the world's, so a world
+snapshot does not hold them. Save them beside it, between two steps:
+
+```aether
+state, size = grains.save_state(gravel)
+// ... later, with the world restored, or loaded into a new one
+ok = grains.load_state(gravel, world, state, size)
+grains.free_state(state, size)
+```
+
+Those loaded into are the same ones, for a rewind, or others created with the
+same settings, however many they hold. The planes come back too, and they run on
+to the same bits. `load_state` returns false and changes nothing for bytes that
+are damaged or of other settings. 10,000 take some 4 MB.
 
 **How stiff.** As stiff as the sub-steps bear: a grain with the weight of `N`
 others on one contact lies `2 N g (2 h / pi)^2` in the next, `h` a sub-step's
