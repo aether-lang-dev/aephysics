@@ -5021,6 +5021,44 @@ slow cores, one program took 600 or 1,450 us.)
 With it a ball, a box on its corner and a thin
 rod are caught by cells wider than they are, where they fell through.
 
+## Grains (2026-12-24, #551)
+
+bench/grains.ae: 10 cm balls poured in a bin 21 layers deep, `grains.step` at
+1/60 s and 4 sub-steps, kept awake. Settling is steps 40 to 100, lying 140 to
+180. An i7-13700K with other work on it; ms a step, the median and range of 3
+runs:
+
+| grains | pairs | | 1 worker | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| 10,164 | 32,000 | lying | 10.3 (10.0 to 10.6) | 5.9 (5.8 to 6.2) | 3.5 (3.4 to 3.6) | 2.4 (2.4 to 2.4) |
+| | | settling | 17.7 (17.6 to 18.3) | 9.8 (9.8 to 10.8) | 5.9 (5.8 to 6.0) | 3.8 (3.7 to 3.8) |
+| 40,656 | 132,000 | lying | 44.4 (43.4 to 46.3) | 24.4 (23.7 to 25.1) | 13.8 (13.3 to 14.1) | 9.0 (8.8 to 9.4) |
+| | | settling | 80.7 (78.3 to 85.2) | 44.4 (44.1 to 45.6) | 25.8 (25.0 to 26.0) | 16.3 (16.2 to 16.5) |
+
+Asleep a step takes under 0.02 us. The bits are the same at every count.
+
+What made it so, the 10,164 on 8 workers, steps 80 to 160:
+
+| | ms a step |
+|---|---|
+| the first version, in doubles | 4.8 to 5.0 |
+| speeds and contacts in single precision, places still in double | 4.2 to 4.5 |
+| a team of workers in place of `parallel_for` | 3.1 to 3.2 |
+| the sort, the planes and the check of how far they went shared too | 2.5 to 2.7 |
+
+`parallel_for` wakes its threads through a semaphore, and a step has over a
+hundred short ranges. 16 pieces of work of a set length, us a range on 8
+workers, one run:
+
+| a piece | `parallel_for` | a team | work alone |
+|---|---|---|---|
+| nothing | 12.2 | 0.8 | 0 |
+| 2 us | 16.9 | 6.6 | 4 |
+| 4 us | 23.3 | 12.0 | 8 |
+
+The shape of a block, from 2 x 2 x 2 to 4 x 4 x 4 cells, made no difference
+beyond the noise.
+
 ## Cloths on each other (2026-12-24, #537)
 
 bench/soft.ae: two sheets of 1.2 m and 0.5 kg/m2, one 5 cm over the other, fall on
