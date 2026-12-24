@@ -126,6 +126,7 @@ struct Block {
     to: int
     first: int              // its contacts
     end: int
+    contacts: ptr           // where those are, Contact[]
     calm: bool              // all in it have been slow for long enough
     asleep: bool            // and all in those around it
     edge: bool              // one of those is awake
@@ -181,7 +182,18 @@ struct Grains {
     old_sides: ptr
     old_side_count: int
     sums: ptr               // Vec3[pieces]
-    middle: Vec3
+    middle: Vec3            // the speed of them all
+    shift: Vec3             // how far that has taken them since the last sort
+    gone: ptr               // f32[2 * room], how far each has gone since, and by the others
+    by_middle: bool         // which of the two it is they are few by
+    fast: ptr               // int[fast_room]
+    fast_found: ptr         // int[(NEAR + 1) * fast_room], how many each found and which
+    fast_count: int
+    fast_room: int
+    extras: ptr             // Contact[extra_room]
+    extra_count: int
+    extra_room: int
+    kick: float             // m/s, how fast a body near may strike one
     dt: float
     team: ptr               // *Team
     // The world's shapes and bodies near them.
@@ -240,6 +252,8 @@ create(d: *GrainsDef) -> *Grains {
 destroy(g: *Grains) {
     if g == null { return }
     leave_world(g)
+    forget_strays(g)
+    if g.extra_room > 0 { basics.free_bytes(g.extras, g.extra_room * sizeof(Contact)) }
     make_room(g, 0)
     basics.free_bytes(g.planes, 8 * sizeof(Plane))
     basics.free_bytes(g.turn_firsts, 36)
@@ -265,6 +279,7 @@ make_room(g: *Grains, room: int) {
     g.spare = larger(g.spare, was * sizeof(Grain), room * sizeof(Grain))
     g.place_of = larger(g.place_of, 4 * was, 4 * room)
     g.was = larger(g.was, 4 * was, 4 * room)
+    g.gone = larger(g.gone, 8 * was, 8 * room)
     g.near = larger(g.near, 4 * NEAR * was, 4 * NEAR * room)
     wide = 0
     if was > 0 { wide = 4 * (was + 1) }
@@ -311,6 +326,7 @@ remove(g: *Grains, id: int) {
         g.contact_count = 0
         g.side_count = 0
         g.pair_count = 0
+        g.extra_count = 0
         g.block_count = 0
         g.awake_count = 0
     }
@@ -743,7 +759,10 @@ find(g: *Grains) {
     g.old_room = g.contact_room
     g.contact_room = wide
     g.old_count = g.contact_count
+    name_extras(g)
     sort(g)
+    g.shift = math.vec3_zero()
+    memset(g.gone, 0, 8 * g.count)
     lay_blocks(g)
     run(g, cells_range, g.block_count, 8)
     memset(g.firsts, 0, 4 * (g.count + 1))
@@ -769,8 +788,10 @@ find(g: *Grains) {
     while i < g.block_count {
         blocks[i].first = firsts[blocks[i].from]
         blocks[i].end = firsts[blocks[i].to]
+        blocks[i].contacts = g.contacts
         i = i + 1
     }
+    take_extras(g)
     find_sides(g)
 }
 
@@ -785,10 +806,24 @@ heads_range(start: int, end: int, worker: int, context: ptr) {
     }
 }
 
-at_plane(g: *Grains, i: int, p: int) -> bool {
+// How far any of a piece may come within the step: as the fastest of them, that
+// may strike the others, or as a body that does.
+piece_goes(g: *Grains, piece: int, kick: float) -> float {
+    grains = g.grains as Grain[]
+    fastest = 0.0 as f32
+    i = piece * SHARE
+    last = math.min_int(i + SHARE, g.count)
+    while i < last {
+        fastest = math.max_f32(fastest, math.length_squaredf(grains[i].v))
+        i = i + 1
+    }
+    return (math.sqrt_f32(fastest) as float + kick) * g.left + math.length(g.gravity) * g.left * g.left
+}
+
+at_plane(g: *Grains, i: int, p: int, goes: float) -> bool {
     one = &(g.planes as Plane[])[p]
     a = &(g.grains as Grain[])[i]
-    return math.dot(one.normal, a.x) - one.offset < (1.0 + MARGIN) * g.radius
+    return math.dot(one.normal, a.x) - one.offset < (1.0 + MARGIN) * g.radius + goes
 }
 
 count_sides_range(start: int, end: int, worker: int, context: ptr) {
@@ -796,12 +831,13 @@ count_sides_range(start: int, end: int, worker: int, context: ptr) {
     piece = start
     while piece < end {
         total = 0
+        goes = piece_goes(g, piece, g.kick)
         i = piece * SHARE
         last = math.min_int(i + SHARE, g.count)
         while i < last {
             p = 0
             while p < g.plane_count {
-                if at_plane(g, i, p) { total = total + 1 }
+                if at_plane(g, i, p, goes) { total = total + 1 }
                 p = p + 1
             }
             i = i + 1
@@ -820,12 +856,13 @@ fill_sides_range(start: int, end: int, worker: int, context: ptr) {
     piece = start
     while piece < end {
         at = (g.counts as int[])[piece]
+        goes = piece_goes(g, piece, g.kick)
         i = piece * SHARE
         last = math.min_int(i + SHARE, g.count)
         while i < last {
             p = 0
             while p < g.plane_count {
-                if at_plane(g, i, p) {
+                if at_plane(g, i, p, goes) {
                     one = Side { a: i, plane: p }
                     m = heads[was[i]] - 1
                     while m >= 0 && m < g.old_side_count && old[m].a == was[i] {
@@ -905,7 +942,7 @@ turned(n: Vec3f, rub: Vec3f, by: f32) -> Vec3f { return math.mul_svf(by, math.cr
 
 warm(g: *Grains, one: *Block) {
     grains = g.grains as Grain[]
-    contacts = g.contacts as Contact[]
+    contacts = one.contacts as Contact[]
     by_roll = (2.5 / (g.radius * g.radius)) as f32
     by_rub = (0.0 - 2.5 / g.radius) as f32
     i = one.first
@@ -932,7 +969,7 @@ warm(g: *Grains, one: *Block) {
 
 solve(g: *Grains, one: *Block) {
     grains = g.grains as Grain[]
-    contacts = g.contacts as Contact[]
+    contacts = one.contacts as Contact[]
     by_roll = (2.5 / (g.radius * g.radius)) as f32
     by_rub = (0.0 - 2.5 / g.radius) as f32
     radius = g.radius as f32
@@ -1120,21 +1157,59 @@ sums_range(start: int, end: int, worker: int, context: ptr) {
     }
 }
 
-most_range(start: int, end: int, worker: int, context: ptr) {
+// How far each goes from where it was sorted to, as the ground lies and as they
+// all go on the mean: a bed that falls as one has not moved in itself, nor has
+// one at rest that others fall on.
+gone_range(start: int, end: int, worker: int, context: ptr) {
     g = context as *Grains
     grains = g.grains as Grain[]
+    gone = g.gone as f32[]
+    h = g.h as f32
+    middle = math.vec3f(g.middle.x as f32, g.middle.y as f32, g.middle.z as f32)
+    most = (0.5 * MARGIN * g.radius) as f32
     piece = start
     while piece < end {
-        most = 0.0
+        far = 0
+        far_by = 0
         i = piece * SHARE
         last = math.min_int(i + SHARE, g.count)
         while i < last {
-            most = math.max_float(most, math.length_squared(math.sub(wide(grains[i].v), g.middle)))
+            gone[2 * i] = gone[2 * i] + h * math.lengthf(grains[i].v)
+            gone[2 * i + 1] = gone[2 * i + 1] + h * math.lengthf(math.subf(grains[i].v, middle))
+            if gone[2 * i] > most { far = far + 1 }
+            if gone[2 * i + 1] > most { far_by = far_by + 1 }
             i = i + 1
         }
-        (g.sums as Vec3[])[piece].x = most
+        (g.sums as Vec3[])[piece] = math.vec3(far as float, far_by as float, 0.0)
         piece = piece + 1
     }
+}
+
+// How many go farther by the end of the sub-step than their neighbours were
+// looked for, half of the margin each. Summed by pieces of one size, not a
+// worker's each: the bits are to be the same by any number.
+strays(g: *Grains) -> int {
+    pieces = (g.count + SHARE - 1) / SHARE
+    g.sums = basics.alloc(pieces * sizeof(Vec3))
+    sums = g.sums as Vec3[]
+    run(g, sums_range, pieces, 1)
+    sum = math.vec3_zero()
+    i = 0
+    while i < pieces {
+        sum = math.add(sum, sums[i])
+        i = i + 1
+    }
+    g.middle = math.mul_sv(1.0 / (g.count as float), sum)
+    run(g, gone_range, pieces, 1)
+    sum = math.vec3_zero()
+    i = 0
+    while i < pieces {
+        sum = math.add(sum, sums[i])
+        i = i + 1
+    }
+    basics.free_bytes(g.sums, pieces * sizeof(Vec3))
+    g.by_middle = sum.y < sum.x
+    return math.min_float(sum.x, sum.y) as int
 }
 
 // Those asleep: the grains of a block that has been still for half a second, as
@@ -1274,29 +1349,221 @@ tire(g: *Grains) {
     }
 }
 
-// How far any goes in a sub-step but for what they all go. Summed by pieces of
-// one size, not a worker's each: the bits are to be the same by any number.
-strays(g: *Grains) -> float {
-    pieces = (g.count + SHARE - 1) / SHARE
-    g.sums = basics.alloc(pieces * sizeof(Vec3))
-    sums = g.sums as Vec3[]
-    run(g, sums_range, pieces, 1)
-    sum = math.vec3_zero()
+// --- the few that are fast ----------------------------------------------------------------------
+
+// One that has gone too far has its neighbours looked for by itself, in the cells
+// of the last sort: the slow ones are still by theirs, and the fast ones are
+// few enough to try each with each. One stone in the air had all of them sorted
+// again in every sub-step, half of the time of a step. What is found is solved
+// for after the blocks, in order, by one worker.
+const FEW = 1024
+
+forget_strays(g: *Grains) {
+    if g.fast_room > 0 {
+        basics.free_bytes(g.fast, 4 * g.fast_room)
+        basics.free_bytes(g.fast_found, 4 * (NEAR + 1) * g.fast_room)
+    }
+    g.fast_room = 0
+    g.fast_count = 0
+}
+
+is_near(g: *Grains, i: int, j: int) -> bool {
+    a = math.min_int(i, j)
+    b = math.max_int(i, j)
+    firsts = g.firsts as int[]
+    contacts = g.contacts as Contact[]
+    n = firsts[a]
+    while n < firsts[a + 1] {
+        if contacts[n].b == b { return true }
+        n = n + 1
+    }
+    return false
+}
+
+fast_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    gone = g.gone as f32[]
+    fast = g.fast as int[]
+    side = 0
+    if g.by_middle { side = 1 }
+    most = (0.5 * MARGIN * g.radius) as f32
+    edge = (2.0 + MARGIN) * g.radius
+    reach = edge * edge
+    // The slow ones may be half a margin from where they were sorted to.
+    far = (2.0 + 1.5 * MARGIN) * g.radius
+    k = start
+    while k < end {
+        i = fast[k]
+        found = (g.fast_found + 4 * (NEAR + 1) * k) as int[]
+        count = 0
+        x = grains[i].x
+        at = x
+        if g.by_middle { at = math.sub(x, g.shift) }
+        lx = cell_of(at.x - far, edge)
+        ly = cell_of(at.y - far, edge)
+        lz = cell_of(at.z - far, edge)
+        nx = (cell_of(at.x + far, edge) - lx & 1023) + 1
+        ny = (cell_of(at.y + far, edge) - ly & 1023) + 1
+        nz = (cell_of(at.z + far, edge) - lz & 1023) + 1
+        was = 0 - 1
+        block = 0 - 1
+        c = 0
+        while c < nx * ny * nz {
+            cx = lx + c % nx
+            cy = ly + c / nx % ny
+            cz = lz + c / nx / ny
+            c = c + 1
+            key = block_key(cx >> LX, cy >> LY, cz >> LZ)
+            if key != was {
+                was = key
+                block = block_at(g, key)
+            }
+            if block < 0 { continue }
+            cells = (g.blocks as Block[])[block].cells as int[]
+            j = cells[inner(cx, cy, cz)]
+            last = cells[inner(cx, cy, cz) + 1]
+            while j < last {
+                if gone[2 * j + side] <= most && count < NEAR && math.distance_squared(x, grains[j].x) < reach && is_near(g, i, j) == false {
+                    count = count + 1
+                    found[count] = j
+                }
+                j = j + 1
+            }
+        }
+        m = k + 1
+        while m < g.fast_count {
+            j = fast[m]
+            if count < NEAR && math.distance_squared(x, grains[j].x) < reach && is_near(g, i, j) == false {
+                count = count + 1
+                found[count] = j
+            }
+            m = m + 1
+        }
+        found[0] = count
+        k = k + 1
+    }
+}
+
+// The contacts of the fast ones that no block has, with what they had before.
+find_fast(g: *Grains, count: int) {
+    forget_strays(g)
+    old = g.extras
+    old_count = g.extra_count
+    old_room = g.extra_room
+    g.extras = null
+    g.extra_count = 0
+    g.extra_room = 0
+    if count > 0 {
+        g.fast_room = count
+        g.fast = basics.alloc(4 * count)
+        g.fast_found = basics.alloc(4 * (NEAR + 1) * count)
+        fast = g.fast as int[]
+        gone = g.gone as f32[]
+        side = 0
+        if g.by_middle { side = 1 }
+        most = (0.5 * MARGIN * g.radius) as f32
+        n = 0
+        i = 0
+        while i < g.count {
+            if gone[2 * i + side] > most {
+                fast[n] = i
+                n = n + 1
+            }
+            i = i + 1
+        }
+        g.fast_count = n
+        run(g, fast_range, n, 16)
+        found = g.fast_found as int[]
+        total = 0
+        k = 0
+        while k < n {
+            total = total + found[(NEAR + 1) * k]
+            k = k + 1
+        }
+        if total > 0 {
+            g.extra_room = total
+            g.extras = basics.alloc(total * sizeof(Contact))
+            extras = g.extras as Contact[]
+            grains = g.grains as Grain[]
+            before = old as Contact[]
+            k = 0
+            while k < n {
+                m = 1
+                while m <= found[(NEAR + 1) * k] {
+                    a = math.min_int(fast[k], found[(NEAR + 1) * k + m])
+                    b = math.max_int(fast[k], found[(NEAR + 1) * k + m])
+                    one = Contact { a: a, b: b, n: normal_of(&grains[a], &grains[b]) }
+                    i = 0
+                    while i < old_count {
+                        if before[i].a == a && before[i].b == b {
+                            one.push = before[i].push
+                            one.rub = before[i].rub
+                            one.roll = before[i].roll
+                        }
+                        i = i + 1
+                    }
+                    extras[g.extra_count] = one
+                    g.extra_count = g.extra_count + 1
+                    m = m + 1
+                }
+                k = k + 1
+            }
+        }
+    }
+    if old_room > 0 { basics.free_bytes(old, old_room * sizeof(Contact)) }
+}
+
+// Before a sort, the extra contacts by their grains' ids, which stay; after it, what
+// they had given to those that are the blocks' now.
+name_extras(g: *Grains) {
+    grains = g.grains as Grain[]
+    extras = g.extras as Contact[]
     i = 0
-    while i < pieces {
-        sum = math.add(sum, sums[i])
+    while i < g.extra_count {
+        extras[i].a = grains[extras[i].a].id
+        extras[i].b = grains[extras[i].b].id
         i = i + 1
     }
-    g.middle = math.mul_sv(1.0 / (g.count as float), sum)
-    run(g, most_range, pieces, 1)
-    most = 0.0
+}
+
+take_extras(g: *Grains) {
+    place_of = g.place_of as int[]
+    extras = g.extras as Contact[]
+    contacts = g.contacts as Contact[]
+    firsts = g.firsts as int[]
     i = 0
-    while i < pieces {
-        most = math.max_float(most, sums[i].x)
+    while i < g.extra_count {
+        one = &extras[i]
         i = i + 1
+        if one.a < 0 || one.b < 0 || one.push == 0.0 { continue }
+        a = place_of[one.a]
+        b = place_of[one.b]
+        way = 1.0 as f32
+        if a > b {
+            held = a
+            a = b
+            b = held
+            way = 0.0 - way
+        }
+        n = firsts[a]
+        while n < firsts[a + 1] {
+            if contacts[n].b == b {
+                contacts[n].push = one.push
+                contacts[n].rub = math.mul_svf(way, one.rub)
+                contacts[n].roll = math.mul_svf(way, one.roll)
+            }
+            n = n + 1
+        }
     }
-    basics.free_bytes(g.sums, pieces * sizeof(Vec3))
-    return g.h * math.sqrt_float(most)
+    g.extra_count = 0
+}
+
+go_extras(g: *Grains, way: int) {
+    if g.extra_count == 0 { return }
+    g.way = way
+    all = Block { first: 0, end: g.extra_count, contacts: g.extras }
+    if way < 0 { warm(g, &all) } else { solve(g, &all) }
 }
 
 // --- a world's shapes and bodies ----------------------------------------------------------------
@@ -1404,16 +1671,20 @@ find_nears(g: *Grains, world: WorldId, gravity: Vec3, dt: float) {
         i = i + 1
     }
     fall = math.length(gravity) * dt * dt
-    far = math.sqrt_float(fastest) * dt + fall + (1.0 + PAST) * g.radius + dynamics.world_fastest(world) * dt
+    // (One struck by a body goes as fast as that.)
+    far = (math.sqrt_float(fastest) + dynamics.world_fastest(world)) * dt + fall + (1.0 + PAST) * g.radius + dynamics.world_fastest(world) * dt
     around = math.vec3(far, far, far)
     physics_world.overlap_aabb(world, AABB { lower: math.sub(box.lower, around), upper: math.add(box.upper, around) }, g.filter, near_visitor, g as ptr)
     nears = g.nears as Near[]
+    g.kick = 0.0
     i = 0
     while i < g.near_count {
         body = dynamics.shape_get_body(nears[i].id)
         n = mate_of(g, body, gravity, dt)
         b = &(g.mates as Mate[])[n]
-        goes = (math.length(b.v) + math.length(b.w) * b.reach) * dt + fall
+        fast = math.length(b.v) + math.length(b.w) * b.reach
+        g.kick = math.max_float(g.kick, fast)
+        goes = fast * dt + fall
         around = math.vec3(goes, goes, goes)
         box = dynamics.shape_get_aabb(nears[i].id)
         nears[i].mate = n
@@ -1455,19 +1726,15 @@ pairs_of(g: *Grains, piece: int, into: int) -> int {
     old = g.old_pairs as Pair[]
     first = piece * SHARE
     last = math.min_int(first + SHARE, g.count)
-    fall = math.length(g.gravity) * g.left * g.left
     // Grains of a piece are by each other: most shapes are near none of them.
     box = AABB { lower: grains[first].x, upper: grains[first].x }
-    fastest = 0.0
     i = first
     while i < last {
         box.lower = math.min_vec3(box.lower, grains[i].x)
         box.upper = math.max_vec3(box.upper, grains[i].x)
-        fastest = math.max_float(fastest, math.length_squaredf(grains[i].v) as float)
         i = i + 1
     }
-    slack = fall + (1.0 + PAST) * g.radius
-    far = math.sqrt_float(fastest) * g.left + slack
+    far = piece_goes(g, piece, g.kick) + (1.0 + PAST) * g.radius
     some_block = basics.alloc(4 * g.near_count)
     some = some_block as int[]
     some_count = 0
@@ -1483,7 +1750,6 @@ pairs_of(g: *Grains, piece: int, into: int) -> int {
     total = 0
     i = first
     while i < last && some_count > 0 {
-        far = (math.lengthf(grains[i].v) as float) * g.left + slack
         k = 0
         while k < some_count {
             n = some[k]
@@ -1917,6 +2183,7 @@ leave_world(g: *Grains) {
         i = i + 1
     }
     g.of_world = 0
+    g.kick = 0.0
     if g.moved != null { basics.free_bytes(g.moved, 4 * g.moved_count) }
     if g.pair_room > 0 {
         basics.free_bytes(g.pairs, g.pair_room * sizeof(Pair))
@@ -1995,37 +2262,40 @@ advance(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler, n
     g.soft = 1.0 / (1.0 + a2)
     g.mass = a2 * g.soft
     g.rate = omega / a1
-    // Found again before any two can have come together that were not near.
-    gone = 0.0
     s = 0
     while s < substeps {
         if s == 0 {
-            find(g)
             g.left = dt
+            find(g)
             if near { find_pairs(g) }
             lay_down(g)
         }
-        may = strays(g)
-        if 2.0 * (gone + may) > MARGIN * g.radius {
-            if gone > 0.0 {
+        // Before any two can have come together that were not near: again for the
+        // few that may, or for all. (Just found, there is nothing to add.)
+        far = strays(g)
+        if s > 0 {
+            if far > math.min_int(FEW, g.count / 4) {
                 find(g)
                 if near { follow(g) }
                 lay_down(g)
-            }
-            gone = 0.0
+                _far = strays(g)
+            } else { find_fast(g, far) }
         }
-        gone = gone + may
+        g.shift = math.mul_add(g.shift, h, g.middle)
         run(g, fall_range, g.count, 1024)
         if near { ready(g) }
         go_turns(g, 0 - 1)
+        go_extras(g, 0 - 1)
         go_sides(g, 0 - 1)
         go_pairs(g, 0 - 1)
         go_turns(g, 0)
+        go_extras(g, 0)
         go_sides(g, 0)
         go_pairs(g, 0)
         run(g, go_range, g.count, 1024)
         if near { mates_go(g) }
         go_turns(g, 1)
+        go_extras(g, 1)
         go_sides(g, 1)
         go_pairs(g, 1)
         g.left = g.left - h

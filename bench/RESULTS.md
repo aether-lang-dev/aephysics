@@ -5030,22 +5030,29 @@ runs:
 
 | grains | pairs | | 1 worker | 2 | 4 | 8 |
 |---|---|---|---|---|---|---|
-| 10,164 | 32,000 | lying | 10.3 (10.0 to 10.6) | 5.9 (5.8 to 6.2) | 3.5 (3.4 to 3.6) | 2.4 (2.4 to 2.4) |
-| | | settling | 17.7 (17.6 to 18.3) | 9.8 (9.8 to 10.8) | 5.9 (5.8 to 6.0) | 3.8 (3.7 to 3.8) |
-| 40,656 | 132,000 | lying | 44.4 (43.4 to 46.3) | 24.4 (23.7 to 25.1) | 13.8 (13.3 to 14.1) | 9.0 (8.8 to 9.4) |
-| | | settling | 80.7 (78.3 to 85.2) | 44.4 (44.1 to 45.6) | 25.8 (25.0 to 26.0) | 16.3 (16.2 to 16.5) |
+| 10,164 | 32,000 | lying | 9.5 (9.4 to 9.5) | 5.3 (5.3 to 5.6) | 3.1 (3.1 to 3.4) | 2.1 (2.1 to 2.2) |
+| | | settling | 11.1 (10.9 to 11.3) | 6.2 (6.1 to 6.3) | 3.6 (3.5 to 3.8) | 2.4 (2.4 to 2.8) |
+| 40,656 | 132,000 | lying | 41.3 (39.7 to 42.3) | 22.0 (21.2 to 22.8) | 12.6 (12.0 to 13.0) | 8.5 (8.2 to 8.6) |
+| | | settling | 50.0 (48.8 to 50.2) | 27.2 (25.6 to 27.5) | 15.1 (14.5 to 16.4) | 9.8 (9.6 to 10.5) |
 
 Asleep a step takes under 0.02 us. The bits are the same at every count.
 
 A ball of 270 kg thrown at 15 m/s through 10,000 on a floor of 12,800 triangles,
-`grains.step_in` over 2 s, the same runs: it goes 7.1 m.
+`grains.step_in` over 2 s, the same runs: it goes 7.2 m.
 
 | 1 worker | 2 | 4 | 8 |
 |---|---|---|---|
-| 14.4 (13.9 to 14.5) | 8.2 (8.2 to 8.4) | 5.1 (5.0 to 5.1) | 3.3 (3.3 to 3.5) |
+| 11.2 (11.0 to 11.7) | 6.5 (6.4 to 6.7) | 4.2 (4.0 to 4.3) | 3.0 (2.9 to 3.1) |
 
-Half of that is looking for neighbours. One fast grain has it done again for all,
-in nearly every sub-step.
+One fast grain used to have the neighbours of all looked for again, up to four
+times a step and half of its time. Now the fast ones look by themselves, up to
+1,024 of them. On 8 workers, 3 runs of each build in turn:
+
+| | all look again | the fast ones |
+|---|---|---|
+| settling | 3.68 (3.47 to 3.75) | 2.53 (2.52 to 2.70) |
+| lying | 2.25 (2.13 to 2.41) | 2.30 (2.18 to 2.39) |
+| the ball | 3.11 (3.08 to 3.32) | 2.86 (2.74 to 3.39) |
 
 What made it so, the 10,164 on 8 workers, steps 80 to 160:
 

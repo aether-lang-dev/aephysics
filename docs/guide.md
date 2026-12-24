@@ -3495,7 +3495,7 @@ what stands still wakes all. A change of gravity does not, so call `wake` with
 it. `awake_count` says how many were awake in the last step, and `awake`
 whether any is; with none, a step costs next to nothing. One that has rolled off
 the edge of the world falls for ever and never sleeps, and as fast as it is
-costs some 2.5 ms a step with 10,000 others, so `remove` those that fall out.
+costs some 1.2 ms a step with 10,000 others, so `remove` those that fall out.
 
 **How stiff.** As stiff as the sub-steps bear: a grain with the weight of `N`
 others on one contact lies `2 N g (2 h / pi)^2` in the next, `h` a sub-step's
@@ -3512,9 +3512,9 @@ experiments too (Man et al. 2020).
 **Threads.** The result is the same to the last bit with any number of workers.
 The scheduler may be the one a world steps with, but not while it does.
 
-**Cost.** On 8 workers 10,000 take 2.4 ms a step where they lie, kept awake, and
-3.8 ms as they pour; 40,000 four times that. A ball of 270 kg thrown through
-10,000 on a floor of triangles takes 3.3 ms
+**Cost.** On 8 workers 10,000 take 2.1 ms a step where they lie, kept awake, and
+2.4 ms as they pour; 40,000 four times that. A ball of 270 kg thrown through
+10,000 on a floor of triangles takes 3.0 ms
 ([times](../bench/RESULTS.md#grains-2026-12-24-551)).
 
 ## Snapshots, recording and replay
