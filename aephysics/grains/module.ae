@@ -20,7 +20,7 @@ import aephysics.basics
 import aephysics.parallel
 
 exports (
-    GrainsDef, Grains, def, create, destroy, add, count, place, velocity, set_velocity, spin, step, add_plane, contact_count
+    GrainsDef, Grains, def, create, destroy, add, remove, count, place, velocity, set_velocity, spin, step, add_plane, contact_count, awake, wake
 )
 
 extern memcpy(to: ptr, from: ptr, size: int) -> ptr
@@ -31,15 +31,16 @@ struct GrainsDef {
     density: float          // kg/m3, of a grain itself
     friction: float
     rolling: float          // the lever rolling is held back by, of the radius
+    sleep: float            // m/s: all slower than this for half a second sleep; 0 is never
 }
 
-def() -> GrainsDef { return GrainsDef { radius: 0.05, density: 2600.0, friction: 0.5, rolling: 0.1 } }
+def() -> GrainsDef { return GrainsDef { radius: 0.05, density: 2600.0, friction: 0.5, rolling: 0.1, sleep: 0.02 } }
 
 struct Grain {
     x: Vec3
     v: Vec3f
     w: Vec3f
-    id: int                 // as it was added
+    id: int                 // its place for the program, -1 once removed
     key: int                // its block and the cell in it
 }
 
@@ -76,8 +77,11 @@ struct Grains {
     density: float
     friction: float
     rolling: float
-    count: int
+    count: int              // in `grains`, those removed since the last step too
+    removed: int
     room: int
+    sleep: float
+    still: float            // s, how long all have been slower than that
     grains: ptr             // Grain[room], by place
     spare: ptr              // Grain[room]
     place_of: ptr           // int[room], where the grain of an id is
@@ -112,11 +116,12 @@ struct Grains {
     turn: int
     sorting: Sort
     counts: ptr             // int[pieces + 1], the sides of each piece
-    heads: ptr              // int[count], where each grain had sides, by where it was
+    heads: ptr              // int[room], where each grain had sides, by where it was
     old_sides: ptr
     old_side_count: int
     sums: ptr               // Vec3[pieces]
     middle: Vec3
+    fastest: float          // m2/s2
     team: ptr               // *Team
 }
 
@@ -129,6 +134,7 @@ const CELLS = 64
 const NEAR = 24
 // Pairs are looked for with this much between them, of the radius.
 const MARGIN = 0.25
+const STILL = 0.5           // s
 const FASTEST = 3.0         // m/s, how fast grains in each other are pushed apart
 
 create(d: *GrainsDef) -> *Grains {
@@ -138,6 +144,7 @@ create(d: *GrainsDef) -> *Grains {
     g.density = d.density
     g.friction = math.max_float(d.friction, 0.0)
     g.rolling = math.max_float(d.rolling, 0.0) * d.radius
+    g.sleep = math.max_float(d.sleep, 0.0)
     g.planes = basics.alloc(8 * sizeof(Plane))
     g.turn_firsts = basics.alloc(36)
     return g
@@ -184,24 +191,46 @@ make_room(g: *Grains, room: int) {
 add(g: *Grains, at: Vec3, v: Vec3) -> int {
     if g.count == g.room { make_room(g, math.max_int(64, 2 * g.room)) }
     n = g.count
-    (g.grains as Grain[])[n] = Grain { x: at, v: math.vec3f(v.x as f32, v.y as f32, v.z as f32), id: n }
-    (g.place_of as int[])[n] = n
+    id = count(g)
+    (g.grains as Grain[])[n] = Grain { x: at, v: math.vec3f(v.x as f32, v.y as f32, v.z as f32), id: id }
+    (g.place_of as int[])[id] = n
     // It had no contacts.
     firsts = g.firsts as int[]
     firsts[n] = g.contact_count
     firsts[n + 1] = g.contact_count
     g.count = n + 1
-    return n
+    wake(g)
+    return id
 }
+
+// The last one gets its id, so they stay 0 to count - 1. It is only marked, and
+// the next step's sort leaves it behind: the others keep their forces.
+remove(g: *Grains, id: int) {
+    last = count(g) - 1
+    if id < 0 || id > last { return }
+    place_of = g.place_of as int[]
+    grains = g.grains as Grain[]
+    grains[place_of[id]].id = 0 - 1
+    if id != last {
+        place_of[id] = place_of[last]
+        grains[place_of[id]].id = id
+    }
+    g.removed = g.removed + 1
+    wake(g)
+}
+
+awake(g: *Grains) -> bool { return count(g) > 0 && (g.sleep == 0.0 || g.still < STILL) }
+wake(g: *Grains) { g.still = 0.0 }
 
 add_plane(g: *Grains, p: Plane) -> bool {
     if g.plane_count == 8 { return false }
     (g.planes as Plane[])[g.plane_count] = p
     g.plane_count = g.plane_count + 1
+    wake(g)
     return true
 }
 
-count(g: *Grains) -> int { return g.count }
+count(g: *Grains) -> int { return g.count - g.removed }
 wide(v: Vec3f) -> Vec3 { return math.vec3(v.x as float, v.y as float, v.z as float) }
 contact_count(g: *Grains) -> int { return g.contact_count }
 grain_of(g: *Grains, id: int) -> *Grain { return &(g.grains as Grain[])[(g.place_of as int[])[id]] }
@@ -218,6 +247,7 @@ spin(g: *Grains, id: int) -> Vec3 {
     return wide(p.w)
 }
 set_velocity(g: *Grains, id: int, v: Vec3) {
+    wake(g)
     p = grain_of(g, id)
     p.v = math.vec3f(v.x as f32, v.y as f32, v.z as f32)
 }
@@ -249,7 +279,9 @@ key_range(start: int, end: int, worker: int, context: ptr) {
     edge = (2.0 + MARGIN) * g.radius
     i = start
     while i < end {
-        grains[i].key = key_of(cell_of(grains[i].x.x, edge), cell_of(grains[i].x.y, edge), cell_of(grains[i].x.z, edge))
+        // Those removed go last.
+        grains[i].key = 1 << 30
+        if grains[i].id >= 0 { grains[i].key = key_of(cell_of(grains[i].x.x, edge), cell_of(grains[i].x.y, edge), cell_of(grains[i].x.z, edge)) }
         i = i + 1
     }
 }
@@ -330,7 +362,7 @@ move_range(start: int, end: int, worker: int, context: ptr) {
     while i < end {
         was[i] = sorted[2 * i + 1]
         into[i] = grains[was[i]]
-        place_of[into[i].id] = i
+        if into[i].id >= 0 { place_of[into[i].id] = i }
         i = i + 1
     }
 }
@@ -371,6 +403,8 @@ sort(g: *Grains) {
     g.spare = held
     basics.free_bytes(order, 16 * g.count)
     basics.free_bytes(g.sorting.heads, 4 * DIGITS * pieces)
+    g.count = g.count - g.removed
+    g.removed = 0
 }
 
 lay_blocks(g: *Grains) {
@@ -686,7 +720,8 @@ find_sides(g: *Grains) {
     old_room = g.side_room
     g.old_sides = g.sides
     g.old_side_count = g.side_count
-    g.heads = basics.alloc(4 * g.count)
+    had_heads = 4 * g.room
+    g.heads = basics.alloc(had_heads)
     g.counts = basics.alloc(4 * pieces)
     run(g, heads_range, g.old_side_count, 1024)
     run(g, count_sides_range, pieces, 1)
@@ -703,7 +738,7 @@ find_sides(g: *Grains) {
     g.side_room = math.max_int(total, 1)
     g.sides = basics.alloc(g.side_room * sizeof(Side))
     run(g, fill_sides_range, pieces, 1)
-    basics.free_bytes(g.heads, 4 * g.count)
+    basics.free_bytes(g.heads, had_heads)
     basics.free_bytes(g.counts, 4 * pieces)
     basics.free_bytes(g.old_sides, old_room * sizeof(Side))
 }
@@ -939,13 +974,15 @@ most_range(start: int, end: int, worker: int, context: ptr) {
     piece = start
     while piece < end {
         most = 0.0
+        fastest = 0.0
         i = piece * SHARE
         last = math.min_int(i + SHARE, g.count)
         while i < last {
             most = math.max_float(most, math.length_squared(math.sub(wide(grains[i].v), g.middle)))
+            fastest = math.max_float(fastest, math.length_squaredf(grains[i].v) as float)
             i = i + 1
         }
-        (g.sums as Vec3[])[piece].x = most
+        (g.sums as Vec3[])[piece] = math.vec3(most, fastest, 0.0)
         piece = piece + 1
     }
 }
@@ -966,17 +1003,21 @@ strays(g: *Grains) -> float {
     g.middle = math.mul_sv(1.0 / (g.count as float), sum)
     run(g, most_range, pieces, 1)
     most = 0.0
+    g.fastest = 0.0
     i = 0
     while i < pieces {
         most = math.max_float(most, sums[i].x)
+        g.fastest = math.max_float(g.fastest, sums[i].y)
         i = i + 1
     }
     basics.free_bytes(g.sums, pieces * sizeof(Vec3))
     return g.h * math.sqrt_float(most)
 }
 
+// By `crew`, or null for the calling thread alone; it must not be in use, by a
+// world's step for one. A bed asleep is left as it is.
 step(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler) {
-    if g.count == 0 || dt <= 0.0 || substeps < 1 { return }
+    if awake(g) == false || dt <= 0.0 || substeps < 1 { return }
     h = dt / (substeps as float)
     g.h = h
     g.gravity = gravity
@@ -992,9 +1033,10 @@ step(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler) {
     gone = 0.0
     s = 0
     while s < substeps {
+        if s == 0 { find(g) }
         may = strays(g)
-        if s == 0 || 2.0 * (gone + may) > MARGIN * g.radius {
-            find(g)
+        if 2.0 * (gone + may) > MARGIN * g.radius {
+            if gone > 0.0 { find(g) }
             gone = 0.0
         }
         gone = gone + may
@@ -1008,6 +1050,7 @@ step(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler) {
         go_sides(g, 1)
         s = s + 1
     }
+    if g.fastest < g.sleep * g.sleep { g.still = g.still + dt } else { g.still = 0.0 }
     parallel.stop_team(team)
     g.team = null
 }
