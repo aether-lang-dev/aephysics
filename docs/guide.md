@@ -3604,9 +3604,16 @@ same for any points that lie about `spacing` apart.
 
 The mesh is closed, still water is flat in it to a fifth of a drop's spacing, and a
 drop alone is a small ball. It holds about 5% less than its drops do, as edges and
-corners come out round, and may reach half a spacing into a wall. What it costs goes
-by the drops, not by the room they lie in, and its bits do not depend on the number of
-workers. It is only to be looked at: nothing is simulated by it.
+corners come out round. It knows of no bodies or walls: it stops short of a wall by
+0.15 of a spacing on the mean, and of a ball half under by 0.2, 0.4 at the worst, so
+smaller drops leave a smaller gap. What it costs goes by the drops, not by the room
+they lie in, and its bits do not depend on the number of workers. It is only to be
+looked at: nothing is simulated by it.
+
+Its triangles come in blocks, in no order from the eye. Drawn see-through in one pass,
+folds one behind another show as rectangles: draw its depth alone first, then blend
+only the nearest surface.
+
 [tools/picture.ae](../tools/picture.ae) draws water by it, bent light and all.
 
 ## Snapshots, recording and replay
