@@ -26,9 +26,10 @@ import aephysics.dynamics
 import aephysics.physics_world
 
 exports (
-    GrainsDef, Grains, def, liquid_def, create, destroy, add, remove, count, place, velocity, set_velocity, spin, step, step_in, add_plane, contact_count, awake, awake_count, wake, save_state, load_state, free_state
+    GrainsDef, Grains, def, liquid_def, create, destroy, add, remove, count, place, velocity, set_velocity, spin, step, step_in, step_both, step_both_in, add_plane, contact_count, awake, awake_count, wake, save_state, load_state, free_state
 )
 
+extern pow(x: float, y: float) -> float
 extern memcpy(to: ptr, from: ptr, size: int) -> ptr
 extern memset(to: ptr, value: int, size: int) -> ptr
 
@@ -295,6 +296,9 @@ struct Grains {
     moved: ptr              // int[moved_count], the pairs with a dynamic body
     moved_count: int
     left: float             // s, of the step
+    with: ptr               // *Grains, the liquid or the bed it steps with, within a step
+    guests: ptr             // *Guests, that bed's grains in this liquid
+    tired: int              // how many have been slow for long enough
     statics: long           // the world's static version in the last step, and which world
     of_world: WorldId
     as_before: bool
@@ -1434,7 +1438,7 @@ sleep_range(start: int, end: int, worker: int, context: ptr) {
     n = start
     while n < end {
         one = &(g.blocks as Block[])[n]
-        one.asleep = one.calm && all_about(g, one, false)
+        one.asleep = g.with == null && one.calm && all_about(g, one, false)
         i = one.from
         while i < one.to {
             grains[i].asleep = 0
@@ -1524,7 +1528,13 @@ tire(g: *Grains) {
     }
     basics.free_bytes(g.counts, 8 * pieces)
     g.awake_count = up
-    if g.sleep == 0.0 || tired < g.count { return }
+    g.tired = tired
+    if g.with == null && rests(g) { lie_down(g) }
+}
+
+rests(g: *Grains) -> bool { return g.sleep > 0.0 && g.tired >= g.count }
+
+lie_down(g: *Grains) {
     g.asleep = true
     grains = g.grains as Grain[]
     i = 0
@@ -2262,6 +2272,7 @@ find_borne(g: *Grains, k: int) {
         slope = math.addf(slope, narrow(l.push))
         n = l.next
     }
+    if g.guests != null { slope = math.addf(slope, guests_slope(g, k)) }
     p.borne = 0.0
     // (Nothing comes by where some sleep, and what cannot give way to it would be pressed
     // more and more.)
@@ -2354,6 +2365,7 @@ pull_in(g: *Grains) {
     g.wide = 2
     spread(g)
     pull_bodies(g)
+    if g.guests != null { run(g, pull_guests_range, (g.guests as *Guests).count, 64) }
     run(g, left_range, g.board.count, 8)
     run(g, pull_range, g.count, 256)
 }
@@ -2395,6 +2407,7 @@ slope_range(start: int, end: int, worker: int, context: ptr) {
                 slope = math.addf(slope, narrow((g.levers as Lever[])[m].push))
                 m = (g.levers as Lever[])[m].next
             }
+            if g.guests != null { slope = math.addf(slope, guests_slope(g, k)) }
             lanes.store4(g.skins, (8 * k) as long, lanes.splat4(room_at(g, k)) * all + lanes.splat4(lanes.lane4(all, 3)) * lanes.f32x4(slope.x, slope.y, slope.z, 0.0))
             k = k + 1
         }
@@ -3087,6 +3100,587 @@ find_levers(g: *Grains) {
     basics.free_bytes(has_block, 4 * g.board.count)
 }
 
+// --- a bed of grains in it
+//
+// Each grain takes part in the pressure as a drop does, with its own volume and weight: so it
+// is borne up by what it displaces, sinks or floats, and what lies between them stands as
+// high as it should. What they do to each other the bed solves by itself. They are laid on
+// the points anew each sub-step, by the patch each is in, and what two of them could write
+// to at once goes by the patches' eight turns: so the bits are the same by any crew.
+//
+// The grid does not see how a liquid goes round a grain smaller than its cells. That it is
+// held back by it is told by a law: for a ball in a fast flow and in a slow one, and more
+// where others are close (Wen and Yu).
+//
+// One of more room than a cell is laid on the points as a block of its room, over five of
+// them each way and not three: as a drop is, it would fill the middle one more than once,
+// and be thrown out.
+
+struct Guests {
+    bed: ptr                // *Grains
+    count: int              // of its grains, those with a point that has drops near
+    room: int
+    homes: ptr              // int[bed.count], the patch each is in, or -1
+    order: ptr              // int[room], those by their patch
+    flow: ptr               // f32[4 * room], their speeds within a sub-step
+    about: ptr              // int[each * room], the points each shares to, -1 where there is none
+    shares: ptr             // f32[4 * each * room], its slope there and how much of its cell it is
+    names: ptr              // int[each * room], for each point which of those are its
+    held: ptr               // float[2 * room], how much of its speed a grain is to lose to the liquid, and of it is in that
+    patches: int
+    patch_room: int
+    firsts: ptr             // int[patch_room + 1], in `order`
+    points: ptr             // int[2 * 64 * patch_room], where a point's begin in `names` and end
+    sums: ptr               // f32[4 * 64 * patch_room], of a point's shares
+    pulls: ptr              // float[4 * 64 * patch_room], what its speed changes by, and what of it holds back
+    ease: float             // how easily one moves, by a drop
+    wide: int               // how many points each way one shares to, 3 or 5
+    each: int               // and in all
+    doing: int
+}
+
+const GUESTS_COUNT = 0
+const GUESTS_FILL = 1
+const GUESTS_HOLD = 2
+
+// Of a ball in a fast flow; how the law grows as the room between them gets less; and the
+// least room it is taken for.
+const DRAG = 0.44
+const CROWDED = 0.0 - 1.65
+const ROOM_LEAST = 0.3
+
+guests_slope(g: *Grains, k: int) -> Vec3f {
+    sums = (g.guests as *Guests).sums as f32[]
+    return math.vec3f(sums[4 * k], sums[4 * k + 1], sums[4 * k + 2])
+}
+
+// The most room one can take, in cells: a block of two each way still ends within the five.
+const CELLS_MOST = 8.0
+
+// How many cells of the grid's room a grain of the bed takes.
+cells_of(g: *Grains, bed: *Grains) -> float { return 4.0 / 3.0 * math.PI * bed.radius * bed.radius * bed.radius / (g.edge * g.edge * g.edge) }
+
+// A drop's share of a point `far` cells from it along one way, and of all those before that.
+hat_of(far: float) -> float {
+    if far <= 0.0 - 1.5 || far >= 1.5 { return 0.0 }
+    if far < 0.0 - 0.5 { return 0.5 * (1.5 + far) * (1.5 + far) }
+    if far > 0.5 { return 0.5 * (1.5 - far) * (1.5 - far) }
+    return 0.75 - far * far
+}
+
+hat_up_to(far: float) -> float {
+    if far <= 0.0 - 1.5 { return 0.0 }
+    if far >= 1.5 { return 1.0 }
+    if far < 0.0 - 0.5 { return (1.5 + far) * (1.5 + far) * (1.5 + far) / 6.0 }
+    if far > 0.5 { return 1.0 - (1.5 - far) * (1.5 - far) * (1.5 - far) / 6.0 }
+    return 0.5 + 0.75 * far - far * far * far / 3.0
+}
+
+// As `hats_at`, five points each way: of a block `side` cells wide, its drops' mean.
+wide_hats(x: float, edge: float, side: float, into: f32[], from: int) {
+    // (From the middle of the first of the five.)
+    far = x / edge - true_cell(x, edge) as float + 1.5
+    k = 0
+    while k < 5 {
+        into[from + k] = ((hat_up_to(far + 0.5 * side) - hat_up_to(far - 0.5 * side)) / side) as f32
+        into[from + 5 + k] = ((hat_of(far + 0.5 * side) - hat_of(far - 0.5 * side)) / side) as f32
+        far = far - 1.0
+        k = k + 1
+    }
+}
+
+free_guests(g: *Grains) {
+    a = g.guests as *Guests
+    basics.free_bytes(a.homes, 4 * a.room)
+    basics.free_bytes(a.order, 4 * a.room)
+    basics.free_bytes(a.flow, 16 * a.room)
+    basics.free_bytes(a.about, 4 * a.each * a.room)
+    basics.free_bytes(a.shares, 16 * a.each * a.room)
+    basics.free_bytes(a.names, 4 * a.each * a.room)
+    basics.free_bytes(a.held, 16 * a.room)
+    free_guest_points(a)
+    basics.free_bytes(g.guests, sizeof(Guests))
+    g.guests = null
+}
+
+free_guest_points(a: *Guests) {
+    if a.patch_room == 0 { return }
+    basics.free_bytes(a.firsts, 4 * (a.patch_room + 1))
+    basics.free_bytes(a.points, 8 * 64 * a.patch_room)
+    basics.free_bytes(a.sums, 16 * 64 * a.patch_room)
+    basics.free_bytes(a.pulls, 32 * 64 * a.patch_room)
+}
+
+// Room for them, and nothing at the points.
+fit_guests(g: *Grains) {
+    a = g.guests as *Guests
+    if a.room == 0 {
+        bed = g.with as *Grains
+        a.bed = g.with
+        a.room = bed.count
+        a.ease = g.weight / bed.weight
+        a.wide = if cells_of(g, bed) > 1.0 { 5 } else { 3 }
+        a.each = a.wide * a.wide * a.wide
+        a.homes = basics.alloc(4 * a.room)
+        a.order = basics.alloc(4 * a.room)
+        a.flow = basics.alloc(16 * a.room)
+        a.about = basics.alloc(4 * a.each * a.room)
+        a.shares = basics.alloc(16 * a.each * a.room)
+        a.names = basics.alloc(4 * a.each * a.room)
+        a.held = basics.alloc(16 * a.room)
+    }
+    a.count = 0
+    a.patches = g.board.count
+    if a.patch_room < a.patches {
+        free_guest_points(a)
+        a.patch_room = g.board.room
+        a.firsts = basics.alloc(4 * (a.patch_room + 1))
+        a.points = basics.alloc(8 * 64 * a.patch_room)
+        a.sums = basics.alloc(16 * 64 * a.patch_room)
+        a.pulls = basics.alloc(32 * 64 * a.patch_room)
+    }
+    run(g, clear_guests_range, a.patches, 16)
+}
+
+clear_guests_range(start: int, end: int, worker: int, context: ptr) {
+    a = (context as *Grains).guests as *Guests
+    memset(a.points + 8 * 64 * start, 0, 8 * 64 * (end - start))
+    memset(a.sums + 16 * 64 * start, 0, 16 * 64 * (end - start))
+    memset(a.pulls + 32 * 64 * start, 0, 32 * 64 * (end - start))
+}
+
+home_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    grains = (a.bed as *Grains).grains as Grain[]
+    homes = a.homes as int[]
+    i = start
+    while i < end {
+        x = grains[i].x
+        homes[i] = 0 - 1
+        // (One taken out is still in the list until the bed is sorted.)
+        if grains[i].id >= 0 { homes[i] = patch_at(&g.board, true_cell(x.x, g.edge) >> 2, true_cell(x.y, g.edge) >> 2, true_cell(x.z, g.edge) >> 2) }
+        i = i + 1
+    }
+}
+
+share_guests_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    bed = a.bed as *Grains
+    grains = bed.grains as Grain[]
+    order = a.order as int[]
+    about = a.about as int[]
+    points = g.board.points as Point[]
+    patches = g.board.patches as Patch[]
+    homes = a.homes as int[]
+    edge = g.edge
+    size = cells_of(g, bed)
+    wide = a.wide
+    side = pow(size, 1.0 / 3.0)
+    each = (size / edge) as f32
+    parts = lanes.f32x4(each, each, each, size as f32)
+    fall = math.mul_sv(g.h, g.gravity)
+    ids_block = basics.alloc(4 * 27)
+    ids = ids_block as int[]
+    hat_block = basics.alloc(24 * wide)
+    hat = hat_block as f32[]
+    have = 0 - 1
+    i = start
+    while i < end {
+        b = &grains[order[i]]
+        home = homes[order[i]]
+        one = &patches[home]
+        if home != have {
+            have = home
+            c = 0
+            while c < 27 {
+                ids[c] = patch_at(&g.board, one.x + c % 3 - 1, one.y + c / 9 - 1, one.z + c / 3 % 3 - 1)
+                c = c + 1
+            }
+        }
+        lanes.store4(a.flow, (4 * i) as long, lanes.f32x4(b.v.x + fall.x as f32, b.v.y + fall.y as f32, b.v.z + fall.z as f32, 0.0))
+        if wide == 3 { hats_at(b.x, edge, hat) } else {
+            wide_hats(b.x.x, edge, side, hat, 0)
+            wide_hats(b.x.y, edge, side, hat, 10)
+            wide_hats(b.x.z, edge, side, hat, 20)
+        }
+        x = true_cell(b.x.x, edge) - 4 * one.x + 4 - wide / 2
+        y = true_cell(b.x.y, edge) - 4 * one.y + 4 - wide / 2
+        z = true_cell(b.x.z, edge) - 4 * one.z + 4 - wide / 2
+        c = 0
+        while c < a.each {
+            kx = c % wide
+            kz = c / wide % wide
+            ky = c / (wide * wide)
+            px = x + kx
+            py = y + ky
+            pz = z + kz
+            at = a.each * i + c
+            c = c + 1
+            about[at] = 0 - 1
+            patch = ids[((py >> 2) * 3 + (pz >> 2)) * 3 + (px >> 2)]
+            if patch < 0 { continue }
+            k = 64 * patch + ((py & 3) * 4 + (pz & 3)) * 4 + (px & 3)
+            if points[k].end == points[k].first { continue }
+            about[at] = k
+            wx = hat[kx]
+            wy = hat[2 * wide + ky]
+            wz = hat[4 * wide + kz]
+            lanes.store4(a.shares, (4 * at) as long, parts * lanes.f32x4(hat[wide + kx] * wy * wz, wx * hat[3 * wide + ky] * wz, wx * wy * hat[5 * wide + kz], wx * wy * wz))
+        }
+        i = i + 1
+    }
+    basics.free_bytes(ids_block, 4 * 27)
+    basics.free_bytes(hat_block, 24 * wide)
+}
+
+// By the patches of a turn: what their grains write to the points about them.
+guests_turn_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    bed = a.bed as *Grains
+    turns = g.patch_turns as int[]
+    first = (g.patch_firsts as int[])[g.turn]
+    firsts = a.firsts as int[]
+    about = a.about as int[]
+    of = a.points as int[]
+    names = a.names as int[]
+    points = g.board.points as Point[]
+    masses = g.masses as f32[]
+    shares = a.shares as f32[]
+    sums = a.sums as f32[]
+    pulls = a.pulls as float[]
+    held = a.held as float[]
+    flow = a.flow as f32[]
+    ease = a.ease as f32
+    r = bed.radius
+    size = cells_of(g, bed)
+    n = start
+    while n < end {
+        patch = turns[first + n]
+        n = n + 1
+        i = firsts[patch]
+        while i < firsts[patch + 1] {
+            at = a.each * i
+            last = at + a.each
+            if a.doing == GUESTS_COUNT {
+                while at < last {
+                    if about[at] >= 0 { of[2 * about[at] + 1] = of[2 * about[at] + 1] + 1 }
+                    at = at + 1
+                }
+            } else if a.doing == GUESTS_FILL {
+                while at < last {
+                    k = about[at]
+                    if k >= 0 {
+                        names[of[2 * k + 1]] = at
+                        of[2 * k + 1] = of[2 * k + 1] + 1
+                        one = lanes.load4(a.shares, (4 * at) as long)
+                        lanes.store4(a.sums, (4 * k) as long, lanes.load4(a.sums, (4 * k) as long) + one)
+                        p = &points[k]
+                        p.over = p.over + shares[4 * at + 3]
+                        p.hard = p.hard + ease * (shares[4 * at] * shares[4 * at] + shares[4 * at + 1] * shares[4 * at + 1] + shares[4 * at + 2] * shares[4 * at + 2])
+                    }
+                    at = at + 1
+                }
+            } else {
+                // How fast the liquid goes about it, and how much room there is.
+                wet = 0.0
+                room = 0.0
+                mean = math.vec3_zero()
+                while at < last {
+                    k = about[at]
+                    if k >= 0 {
+                        w = shares[4 * at + 3] as float
+                        wet = wet + w
+                        room = room + w * math.max_float(1.0 - sums[4 * k + 3] as float, ROOM_LEAST)
+                        mean = math.mul_add(mean, w, math.vec3(masses[8 * k + 4] as float, masses[8 * k + 5] as float, masses[8 * k + 6] as float))
+                    }
+                    at = at + 1
+                }
+                held[2 * i] = 0.0
+                held[2 * i + 1] = wet / size
+                if wet > 0.0 {
+                    v = math.vec3(flow[4 * i] as float, flow[4 * i + 1] as float, flow[4 * i + 2] as float)
+                    off = math.distance(v, math.mul_sv(1.0 / wet, mean))
+                    lost = g.h * (0.5 * DRAG * off * math.PI * r * r + 6.0 * math.PI * g.viscosity * r) * g.density / bed.weight * pow(room / wet, CROWDED) * wet / size
+                    held[2 * i] = lost
+                    each = bed.weight * lost / (1.0 + lost) / wet
+                    at = a.each * i
+                    while at < last {
+                        k = about[at]
+                        if k >= 0 {
+                            by = each * shares[4 * at + 3] as float
+                            pulls[4 * k + 3] = pulls[4 * k + 3] + by
+                            pulls[4 * k] = pulls[4 * k] + by * v.x
+                            pulls[4 * k + 1] = pulls[4 * k + 1] + by * v.y
+                            pulls[4 * k + 2] = pulls[4 * k + 2] + by * v.z
+                        }
+                        at = at + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+go_guests(g: *Grains, doing: int) {
+    firsts = g.patch_firsts as int[]
+    (g.guests as *Guests).doing = doing
+    t = 0
+    while t < 8 {
+        g.turn = t
+        run(g, guests_turn_range, firsts[t + 1] - firsts[t], 1)
+        t = t + 1
+    }
+}
+
+// The points' speed after, each by itself: the grains' part of it is what they lose, solved
+// for with it, so a light one that is held hard takes the liquid's speed and no more.
+hold_points_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    pulls = a.pulls as float[]
+    masses = g.masses as f32[]
+    drop = g.weight * GRID * GRID * GRID
+    k = 64 * start
+    while k < 64 * end {
+        by = pulls[4 * k + 3]
+        if by > 0.0 {
+            all = drop * masses[8 * k + 3] as float + by
+            pulls[4 * k] = (pulls[4 * k] - by * masses[8 * k + 4] as float) / all
+            pulls[4 * k + 1] = (pulls[4 * k + 1] - by * masses[8 * k + 5] as float) / all
+            pulls[4 * k + 2] = (pulls[4 * k + 2] - by * masses[8 * k + 6] as float) / all
+        }
+        k = k + 1
+    }
+}
+
+hold_guests_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    about = a.about as int[]
+    shares = a.shares as f32[]
+    pulls = a.pulls as float[]
+    held = a.held as float[]
+    masses = g.masses as f32[]
+    flow = a.flow as f32[]
+    i = start
+    while i < end {
+        if held[2 * i] > 0.0 {
+            wet = 0.0
+            mean = math.vec3_zero()
+            at = a.each * i
+            while at < a.each * (i + 1) {
+                k = about[at]
+                if k >= 0 {
+                    w = shares[4 * at + 3] as float
+                    wet = wet + w
+                    mean = math.mul_add(mean, w, math.vec3(masses[8 * k + 4] as float + pulls[4 * k], masses[8 * k + 5] as float + pulls[4 * k + 1], masses[8 * k + 6] as float + pulls[4 * k + 2]))
+                }
+                at = at + 1
+            }
+            by = 1.0 / (1.0 + held[2 * i])
+            more = held[2 * i] / wet
+            flow[4 * i] = (by * (flow[4 * i] as float + more * mean.x)) as f32
+            flow[4 * i + 1] = (by * (flow[4 * i + 1] as float + more * mean.y)) as f32
+            flow[4 * i + 2] = (by * (flow[4 * i + 2] as float + more * mean.z)) as f32
+        }
+        i = i + 1
+    }
+}
+
+// What the points were given goes to their drops, by their shares.
+hold_drops_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    pulls = (g.guests as *Guests).pulls as float[]
+    grains = g.grains as Grain[]
+    flow = g.flow as f32[]
+    block = basics.alloc(72)
+    hat = block as f32[]
+    i = start
+    while i < end {
+        about = (g.about + 4 * 27 * i) as int[]
+        some = false
+        c = 0
+        while c < 27 && some == false {
+            some = pulls[4 * about[c] + 3] > 0.0
+            c = c + 1
+        }
+        if some {
+            hats_at(grains[i].x, g.edge, hat)
+            more = math.vec3_zero()
+            c = 0
+            while c < 27 {
+                k = 4 * about[c]
+                if pulls[k + 3] > 0.0 { more = math.mul_add(more, (hat[c % 3] * hat[6 + c / 9] * hat[12 + c / 3 % 3]) as float, math.vec3(pulls[k], pulls[k + 1], pulls[k + 2])) }
+                c = c + 1
+            }
+            flow[4 * i] = flow[4 * i] + more.x as f32
+            flow[4 * i + 1] = flow[4 * i + 1] + more.y as f32
+            flow[4 * i + 2] = flow[4 * i + 2] + more.z as f32
+        }
+        i = i + 1
+    }
+    basics.free_bytes(block, 72)
+}
+
+borne_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    of = (g.guests as *Guests).points as int[]
+    k = 64 * start
+    while k < 64 * end {
+        if of[2 * k + 1] > of[2 * k] { find_borne(g, k) }
+        k = k + 1
+    }
+}
+
+lay_guests(g: *Grains) {
+    a = g.guests as *Guests
+    many = math.min_int((a.bed as *Grains).count, a.room)
+    run(g, home_range, many, 256)
+    homes = a.homes as int[]
+    order = a.order as int[]
+    firsts = a.firsts as int[]
+    memset(a.firsts, 0, 4 * (a.patches + 1))
+    i = 0
+    while i < many {
+        if homes[i] >= 0 { firsts[homes[i] + 1] = firsts[homes[i] + 1] + 1 }
+        i = i + 1
+    }
+    n = 0
+    while n < a.patches {
+        firsts[n + 1] = firsts[n + 1] + firsts[n]
+        n = n + 1
+    }
+    a.count = firsts[a.patches]
+    if a.count == 0 { return }
+    i = many - 1
+    while i >= 0 {
+        if homes[i] >= 0 {
+            firsts[homes[i] + 1] = firsts[homes[i] + 1] - 1
+            order[firsts[homes[i] + 1]] = i
+        }
+        i = i - 1
+    }
+    // (Each patch's begin where the next one's place was counted down to.)
+    n = 0
+    while n < a.patches {
+        firsts[n] = firsts[n + 1]
+        n = n + 1
+    }
+    firsts[a.patches] = a.count
+    run(g, share_guests_range, a.count, 64)
+    go_guests(g, GUESTS_COUNT)
+    of = a.points as int[]
+    sum = 0
+    k = 0
+    while k < 64 * a.patches {
+        had = of[2 * k + 1]
+        of[2 * k] = sum
+        of[2 * k + 1] = sum
+        sum = sum + had
+        k = k + 1
+    }
+    go_guests(g, GUESTS_FILL)
+    run(g, borne_range, a.patches, 16)
+    go_guests(g, GUESTS_HOLD)
+    run(g, hold_points_range, a.patches, 16)
+    run(g, hold_guests_range, a.count, 256)
+    run(g, hold_drops_range, g.count, 256)
+}
+
+// Which grain a share is of. (By a number the compiler knows: these loops are most of what
+// grains cost, and a division by any other is felt in them.)
+whose(at: int, three: bool) -> int { return if three { at / 27 } else { at / 125 } }
+
+// How fast they fill a point, and what its pressure gives them.
+guests_go(g: *Grains, k: int) -> f32 {
+    a = g.guests as *Guests
+    of = a.points as int[]
+    names = a.names as int[]
+    three = a.wide == 3
+    sum = lanes.splat4(0.0)
+    n = of[2 * k]
+    while n < of[2 * k + 1] {
+        at = names[n]
+        sum = sum + lanes.load4(a.shares, (4 * at) as long) * lanes.load4(a.flow, (4 * whose(at, three)) as long)
+        n = n + 1
+    }
+    return lanes.lane4(sum, 0) + lanes.lane4(sum, 1) + lanes.lane4(sum, 2)
+}
+
+push_guests(g: *Grains, k: int, more: f32) {
+    a = g.guests as *Guests
+    of = a.points as int[]
+    names = a.names as int[]
+    by = more * a.ease as f32
+    way = lanes.f32x4(by, by, by, 0.0)
+    three = a.wide == 3
+    n = of[2 * k]
+    while n < of[2 * k + 1] {
+        at = names[n]
+        to = (4 * whose(at, three)) as long
+        lanes.store4(a.flow, to, lanes.load4(a.flow, to) - way * lanes.load4(a.shares, (4 * at) as long))
+        n = n + 1
+    }
+}
+
+// The surface's pull on them, as on a body (`pull_bodies`).
+pull_guests_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    about = a.about as int[]
+    shares = a.shares as f32[]
+    skins = g.skins as f32[]
+    masses = g.masses as f32[]
+    flow = a.flow as f32[]
+    by = (pull_by(g) * a.ease) as f32
+    i = start
+    while i < end {
+        at = a.each * i
+        while at < a.each * (i + 1) {
+            k = about[at]
+            if k >= 0 {
+                held = by * masses[8 * k + 3]
+                x = shares[4 * at]
+                y = shares[4 * at + 1]
+                z = shares[4 * at + 2]
+                xy = skins[8 * k + 4]
+                yz = skins[8 * k + 5]
+                zx = skins[8 * k + 6]
+                flow[4 * i] = flow[4 * i] + held * (skins[8 * k] * x + xy * y + zx * z)
+                flow[4 * i + 1] = flow[4 * i + 1] + held * (xy * x + skins[8 * k + 1] * y + yz * z)
+                flow[4 * i + 2] = flow[4 * i + 2] + held * (zx * x + yz * y + skins[8 * k + 2] * z)
+            }
+            at = at + 1
+        }
+        i = i + 1
+    }
+}
+
+// Their speeds go back to the bed, less the fall it gives them itself. And the liquid stops
+// their spin, by Stokes' law (drops have none to take it): without it those that float
+// rolled about on each other for good.
+guests_back_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    a = g.guests as *Guests
+    bed = a.bed as *Grains
+    grains = bed.grains as Grain[]
+    order = a.order as int[]
+    flow = a.flow as f32[]
+    held = a.held as float[]
+    stops = g.h * 20.0 * math.PI * g.viscosity * g.density * bed.radius / bed.weight
+    fall = math.mul_sv(g.h, g.gravity)
+    i = start
+    while i < end {
+        grains[order[i]].v = math.vec3f(flow[4 * i] - fall.x as f32, flow[4 * i + 1] - fall.y as f32, flow[4 * i + 2] - fall.z as f32)
+        grains[order[i]].w = math.mul_svf((1.0 / (1.0 + stops * held[2 * i + 1])) as f32, grains[order[i]].w)
+        i = i + 1
+    }
+}
+
 // --- solving for it
 
 // How far a point's pressure may go below that of the air. A liquid whose surface pulls holds
@@ -3122,7 +3716,7 @@ pressed(g: *Grains, p: *Point, goes: f32) -> f32 {
     return math.max_f32(all, 0.0 as f32 - draws(g, p))
 }
 
-press(g: *Grains, p: *Point) {
+press(g: *Grains, p: *Point, k: int) {
     grains = g.grains as Grain[]
     names = g.names as int[]
     more = p.push
@@ -3144,12 +3738,14 @@ press(g: *Grains, p: *Point) {
             goes = goes + (math.dot(l.push, math.add(b.v, c.v)) + math.dot(l.turn, math.add(b.w, c.w))) as f32
             n = l.next
         }
+        if g.guests != null { goes = goes + guests_go(g, k) }
         all = pressed(g, p, goes)
         more = all - p.push
         p.push = all
     }
     if more == 0.0 { return }
     by = lanes.splat4(more)
+    if g.guests != null { push_guests(g, k, more) }
     every = p.up == p.end - p.first
     i = p.first
     while i < p.end {
@@ -3224,7 +3820,7 @@ patch_range(start: int, end: int, worker: int, context: ptr) {
                     if p.up == p.end - p.first { p.push = 0.0 }
                     continue
                 }
-                press(g, p)
+                press(g, p, k - 1)
             }
             if own >= 0 && still == false && g.way >= 0 && blocks[own].strange == false { touch(g, &blocks[own]) }
         } else if own >= 0 {
@@ -3265,7 +3861,7 @@ duty_range(start: int, end: int, worker: int, context: ptr) {
         n = n + 1
         i = d.from
         while i < d.to {
-            if g.turn < 8 { press(g, &points[(g.levered as int[])[i]]) } else { drop_pair(g, (g.moved as int[])[i], &(g.copies as Copy[])[(g.picks as int[])[i]]) }
+            if g.turn < 8 { press(g, &points[(g.levered as int[])[i]], (g.levered as int[])[i]) } else { drop_pair(g, (g.moved as int[])[i], &(g.copies as Copy[])[(g.picks as int[])[i]]) }
             i = i + 1
         }
     }
@@ -3448,6 +4044,7 @@ give_back(g: *Grains) {
                         all = math.add(all, levers[m].push)
                         m = levers[m].next
                     }
+                    if g.guests != null { all = math.add(all, wide(guests_slope(g, k))) }
                     took[root] = math.mul_add(took[root], p.push as float, all)
                 }
                 k = k + 1
@@ -3650,6 +4247,7 @@ flow_on(g: *Grains, near: bool) {
     }
     run(g, flow_range, g.count, 1024)
     run(g, clear_range, g.board.count, 16)
+    if g.guests != null { fit_guests(g) }
     go_patches(g, DO_SHARE, 0)
     g.laid = false
     points = g.board.points as Point[]
@@ -3665,6 +4263,7 @@ flow_on(g: *Grains, near: bool) {
     go_patches(g, DO_FILL, 0)
     run(g, settle_range, g.board.count, 16)
     if g.viscosity > 0.0 { run(g, viscous_range, g.count, 256) }
+    if g.guests != null { lay_guests(g) }
     find_levers(g)
     if g.tension > 0.0 { pull_in(g) }
     go_patches(g, DO_EVEN, 0)
@@ -3676,6 +4275,7 @@ flow_on(g: *Grains, near: bool) {
     hold(g, 1)
     give_back(g)
     run(g, flow_back_range, g.count, 1024)
+    if g.guests != null { run(g, guests_back_range, (g.guests as *Guests).count, 256) }
 }
 
 // --- the few that are fast ----------------------------------------------------------------------
@@ -4589,6 +5189,14 @@ step_in(world: WorldId, g: *Grains, dt: float, substeps: int) {
     gravity = physics_world.get_gravity(world)
     w = dynamics.world_at(world.index1 - 1)
     caller = dynamics.enter_world(w)
+    asleep = enter(world, g, gravity, dt) == false
+    if asleep == false { advance(g, gravity, dt, substeps, w.scheduler as *Scheduler, true) }
+    dynamics.leave_world(caller)
+    if asleep == false { bear(g, dt) }
+}
+
+// Finds what of the world is near them; whether they are awake then.
+enter(world: WorldId, g: *Grains, gravity: Vec3, dt: float) -> bool {
     find_nears(g, world, gravity, dt)
     version = physics_world.world_static_version(world)
     g.as_before = g.of_world.index1 == world.index1 && g.of_world.generation == world.generation && g.statics == version
@@ -4598,12 +5206,48 @@ step_in(world: WorldId, g: *Grains, dt: float, substeps: int) {
         g.solids_known = false
         wake(g)
     }
-    asleep = awake(g) == false && is_stirred(g) == false
-    if asleep == false { g.asleep = false }
-    if asleep == false { advance(g, gravity, dt, substeps, w.scheduler as *Scheduler, true) }
-    dynamics.leave_world(caller)
-    if asleep == false { bear(g, dt) }
+    if awake(g) == false && is_stirred(g) == false { return false }
+    g.asleep = false
+    return true
 }
+
+// A liquid with a bed of grains in it: each presses on the other and holds it back. Both
+// are stepped, so step neither by itself. They sleep together, all or none.
+step_both_in(world: WorldId, liquid: *Grains, bed: *Grains, dt: float, substeps: int) {
+    if are_two(liquid, bed) == false || dt <= 0.0 || substeps < 1 || physics_world.is_valid(world) == false { return }
+    if count(liquid) == 0 || count(bed) == 0 {
+        step_in(world, liquid, dt, substeps)
+        step_in(world, bed, dt, substeps)
+        return
+    }
+    gravity = physics_world.get_gravity(world)
+    w = dynamics.world_at(world.index1 - 1)
+    caller = dynamics.enter_world(w)
+    up = enter(world, liquid, gravity, dt)
+    if enter(world, bed, gravity, dt) { up = true }
+    if up { advance_both(liquid, bed, gravity, dt, substeps, w.scheduler as *Scheduler, true) }
+    dynamics.leave_world(caller)
+    if up {
+        bear(liquid, dt)
+        bear(bed, dt)
+    }
+}
+
+// The same with no world, by `crew` as `step`.
+step_both(liquid: *Grains, bed: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler) {
+    if are_two(liquid, bed) == false || dt <= 0.0 || substeps < 1 { return }
+    if count(liquid) == 0 || count(bed) == 0 {
+        step(liquid, gravity, dt, substeps, crew)
+        step(bed, gravity, dt, substeps, crew)
+        return
+    }
+    leave_world(liquid)
+    leave_world(bed)
+    advance_both(liquid, bed, gravity, dt, substeps, crew, false)
+}
+
+// (A grain too wide for the grid would throw itself out: what is that wide is a body.)
+are_two(liquid: *Grains, bed: *Grains) -> bool { return liquid != null && bed != null && liquid.liquid && bed.liquid == false && cells_of(liquid, bed) <= CELLS_MOST }
 
 // By `crew`, or null for the calling thread alone; it must not be in use, by a
 // world's step for one. A bed asleep is left as it is.
@@ -4614,11 +5258,24 @@ step(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler) {
 
 advance(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler, near: bool) {
     if awake(g) == false || dt <= 0.0 || substeps < 1 { return }
+    team = parallel.start_team(crew)
+    begin(g, gravity, dt, substeps, team)
+    s = 0
+    while s < substeps {
+        sub_step(g, s, near)
+        s = s + 1
+    }
+    tire(g)
+    parallel.stop_team(team)
+    g.team = null
+}
+
+begin(g: *Grains, gravity: Vec3, dt: float, substeps: int, team: *Team) {
     h = dt / (substeps as float)
     g.h = h
     g.dt = dt
+    g.left = dt
     g.gravity = gravity
-    team = parallel.start_team(crew)
     g.team = team as ptr
     omega = 0.5 * math.PI / h
     a1 = 20.0 + h * omega
@@ -4626,61 +5283,89 @@ advance(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler, n
     g.soft = 1.0 / (1.0 + a2)
     g.mass = a2 * g.soft
     g.rate = omega / a1
-    s = 0
-    while s < substeps {
-        if s == 0 {
-            g.left = dt
+}
+
+sub_step(g: *Grains, s: int, near: bool) {
+    h = g.h
+    if s == 0 {
+        find(g)
+        if near { find_pairs(g) }
+        lay_down(g)
+    }
+    if g.liquid {
+        if s > 0 && flowed(g) {
             find(g)
-            if near { find_pairs(g) }
+            if near { follow(g) }
             lay_down(g)
         }
-        if g.liquid {
-            if s > 0 && flowed(g) {
-                find(g)
-                if near { follow(g) }
-                lay_down(g)
-            }
-            run(g, fall_range, g.count, 1024)
-            if near { ready(g) }
-            flow_on(g, near)
-            g.left = g.left - h
-            s = s + 1
-            continue
-        }
-        // Before any two can have come together that were not near: again for the
-        // few that may, or for all. (Just found, there is nothing to add.)
-        far = strays(g)
-        if s > 0 {
-            if far > math.min_int(FEW, g.count / 4) {
-                find(g)
-                if near { follow(g) }
-                lay_down(g)
-                _far = strays(g)
-            } else { find_fast(g, far) }
-        }
-        g.shift = math.mul_add(g.shift, h, g.middle)
         run(g, fall_range, g.count, 1024)
         if near { ready(g) }
-        go_turns(g, 0 - 1)
-        go_extras(g, 0 - 1)
-        go_sides(g, 0 - 1)
-        go_pairs(g, 0 - 1)
-        go_turns(g, 0)
-        go_extras(g, 0)
-        go_pairs(g, 0)
-        go_sides(g, 0)
-        run(g, go_range, g.count, 1024)
-        if near { mates_go(g) }
-        go_turns(g, 1)
-        go_extras(g, 1)
-        go_pairs(g, 1)
-        go_sides(g, 1)
+        flow_on(g, near)
         g.left = g.left - h
+        return
+    }
+    // Before any two can have come together that were not near: again for the
+    // few that may, or for all. (Just found, there is nothing to add.)
+    far = strays(g)
+    if s > 0 {
+        if far > math.min_int(FEW, g.count / 4) {
+            find(g)
+            if near { follow(g) }
+            lay_down(g)
+            _far = strays(g)
+        } else { find_fast(g, far) }
+    }
+    g.shift = math.mul_add(g.shift, h, g.middle)
+    run(g, fall_range, g.count, 1024)
+    if near { ready(g) }
+    go_turns(g, 0 - 1)
+    go_extras(g, 0 - 1)
+    go_sides(g, 0 - 1)
+    go_pairs(g, 0 - 1)
+    go_turns(g, 0)
+    go_extras(g, 0)
+    go_pairs(g, 0)
+    go_sides(g, 0)
+    run(g, go_range, g.count, 1024)
+    if near { mates_go(g) }
+    go_turns(g, 1)
+    go_extras(g, 1)
+    go_pairs(g, 1)
+    go_sides(g, 1)
+    g.left = g.left - h
+}
+
+// A liquid and a bed of grains in it, in the same sub-steps: first the liquid with the
+// grains in it (`lay_guests`), then those among themselves.
+advance_both(g: *Grains, bed: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler, near: bool) {
+    if awake(g) == false && awake(bed) == false { return }
+    g.asleep = false
+    bed.asleep = false
+    team = parallel.start_team(crew)
+    begin(g, gravity, dt, substeps, team)
+    begin(bed, gravity, dt, substeps, team)
+    g.with = bed as ptr
+    bed.with = g as ptr
+    g.guests = basics.alloc(sizeof(Guests))
+    s = 0
+    while s < substeps {
+        sub_step(g, s, near)
+        sub_step(bed, s, near)
         s = s + 1
     }
+    free_guests(g)
     tire(g)
+    tire(bed)
+    // Neither lies still while the other does not: it bears it, or holds it back.
+    if rests(g) && rests(bed) {
+        lie_down(g)
+        lie_down(bed)
+    }
+    g.with = null
+    bed.with = null
     parallel.stop_team(team)
     g.team = null
+    bed.team = null
 }
 
 // --- saved and loaded -----------------------------------------------------------------------------

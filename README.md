@@ -218,7 +218,7 @@ What each test holds the engine to is listed in [testing.md](docs/testing.md).
 - It runs on the CPU only. PhysX's particles on a GPU reach counts this will not.
 - Results are the same across machines, not across versions of the engine. A change
   that alters them says so and renews the golden trace.
-- A liquid does not mix with grains or with another liquid
+- A liquid does not mix with another liquid
   ([#552](https://github.com/aether-lang-dev/aephysics/issues/552)). What
   moves through it slowly is held back too much
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
