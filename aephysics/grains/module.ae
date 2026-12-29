@@ -41,6 +41,7 @@ struct GrainsDef {
     filter: QueryFilter     // which of a world's shapes they meet
     liquid: bool            // drops of it: `radius` is half of how far apart they lie, `density` the liquid's
     viscosity: float        // of a liquid, m2/s: 0.000001 is water, 0.01 is honey
+    tension: float          // of its surface, N/m: 0 for none
 }
 
 def() -> GrainsDef { return GrainsDef { radius: 0.05, density: 2600.0, friction: 0.5, rolling: 0.1, sleep: 0.02, filter: shape.default_query_filter() } }
@@ -153,6 +154,7 @@ struct Grains {
     rolling: float
     liquid: bool
     viscosity: float
+    tension: float
     reach: float            // how far from it others matter to one
     play: float             // how far one may go before its neighbours are looked for again
     edge: float             // of a cell
@@ -183,6 +185,12 @@ struct Grains {
     flow_room: int
     masses: ptr             // f32[8 * 64 * mass_room], of a point: the sum of its slopes, what it holds, its speed
     mass_room: int
+    skins: ptr              // f32[8 * 64 * skin_room], of a point: the surface's slope, then its stress
+    other_skins: ptr        // where they are spread to
+    round_ids: ptr          // int[27 * skin_room], the patches about each
+    rounds_known: bool      // since the patches were laid
+    skin_room: int
+    wide: int               // floats of a point that are spread, by fours
     shares: ptr             // f32[4 * share_room], a point's by each other: how it changes as the drop goes
     names: ptr              // int[share_room], whose each is
     share_room: int
@@ -317,6 +325,7 @@ create(d: *GrainsDef) -> *Grains {
         // Its own share of the volume, not a ball's.
         g.liquid = true
         g.viscosity = math.max_float(d.viscosity, 0.0)
+        g.tension = math.max_float(d.tension, 0.0)
         g.friction = 0.0
         g.rolling = 0.0
         g.most = DROPS_NEAR
@@ -1712,6 +1721,7 @@ free_liquid(g: *Grains) {
     basics.free_bytes(g.patch_turns, 4 * g.patch_turn_room)
     basics.free_bytes(g.patch_firsts, 36)
     basics.free_bytes(g.masses, 32 * 64 * g.mass_room)
+    free_skins(g)
     basics.free_bytes(g.about, 4 * 27 * g.flow_room)
     basics.free_bytes(g.cell, 4 * g.flow_room)
     basics.free_bytes(g.flow, 16 * g.flow_room)
@@ -2029,6 +2039,7 @@ lay_patches(g: *Grains) {
     run(g, solid_range, b.count, 1)
     g.solids_known = true
     g.laid = true
+    g.rounds_known = false
     // By whether each of its three places is odd, as the blocks are.
     if g.patch_turn_room < b.count {
         basics.free_bytes(g.patch_turns, 4 * g.patch_turn_room)
@@ -2299,6 +2310,236 @@ viscous_range(start: int, end: int, worker: int, context: ptr) {
             }
             v = lanes.load4(g.flow, (4 * i) as long)
             lanes.store4(g.flow, (4 * i) as long, v + by * (sum - v))
+        }
+        i = i + 1
+    }
+    basics.free_bytes(block, 72)
+}
+
+// --- its surface
+
+// The surface pulls along itself: its stress is T (|n| I - n n / |n|), n the slope of how
+// full the points are, and each drop gets that by the slopes of its shares, as it does the
+// pressure. That times n is 0, so whatever the drops do they lose no momentum by it.
+//
+// By the shares alone n is too rough for any pressure to stand against: the drops were
+// driven round for good, at 0.45 m/s with 500 N/m. So it is spread over the points beside,
+// and the stress as much, which keeps the sum over the drops what it was.
+const SPREADS = 2
+// What a wave as short as the grid allows, of its cell's mass by the sub-step squared.
+const STIFFEST = 0.05
+
+free_skins(g: *Grains) {
+    basics.free_bytes(g.skins, 32 * 64 * g.skin_room)
+    basics.free_bytes(g.other_skins, 32 * 64 * g.skin_room)
+    basics.free_bytes(g.round_ids, 4 * 27 * g.skin_room)
+}
+
+pull_in(g: *Grains) {
+    if g.skin_room < g.board.count {
+        free_skins(g)
+        g.skin_room = g.board.room
+        g.skins = basics.alloc(32 * 64 * g.skin_room)
+        g.other_skins = basics.alloc(32 * 64 * g.skin_room)
+        g.round_ids = basics.alloc(4 * 27 * g.skin_room)
+        g.rounds_known = false
+    }
+    run(g, slope_range, g.board.count, 8)
+    g.rounds_known = true
+    g.wide = 1
+    spread(g)
+    run(g, stress_range, g.board.count, 8)
+    g.wide = 2
+    spread(g)
+    run(g, pull_range, g.count, 256)
+}
+
+spread(g: *Grains) {
+    n = 0
+    while n < SPREADS {
+        run(g, spread_range, g.board.count, 8)
+        held = g.skins
+        g.skins = g.other_skins
+        g.other_skins = held
+        n = n + 1
+    }
+}
+
+// The slope at each point, as if the liquid went on behind what stands still: so the
+// surface meets a wall at a right angle, and a dry one is none.
+slope_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    points = g.board.points as Point[]
+    patches = g.board.patches as Patch[]
+    ids = g.round_ids as int[]
+    n = start
+    while n < end {
+        c = 0
+        while g.rounds_known == false && c < 27 {
+            ids[27 * n + c] = patch_at(&g.board, patches[n].x + c % 3 - 1, patches[n].y + c / 9 - 1, patches[n].z + c / 3 % 3 - 1)
+            c = c + 1
+        }
+        k = 64 * n
+        while k < 64 * n + 64 {
+            p = &points[k]
+            all = lanes.load4(g.masses, (8 * k) as long)
+            room = 1.0 as f32 - math.min_f32(p.solid, 1.0)
+            lanes.store4(g.skins, (8 * k) as long, lanes.splat4(room) * all + lanes.splat4(lanes.lane4(all, 3)) * lanes.f32x4(p.slope.x, p.slope.y, p.slope.z, 0.0))
+            k = k + 1
+        }
+        n = n + 1
+    }
+}
+
+// The stress there, in the place of the slope: xx, yy, zz, none, xy, yz, zx, none.
+stress_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    skins = g.skins as f32[]
+    k = 64 * start
+    while k < 64 * end {
+        x = skins[8 * k]
+        y = skins[8 * k + 1]
+        z = skins[8 * k + 2]
+        all = x * x + y * y + z * z
+        l = 0.0 as f32
+        if all > 0.0 { l = (1.0 as f32) / math.sqrt_f32(all) }
+        by = lanes.splat4(l)
+        lanes.store4(g.skins, (8 * k) as long, by * lanes.f32x4(y * y + z * z, z * z + x * x, x * x + y * y, 0.0))
+        lanes.store4(g.skins, (8 * k + 4) as long, by * lanes.f32x4(0.0 - x * y, 0.0 - y * z, 0.0 - z * x, 0.0))
+        k = k + 1
+    }
+}
+
+// Each point drawn to those beside it, by 1/4, 1/2 and 1/4 along each axis. What is
+// beyond the patches is empty.
+spread_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    ids = g.round_ids as int[]
+    // A patch and one point about it, six along each axis: which patch each is of, and where.
+    of_block = basics.alloc(4 * 216)
+    of = of_block as int[]
+    in_block = basics.alloc(4 * 216)
+    inside = in_block as int[]
+    c = 0
+    while c < 216 {
+        x = c % 6 + 3
+        z = c / 6 % 6 + 3
+        y = c / 36 + 3
+        of[c] = ((y >> 2) * 3 + (z >> 2)) * 3 + (x >> 2)
+        inside[c] = ((y & 3) * 4 + (z & 3)) * 4 + (x & 3)
+        c = c + 1
+    }
+    around = basics.alloc(16 * 216)
+    half = lanes.splat4(0.5)
+    quarter = lanes.splat4(0.25)
+    empty = lanes.splat4(0.0)
+    n = start
+    while n < end {
+        w = 0
+        while w < g.wide {
+            c = 0
+            while c < 216 {
+                patch = ids[27 * n + of[c]]
+                if patch >= 0 { lanes.store4(around, (4 * c) as long, lanes.load4(g.skins, (8 * (64 * patch + inside[c]) + 4 * w) as long)) } else { lanes.store4(around, (4 * c) as long, empty) }
+                c = c + 1
+            }
+            // Along x, then z, then y: in place, as a sum goes where its first is, that none
+            // after it needs.
+            row = 0
+            while row < 36 {
+                at = (24 * row) as long
+                a = lanes.load4(around, at)
+                b = lanes.load4(around, at + 4)
+                k = 0
+                while k < 4 {
+                    d = lanes.load4(around, at + 8)
+                    lanes.store4(around, at, quarter * (a + d) + half * b)
+                    a = b
+                    b = d
+                    at = at + 4
+                    k = k + 1
+                }
+                row = row + 1
+            }
+            c = 0
+            while c < 216 {
+                at = (4 * c) as long
+                lanes.store4(around, at, quarter * (lanes.load4(around, at) + lanes.load4(around, at + 48)) + half * lanes.load4(around, at + 24))
+                // Four of six along x, and four of six along z.
+                c = c + 1
+                if c % 6 == 4 { c = c + 2 }
+                if c % 36 == 24 { c = c + 12 }
+            }
+            k = 0
+            while k < 64 {
+                at = (4 * (((k >> 4) * 6 + (k >> 2 & 3)) * 6 + (k & 3))) as long
+                lanes.store4(g.other_skins, (8 * (64 * n + k) + 4 * w) as long, quarter * (lanes.load4(around, at) + lanes.load4(around, at + 288)) + half * lanes.load4(around, at + 144))
+                k = k + 1
+            }
+            w = w + 1
+        }
+        n = n + 1
+    }
+    basics.free_bytes(of_block, 4 * 216)
+    basics.free_bytes(in_block, 4 * 216)
+    basics.free_bytes(around, 16 * 216)
+}
+
+// What each drop gets. (Twice, as at the surface the points are half full.)
+pull_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    grains = g.grains as Grain[]
+    cell = g.edge * g.edge * g.edge
+    pull = math.min_float(g.tension, STIFFEST * g.density * cell / (g.h * g.h))
+    by = lanes.splat4((2.0 * pull * cell * g.h / g.weight / (GRID * GRID * GRID) / g.edge) as f32)
+    block = basics.alloc(72)
+    hat = block as f32[]
+    i = start
+    while i < end {
+        if grains[i].asleep == 0 {
+            about = (g.about + 4 * 27 * i) as int[]
+            hats_at(grains[i].x, g.edge, hat)
+            x0 = lanes.splat4(hat[0])
+            x1 = lanes.splat4(hat[1])
+            x2 = lanes.splat4(hat[2])
+            u0 = lanes.splat4(hat[3])
+            u1 = lanes.splat4(hat[4])
+            u2 = lanes.splat4(hat[5])
+            // By how the shares change along x, y and z: xx, yy, zz and xy, yz, zx of each.
+            ax = lanes.splat4(0.0)
+            ay = lanes.splat4(0.0)
+            az = lanes.splat4(0.0)
+            bx = lanes.splat4(0.0)
+            by_y = lanes.splat4(0.0)
+            bz = lanes.splat4(0.0)
+            c = 0
+            while c < 9 {
+                wy = hat[6 + c / 3]
+                wz = hat[12 + c % 3]
+                along_x = lanes.splat4(wy * wz)
+                along_y = lanes.splat4(hat[9 + c / 3] * wz)
+                along_z = lanes.splat4(wy * hat[15 + c % 3])
+                k0 = (8 * about[3 * c]) as long
+                k1 = (8 * about[3 * c + 1]) as long
+                k2 = (8 * about[3 * c + 2]) as long
+                c = c + 1
+                a0 = lanes.load4(g.skins, k0)
+                a1 = lanes.load4(g.skins, k1)
+                a2 = lanes.load4(g.skins, k2)
+                row = x0 * a0 + x1 * a1 + x2 * a2
+                ax = ax + along_x * (u0 * a0 + u1 * a1 + u2 * a2)
+                ay = ay + along_y * row
+                az = az + along_z * row
+                a0 = lanes.load4(g.skins, k0 + 4)
+                a1 = lanes.load4(g.skins, k1 + 4)
+                a2 = lanes.load4(g.skins, k2 + 4)
+                row = x0 * a0 + x1 * a1 + x2 * a2
+                bx = bx + along_x * (u0 * a0 + u1 * a1 + u2 * a2)
+                by_y = by_y + along_y * row
+                bz = bz + along_z * row
+            }
+            all = lanes.f32x4(lanes.lane4(ax, 0) + lanes.lane4(by_y, 0) + lanes.lane4(bz, 2), lanes.lane4(bx, 0) + lanes.lane4(ay, 1) + lanes.lane4(bz, 1), lanes.lane4(bx, 2) + lanes.lane4(by_y, 1) + lanes.lane4(az, 2), 0.0)
+            lanes.store4(g.flow, (4 * i) as long, lanes.load4(g.flow, (4 * i) as long) + by * all)
         }
         i = i + 1
     }
@@ -3328,6 +3569,7 @@ flow_on(g: *Grains, near: bool) {
     }
     go_patches(g, DO_FILL, 0)
     run(g, settle_range, g.board.count, 16)
+    if g.tension > 0.0 { pull_in(g) }
     if g.viscosity > 0.0 { run(g, viscous_range, g.count, 256) }
     go_patches(g, DO_EVEN, 0)
     find_levers(g)
@@ -4349,7 +4591,7 @@ advance(g: *Grains, gravity: Vec3, dt: float, substeps: int, crew: *Scheduler, n
 // --- saved and loaded -----------------------------------------------------------------------------
 
 const STATE_MAGIC = 0x4E415247   // "GRAN"
-const STATE_VERSION = 2
+const STATE_VERSION = 3
 
 struct State {
     magic: int
@@ -4376,6 +4618,7 @@ struct State {
     sleep: float
     liquid: bool
     viscosity: float
+    tension: float
     sum: long
 }
 
@@ -4414,7 +4657,7 @@ sum_of(data: ptr, size: int) -> long {
 save_state(g: *Grains) -> (ptr, int) {
     head = State { magic: STATE_MAGIC, version: STATE_VERSION, count: g.count, removed: g.removed, contact_count: g.contact_count, extra_count: g.extra_count, side_count: g.side_count,
                    plane_count: g.plane_count, block_count: g.block_count, near_count: g.near_count, mate_count: g.mate_count, pair_count: g.pair_count, patch_count: g.board.count, awake_count: g.awake_count,
-                   asleep: g.asleep, as_before: false, radius: g.radius, density: g.density, friction: g.friction, rolling: g.rolling, sleep: g.sleep, liquid: g.liquid, viscosity: g.viscosity, sum: 0 as long }
+                   asleep: g.asleep, as_before: false, radius: g.radius, density: g.density, friction: g.friction, rolling: g.rolling, sleep: g.sleep, liquid: g.liquid, viscosity: g.viscosity, tension: g.tension, sum: 0 as long }
     if physics_world.is_valid(g.of_world) { head.as_before = physics_world.world_static_version(g.of_world) == g.statics }
     head.solids_known = g.solids_known
     size = state_size(g, &head) as int
@@ -4459,7 +4702,7 @@ load_state(g: *Grains, world: WorldId, data: ptr, size: int) -> bool {
     s = data as *State
     if s.magic != STATE_MAGIC || s.version != STATE_VERSION { return false }
     if s.count < 0 || s.removed < 0 || s.removed > s.count || s.contact_count < 0 || s.extra_count < 0 || s.side_count < 0 || s.plane_count < 0 || s.plane_count > 8 || s.block_count < 0 || s.near_count < 0 || s.mate_count < 0 || s.pair_count < 0 || s.patch_count < 0 { return false }
-    if s.liquid != g.liquid || s.viscosity != g.viscosity { return false }
+    if s.liquid != g.liquid || s.viscosity != g.viscosity || s.tension != g.tension { return false }
     if state_size(g, s) != (size as long) || sum_of(data, size) != s.sum { return false }
     if s.radius != g.radius || s.density != g.density || s.friction != g.friction || s.rolling != g.rolling || s.sleep != g.sleep { return false }
     if s.near_count > 0 && physics_world.is_valid(world) == false { return false }

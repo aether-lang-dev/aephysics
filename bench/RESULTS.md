@@ -5808,3 +5808,14 @@ worker's. With 100 crates on 8 workers that took 15.6 ms of a step and takes 6.5
 it is some 2 ms, and one crate has too little to share out. A body is in many patches of
 the grid, so each pushes a copy of it with its share of the mass, and the copies are added
 up after each of the eight turns.
+
+## Surface tension (2026-12-29, #552)
+
+bench/liquid.ae, `pulls`: two pools of 10,164 drops kept awake, one with 200 N/m, a step
+of each in turn; ms a step, the median of 150 steps, 3 runs. An i7-13700K with other work
+on it:
+
+| workers | without | with |
+|---|---|---|
+| 1 | 28.1, 26.3, 25.3 | 35.5, 33.5, 32.3 |
+| 8 | 7.8, 7.5, 7.3 | 9.6, 9.0, 8.6 |
