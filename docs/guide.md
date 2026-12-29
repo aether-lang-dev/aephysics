@@ -3573,6 +3573,14 @@ How true it is, by [its test](testing.md):
 - What is under is held up by the weight of what it displaces, to 1%, whatever its
   shape and however it is turned. Let go a metre under, a crate or a ball of
   900 kg/m3 comes up and one of 1100 goes down.
+- What lies on the floor, or on another body, is lifted too: a liquid goes under it as a
+  film, with the pressure of what is about it, though no drop fits there. A crate lighter
+  than the liquid comes up, one 5% heavier stays. The film does not reach the middle of a
+  wide one: with drops of 10 cm a slab 1.6 m across comes up at 300 kg/m3 and stays at 700
+  ([#580](https://github.com/aether-lang-dev/aephysics/issues/580)).
+- A crate of 900 kg/m3, nearly all under water, can float a drop's width too deep
+  ([#579](https://github.com/aether-lang-dev/aephysics/issues/579)). One that falls
+  through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
   about twice water's 190 N, and at a quarter of that by 98 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
@@ -3585,6 +3593,8 @@ How true it is, by [its test](testing.md):
   than it was or than what strikes it.
 - Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
+
+![Crates of 200, 600 and 1500 kg/m3 on the floor of a tank of water, at the start, after half a second and after 5 s: above, as it was, all three stay there; below, as it is now, the two lighter than water have come up and float](images/rise.webp)
 
 Not in it: two liquids that meet; cloths and soft solids. Grains in it are stepped with it:
 see [below](#grains-in-a-liquid).
@@ -3650,8 +3660,8 @@ two by themselves: ids, planes, bodies, saving (each its own state).
   bodies.
 - They sleep together or not at all, and all of each: no part of a large bed sleeps while
   another moves.
-- Light grains as small as a drop can lie on the floor for half a minute before they come
-  up, and afloat most lots of them do not come to rest
+- Of light grains as small as a drop, let go at the bottom, a few in a hundred stay in the
+  corners, and it takes 4 to 20 s for all to sleep
   ([#574](https://github.com/aether-lang-dev/aephysics/issues/574)).
 - 1,000 grains in 10,000 drops cost a quarter more than the drops alone, 10,000 some three
   and a half times as much ([times](../bench/RESULTS.md#grains-in-a-liquid-2026-12-29-552)).
