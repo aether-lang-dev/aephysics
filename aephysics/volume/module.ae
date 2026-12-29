@@ -1,0 +1,432 @@
+// aephysics.volume -- how much of space a shape takes up: of each cell of a small
+// grid, for what stands still, or as points with a volume each, for what moves.
+// A liquid's pressure is by it (#553).
+//
+// Rays through the middles of the cells, one each way, say where a solid begins and
+// ends on them, so any convex shape or closed mesh will do, and a face square to
+// them is where it is to the bit. A surface of triangles that need not close, a ground,
+// is solid behind the triangle nearest to a cell, but not beyond its rim.
+import aephysics.math
+import aephysics.basics
+import aephysics.manifold
+import aephysics.distance
+import aephysics.mesh
+import aephysics.height_field
+import aephysics.triangle_source
+import aephysics.triangle_manifold
+import aephysics.compound
+import aephysics.shape
+
+exports (VolumePoint, add_plane, add_shape, points_of)
+
+extern ceil(x: float) -> float
+
+// A piece of a body: where, in the body's frame, and how much, m3.
+struct VolumePoint {
+    x: f32
+    y: f32
+    z: f32
+    volume: f32
+}
+
+// What is behind the plane, of each of n x n x n cells from `from` on, added to
+// `into`, f32[n * n * n] by y, z and x, as what is in either.
+add_plane(p: Plane, from: Vec3, cell: float, n: int, into: ptr) {
+    fills = into as f32[]
+    wide = cell * (math.abs_float(p.normal.x) + math.abs_float(p.normal.y) + math.abs_float(p.normal.z))
+    i = 0
+    while i < n * n * n {
+        at = math.vec3(from.x + (i % n + 0.5) * cell, from.y + (i / n / n + 0.5) * cell, from.z + (i / n % n + 0.5) * cell)
+        share = math.clamp_float(0.5 - (math.dot(p.normal, at) - p.offset) / wide, 0.0, 1.0)
+        had = fills[i] as float
+        fills[i] = (had + share * (1.0 - had)) as f32
+        i = i + 1
+    }
+}
+
+// Where a ray down through x, z is in the solid next, below `top`: from and to.
+// (A closed mesh may be gone into more than once.)
+next_part(s: *Shape, t: Transform, x: float, z: float, top: float, bottom: float) -> (bool, float, float) {
+    goes = top - bottom
+    down = shape.ray_cast_shape(s, t, math.vec3(x, top, z), math.vec3(0.0, 0.0 - goes, 0.0), 1.0)
+    if down.hit == false { return false, 0.0, 0.0 }
+    high = top - down.fraction * goes
+    if shape.is_convex(s.kind) {
+        up = shape.ray_cast_shape(s, t, math.vec3(x, bottom, z), math.vec3(0.0, goes, 0.0), 1.0)
+        if up.hit == false { return false, 0.0, 0.0 }
+        return true, high, bottom + up.fraction * goes
+    }
+    // The way out nearest under it: the last a ray from below comes to.
+    from = bottom
+    low = high
+    k = 0
+    while k < 64 && from < high {
+        up = shape.ray_cast_shape(s, t, math.vec3(x, from, z), math.vec3(0.0, high - from, 0.0), 1.0)
+        if up.hit == false { break }
+        low = from + up.fraction * (high - from)
+        from = low + 0.000001 * goes
+        k = k + 1
+    }
+    return low < high, high, low
+}
+
+part_of(v: Vec3, axis: int) -> float {
+    if axis == 0 { return v.x }
+    if axis == 1 { return v.y }
+    return v.z
+}
+
+// What of each cell a convex shape has along the line through its middle.
+lines_through(s: *Shape, t: Transform, box: AABB, axis: int, from: Vec3, cell: float, n: int, into: f32[]) {
+    step = n * n
+    step_u = 1
+    step_v = n
+    u = 0
+    v = 2
+    if axis == 0 {
+        step = 1
+        step_u = n * n
+        u = 1
+    } else if axis == 2 {
+        step = n
+        step_v = n * n
+        v = 1
+    }
+    top = part_of(box.upper, axis) + cell
+    bottom = part_of(box.lower, axis) - cell
+    goes = top - bottom
+    way = math.vec3(0.0, goes, 0.0)
+    if axis == 0 { way = math.vec3(goes, 0.0, 0.0) } else if axis == 2 { way = math.vec3(0.0, 0.0, goes) }
+    k = 0
+    while k < n * n {
+        a = part_of(from, u) + (k % n + 0.5) * cell
+        b = part_of(from, v) + (k / n + 0.5) * cell
+        first = k % n * step_u + k / n * step_v
+        k = k + 1
+        if a <= part_of(box.lower, u) || a >= part_of(box.upper, u) || b <= part_of(box.lower, v) || b >= part_of(box.upper, v) { continue }
+        at = math.vec3(a, bottom, b)
+        if axis == 0 { at = math.vec3(bottom, a, b) } else if axis == 2 { at = math.vec3(a, b, bottom) }
+        up = shape.ray_cast_shape(s, t, at, way, 1.0)
+        if up.hit == false { continue }
+        down = shape.ray_cast_shape(s, t, math.add(at, way), math.neg(way), 1.0)
+        if down.hit == false { continue }
+        start = part_of(from, axis)
+        low = bottom + up.fraction * goes
+        high = top - down.fraction * goes
+        j = math.clamp_float((low - start) / cell, 0.0, n as float) as int
+        while j < n && start + j * cell < high {
+            into[first + j * step] = math.clamp_float((math.min_float(high, start + (j + 1) * cell) - math.max_float(low, start + j * cell)) / cell, 0.0, 1.0) as f32
+            j = j + 1
+        }
+    }
+}
+
+add_solid(s: *Shape, t: Transform, from: Vec3, cell: float, n: int, into: ptr) {
+    fills = into as f32[]
+    box = shape.compute_shape_aabb(s, t)
+    wide = cell * n
+    if box.lower.x > from.x + wide || box.upper.x < from.x || box.lower.y > from.y + wide || box.upper.y < from.y || box.lower.z > from.z + wide || box.upper.z < from.z { return }
+    all = n * n * n
+    lines = basics.alloc(12 * all)
+    shares = lines as f32[]
+    axis = 0
+    while axis < 3 {
+        lines_through(s, t, box, axis, from, cell, n, (lines + 4 * all * axis) as f32[])
+        axis = axis + 1
+    }
+    i = 0
+    while i < all {
+        // A face cuts the lines that go through it: those have its place.
+        cut = 0
+        sum = 0.0
+        whole = 0.0
+        k = 0
+        while k < 3 {
+            share = shares[k * all + i] as float
+            if share > 0.0 && share < 1.0 {
+                cut = cut + 1
+                sum = sum + share
+            }
+            whole = whole + share
+            k = k + 1
+        }
+        if cut > 0 { sum = sum / cut } else if whole > 1.5 { sum = 1.0 }
+        if sum > 0.0 { fills[i] = math.min_float(1.0, (fills[i] as float) + sum) as f32 }
+        i = i + 1
+    }
+    basics.free_bytes(lines, 12 * all)
+}
+
+struct Corners { a: Vec3  b: Vec3  c: Vec3  n: Vec3 }
+
+struct Found {
+    t: Transform
+    list: ptr               // Corners[room]
+    count: int
+    room: int
+}
+
+corners_visitor(a: Vec3, b: Vec3, c: Vec3, triangle_index: int, context: ptr) -> bool {
+    f = context as *Found
+    if f.count == f.room {
+        more = basics.alloc(2 * f.room * sizeof(Corners))
+        i = 0
+        while i < f.count {
+            (more as Corners[])[i] = (f.list as Corners[])[i]
+            i = i + 1
+        }
+        basics.free_bytes(f.list, f.room * sizeof(Corners))
+        f.list = more
+        f.room = 2 * f.room
+    }
+    p = math.transform_point(f.t, a)
+    q = math.transform_point(f.t, b)
+    r = math.transform_point(f.t, c)
+    n = math.cross(math.sub(q, p), math.sub(r, p))
+    l = math.length(n)
+    if l == 0.0 { return true }
+    (f.list as Corners[])[f.count] = Corners { a: p, b: q, c: r, n: math.mul_sv(1.0 / l, n) }
+    f.count = f.count + 1
+    return true
+}
+
+same_place(a: Vec3, b: Vec3, near: float) -> bool { return math.distance_squared(a, b) <= near * near }
+
+// Whether triangles go all the way round a point on one's edge or corner: each
+// other end of an edge from there is then an end of two.
+goes_round(f: *Found, at: Vec3, near: float) -> bool {
+    list = f.list as Corners[]
+    i = 0
+    while i < f.count {
+        t = &list[i]
+        k = 0
+        while k < 3 {
+            p = t.a
+            q = t.b
+            if k == 1 { p = t.b; q = t.c }
+            if k == 2 { p = t.c; q = t.a }
+            k = k + 1
+            // An edge the point is on, or that ends at it.
+            along = math.sub(q, p)
+            share = math.clamp_float(math.dot(math.sub(at, p), along) / math.max_float(math.length_squared(along), 1.0e-30), 0.0, 1.0)
+            if same_place(math.mul_add(p, share, along), at, near) == false { continue }
+            pairs = 0
+            j = 0
+            while j < f.count {
+                o = &list[j]
+                has_p = same_place(o.a, p, near) || same_place(o.b, p, near) || same_place(o.c, p, near)
+                has_q = same_place(o.a, q, near) || same_place(o.b, q, near) || same_place(o.c, q, near)
+                if has_p && has_q { pairs = pairs + 1 }
+                j = j + 1
+            }
+            if pairs < 2 { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// How far a point is out of the surface, less than 0 behind it.
+out_of(f: *Found, x: Vec3, cell: float) -> float {
+    list = f.list as Corners[]
+    best = 1.0e30
+    side = 0.0
+    at = x
+    face = true
+    i = 0
+    while i < f.count {
+        p = triangle_manifold.closest_point_on_triangle(list[i].a, list[i].b, list[i].c, x)
+        way = math.sub(x, p.point)
+        d = math.length(way)
+        up = math.dot(way, list[i].n)
+        // Of those as near, the one it is most over or under.
+        if d < best - 0.000001 * cell || (d < best + 0.000001 * cell && math.abs_float(up) > math.abs_float(side)) {
+            best = d
+            side = up
+            at = p.point
+            face = p.feature == triangle_manifold.FEATURE_TRIANGLE_FACE
+        }
+        i = i + 1
+    }
+    if side >= 0.0 { return best }
+    if face == false && goes_round(f, at, 0.0001 * cell) == false { return best }
+    return 0.0 - best
+}
+
+add_surface(s: *Shape, t: Transform, from: Vec3, cell: float, n: int, into: ptr) {
+    fills = into as f32[]
+    // Those a little past the cells too: what is behind them is by them.
+    past = 4.0 * cell
+    wide = cell * n + past
+    region = AABB { lower: math.vec3(from.x - past, from.y - past, from.z - past), upper: math.vec3(from.x + wide, from.y + wide, from.z + wide) }
+    local = math.aabb_transform(math.inv_mul_transforms(t, math.transform_identity()), region)
+    f = Found { t: t, list: basics.alloc(32 * sizeof(Corners)), count: 0, room: 32 }
+    if s.kind == shape.SHAPE_MESH {
+        mesh.query_mesh(s.mesh, local, corners_visitor, (&f) as ptr)
+    } else if s.kind == shape.SHAPE_HEIGHT_FIELD { height_field.query_height_field(s.height_field, local, corners_visitor, (&f) as ptr) } else { triangle_source.query_triangle_source(s.source, local, corners_visitor, (&f) as ptr) }
+    // Three cells a side at once, where none is near the surface.
+    b = 0
+    lots = (n + 2) / 3
+    while b < lots * lots * lots && f.count > 0 {
+        bx = 3 * (b % lots)
+        bz = 3 * (b / lots % lots)
+        by = 3 * (b / lots / lots)
+        b = b + 1
+        d = out_of(&f, math.vec3(from.x + (bx + 1.5) * cell, from.y + (by + 1.5) * cell, from.z + (bz + 1.5) * cell), cell)
+        whole = math.abs_float(d) > 3.2 * cell
+        if whole && d > 0.0 { continue }
+        k = 0
+        while k < 27 {
+            x = bx + k % 3
+            z = bz + k / 3 % 3
+            y = by + k / 9
+            k = k + 1
+            if x >= n || y >= n || z >= n { continue }
+            share = 1.0
+            if whole == false { share = math.clamp_float(0.5 - out_of(&f, math.vec3(from.x + (x + 0.5) * cell, from.y + (y + 0.5) * cell, from.z + (z + 0.5) * cell), cell) / cell, 0.0, 1.0) }
+            at = (y * n + z) * n + x
+            fills[at] = math.min_float(1.0, (fills[at] as float) + share) as f32
+        }
+    }
+    basics.free_bytes(f.list, f.room * sizeof(Corners))
+}
+
+struct Children {
+    t: Transform
+    from: Vec3
+    cell: float
+    n: int
+    into: ptr
+}
+
+child_visitor(c: *CompoundData, child_index: int, context: ptr) -> bool {
+    all = context as *Children
+    child = compound.get_compound_child(c, child_index)
+    one = shape.sphere_shape(child.sphere, 1.0)
+    one.kind = child.kind
+    one.capsule = child.capsule
+    one.rounding = child.rounding
+    one.hull = child.hull
+    one.mesh = child.mesh
+    one.ellipsoid = child.ellipsoid
+    one.box = child.box
+    add_shape(&one, math.mul_transforms(all.t, child.transform), all.from, all.cell, all.n, all.into)
+    return true
+}
+
+// What the shape takes up of the cells, as `add_plane` has them, but as what is
+// in both added up, to no more than all: tiles that meet in a cell fill it.
+add_shape(s: *Shape, t: Transform, from: Vec3, cell: float, n: int, into: ptr) {
+    if shape.is_convex(s.kind) {
+        add_solid(s, t, from, cell, n, into)
+    } else if s.kind == shape.SHAPE_COMPOUND {
+        past = 4.0 * cell
+        wide = cell * n + past
+        region = AABB { lower: math.vec3(from.x - past, from.y - past, from.z - past), upper: math.vec3(from.x + wide, from.y + wide, from.z + wide) }
+        all = Children { t: t, from: from, cell: cell, n: n, into: into }
+        compound.query_compound(s.compound, math.aabb_transform(math.inv_mul_transforms(t, math.transform_identity()), region), child_visitor, (&all) as ptr)
+    } else {
+        add_surface(s, t, from, cell, n, into)
+    }
+}
+
+const MOST = 256            // cells along an axis
+
+along(wide: float, apart: float) -> int { return math.clamp_int(ceil(wide / apart - 0.000001) as int, 2, MOST) }
+
+// A convex shape or a closed mesh as points no more than `apart` from each other
+// along its body's axes, that hold its volume between them; those deeper in it
+// than `deep` are left out. VolumePoint[count], to be given back; null for one with
+// no volume.
+points_of(s: *Shape, apart: float, deep: float) -> (ptr, int) {
+    one = (s as Shape[])[0]
+    one.density = 1.0
+    mass = shape.compute_shape_mass(&one)
+    all = mass.mass
+    if all <= 0.0 { return null, 0 }
+    t = math.transform_identity()
+    box = shape.compute_shape_aabb(s, t)
+    wide = math.sub(box.upper, box.lower)
+    nx = along(wide.x, apart)
+    ny = along(wide.y, apart)
+    nz = along(wide.z, apart)
+    cx = wide.x / nx
+    cy = wide.y / ny
+    cz = wide.z / nz
+    size = 8 * nx * ny * nz
+    block = basics.alloc(size)      // of each its share, and how high in it that is
+    cells = block as f32[]
+    sum = 0.0
+    k = 0
+    while k < nx * nz {
+        x = box.lower.x + (k % nx + 0.5) * cx
+        z = box.lower.z + (k / nx + 0.5) * cz
+        top = box.upper.y + cy
+        parts = 0
+        while parts < 32 {
+            ok, high, low = next_part(s, t, x, z, top, box.lower.y - cy)
+            if ok == false { break }
+            j = math.clamp_float((low - box.lower.y) / cy, 0.0, ny as float) as int
+            while j < ny && box.lower.y + j * cy < high {
+                a = math.max_float(low, box.lower.y + j * cy)
+                b = math.min_float(high, box.lower.y + (j + 1) * cy)
+                at = 2 * (j * nx * nz + k)
+                if b > a {
+                    cells[at] = (cells[at] as float + (b - a) / cy) as f32
+                    cells[at + 1] = (cells[at + 1] as float + 0.5 * (b * b - a * a) / cy) as f32
+                    sum = sum + (b - a) / cy
+                }
+                j = j + 1
+            }
+            if shape.is_convex(s.kind) { break }
+            top = low
+            parts = parts + 1
+        }
+        k = k + 1
+    }
+    if sum == 0.0 {
+        basics.free_bytes(block, size)
+        return null, 0
+    }
+    // A convex one is whole between corners that are: all that is `deep` about it.
+    rx = ceil(deep / cx) as int + 1
+    ry = ceil(deep / cy) as int + 1
+    rz = ceil(deep / cz) as int + 1
+    count = 0
+    made = null
+    pass = 0
+    while pass < 2 {
+        n = 0
+        i = 0
+        while i < nx * ny * nz {
+            share = cells[2 * i] as float
+            x = i % nx
+            z = i / nx % nz
+            y = i / nx / nz
+            keep = share > 0.0
+            if keep && shape.is_convex(s.kind) && x >= rx && x + rx < nx && y >= ry && y + ry < ny && z >= rz && z + rz < nz {
+                keep = false
+                c = 0
+                while c < 8 {
+                    sx = if c % 2 == 0 { 0 - rx } else { rx }
+                    sy = if c / 2 % 2 == 0 { 0 - ry } else { ry }
+                    sz = if c / 4 == 0 { 0 - rz } else { rz }
+                    if cells[2 * (((y + sy) * nz + z + sz) * nx + x + sx)] < 0.999 { keep = true }
+                    c = c + 1
+                }
+            }
+            if keep {
+                if pass == 1 { (made as VolumePoint[])[n] = VolumePoint { x: (box.lower.x + (x + 0.5) * cx) as f32, y: (cells[2 * i + 1] as float / share) as f32, z: (box.lower.z + (z + 0.5) * cz) as f32, volume: (all * share / sum) as f32 } }
+                n = n + 1
+            }
+            i = i + 1
+        }
+        if pass == 0 {
+            count = n
+            if count > 0 { made = basics.alloc(count * sizeof(VolumePoint)) }
+        }
+        pass = pass + 1
+    }
+    basics.free_bytes(block, size)
+    return made, count
+}
