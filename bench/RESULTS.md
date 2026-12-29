@@ -5835,3 +5835,18 @@ turn; how many times as long as without a surface that pulls:
 |---|---|---|
 | 1 | 1.31, 1.32, 1.30 | 1.41, 1.40, 1.39 |
 | 8 | 1.19, 1.20, 1.21 | 1.25, 1.24, 1.26 |
+
+## Grains in a liquid (2026-12-29, #552)
+
+bench/liquid.ae, `soaked`: a pool of 10,164 drops 10 cm apart kept awake, grains of 4 cm
+radius on its floor, and the two stepped together, a step of each in turn; ms a step, the
+median of 60 steps, 3 runs. An i7-13700K:
+
+| grains | workers | the pool alone | the grains alone | together |
+|---|---|---|---|---|
+| 1,000 | 1 | 20.0, 21.1, 20.6 | 0.58, 0.60, 0.59 | 24.9, 27.3, 26.5 |
+| 1,000 | 8 | 5.6, 5.5, 5.6 | 0.35, 0.35, 0.35 | 7.6, 7.5, 7.6 |
+| 10,000 | 1 | 20.3, 20.5, 20.7 | 6.3, 6.4, 6.6 | 75.0, 74.2, 75.1 |
+| 10,000 | 8 | 5.6, 5.5, 5.5 | 1.8, 1.8, 1.8 | 20.7, 20.5, 20.3 |
+
+So a grain in a liquid costs some 5 us a step on one worker, two and a half times a drop.

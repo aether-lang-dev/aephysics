@@ -3586,7 +3586,8 @@ How true it is, by [its test](testing.md):
 - Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
 
-Not in it: two liquids, or a liquid and grains, that meet; cloths and soft solids.
+Not in it: two liquids that meet; cloths and soft solids. Grains in it are stepped with it:
+see [below](#grains-in-a-liquid).
 
 A drop costs about three times what a grain does
 ([times](../bench/RESULTS.md#a-liquids-pressure-on-a-grid-2026-12-29-553)). One that
@@ -3623,6 +3624,31 @@ rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200
 - It costs a quarter to two fifths more a step ([times](../bench/RESULTS.md#surface-tension-2026-12-29-552)).
 
 ![A crate a third of the way into the side of a free ball of water, at the start, after 1 s and after 2.5 s: above, where only the water is pulled, it is thrown out; below, as it is now, it is pushed out to its face and held there](images/cling.webp)
+
+#### Grains in a liquid
+
+Gravel dropped in water sinks, the water rises by what it takes up, and what is lighter
+comes up. Step the two by one call, and neither by itself:
+
+```aether
+grains.step_both_in(world, water, gravel, 1.0 / 60.0, 4)        // before the world's step, as step_in
+grains.step_both(water, gravel, gravity, 1.0 / 60.0, 4, crew)   // or with no world, as step
+```
+
+Each grain takes part in the liquid's pressure with its own volume and weight, and is held
+back by the liquid as a ball in a flow is, more where others are close. What one gets the
+other loses, to one part in a million, also with `tension`. Everything else is as for the
+two by themselves: ids, planes, bodies, saving (each its own state).
+
+- A grain of 2 cm radius and 2,500 kg/m3 sinks at 1.26 m/s; by the book it is 1.34. One as
+  wide as a drop sinks at 1.76, not 2.11.
+- They sleep together or not at all, and all of each: no part of a large bed sleeps while
+  another moves.
+- Light grains as small as a drop float up to half a cell of the grid too deep (7 cm for
+  drops of 10) and do not come to rest
+  ([#574](https://github.com/aether-lang-dev/aephysics/issues/574)).
+- 1,000 grains in 10,000 drops cost a quarter more than the drops alone, 10,000 some three
+  and a half times as much ([times](../bench/RESULTS.md#grains-in-a-liquid-2026-12-29-552)).
 
 #### A liquid's surface
 
