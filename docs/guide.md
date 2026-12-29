@@ -3594,6 +3594,8 @@ How true it is, by [its test](testing.md):
 - Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
 
+![Crates of 200, 600 and 1500 kg/m3 on the floor of a tank of water, at the start, after half a second and after 5 s: above, as it was, all three stay there; below, as it is now, the two lighter than water have come up and float](images/rise.webp)
+
 Not in it: two liquids that meet; cloths and soft solids. Grains in it are stepped with it:
 see [below](#grains-in-a-liquid).
 
