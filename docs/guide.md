@@ -55,6 +55,7 @@ used as `dynamics.`. Most programs need four or five of these:
 | `aephysics.soft` | soft solids: cushions, foam blocks, anything of cube cells |
 | `aephysics.grains` | gravel, sand, shingle: thousands of small balls that heap; and liquids, that flow and float things |
 | `aephysics.surface` | a liquid's surface, as a mesh to draw |
+| `aephysics.volume` | how much of space a shape takes up, by cells or as points; a liquid's pressure uses it |
 | `aephysics.hull` | convex hulls: boxes, cylinders, cones, rocks, and hulls of any points |
 | `aephysics.manifold` | the `Sphere` and `Capsule` values shapes are made from (`manifold.sphere`, `manifold.capsule`) |
 | `aephysics.ellipsoid`, `aephysics.rounded_box` | the `Ellipsoid` and `RoundedBox` values those shapes are made from (`ellipsoid.ellipsoid`, `rounded_box.rounded_box`) |
@@ -3564,25 +3565,29 @@ the first step on. Ids, planes, sleep and saving are as for grains. What differs
 
 How true it is, by [its test](testing.md):
 
-- 60 layers deep it is as dense at the bottom as at the top within 3%, and still.
+- 60 layers deep it is as dense at the bottom as at the top within 3%, and sleeps
+  some 6 s after it was poured.
 - Bodies float as deep as Archimedes says, to half a drop, and sleep there. So a
   body should be five drops wide or more, and a gap it is to flow through four.
-- Let go a metre under, a crate of 600 kg/m3 comes up in 2 s and one of 1200 goes
-  down. One within a fifth of the liquid's density may stay where it is: under
-  pressure the drops still bear a little, as no real liquid does (#553). For the
-  same reason it holds back what is slow too much: a 0.6 m cube is towed with 6
-  times water's drag at 1 m/s, 3 times at 2 m/s.
-- A dam's front runs out 7% faster than in Martin and Moyce's experiment, whose
-  floor had friction.
+- What is under is held up by the weight of what it displaces, to 1%, whatever its
+  shape and however it is turned. Let go a metre under, a crate or a ball of
+  900 kg/m3 comes up and one of 1100 goes down.
+- What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
+  about twice water's 190 N, and at a quarter of that by 96 N, not 12
+  ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
+- A dam's front takes 1.57 to Martin and Moyce's 1.60 from 1.44 to 3.67 widths, and
+  one of 2.16 m sinks as fast in drops of 3.6 cm as in drops of 12.
+- A wall holds one side from the other if it is half a drop thick.
 - What it gives to a body it loses itself, to one part in a million.
+- Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
+  0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
 
 Not in it: surface tension, so a splash falls apart into drops; two liquids, or a
 liquid and grains, that meet; cloths and soft solids.
 
 A drop costs about three times what a grain does
-([times](../bench/RESULTS.md#liquids-2026-12-24-551)), as each has some 34 others
-about it to a grain's 6. One that has been stirred takes 10 to 50 s to fall
-asleep.
+([times](../bench/RESULTS.md#a-liquids-pressure-on-a-grid-2026-12-29-553)). One that
+has been stirred takes 6 to 8 s to fall asleep.
 
 #### A liquid's surface
 

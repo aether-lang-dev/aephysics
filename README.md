@@ -219,9 +219,9 @@ What each test holds the engine to is listed in [testing.md](docs/testing.md).
 - Results are the same across machines, not across versions of the engine. A change
   that alters them says so and renews the golden trace.
 - A liquid has no surface tension, and does not mix with grains
-  ([#552](https://github.com/aether-lang-dev/aephysics/issues/552)). It slows what
-  moves through it too much
-  ([#553](https://github.com/aether-lang-dev/aephysics/issues/553)).
+  ([#552](https://github.com/aether-lang-dev/aephysics/issues/552)). What
+  moves through it slowly is held back too much
+  ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
 - Contacts are soft, as Box3D's are: the lowest boxes of a deep pile sink about 2 mm
   in, unless you ask for stiffer contacts and more sub-steps.
 - Aether is a young language, and one of its releases is supported at a time: the

@@ -5763,3 +5763,30 @@ let go, the mesh's cell a drop's radius. An i7-13700K; ms a build, the median of
 
 On 8 workers that is about what a step of the same liquid costs. The sum is worked out
 in the midst of the liquid too, where no surface is.
+
+## A liquid's pressure on a grid (2026-12-29, #553)
+
+bench/liquid.ae as above, by the sum over each drop's neighbours (before) and by the
+points of a grid (now), in turn, 3 runs of each; ms a step, the median and range. An
+i7-13700K with other work on it:
+
+| drops | | workers | before | now |
+|---|---|---|---|---|
+| 10,164 | dam | 1 | 32.6 (26.7 to 36.4) | 25.4 (23.5 to 25.5) |
+| | | 2 | 16.8 (16.1 to 16.9) | 14.4 (13.4 to 15.4) |
+| | | 4 | 9.5 (9.0 to 10.4) | 8.8 (7.9 to 8.9) |
+| | | 8 | 6.4 (6.4 to 6.8) | 7.1 (6.8 to 7.1) |
+| | at rest | 1 | 24.9 (22.3 to 25.5) | 19.2 (16.5 to 20.2) |
+| | | 2 | 12.2 (10.8 to 13.7) | 10.0 (9.8 to 10.0) |
+| | | 4 | 7.1 (7.0 to 7.5) | 6.6 (5.9 to 6.7) |
+| | | 8 | 4.9 (4.7 to 4.9) | 5.2 (5.0 to 5.2) |
+| 40,656 | dam | 8 | 34.7 (34.1 to 36.9) | 26.4 (26.3 to 28.1) |
+| | at rest | 8 | 25.8 (23.1 to 25.9) | 17.6 (17.5 to 20.3) |
+| 10,164 and two crates | | 1 | 36.5 (34.9 to 39.9) | 27.5 (23.1 to 30.6) |
+| | | 8 | 7.6 (7.4 to 7.7) | 8.3 (7.4 to 9.4) |
+
+It has less to do, and goes through more memory: a drop's 27 shares of 20 bytes, three
+times a sub-step. That is what keeps 8 workers from more. Tried and left out: the points
+in eighths of a block, with eight times as many pieces to share out, was no faster on 8
+and slower on one; and a second pass that takes back the speed of putting right cost a
+tenth on 8 workers, and changed nothing the test measures for the better.
