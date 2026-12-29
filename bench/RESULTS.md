@@ -5827,3 +5827,11 @@ programs run in turn; on eight 6.76, 6.77 and 6.82, then 6.67, 6.94 and 6.94.
 Nor does it that a liquid holds on to what it touches (#569): with a surface that pulls a
 step took 1.31, 1.31 and 1.33 times as long as without on one worker before, 1.31, 1.32
 and 1.33 after.
+
+The slope and the stress spread three times and not twice (#567), the two programs run in
+turn; how many times as long as without a surface that pulls:
+
+| workers | twice | three times |
+|---|---|---|
+| 1 | 1.31, 1.32, 1.30 | 1.41, 1.40, 1.39 |
+| 8 | 1.19, 1.20, 1.21 | 1.25, 1.24, 1.26 |
