@@ -3614,10 +3614,13 @@ rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200
   0.1 m/s at 500 N/m and 10 cm
   ([#567](https://github.com/aether-lang-dev/aephysics/issues/567)).
 - A free drop swings as fast as Rayleigh says, to 10%, and the swing dies away in a few.
-- It meets walls at a right angle, neither drawn up them nor held off.
-- A body that moves does not feel it, and is to it as air is
-  ([#566](https://github.com/aether-lang-dev/aephysics/issues/566)).
+- It meets walls and bodies at a right angle, neither drawn up them nor held off.
+- A body in it is pulled as much as the liquid, the other way, so the two keep their
+  momentum. What touches it by a face is not sucked on to it, and may come loose slowly
+  ([#569](https://github.com/aether-lang-dev/aephysics/issues/569)).
 - It costs a quarter more a step ([times](../bench/RESULTS.md#surface-tension-2026-12-29-552)).
+
+![A crate a third of the way into the side of a free ball of water, at the start, after 1 s and after 2.5 s: above, where only the water is pulled, it is thrown out; below, where both are, it is pushed out to its face and is still at the ball](images/cling.webp)
 
 #### A liquid's surface
 

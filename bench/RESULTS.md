@@ -5819,3 +5819,7 @@ on it:
 |---|---|---|
 | 1 | 28.1, 26.3, 25.3 | 35.5, 33.5, 32.3 |
 | 8 | 7.8, 7.5, 7.3 | 9.6, 9.0, 8.6 |
+
+That moving bodies are pulled too (#566) costs nothing that shows here, where there is
+none: 31.7, 32.0 and 32.3 ms on one worker before, 30.8, 32.4 and 32.8 after, the two
+programs run in turn; on eight 6.76, 6.77 and 6.82, then 6.67, 6.94 and 6.94.
