@@ -3559,6 +3559,7 @@ the first step on. Ids, planes, sleep and saving are as for grains. What differs
 | `radius` | 0.05 | m, half of how far apart they lie; a drop is a cube of its share, not a ball |
 | `density` | 1000 | kg/m3, of the liquid |
 | `viscosity` | 0.002 | m2/s. Water's is 0.000001, which drops of centimetres cannot show; this much calms them. 0.01 is honey, 0.1 creeps |
+| `tension` | 0 | N/m, of its surface: see [below](#surface-tension) |
 | `sleep` | 0.05 | m/s |
 
 `friction` and `rolling` do nothing in one: it slides along walls.
@@ -3585,12 +3586,38 @@ How true it is, by [its test](testing.md):
 - Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
 
-Not in it: surface tension, so a splash falls apart into drops; two liquids, or a
-liquid and grains, that meet; cloths and soft solids.
+Not in it: two liquids, or a liquid and grains, that meet; cloths and soft solids.
 
 A drop costs about three times what a grain does
 ([times](../bench/RESULTS.md#a-liquids-pressure-on-a-grid-2026-12-29-553)). One that
 has been stirred takes 6 to 8 s to fall asleep.
+
+#### Surface tension
+
+With `tension` a liquid's surface pulls itself together: a blob in the air goes round and
+stays in one piece. It does not hold a hard splash: where a ball of 1 m falls into a pool
+at 6 m/s, as many drops fly alone at 300 N/m as with none.
+
+```aether
+def = grains.liquid_def()
+def.tension = 200.0        // N/m, for drops 10 cm apart
+```
+
+![Two cubes of water in no gravity, at the start, after 0.4 s and after 2 s: the one without surface tension stays a cube, the one with 500 N/m becomes a ball](images/tension.webp)
+
+How much it shows goes by the size of the drops. Water's is 0.07 N/m, which rounds what is
+under some 3 mm, so drops of 10 cm need far more to look like water close up. A surface
+rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200 N/m.
+
+- Up to `3 * density * gravity * d * d`, with `d` how far apart the drops lie, a pool
+  still comes to rest: 300 N/m at 10 cm, 3 at 1 cm. Above that its top goes on moving, by
+  0.1 m/s at 500 N/m and 10 cm
+  ([#567](https://github.com/aether-lang-dev/aephysics/issues/567)).
+- A free drop swings as fast as Rayleigh says, to 10%, and the swing dies away in a few.
+- It meets walls at a right angle, neither drawn up them nor held off.
+- A body that moves does not feel it, and is to it as air is
+  ([#566](https://github.com/aether-lang-dev/aephysics/issues/566)).
+- It costs a quarter more a step ([times](../bench/RESULTS.md#surface-tension-2026-12-29-552)).
 
 #### A liquid's surface
 
