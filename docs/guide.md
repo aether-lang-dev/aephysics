@@ -3609,9 +3609,9 @@ How much it shows goes by the size of the drops. Water's is 0.07 N/m, which roun
 under some 3 mm, so drops of 10 cm need far more to look like water close up. A surface
 rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200 N/m.
 
-- Up to `3 * density * gravity * d * d`, with `d` how far apart the drops lie, a pool
-  still comes to rest: 300 N/m at 10 cm, 3 at 1 cm. Above that its top goes on moving, by
-  0.1 m/s at 500 N/m and 10 cm
+- Up to `4 * density * gravity * d * d`, with `d` how far apart the drops lie, a pool
+  still comes to rest: 400 N/m at 10 cm, 4 at 1 cm; with crates in it up to 350. Above
+  that it goes on moving, by 0.02 m/s at 500 N/m and 10 cm and 0.14 at 700
   ([#567](https://github.com/aether-lang-dev/aephysics/issues/567)).
 - A free drop swings as fast as Rayleigh says, to 10%, and the swing dies away in a few.
 - It meets walls and bodies at a right angle, neither drawn up them nor held off.
@@ -3620,7 +3620,7 @@ rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200
 - It holds on to what it touches: a crate of 0.4 m and 32 kg at a drop with 250 N/m stays
   when pulled off at 0.8 m/s and comes away at 1.2. It does not hang from a ceiling
   ([#571](https://github.com/aether-lang-dev/aephysics/issues/571)).
-- It costs a quarter more a step ([times](../bench/RESULTS.md#surface-tension-2026-12-29-552)).
+- It costs a quarter to two fifths more a step ([times](../bench/RESULTS.md#surface-tension-2026-12-29-552)).
 
 ![A crate a third of the way into the side of a free ball of water, at the start, after 1 s and after 2.5 s: above, where only the water is pulled, it is thrown out; below, as it is now, it is pushed out to its face and held there](images/cling.webp)
 
