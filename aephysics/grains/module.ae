@@ -97,6 +97,8 @@ struct Mate {
     asleep: bool            // until its load changes
     bore_push: Vec3         // the force and torque it fell asleep under
     bore_turn: Vec3
+    film_push: Vec3         // N and N m, what a liquid gives it from under it (`seep`), of late
+    film_turn: Vec3
     reach: float            // its farthest point from its centre
     stirs: bool             // it is awake and not static
 }
@@ -1627,6 +1629,8 @@ struct Lever {
     spin: Vec3              // the turn it gets by that
     ease: float             // how easily it goes, by a drop's own ease
     copy: int               // the copy of the body that this one pushes
+    size: float             // how much of its cell the body takes
+    film: Vec3              // the way to what it lies on where a film goes under it, or 0
 }
 
 // What a piece of a body has of a point, before it is added up.
@@ -2294,7 +2298,10 @@ settle_range(start: int, end: int, worker: int, context: ptr) {
             p.over = p.solid - 1.0 + held
             if held > 0.0 { lanes.store4(g.masses, mass + 4, lanes.splat4(1.0 / held) * lanes.load4(g.masses, mass + 4)) }
             find_borne(g, k)
-        } else { p.push = 0.0 }
+        } else {
+            p.push = 0.0
+            p.over = p.solid - 1.0
+        }
         k = k + 1
     }
 }
@@ -2798,7 +2805,6 @@ const PIECE = 256
 loan_range(start: int, end: int, worker: int, context: ptr) {
     g = context as *Grains
     mates = g.mates as Mate[]
-    points = g.board.points as Point[]
     edge = g.edge
     cell = 1.0 / (edge * edge * edge)
     ids_block = basics.alloc(4 * 27)
@@ -2865,8 +2871,6 @@ loan_range(start: int, end: int, worker: int, context: ptr) {
                 patch = ids[((py >> 2) * 3 + (pz >> 2)) * 3 + (px >> 2)]
                 if patch < 0 { continue }
                 at = ((py & 3) * 4 + (pz & 3)) * 4 + (px & 3)
-                p = &points[64 * patch + at]
-                if p.end == p.first { continue }
                 l = loan_on(lent, known, patch, at)
                 way = math.vec3(each * dx * wy * wz, each * wx * dy * wz, each * wx * wy * dz)
                 l.push = math.add(l.push, way)
@@ -2963,6 +2967,284 @@ ease_range(start: int, end: int, worker: int, context: ptr) {
     }
 }
 
+// --- under a body that lies on something
+//
+// A body feels only points with drops (`is_dry`), and none goes where a body lies on the floor or
+// on another: with nothing from below, what stands over it held the lightest crate down. But
+// it is no seal: water goes under it, as a film. So the pressure of the liquid about it goes
+// on there, from point to point, more by the depth as in what stands still; and what it gives
+// the body the floor takes. By the last sub-step's pressure, before this one's is solved.
+
+struct Seam {
+    point: int
+    sum: float              // of what comes from those before it
+    many: int
+    push: float
+    done: bool
+    up: int                 // the point's own
+}
+
+struct Film {
+    push: Vec3
+    turn: Vec3
+    some: bool
+    there: bool             // the mean has come to at least half of what there is now
+}
+
+// The pressure of a liquid jumps to and fro from step to step, by half of what it is about a
+// body on the floor. A film is too narrow for that to go in: the body feels the mean of about
+// this long, in s. Without it one half as heavy again as water hopped up onto a drop.
+const SEEPS = 0.3
+
+// As full as this of what stands still and bodies, a point has no gap that a drop goes in.
+const SHUT = 0.45
+const STANDS = 0.02         // and of what stands still, to be by it
+
+const THIN = 0.08
+
+// Whether so little of a point is drops that the film is what counts there: what a drop at
+// the side of a body has of it says nothing of the depth.
+is_narrow(g: *Grains, k: int) -> bool { return is_dry(g, &(g.board.points as Point[])[k]) || (g.masses as f32[])[8 * k + 3] as float < THIN }
+
+// Whether a point has no drop, or hardly one.
+is_dry(g: *Grains, p: *Point) -> bool { return p.end == p.first || (p.up == p.end - p.first && p.hard <= g.least) }
+
+// The point so many cells from one, or -1.
+point_by(g: *Grains, k: int, dx: int, dy: int, dz: int) -> int {
+    x = (k & 3) + dx
+    z = (k >> 2 & 3) + dz
+    y = (k >> 4 & 3) + dy
+    if x >= 0 && x < 4 && y >= 0 && y < 4 && z >= 0 && z < 4 { return (k & ~63) + (y * 4 + z) * 4 + x }
+    p = &(g.board.patches as Patch[])[k / 64]
+    n = patch_at(&g.board, p.x + (x >> 2), p.y + (y >> 2), p.z + (z >> 2))
+    if n < 0 { return 0 - 1 }
+    return 64 * n + ((y & 3) * 4 + (z & 3)) * 4 + (x & 3)
+}
+
+// The point next to one, by the way: 0 to 5, x y z down and up; or -1.
+next_point(g: *Grains, k: int, way: int) -> int {
+    by = 2 * (way % 2) - 1
+    return if way / 2 == 0 { point_by(g, k, by, 0, 0) } else if way / 2 == 1 { point_by(g, k, 0, by, 0) } else { point_by(g, k, 0, 0, by) }
+}
+
+// Whether a point with no drop is between a body and what it lies on, or a point from it, and
+// not by the air.
+is_seam(g: *Grains, k: int) -> bool {
+    points = g.board.points as Point[]
+    p = &points[k]
+    if (p.over as float) < SHUT - 1.0 { return false }
+    // (Where nothing stands, nothing would take what the bodies are given.)
+    patches = g.board.patches as Patch[]
+    if patches[patches[k / 64].group].walled == false { return false }
+    mate = (g.levers as Lever[])[p.lever].mate
+    lies = p.solid as float > STANDS || (g.levers as Lever[])[p.lever].next >= 0
+    way = 0
+    while way < 6 {
+        n = next_point(g, k, way)
+        way = way + 1
+        if n < 0 { continue }
+        q = &points[n]
+        if is_dry(g, q) == false { continue }
+        if (q.over as float) < SHUT - 1.0 { return false }
+        if q.solid as float > STANDS || (q.lever >= 0 && ((g.levers as Lever[])[q.lever].mate != mate || (g.levers as Lever[])[q.lever].next >= 0)) { lies = true }
+    }
+    return lies
+}
+
+// How much of a point's cell the bodies in it take.
+body_part(g: *Grains, k: int) -> float {
+    levers = g.levers as Lever[]
+    sum = 0.0
+    n = (g.board.points as Point[])[k].lever
+    while n >= 0 {
+        sum = sum + levers[n].size
+        n = levers[n].next
+    }
+    return sum
+}
+
+// The film fills what gap there is, too thin for a drop, and what opens as the body comes
+// up: so neither is room for the points beside it. Else they lost their pressure as soon as
+// it came up by a millimetre. But a film
+// takes its time to get there (`Film.there`): with one at once a block of 45 t that fell in
+// at 10 m/s flung the last drops out from under it at 50 m/s, not 40.
+fill_gaps(g: *Grains, seams: Seam[], count: int, films: Film[]) {
+    points = g.board.points as Point[]
+    levers = g.levers as Lever[]
+    n = 0
+    while n < count {
+        at = seams[n].point
+        n = n + 1
+        there = true
+        m = points[at].lever
+        while m >= 0 {
+            there = there && films[levers[m].mate].there
+            m = levers[m].next
+        }
+        if there == false { continue }
+        lack = 0.0 - points[at].over as float
+        size = body_part(g, at)
+        c = 0
+        while c < 27 {
+            k = point_by(g, at, c % 3 - 1, c / 9 - 1, c / 3 % 3 - 1)
+            c = c + 1
+            if k < 0 { continue }
+            q = &points[k]
+            if q.up < 0 || is_dry(g, q) { continue }
+            // (As much of it as the body has there of what it has in the seam.)
+            if lack > 0.0 && q.over < 0.0 { q.over = math.min_f32(q.over + (lack * math.min_float(body_part(g, k) / size, 1.0)) as f32, 0.0) }
+            // (A body fills the seam the more the nearer it comes to what it lies on.)
+            m = q.lever
+            while m >= 0 {
+                o = points[at].lever
+                while o >= 0 {
+                    if levers[o].mate == levers[m].mate { levers[m].film = math.add(levers[m].film, levers[o].push) }
+                    o = levers[o].next
+                }
+                m = levers[m].next
+            }
+        }
+    }
+    n = 0
+    while n < g.lever_count {
+        levers[n].film = math.normalize(levers[n].film)
+        n = n + 1
+    }
+}
+
+seep(g: *Grains) {
+    points = g.board.points as Point[]
+    levers = g.levers as Lever[]
+    dry = 0
+    n = 0
+    while n < g.lever_count {
+        if is_narrow(g, levers[n].point) { dry = dry + 1 }
+        n = n + 1
+    }
+    if dry == 0 {
+        n = 0
+        while n < g.mate_count {
+            (g.mates as Mate[])[n].film_push = math.vec3_zero()
+            (g.mates as Mate[])[n].film_turn = math.vec3_zero()
+            n = n + 1
+        }
+        return
+    }
+    block = basics.alloc(dry * sizeof(Seam))
+    seams = block as Seam[]
+    count = 0
+    n = 0
+    while n < g.lever_count {
+        k = levers[n].point
+        // (By its first, once.)
+        if points[k].lever == n && is_narrow(g, k) && is_seam(g, k) {
+            seams[count] = Seam { point: k, up: points[k].up }
+            count = count + 1
+        }
+        n = n + 1
+    }
+    // (`up` says which each is till the end, below 0.)
+    n = 0
+    while n < count {
+        points[seams[n].point].up = 0 - 1 - n
+        n = n + 1
+    }
+    // How much more there is a cell on, by the way.
+    deeper = GRID * GRID * GRID * g.h * g.edge
+    more = math.mul_sv(deeper, g.gravity)
+    went = 1
+    first = true
+    while went > 0 {
+        went = 0
+        n = 0
+        while n < count {
+            one = &seams[n]
+            n = n + 1
+            if one.done { continue }
+            way = 0
+            while way < 6 {
+                k = next_point(g, one.point, way)
+                // From there to here is the other way.
+                by = 1.0 - 2.0 * ((way % 2) as float)
+                step = by * (if way / 2 == 0 { more.x } else if way / 2 == 1 { more.y } else { more.z })
+                way = way + 1
+                if k < 0 { continue }
+                q = &points[k]
+                if first && q.up >= 0 && is_dry(g, q) == false {
+                    one.sum = one.sum + q.push as float + step
+                    one.many = one.many + 1
+                } else if first == false && q.up < 0 && seams[0 - 1 - q.up].done {
+                    one.sum = one.sum + seams[0 - 1 - q.up].push + step
+                    one.many = one.many + 1
+                }
+            }
+        }
+        n = 0
+        while n < count {
+            one = &seams[n]
+            if one.done == false && one.many > 0 {
+                one.push = one.sum / (one.many as float)
+                one.done = true
+                went = went + 1
+            }
+            n = n + 1
+        }
+        if first && went == 0 { break }
+        first = false
+    }
+    films_block = basics.alloc(g.mate_count * sizeof(Film))
+    films = films_block as Film[]
+    n = 0
+    while n < count {
+        gives = g.weight / g.h * math.max_float(seams[n].push, 0.0)
+        m = points[seams[n].point].lever
+        while m >= 0 {
+            l = &levers[m]
+            f = &films[l.mate]
+            f.some = true
+            f.push = math.mul_sub(f.push, gives, l.push)
+            f.turn = math.mul_sub(f.turn, gives, l.turn)
+            m = l.next
+        }
+        n = n + 1
+    }
+    mates = g.mates as Mate[]
+    late = math.min_float(g.h / SEEPS, 1.0)
+    n = 0
+    while n < g.mate_count {
+        b = &mates[n]
+        f = &films[n]
+        n = n + 1
+        if f.some == false {
+            b.film_push = math.vec3_zero()
+            b.film_turn = math.vec3_zero()
+            continue
+        }
+        b.film_push = math.lerp(b.film_push, f.push, late)
+        b.film_turn = math.lerp(b.film_turn, f.turn, late)
+        f.there = b.inv_mass == 0.0 || 2.0 * math.length(b.film_push) >= math.length(f.push)
+        b.pushed = math.mul_add(b.pushed, g.h, b.film_push)
+        b.turned = math.mul_add(b.turned, g.h, b.film_turn)
+        b.v = math.mul_add(b.v, g.h * b.inv_mass, b.film_push)
+        b.w = math.mul_add(b.w, g.h, math.mul_mv(b.inv_inertia, b.film_turn))
+    }
+    fill_gaps(g, seams, count, films)
+    basics.free_bytes(films_block, g.mate_count * sizeof(Film))
+    n = 0
+    while n < count {
+        points[seams[n].point].up = seams[n].up
+        points[seams[n].point].lever = 0 - 1
+        n = n + 1
+    }
+    basics.free_bytes(block, dry * sizeof(Seam))
+    n = 0
+    while n < g.lever_count {
+        p = &points[levers[n].point]
+        if is_dry(g, p) { p.lever = 0 - 1 }
+        n = n + 1
+    }
+}
+
 // What the bodies that move have of the points that have drops, and who solves for it.
 find_levers(g: *Grains) {
     g.lever_count = 0
@@ -3010,6 +3292,7 @@ find_levers(g: *Grains) {
             l = lever_on(g, loans[i].point, nears[lent.near].mate)
             l.push = math.add(l.push, loans[i].push)
             l.turn = math.add(l.turn, loans[i].turn)
+            l.size = l.size + loans[i].size
             points[l.point].over = points[l.point].over + loans[i].size
             i = i + 1
         }
@@ -3018,6 +3301,7 @@ find_levers(g: *Grains) {
     }
     basics.free_bytes(g.lent, pieces * sizeof(Loans))
     g.lent = null
+    seep(g)
     counts_block = basics.alloc(4 * g.mate_count)
     counts = counts_block as int[]
     turns = g.patch_turns as int[]
@@ -3032,8 +3316,6 @@ find_levers(g: *Grains) {
                 some = false
                 while k < 64 * turns[n] + 64 {
                     p = &points[k]
-                    // (Those that hardly have a drop are none.)
-                    if p.lever >= 0 && p.up == p.end - p.first && p.hard <= g.least { p.lever = 0 - 1 }
                     if p.lever >= 0 {
                         if some == false { add_duty(g, turns[n], g.levered_count) }
                         some = true
@@ -3740,6 +4022,10 @@ press(g: *Grains, p: *Point, k: int) {
             b = &(g.mates as Mate[])[l.mate]
             c = &(g.copies as Copy[])[l.copy]
             goes = goes + (math.dot(l.push, math.add(b.v, c.v)) + math.dot(l.turn, math.add(b.w, c.w))) as f32
+            if l.film.x != 0.0 || l.film.y != 0.0 || l.film.z != 0.0 {
+                // (What opens there the film fills, and what closes it leaves.)
+                goes = goes - (math.dot(l.push, l.film) * math.dot(l.film, math.add(b.v, c.v))) as f32
+            }
             n = l.next
         }
         if g.guests != null { goes = goes + guests_go(g, k) }
@@ -4560,6 +4846,10 @@ mate_of(g: *Grains, body: BodyId, gravity: Vec3, dt: float) -> int {
         p.inv_inertia = dynamics.body_get_world_inverse_rotational_inertia(body)
         old = g.old_mates as Mate[]
         was = mate_in(old, g.old_mate_count, body)
+        if was >= 0 {
+            p.film_push = old[was].film_push
+            p.film_turn = old[was].film_turn
+        }
         if p.asleep {
             if was >= 0 {
                 p.bore_push = old[was].bore_push
@@ -5377,7 +5667,7 @@ advance_both(g: *Grains, bed: *Grains, gravity: Vec3, dt: float, substeps: int, 
 // --- saved and loaded -----------------------------------------------------------------------------
 
 const STATE_MAGIC = 0x4E415247   // "GRAN"
-const STATE_VERSION = 3
+const STATE_VERSION = 4
 
 struct State {
     magic: int
