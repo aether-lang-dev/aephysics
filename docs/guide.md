@@ -3628,7 +3628,11 @@ rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200
 #### Grains in a liquid
 
 Gravel dropped in water sinks, the water rises by what it takes up, and what is lighter
-comes up. Step the two by one call, and neither by itself:
+comes up.
+
+![Stones let go over a tank of water with a crate, as they strike it after 0.6 s, and in a heap under water after 4 s, the crate afloat over them](images/soaked.webp)
+
+Step the two by one call, and neither by itself:
 
 ```aether
 grains.step_both_in(world, water, gravel, 1.0 / 60.0, 4)        // before the world's step, as step_in
