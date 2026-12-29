@@ -5823,3 +5823,7 @@ on it:
 That moving bodies are pulled too (#566) costs nothing that shows here, where there is
 none: 31.7, 32.0 and 32.3 ms on one worker before, 30.8, 32.4 and 32.8 after, the two
 programs run in turn; on eight 6.76, 6.77 and 6.82, then 6.67, 6.94 and 6.94.
+
+Nor does it that a liquid holds on to what it touches (#569): with a surface that pulls a
+step took 1.31, 1.31 and 1.33 times as long as without on one worker before, 1.31, 1.32
+and 1.33 after.
