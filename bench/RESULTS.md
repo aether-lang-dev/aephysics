@@ -5850,3 +5850,7 @@ median of 60 steps, 3 runs. An i7-13700K:
 | 10,000 | 8 | 5.6, 5.5, 5.5 | 1.8, 1.8, 1.8 | 20.7, 20.5, 20.3 |
 
 So a grain in a liquid costs some 5 us a step on one worker, two and a half times a drop.
+
+147 stones of 15 cm radius, each more than a cell of the grid and so laid on 125 points and
+not 27: 24.7 ms with the pool, by 17.3 for it alone, on one worker, and 8.2 by 5.4 on eight
+(medians of 9 runs).

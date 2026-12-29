@@ -3646,6 +3646,8 @@ two by themselves: ids, planes, bodies, saving (each its own state).
 
 - A grain of 2 cm radius and 2,500 kg/m3 sinks at 1.26 m/s; by the book it is 1.34. One as
   wide as a drop sinks at 1.76, not 2.11.
+- Grains may be up to 3.7 drops wide. With wider ones the call does nothing: make those
+  bodies.
 - They sleep together or not at all, and all of each: no part of a large bed sleeps while
   another moves.
 - Light grains as small as a drop float up to half a cell of the grid too deep (7 cm for
