@@ -3650,8 +3650,8 @@ two by themselves: ids, planes, bodies, saving (each its own state).
   bodies.
 - They sleep together or not at all, and all of each: no part of a large bed sleeps while
   another moves.
-- Light grains as small as a drop float up to half a cell of the grid too deep (7 cm for
-  drops of 10) and do not come to rest
+- Light grains as small as a drop can lie on the floor for half a minute before they come
+  up, and afloat most lots of them do not come to rest
   ([#574](https://github.com/aether-lang-dev/aephysics/issues/574)).
 - 1,000 grains in 10,000 drops cost a quarter more than the drops alone, 10,000 some three
   and a half times as much ([times](../bench/RESULTS.md#grains-in-a-liquid-2026-12-29-552)).
