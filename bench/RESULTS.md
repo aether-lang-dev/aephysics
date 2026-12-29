@@ -5790,3 +5790,21 @@ times a sub-step. That is what keeps 8 workers from more. Tried and left out: th
 in eighths of a block, with eight times as many pieces to share out, was no faster on 8
 and slower on one; and a second pass that takes back the speed of putting right cost a
 tenth on 8 workers, and changed nothing the test measures for the better.
+
+## Many bodies in a liquid (2026-12-29, #561)
+
+bench/liquid.ae, `crowd`: crates 0.3 m wide let go over 40,656 drops of 10 cm, steps 30
+to 120 at 4 sub-steps, `grains.step_in`. An i7-13700K with other work on it; ms a step,
+the median and range of 6 runs, those before and after (now) one after the other:
+
+| | workers | before | now |
+|---|---|---|---|
+| 10 crates | 1 | 100.6 (92.7 to 106.9) | 102.9 (91.7 to 133.5) |
+| 100 crates | 8 | 45.7 (42.5 to 51.5) | 33.5 (30.0 to 41.3) |
+| two crates into 10,164 | 8 | 8.7 (8.1 to 9.4) | 8.8 (7.6 to 10.2) |
+
+What bodies have of the grid's points, those points and the drops on the bodies were one
+worker's. With 100 crates on 8 workers that took 15.6 ms of a step and takes 6.5; with 10
+it is some 2 ms, and one crate has too little to share out. A body is in many patches of
+the grid, so each pushes a copy of it with its share of the mass, and the copies are added
+up after each of the eight turns.

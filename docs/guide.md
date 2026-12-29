@@ -3573,12 +3573,15 @@ How true it is, by [its test](testing.md):
   shape and however it is turned. Let go a metre under, a crate or a ball of
   900 kg/m3 comes up and one of 1100 goes down.
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
-  about twice water's 190 N, and at a quarter of that by 96 N, not 12
+  about twice water's 190 N, and at a quarter of that by 98 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
 - A dam's front takes 1.57 to Martin and Moyce's 1.60 from 1.44 to 3.67 widths, and
   one of 2.16 m sinks as fast in drops of 3.6 cm as in drops of 12.
 - A wall holds one side from the other if it is half a drop thick.
 - What it gives to a body it loses itself, to one part in a million.
+- What a heavy body crushes against a floor squirts out beside it, not through it. No
+  drop gets faster in a sub-step by more than 4.8 m/s (at 4 of 1/240 s, 10 cm drops)
+  than it was or than what strikes it.
 - Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
 
