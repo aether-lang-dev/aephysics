@@ -2351,6 +2351,8 @@ pull_in(g: *Grains) {
     run(g, stress_range, g.board.count, 8)
     g.wide = 2
     spread(g)
+    pull_bodies(g)
+    run(g, left_range, g.board.count, 8)
     run(g, pull_range, g.count, 256)
 }
 
@@ -2365,8 +2367,10 @@ spread(g: *Grains) {
     }
 }
 
-// The slope at each point, as if the liquid went on behind what stands still: so the
-// surface meets a wall at a right angle, and a dry one is none.
+// The slope at each point, as if the liquid went on in what is no liquid: so the surface
+// meets a wall or a body at a right angle, and a dry one is none. With `f` what the drops
+// fill and `s` what else does, that is (1 - s) grad f + f grad s. Drops get the first part
+// of the stress along it, by the room there is, and bodies the second: together nothing.
 slope_range(start: int, end: int, worker: int, context: ptr) {
     g = context as *Grains
     points = g.board.points as Point[]
@@ -2383,11 +2387,79 @@ slope_range(start: int, end: int, worker: int, context: ptr) {
         while k < 64 * n + 64 {
             p = &points[k]
             all = lanes.load4(g.masses, (8 * k) as long)
-            room = 1.0 as f32 - math.min_f32(p.solid, 1.0)
-            lanes.store4(g.skins, (8 * k) as long, lanes.splat4(room) * all + lanes.splat4(lanes.lane4(all, 3)) * lanes.f32x4(p.slope.x, p.slope.y, p.slope.z, 0.0))
+            slope = p.slope
+            m = p.lever
+            while m >= 0 {
+                slope = math.addf(slope, narrow((g.levers as Lever[])[m].push))
+                m = (g.levers as Lever[])[m].next
+            }
+            lanes.store4(g.skins, (8 * k) as long, lanes.splat4(room_at(g, k)) * all + lanes.splat4(lanes.lane4(all, 3)) * lanes.f32x4(slope.x, slope.y, slope.z, 0.0))
             k = k + 1
         }
         n = n + 1
+    }
+}
+
+// The middle of its cell.
+point_place(g: *Grains, k: int) -> Vec3 {
+    p = &(g.board.patches as Patch[])[k / 64]
+    return math.mul_sv(g.edge, math.vec3((4 * p.x + (k & 3)) as float + 0.5, (4 * p.y + (k >> 4 & 3)) as float + 0.5, (4 * p.z + (k >> 2 & 3)) as float + 0.5))
+}
+
+// How much of a point's cell is neither what stands still nor a body.
+room_at(g: *Grains, k: int) -> f32 {
+    p = &(g.board.points as Point[])[k]
+    if p.end == p.first { return 1.0 as f32 - math.min_f32(p.solid, 1.0) }
+    // (`over` is what it holds of all of them, less 1.)
+    return math.min_f32(math.max_f32((g.masses as f32[])[8 * k + 3] - p.over, 0.0), 1.0)
+}
+
+// What is left of it for the drops where a body stands that moves, also where there is hardly
+// a drop and so no lever. (By a wall they get all of it: it has nothing to lose, and pools
+// with much of a pull came to rest later.)
+left_range(start: int, end: int, worker: int, context: ptr) {
+    g = context as *Grains
+    points = g.board.points as Point[]
+    k = 64 * start
+    while k < 64 * end {
+        p = &points[k]
+        stands = p.over - p.solid + 1.0 - (g.masses as f32[])[8 * k + 3]
+        if p.end > p.first && stands > 0.000001 {
+            left = lanes.splat4(math.max_f32(1.0 as f32 - stands, 0.0))
+            lanes.store4(g.skins, (8 * k) as long, left * lanes.load4(g.skins, (8 * k) as long))
+            lanes.store4(g.skins, (8 * k + 4) as long, left * lanes.load4(g.skins, (8 * k + 4) as long))
+        }
+        k = k + 1
+    }
+}
+
+// What the bodies that move get of it, in order.
+pull_bodies(g: *Grains) {
+    skins = g.skins as f32[]
+    levered = g.levered as int[]
+    mates = g.mates as Mate[]
+    by = pull_by(g) * g.weight
+    i = 0
+    while i < g.levered_count {
+        k = levered[i]
+        i = i + 1
+        held = by * (g.masses as f32[])[8 * k + 3] as float
+        m = (g.board.points as Point[])[k].lever
+        while m >= 0 {
+            l = &(g.levers as Lever[])[m]
+            m = l.next
+            b = &mates[l.mate]
+            // As the pressure pushes along l.push, the stress pushes along each axis of it.
+            xx = skins[8 * k] as float
+            yy = skins[8 * k + 1] as float
+            zz = skins[8 * k + 2] as float
+            xy = skins[8 * k + 4] as float
+            yz = skins[8 * k + 5] as float
+            zx = skins[8 * k + 6] as float
+            way = math.mul_sv(held, math.vec3(xx * l.push.x + xy * l.push.y + zx * l.push.z, xy * l.push.x + yy * l.push.y + yz * l.push.z, zx * l.push.x + yz * l.push.y + zz * l.push.z))
+            at = math.sub(point_place(g, k), math.add(b.center, b.x))
+            to_mate(b, 1.0, at, math.neg(way), math.vec3_zero())
+        }
     }
 }
 
@@ -2485,13 +2557,18 @@ spread_range(start: int, end: int, worker: int, context: ptr) {
     basics.free_bytes(around, 16 * 216)
 }
 
-// What each drop gets. (Twice, as at the surface the points are half full.)
+// The speed a drop gets by a stress of 1 along the slope of its shares. (Twice, as at the
+// surface the points are half full.)
+pull_by(g: *Grains) -> float {
+    cell = g.edge * g.edge * g.edge
+    return 2.0 * math.min_float(g.tension, STIFFEST * g.density * cell / (g.h * g.h)) * cell * g.h / g.weight
+}
+
+// What each drop gets.
 pull_range(start: int, end: int, worker: int, context: ptr) {
     g = context as *Grains
     grains = g.grains as Grain[]
-    cell = g.edge * g.edge * g.edge
-    pull = math.min_float(g.tension, STIFFEST * g.density * cell / (g.h * g.h))
-    by = lanes.splat4((2.0 * pull * cell * g.h / g.weight / (GRID * GRID * GRID) / g.edge) as f32)
+    by = lanes.splat4((pull_by(g) / (GRID * GRID * GRID) / g.edge) as f32)
     block = basics.alloc(72)
     hat = block as f32[]
     i = start
@@ -3569,10 +3646,10 @@ flow_on(g: *Grains, near: bool) {
     }
     go_patches(g, DO_FILL, 0)
     run(g, settle_range, g.board.count, 16)
-    if g.tension > 0.0 { pull_in(g) }
     if g.viscosity > 0.0 { run(g, viscous_range, g.count, 256) }
-    go_patches(g, DO_EVEN, 0)
     find_levers(g)
+    if g.tension > 0.0 { pull_in(g) }
+    go_patches(g, DO_EVEN, 0)
     run(g, drift_range, g.count, 1024)
     hold(g, 0 - 1)
     hold(g, 0)
