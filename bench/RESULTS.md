@@ -5836,6 +5836,32 @@ turn; how many times as long as without a surface that pulls:
 | 1 | 1.31, 1.32, 1.30 | 1.41, 1.40, 1.39 |
 | 8 | 1.19, 1.20, 1.21 | 1.25, 1.24, 1.26 |
 
+## A liquid behind thin walls (2026-12-30, #598)
+
+A tank of 1.6 x 1.6 m filled 0.8 m deep, kept awake, 300 steps at 1/60 s and 4 sub-steps on
+one worker; ms a step, the median and the least of 13 runs (5 for the finest), old and new in
+turn. Nearly every drop of these is by a wall or the floor. An i7-13700K:
+
+| drops | walls | before | now |
+|---|---|---|---|
+| 8 cm, 4,000 | 1 m | 6.42, 6.16 | 6.38, 6.22 |
+| 8 cm, 4,000 | 10 cm | 6.26, 6.08 | 6.57, 6.46 |
+| 8 cm, 4,000 | 2 cm | 6.74, 6.67 | 6.80, 6.69 |
+| 5 cm, 16,384 | 10 cm | 28.6, 26.9 | 29.9, 27.8 |
+
+So thick walls cost nothing more and thin ones 1 to 6%.
+
+The same tank with drops of 10 cm, once at rest: how high the water stands in the lowest and
+the highest of 16 columns, and in how many of the places 2.5 cm apart no drop is within 11 cm
+(most of a regular grid's are within 8.7):
+
+| walls | before | hollows | now | hollows |
+|---|---|---|---|---|
+| 2 cm | 674 to 720 mm | 244 | 757 to 770 mm | 0 |
+| 10 cm | 685 to 732 mm | 229 | 757 to 770 mm | 0 |
+| 30 cm | 758 to 770 mm | 0 | 758 to 770 mm | 0 |
+| 1 m | 758 to 770 mm | 0 | 758 to 770 mm | 0 |
+
 ## Grains in a liquid (2026-12-29, #552)
 
 bench/liquid.ae, `soaked`: a pool of 10,164 drops 10 cm apart kept awake, grains of 4 cm

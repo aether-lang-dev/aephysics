@@ -176,6 +176,8 @@ struct Grains {
     old_board: Board        // and before the last sort
     least: float            // of a point's `hard`
     solids_known: bool      // what stood still still does
+    thins_lost: bool        // they are in no state that is saved
+    sides_due: bool         // which side of each is dry is to be looked at, once a step
     beside: ptr             // int[27 * beside_room], the patches about each block
     beside_room: int
     patch_turns: ptr        // int[patch_turn_room], the patches by their turn
@@ -1612,6 +1614,7 @@ struct Patch {
     block: int              // of the drops in it, or -1
     known: bool             // how much of its points stands still
     walled: bool            // and that any does
+    thin: bool              // and that some has room on both sides of it
     group: int              // the first of the patches it hangs together with
 }
 
@@ -1639,6 +1642,7 @@ struct Lever {
     ease: float             // how easily it goes, by a drop's own ease
     copy: int               // the copy of the body that this one pushes
     size: float             // how much of its cell the body takes
+    middle: Vec3            // of that, times it
     film: Vec3              // the way to what it lies on where a film goes under it, or 0
 }
 
@@ -1648,6 +1652,7 @@ struct Loan {
     push: Vec3
     turn: Vec3
     size: float
+    middle: Vec3
 }
 
 struct Loans {
@@ -1696,6 +1701,7 @@ struct Hit {
 struct Board {
     patches: ptr            // Patch[room]
     points: ptr             // Point[64 * room]
+    thins: ptr              // ptr[room], what is thin in each, or null
     count: int
     room: int
     table: ptr              // int[table_room], a patch and 1, by its place
@@ -1712,6 +1718,9 @@ struct Bulk {
 }
 
 free_board(b: *Board) {
+    free_thins(b)
+    basics.free_bytes(b.thins, 8 * b.room)
+    b.thins = null
     basics.free_bytes(b.patches, b.room * sizeof(Patch))
     basics.free_bytes(b.points, 64 * b.room * sizeof(Point))
     basics.free_bytes(b.table, 4 * b.table_room)
@@ -1825,11 +1834,13 @@ add_patch(b: *Board, x: int, y: int, z: int) -> int {
         room = math.max_int(64, 2 * b.room)
         b.patches = larger(b.patches, b.room * sizeof(Patch), room * sizeof(Patch))
         b.points = larger(b.points, 64 * b.room * sizeof(Point), 64 * room * sizeof(Point))
+        b.thins = larger(b.thins, 8 * b.room, 8 * room)
         b.room = room
     }
     if 2 * (b.count + 1) > b.table_room { fresh_table(b, math.max_int(256, 2 * b.table_room)) }
     n = b.count
     (b.patches as Patch[])[n] = Patch { x: x, y: y, z: z, block: 0 - 1, group: n }
+    (b.thins as ptr[])[n] = null
     b.count = n + 1
     put_in_table(b, n)
     return n
@@ -1901,6 +1912,9 @@ carry_range(start: int, end: int, worker: int, context: ptr) {
             memcpy(to, g.old_board.points + 64 * was * sizeof(Point), 64 * sizeof(Point))
             p.known = old[was].known && g.solids_known
             p.walled = old[was].walled
+            p.thin = old[was].thin
+            (g.board.thins as ptr[])[n] = (g.old_board.thins as ptr[])[was]
+            (g.old_board.thins as ptr[])[was] = null
         } else { memset(to, 0, 64 * sizeof(Point)) }
         if p.known { p.known = by_moving_surface(g, p) == false }
         n = n + 1
@@ -1940,6 +1954,379 @@ part_in(i: int) -> float {
     return 0.34375
 }
 
+// What is thinner than a point's reach has room on both sides of it. Room behind a tank's
+// wall that no drop is in took the drops before it for too few: they crowded at the wall
+// till they were enough, and left gaps farther in (#598). So where the room about a point
+// falls in two, how much of it is on each side is kept, and which cells are.
+struct Thin {
+    points: ptr             // ThinPoint[64]
+    cells: ptr              // ThinCell[CELLS ^ 3]
+    sides: ptr              // int[64 * SIDE_INTS]: for each cell of a point's reach, on which its first part is, and its second
+}
+
+struct ThinPoint {
+    solid: f32              // what stands still, of its cell, and its slope
+    slope: Vec3f
+    room: f32               // of its cell, on the wider side
+    rise: Vec3f
+    other_room: f32         // and on the other, or 0
+    other_rise: Vec3f
+    dry: f32                // how much of the first counts as taken, 0 to 1
+    other_dry: f32
+    looked: bool
+}
+
+// Where something thin goes through a cell, along which axis: beyond is its second part.
+struct ThinCell {
+    axis: int               // or -1
+    at: f32
+}
+
+const SIDE_INTS = 14
+const REACH = 6             // cells of half the grid that a point reaches over
+const SLIGHT = 0.000001      // room that is none
+
+free_thin(kept: ptr) {
+    if kept == null { return }
+    t = kept as *Thin
+    basics.free_bytes(t.points, 64 * sizeof(ThinPoint))
+    basics.free_bytes(t.cells, CELLS * CELLS * CELLS * sizeof(ThinCell))
+    basics.free_bytes(t.sides, 4 * 64 * SIDE_INTS)
+    basics.free_bytes(kept, sizeof(Thin))
+}
+
+free_thins(b: *Board) {
+    i = 0
+    while i < b.count {
+        free_thin((b.thins as ptr[])[i])
+        (b.thins as ptr[])[i] = null
+        i = i + 1
+    }
+}
+
+axis_step(axis: int) -> int { return if axis == 0 { 1 } else if axis == 1 { CELLS * CELLS } else { CELLS } }
+
+axis_reach(axis: int) -> int { return if axis == 0 { 1 } else if axis == 1 { REACH * REACH } else { REACH } }
+
+// Whether something stands between the middles of a cell and of the next along an axis.
+is_cut(cuts: f32[], axis: int, i: int) -> bool {
+    c = 2 * axis * CELLS * CELLS * CELLS
+    return cuts[c + 2 * i + 1] > 0.5 as f32 || cuts[c + 2 * (i + axis_step(axis))] < 0.5 as f32
+}
+
+// Whether any line through the cells has room, then a wall, and then room again within
+// a point's reach.
+has_thin(fills: f32[], cuts: f32[]) -> bool {
+    axis = 0
+    while axis < 3 {
+        step = axis_step(axis)
+        u = axis_step((axis + 1) % 3)
+        v = axis_step((axis + 2) % 3)
+        k = 0
+        while k < CELLS * CELLS {
+            first = k % CELLS * u + k / CELLS * v
+            k = k + 1
+            // Where the last room ended, and whether anything stood since.
+            ended = 0.0 - 2.0 * REACH
+            stands = false
+            j = 0
+            while j < CELLS {
+                i = first + j * step
+                low = cuts[2 * (axis * CELLS * CELLS * CELLS + i)] as float
+                high = cuts[2 * (axis * CELLS * CELLS * CELLS + i) + 1] as float
+                if high > low {
+                    if low > 0.0 {
+                        if stands && j - ended < REACH { return true }
+                        ended = j + low
+                    }
+                    stands = true
+                    if high < 1.0 {
+                        if j + high - ended < REACH { return true }
+                        ended = j + 1.0
+                        stands = false
+                    }
+                } else if fills[i] <= 0.5 as f32 {
+                    if stands && j - ended < REACH { return true }
+                    ended = j + 1.0
+                    stands = false
+                } else { stands = true }
+                j = j + 1
+            }
+        }
+        axis = axis + 1
+    }
+    return false
+}
+
+// Of the cell beside in a point's reach, or -1.
+side_beside(sides: int[], m: int, axis: int, by: int) -> int {
+    step = axis_reach(axis)
+    at = m / step % REACH + by
+    if at < 0 || at >= REACH { return 0 - 1 }
+    return sides[m + by * step]
+}
+
+find_thin(g: *Grains, n: int, fills: f32[], cuts: f32[]) {
+    thins = g.board.thins as ptr[]
+    free_thin(thins[n])
+    thins[n] = null
+    if has_thin(fills, cuts) == false { return }
+    points = (g.board.points + 64 * n * sizeof(Point)) as Point[]
+    all = CELLS * CELLS * CELLS
+    kept = basics.alloc(sizeof(Thin))
+    t = kept as *Thin
+    t.points = basics.alloc(64 * sizeof(ThinPoint))
+    t.cells = basics.alloc(all * sizeof(ThinCell))
+    t.sides = basics.alloc(4 * 64 * SIDE_INTS)
+    cells = t.cells as ThinCell[]
+    i = 0
+    while i < all {
+        // The axis most square to it cuts the least of it.
+        cells[i] = ThinCell { axis: 0 - 1, at: 0.0 }
+        least = 0.999
+        axis = 0
+        while axis < 3 {
+            low = cuts[2 * (axis * all + i)] as float
+            high = cuts[2 * (axis * all + i) + 1] as float
+            if high > low && high - low < least {
+                least = high - low
+                cells[i].axis = axis
+                cells[i].at = (0.5 * (low + high)) as f32
+            }
+            axis = axis + 1
+        }
+        i = i + 1
+    }
+    sides_block = basics.alloc(4 * REACH * REACH * REACH)
+    sides = sides_block as int[]
+    stack_block = basics.alloc(4 * REACH * REACH * REACH)
+    stack = stack_block as int[]
+    wide_block = basics.alloc(8 * REACH * REACH * REACH)
+    wides = wide_block as float[]
+    any = false
+    k = 0
+    while k < 64 {
+        one = &(t.points as ThinPoint[])[k]
+        one.solid = points[k].solid
+        one.slope = points[k].slope
+        one.other_room = 0.0
+        one.dry = 0.0
+        one.other_dry = 0.0
+        one.looked = false
+        from = ((2 * (k >> 4)) * CELLS + 2 * (k >> 2 & 3)) * CELLS + 2 * (k & 3)
+        // Which cells hang together.
+        m = 0
+        while m < REACH * REACH * REACH {
+            sides[m] = 0 - 1
+            m = m + 1
+        }
+        lots = 0
+        widest = 0
+        m = 0
+        while m < REACH * REACH * REACH {
+            c = from + (m / 36 * CELLS + m / 6 % 6) * CELLS + m % 6
+            if sides[m] >= 0 || fills[c] > 0.5 as f32 {
+                m = m + 1
+                continue
+            }
+            wides[lots] = 0.0
+            sides[m] = lots
+            stack[0] = m
+            high_up = 1
+            while high_up > 0 {
+                high_up = high_up - 1
+                at = stack[high_up]
+                c = from + (at / 36 * CELLS + at / 6 % 6) * CELLS + at % 6
+                wides[lots] = wides[lots] + part_in(at / 36) * part_in(at / 6 % 6) * part_in(at % 6) * (1.0 - (fills[c] as float))
+                way = 0
+                while way < 6 {
+                    axis = way / 2
+                    by = 2 * (way % 2) - 1
+                    way = way + 1
+                    if side_beside(sides, at, axis, by) >= 0 { continue }
+                    spot = at / axis_reach(axis) % REACH + by
+                    if spot < 0 || spot >= REACH { continue }
+                    other = c + by * axis_step(axis)
+                    if fills[other] > 0.5 as f32 || is_cut(cuts, axis, if by < 0 { other } else { c }) { continue }
+                    sides[at + by * axis_reach(axis)] = lots
+                    stack[high_up] = at + by * axis_reach(axis)
+                    high_up = high_up + 1
+                }
+            }
+            if wides[lots] > wides[widest] { widest = lots }
+            lots = lots + 1
+            m = m + 1
+        }
+        // The widest is one side, all others the other.
+        m = 0
+        while m < REACH * REACH * REACH {
+            if sides[m] >= 0 { sides[m] = if sides[m] == widest { 0 } else { 1 } }
+            m = m + 1
+        }
+        // Those mostly taken go with one beside: two rounds, a corner's by its neighbours'.
+        round = 0
+        while round < 2 {
+            round = round + 1
+            m = 0
+            while m < REACH * REACH * REACH {
+                c = from + (m / 36 * CELLS + m / 6 % 6) * CELLS + m % 6
+                way = 0
+                while sides[m] == 0 - 1 && fills[c] < 0.999 as f32 && way < 6 {
+                    axis = way / 2
+                    by = 2 * (way % 2) - 1
+                    way = way + 1
+                    s = side_beside(sides, m, axis, by)
+                    // (Not by one of this round.)
+                    if s < 0 || is_cut(cuts, axis, if by < 0 { c - axis_step(axis) } else { c }) { continue }
+                    sides[m] = 0 - 2 - s
+                }
+                m = m + 1
+            }
+            m = 0
+            while m < REACH * REACH * REACH {
+                if sides[m] < 0 - 1 { sides[m] = 0 - 2 - sides[m] }
+                m = m + 1
+            }
+        }
+        rooms_of(one, sides, lots, from, fills, cuts, cells, (t.sides + 4 * SIDE_INTS * k) as int[], g.edge)
+        if one.other_room > SLIGHT as f32 && one.room > SLIGHT as f32 { any = true } else { one.other_room = 0.0 }
+        k = k + 1
+    }
+    basics.free_bytes(sides_block, 4 * REACH * REACH * REACH)
+    basics.free_bytes(stack_block, 4 * REACH * REACH * REACH)
+    basics.free_bytes(wide_block, 8 * REACH * REACH * REACH)
+    if any {
+        thins[n] = kept
+        (g.board.patches as Patch[])[n].thin = true
+    } else { free_thin(kept) }
+}
+
+// Adds up a point's room by its sides, `sides` those of the cells' middles, and keeps on
+// which each cell's two parts are.
+rooms_of(one: *ThinPoint, sides: int[], lots: int, from: int, fills: f32[], cuts: f32[], cells: ThinCell[], into: int[], edge: float) {
+    room = 0.0
+    rise = math.vec3_zero()
+    other_room = 0.0
+    other_rise = math.vec3_zero()
+    m = 0
+    while m < SIDE_INTS {
+        into[m] = 0
+        m = m + 1
+    }
+    m = 0
+    while m < REACH * REACH * REACH {
+        x = m % 6
+        z = m / 6 % 6
+        y = m / 36
+        c = from + (y * CELLS + z) * CELLS + x
+        own = sides[m]
+        first = own
+        second = own
+        share = 0.5
+        axis = cells[c].axis
+        if axis >= 0 {
+            low = cuts[2 * (axis * CELLS * CELLS * CELLS + c)] as float
+            high = cuts[2 * (axis * CELLS * CELLS * CELLS + c) + 1] as float
+            share = low / math.max_float(low + 1.0 - high, 0.000001)
+            if own < 0 || low <= 0.5 { first = side_beside(sides, m, axis, 0 - 1) }
+            if own < 0 || high >= 0.5 { second = side_beside(sides, m, axis, 1) }
+        }
+        // (What is by none is beyond the wall, at the rim of the reach.)
+        if first < 0 { first = if lots > 0 && axis >= 0 { 1 } else { 0 } }
+        if second < 0 { second = if axis >= 0 { 1 } else { first } }
+        into[m / 16] = into[m / 16] | ((first | (second << 1)) << (2 * (m % 16)))
+        free = 1.0 - (fills[c] as float)
+        w = part_in(x) * part_in(y) * part_in(z)
+        d = math.vec3(slope_in(x) * part_in(y) * part_in(z), part_in(x) * slope_in(y) * part_in(z), part_in(x) * part_in(y) * slope_in(z))
+        by_other = (if first == 1 { share } else { 0.0 }) + (if second == 1 { 1.0 - share } else { 0.0 })
+        room = room + free * (1.0 - by_other) * w
+        rise = math.mul_add(rise, free * (1.0 - by_other), d)
+        other_room = other_room + free * by_other * w
+        other_rise = math.mul_add(other_rise, free * by_other, d)
+        m = m + 1
+    }
+    one.room = room as f32
+    one.rise = narrow(math.mul_sv(1.0 / edge, rise))
+    one.other_room = other_room as f32
+    one.other_rise = narrow(math.mul_sv(1.0 / edge, other_rise))
+}
+
+// On which side of what is thin a place is, `far` from a point in cells of the grid.
+side_at(t: *Thin, k: int, far: Vec3) -> int {
+    u = 2.0 * far.x + 3.0
+    v = 2.0 * far.y + 3.0
+    w = 2.0 * far.z + 3.0
+    a = math.clamp_int(u as int, 0, REACH - 1)
+    b = math.clamp_int(v as int, 0, REACH - 1)
+    c = math.clamp_int(w as int, 0, REACH - 1)
+    m = (b * REACH + c) * REACH + a
+    both = (t.sides as int[])[SIDE_INTS * (k & 63) + (m >> 4)] >> (2 * (m & 15)) & 3
+    // (Mostly the whole cell is on one.)
+    if both == 0 || both == 3 { return both & 1 }
+    one = &(t.cells as ThinCell[])[((2 * (k >> 4 & 3) + b) * CELLS + 2 * (k >> 2 & 3) + c) * CELLS + 2 * (k & 3) + a]
+    past = if one.axis == 0 { u - a } else if one.axis == 1 { v - b } else { w - c }
+    return if past > one.at as float { both >> 1 } else { both & 1 }
+}
+
+// Of a point with room on both sides of what is thin, that of the drier side counts as
+// taken: all of it where the side is dry, none from half as full as the other on.
+//
+// Which side is dry is looked at once a step, or when a point first gets a drop.
+shut_dry(g: *Grains, k: int) {
+    t = (g.board.thins as ptr[])[k / 64] as *Thin
+    one = &(t.points as ThinPoint[])[k & 63]
+    if one.other_room == 0.0 { return }
+    p = &(g.board.points as Point[])[k]
+    p.solid = one.solid
+    p.slope = one.slope
+    if p.end == p.first {
+        one.looked = false
+        one.dry = 0.0
+        one.other_dry = 0.0
+        return
+    }
+    if g.sides_due || one.looked == false { look_dry(g, k, t, one, p) }
+    if one.other_dry > 0.0 {
+        p.solid = p.solid + one.other_dry * one.other_room
+        p.slope = math.addf(p.slope, math.mul_svf(one.other_dry, one.other_rise))
+    } else if one.dry > 0.0 {
+        p.solid = p.solid + one.dry * one.room
+        p.slope = math.addf(p.slope, math.mul_svf(one.dry, one.rise))
+    }
+}
+
+look_dry(g: *Grains, k: int, t: *Thin, one: *ThinPoint, p: *Point) {
+    names = g.names as int[]
+    grains = g.grains as Grain[]
+    at = point_place(g, k)
+    cells = 1.0 / g.edge
+    here = 0.0
+    there = 0.0
+    i = p.first
+    while i < p.end {
+        far = math.mul_sv(cells, math.sub(grains[names[i]].x, at))
+        w = hat_of(far.x) * hat_of(far.y) * hat_of(far.z)
+        if side_at(t, k, far) == 0 { here = here + w } else { there = there + w }
+        i = i + 1
+    }
+    here = here / one.room
+    there = there / one.other_room
+    one.looked = true
+    one.dry = 0.0
+    one.other_dry = 0.0
+    if here > there { one.other_dry = math.max_float(1.0 - 2.0 * there / here, 0.0) as f32 } else if there > here { one.dry = math.max_float(1.0 - 2.0 * here / there, 0.0) as f32 }
+}
+
+// How much of a point a body has to do with, by a piece of it at a place: nothing of one
+// whose liquid is on the other side of a wall.
+open_to(g: *Grains, k: int, x: Vec3) -> float {
+    if (g.board.patches as Patch[])[k / 64].thin == false { return 1.0 }
+    t = (g.board.thins as ptr[])[k / 64] as *Thin
+    one = &(t.points as ThinPoint[])[k & 63]
+    if one.other_room == 0.0 || (one.dry == 0.0 && one.other_dry == 0.0) { return 1.0 }
+    return 1.0 - (if side_at(t, k, math.mul_sv(1.0 / g.edge, math.sub(x, point_place(g, k)))) == 0 { one.dry } else { one.other_dry }) as float
+}
+
 solid_range(start: int, end: int, worker: int, context: ptr) {
     g = context as *Grains
     planes = g.planes as Plane[]
@@ -1947,6 +2334,8 @@ solid_range(start: int, end: int, worker: int, context: ptr) {
     all = CELLS * CELLS * CELLS
     block = basics.alloc(8 * all)
     fills = block as f32[]
+    cuts_block = basics.alloc(24 * all)
+    cuts = cuts_block as f32[]
     half = 0.5 * g.edge
     n = start
     while n < end {
@@ -1956,6 +2345,8 @@ solid_range(start: int, end: int, worker: int, context: ptr) {
         if p.known { continue }
         p.known = true
         p.walled = false
+        p.thin = false
+        cut = false
         box = patch_box(g, p, 0.0)
         center = math.aabb_center(box)
         some = false
@@ -1964,8 +2355,15 @@ solid_range(start: int, end: int, worker: int, context: ptr) {
         while i < g.near_count {
             if nears[i].fills && math.aabb_overlaps(nears[i].box, patch_box(g, p, 2.0 * g.edge)) {
                 some = true
+                i6 = 0
+                while cut == false && i6 < 6 * all {
+                    cuts[i6] = 2.0
+                    cuts[i6 + 1] = 0.0 - 1.0
+                    i6 = i6 + 2
+                }
+                cut = true
                 s = dynamics.get_shape_full_id(dynamics.world_at(nears[i].id.world0), nears[i].id)
-                volume.add_shape(&s.geometry, dynamics.body_get_transform(dynamics.shape_get_body(nears[i].id)), box.lower, half, CELLS, block)
+                volume.add_shape_cuts(&s.geometry, dynamics.body_get_transform(dynamics.shape_get_body(nears[i].id)), box.lower, half, CELLS, block, cuts_block)
             }
             i = i + 1
         }
@@ -2004,8 +2402,10 @@ solid_range(start: int, end: int, worker: int, context: ptr) {
             if sum > 0.0 { p.walled = true }
             k = k + 1
         }
+        if cut { find_thin(g, n - 1, fills, cuts) }
     }
     basics.free_bytes(block, 8 * all)
+    basics.free_bytes(cuts_block, 24 * all)
 }
 
 root_of(patches: Patch[], n: int) -> int {
@@ -2077,6 +2477,7 @@ lay_patches(g: *Grains) {
     g.board = g.old_board
     g.old_board = held
     b = &g.board
+    free_thins(b)
     b.count = 0
     fresh_table(b, math.max_int(256, b.table_room))
     if g.beside_room < g.block_count {
@@ -2359,10 +2760,12 @@ settle_range(start: int, end: int, worker: int, context: ptr) {
         if p.end > p.first {
             mass = (8 * k) as long
             held = lanes.lane4(lanes.load4(g.masses, mass), 3)
+            if (g.board.patches as Patch[])[k / 64].thin { shut_dry(g, k) }
             p.over = p.solid - 1.0 + held
             if held > 0.0 { lanes.store4(g.masses, mass + 4, lanes.splat4(1.0 / held) * lanes.load4(g.masses, mass + 4)) }
             find_borne(g, k)
         } else {
+            if (g.board.patches as Patch[])[k / 64].thin { shut_dry(g, k) }
             p.push = 0.0
             p.over = p.solid - 1.0
         }
@@ -2958,11 +3361,16 @@ loan_range(start: int, end: int, worker: int, context: ptr) {
                 patch = ids[((py >> 2) * 3 + (pz >> 2)) * 3 + (px >> 2)]
                 if patch < 0 { continue }
                 at = ((py & 3) * 4 + (pz & 3)) * 4 + (px & 3)
+                open = open_to(g, 64 * patch + at, x)
+                if open == 0.0 { continue }
                 l = loan_on(lent, known, patch, at)
-                way = math.vec3(each * dx * wy * wz, each * wx * dy * wz, each * wx * wy * dz)
+                lends = open * each
+                way = math.vec3(lends * dx * wy * wz, lends * wx * dy * wz, lends * wx * wy * dz)
                 l.push = math.add(l.push, way)
                 l.turn = math.add(l.turn, math.cross(arm, way))
-                l.size = l.size + size * wx * wy * wz
+                has = open * size * wx * wy * wz
+                l.size = l.size + has
+                l.middle = math.mul_add(l.middle, has, x)
             }
         }
         i = 0
@@ -3150,6 +3558,48 @@ body_part(g: *Grains, k: int) -> float {
     return sum
 }
 
+// Whether something that stands still is between what bodies have of a seam and a place: a
+// film goes round it, not through.
+is_parted(g: *Grains, k: int, to: Vec3) -> bool {
+    l = &(g.levers as Lever[])[(g.board.points as Point[])[k].lever]
+    from = math.mul_sv(1.0 / l.size, l.middle)
+    way = math.sub(to, from)
+    along = AABB { lower: math.min_vec3(from, to), upper: math.max_vec3(from, to) }
+    nears = g.nears as Near[]
+    i = 0
+    while i < g.near_count {
+        one = &nears[i]
+        i = i + 1
+        if one.fixed == false || math.aabb_overlaps(one.box, along) == false { continue }
+        s = dynamics.get_shape_full_id(dynamics.world_at(one.id.world0), one.id)
+        cast = shape.ray_cast_shape(&s.geometry, dynamics.body_get_transform(dynamics.shape_get_body(one.id)), from, way, 1.0)
+        if cast.hit { return true }
+    }
+    return false
+}
+
+// Where the drop is that has the most of a point.
+fullest_at(g: *Grains, k: int) -> Vec3 {
+    p = &(g.board.points as Point[])[k]
+    grains = g.grains as Grain[]
+    names = g.names as int[]
+    at = point_place(g, k)
+    best = at
+    most = 0.0 - 1.0
+    i = p.first
+    while i < p.end {
+        x = grains[names[i]].x
+        i = i + 1
+        far = math.mul_sv(1.0 / g.edge, math.sub(x, at))
+        w = hat_of(far.x) * hat_of(far.y) * hat_of(far.z)
+        if w > most {
+            most = w
+            best = x
+        }
+    }
+    return best
+}
+
 // The film fills what gap there is, too thin for a drop, and what opens as the body comes
 // up: so neither is room for the points beside it. Else they lost their pressure as soon as
 // it came up by a millimetre. But a film
@@ -3161,8 +3611,8 @@ fill_gaps(g: *Grains, seams: Seam[], count: int, films: Film[]) {
     n = 0
     while n < count {
         at = seams[n].point
+        there = seams[n].done
         n = n + 1
-        there = true
         m = points[at].lever
         while m >= 0 {
             there = there && films[levers[m].mate].there
@@ -3257,10 +3707,10 @@ seep(g: *Grains) {
                 way = way + 1
                 if k < 0 { continue }
                 q = &points[k]
-                if first && q.up >= 0 && is_dry(g, q) == false {
+                if first && q.up >= 0 && is_dry(g, q) == false && is_parted(g, one.point, fullest_at(g, k)) == false {
                     one.sum = one.sum + q.push as float + step
                     one.many = one.many + 1
-                } else if first == false && q.up < 0 && seams[0 - 1 - q.up].done {
+                } else if first == false && q.up < 0 && seams[0 - 1 - q.up].done && is_parted(g, one.point, math.mul_sv(1.0 / levers[q.lever].size, levers[q.lever].middle)) == false {
                     one.sum = one.sum + seams[0 - 1 - q.up].push + step
                     one.many = one.many + 1
                 }
@@ -3380,6 +3830,7 @@ find_levers(g: *Grains) {
             l.push = math.add(l.push, loans[i].push)
             l.turn = math.add(l.turn, loans[i].turn)
             l.size = l.size + loans[i].size
+            l.middle = math.add(l.middle, loans[i].middle)
             points[l.point].over = points[l.point].over + loans[i].size
             i = i + 1
         }
@@ -3693,11 +4144,13 @@ share_guests_range(start: int, end: int, worker: int, context: ptr) {
             if patch < 0 { continue }
             k = 64 * patch + ((py & 3) * 4 + (pz & 3)) * 4 + (px & 3)
             if points[k].end == points[k].first { continue }
+            open = open_to(g, k, b.x)
+            if open == 0.0 { continue }
             about[at] = k
             wx = hat[kx]
             wy = hat[2 * wide + ky]
             wz = hat[4 * wide + kz]
-            lanes.store4(a.shares, (4 * at) as long, parts * lanes.f32x4(hat[wide + kx] * wy * wz, wx * hat[3 * wide + ky] * wz, wx * wy * hat[5 * wide + kz], wx * wy * wz))
+            lanes.store4(a.shares, (4 * at) as long, lanes.splat4(open as f32) * parts * lanes.f32x4(hat[wide + kx] * wy * wz, wx * hat[3 * wide + ky] * wz, wx * wy * hat[5 * wide + kz], wx * wy * wz))
         }
         i = i + 1
     }
@@ -4648,7 +5101,12 @@ flow_on(g: *Grains, near: bool) {
         k = k + 1
     }
     go_patches(g, DO_FILL, 0)
+    if g.thins_lost {
+        run(g, solid_range, g.board.count, 1)
+        g.thins_lost = false
+    }
     run(g, settle_range, g.board.count, 16)
+    g.sides_due = false
     if g.viscosity > 0.0 { run(g, viscous_range, g.count, 256) }
     if g.guests != null { lay_guests(g) }
     find_levers(g)
@@ -5707,6 +6165,7 @@ sub_step(g: *Grains, s: int, near: bool) {
     h = g.h
     if s == 0 {
         find(g)
+        g.sides_due = true
         if near { find_pairs(g) }
         lay_down(g)
     }
@@ -5789,7 +6248,7 @@ advance_both(g: *Grains, bed: *Grains, gravity: Vec3, dt: float, substeps: int, 
 // --- saved and loaded -----------------------------------------------------------------------------
 
 const STATE_MAGIC = 0x4E415247   // "GRAN"
-const STATE_VERSION = 4
+const STATE_VERSION = 5
 
 struct State {
     magic: int
@@ -5986,6 +6445,14 @@ load_state(g: *Grains, world: WorldId, data: ptr, size: int) -> bool {
         while size_of < 2 * (s.patch_count + 1) { size_of = 2 * size_of }
         fresh_table(&g.board, size_of)
         g.solids_known = s.solids_known
+        g.board.thins = basics.alloc(8 * s.patch_count)
+        g.thins_lost = true
+        i = 0
+        while i < s.patch_count {
+            (g.board.thins as ptr[])[i] = null
+            if (g.board.patches as Patch[])[i].thin { (g.board.patches as Patch[])[i].known = false }
+            i = i + 1
+        }
     }
     nears = g.nears as Near[]
     i = 0
