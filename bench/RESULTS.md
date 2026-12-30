@@ -5854,3 +5854,40 @@ So a grain in a liquid costs some 5 us a step on one worker, two and a half time
 147 stones of 15 cm radius, each more than a cell of the grid and so laid on 125 points and
 not 27: 24.7 ms with the pool, by 17.3 for it alone, on one worker, and 8.2 by 5.4 on eight
 (medians of 9 runs).
+
+## A pile-up of bodies of many shapes (2026-12-29, #585)
+
+bench/pile_up.ae: 36 cars, each one body of 100 hulls, at 60 m/s down a track of triangles
+into a wall, 120 Hz, 4 sub-steps; 40 steps after the first strikes each car loses 40 of its
+pieces as four bodies. An i7-13700K, old and new run in turn, the best of 5 runs, the machine
+not idle; ms a step from the first strike on:
+
+| workers | mean before | mean by pairs | worst before | worst by pairs |
+|---|---|---|---|---|
+| 1 | 5.93 | 4.79 | 9.98 | 7.89 |
+| 2 | 3.86 | 2.67 | 6.15 | 4.72 |
+| 4 | 2.75 | 1.59 | 4.89 | 2.94 |
+| 8 | 2.14 | 1.21 | 4.17 | 2.56 |
+| 16 | 2.16 | 1.17 | 4.26 | 2.56 |
+
+A crash is chaotic, so the two orders' piles are not the same pile. From one saved state
+(SAVE and LOAD, about 4,100 contacts), the mean of the first 24 steps, the best of 9 runs:
+
+| workers | before | by pairs | of it the solve, before | by pairs |
+|---|---|---|---|---|
+| 1 | 4.22 | 4.22 | 1.90 | 1.93 |
+| 4 | 2.30 | 1.55 | 1.49 | 0.80 |
+| 8 | 1.96 | 1.17 | 1.41 | 0.65 |
+| 16 | 1.87 | 1.14 | 1.37 | 0.66 |
+
+Box3D from the same state on one worker (bench/pile_up_box3d.c): 3.41 in single precision,
+3.60 in double. The difference is the collide pass (1.64 against 1.13 and 1.15) and the
+first step, which makes every contact at once (9.9 against 5.6 and 7.0).
+
+With every car's pushes solved pair by pair (#582, `PAIR=1`), from the same saved state, the
+best of 10 runs on a quieter machine than the tables above, ms a step:
+
+| workers | off | on | of it the solve, off | on |
+|---|---|---|---|---|
+| 1 | 2.41 | 4.46 | 1.08 | 2.97 |
+| 8 | 0.86 | 1.40 | 0.49 | 1.03 |

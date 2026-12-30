@@ -45,7 +45,7 @@ import aephysics.articulation
 
 exports (
     solve, integrate_velocities, integrate_positions, finalize_bodies, solve_continuous, set_wide_contacts, wide_contacts_enabled, set_wide_joints, wide_joints_enabled, set_wide_bodies, wide_bodies_enabled,
-    set_island_batches, island_batches_enabled, set_island_batch_limit,
+    set_island_batches, island_batches_enabled, set_island_batch_limit, set_overflow_pairs_from, OVERFLOW_PAIRS_FROM,
     stage_report, stage_step, stage_worker_count, barrier_count, STAGE_UNITS_PER_BARRIER, finalize_block,
     MAX_ROTATION, GYROSCOPIC_ITERATIONS, RESTITUTION_ITERATIONS
 )
@@ -1442,6 +1442,8 @@ struct SolverContext {
     scalar_convex: bool
     trees: *TreePlan
     tree_stage: int                // the first of the groups' stages
+    pairs: *PairPlan
+    pair_stage: int                // the first of the overflow pairs' stages
 }
 
 struct WorkerContext {
@@ -2075,6 +2077,279 @@ tree_passes(ctx: *StepContext, plan: *TreePlan, overflow: *GraphColor, linked: i
     return most
 }
 
+// --- the overflow by pairs of bodies (#585) -----------------------------------------------------------------
+//
+// A body takes one contact in each colour, so two bodies of many shapes that
+// lie in each other fill the colours with a few of their contacts and leave
+// the rest to the overflow, which one worker solves alone: in a pile of 36
+// cars of 100 hulls it held 731 of 1,046 touching contacts, and eight workers
+// were no faster on them than one. (Box3D has the same limit.) A large
+// overflow is therefore coloured by pairs of bodies: the contacts of one pair
+// stay together, in the overflow's order, and are one worker's; the pairs of
+// one colour share no moving body and go side by side. The pairs with the
+// most contacts are coloured first, so that a colour's pairs are of a size.
+// The plan is made from the overflow alone, never from the workers, so the
+// results are the same bit for bit on any number of them. An overflow under
+// OVERFLOW_PAIRS_FROM contacts keeps its own order, which is Box3D's.
+
+const OVERFLOW_PAIRS_FROM = 128
+const PAIR_COLORS = 63             // then one more for the pairs that found none, on one worker
+const MIN_CONTACTS_PER_PAIR_BLOCK = 8
+// A pair's contact is scalar and a colour's work is not even, so it counts
+// for more when the step chooses its workers (stage_worker_count): measured on
+// bench/pile_up.ae, eight workers took 1.08 ms a step at 1, 0.95 at 3 and at 6.
+const UNITS_PER_PAIR_CONTACT = 3
+
+var g_overflow_pairs_from = OVERFLOW_PAIRS_FROM
+
+// The fewest contacts an overflow is solved by pairs from; 0 for the default.
+set_overflow_pairs_from(count: int) {
+    g_overflow_pairs_from = count
+    if count <= 0 { g_overflow_pairs_from = OVERFLOW_PAIRS_FROM }
+}
+
+struct PairPlan {
+    color_count: int               // 0: the overflow in its own order, on worker 0
+    shared_count: int              // the colours of more than one pair
+    linked: int                    // the contacts on plain bodies; those on links come after
+    order: ptr                     // int[]: the overflow's specs in the plan's order
+    pair_starts: ptr               // int[pairs + 1]: each pair's first contact in the order
+    color_starts: ptr              // int[color_count + 1]: each colour's first pair
+    blocks: ptr                    // SolverBlock[pairs]
+    memory: ptr                    // the stack block
+}
+
+// The passes over the pairs, each a run of stages, one a colour.
+const PAIRS_WARM_START = 0
+const PAIRS_SOLVE = 1
+const PAIRS_RELAX = 2
+const PAIRS_RESTITUTION = 3
+const PAIRS_PASS_COUNT = 4
+
+// Where a contact's side is among the awake bodies the solve moves, or
+// NULL_INDEX: a static or kinematic side is not moved and holds nobody up.
+moved_side(w: *World, body_id: int) -> int {
+    b = dynamics.body_at(w, body_id)
+    if b.kind != dynamics.BODY_DYNAMIC || b.set_index != dynamics.AWAKE_SET { return NULL_INDEX }
+    return b.local_index
+}
+
+// Whether a body of the overflow's contacts has its pushes solved pair by pair (#582).
+overflow_asks_pairs(w: *World, overflow: *GraphColor) -> bool {
+    i = 0
+    while i < overflow.contacts.count {
+        c = dynamics.contact_at(w, dynamics.contact_spec_at(overflow, i).contact_id)
+        if ((dynamics.body_at(w, c.edge_a.body_id).flags | dynamics.body_at(w, c.edge_b.body_id).flags) & dynamics.SOLVES_PAIRS) != 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+plan_pairs(w: *World, overflow: *GraphColor, plan: *PairPlan, awake_bodies: int, asked: bool) {
+    n = overflow.contacts.count
+    if n == 0 || (n < g_overflow_pairs_from && asked == false) { return }
+    slots = 256
+    while slots < 2 * n { slots = 2 * slots }
+    bytes = 7 * carve_size(4 * (n + 1)) + 2 * carve_size(8 * n) + carve_size(4 * slots) + carve_size(8 * awake_bodies) + 2 * carve_size(4 * (PAIR_COLORS + 2)) +
+            carve_size(n * sizeof(SolverBlock))
+    plan.memory = basics.stack_alloc(&w.stack, bytes)
+    carver = Carve { base: plan.memory, at: 0 }
+    plan.order = carve(&carver, 4 * (n + 1))
+    plan.pair_starts = carve(&carver, 4 * (n + 1))
+    order = plan.order as int[]
+    pair_starts = plan.pair_starts as int[]
+    pair_of = carve(&carver, 4 * (n + 1)) as int[]          // a contact's pair, NULL_INDEX on a link
+    sizes = carve(&carver, 4 * (n + 1)) as int[]
+    color_of = carve(&carver, 4 * (n + 1)) as int[]
+    place_of = carve(&carver, 4 * (n + 1)) as int[]         // where a pair's next contact goes
+    row_pair = carve(&carver, 4 * (n + 1)) as int[]         // the pairs colour by colour
+    keys = carve(&carver, 8 * n) as long[]
+    by_size = carve(&carver, 8 * n) as long[]
+    table = carve(&carver, 4 * slots) as int[]              // a pair, by its key's hash
+    taken = carve(&carver, 8 * awake_bodies) as long[]      // the colours each body is in
+    plan.color_starts = carve(&carver, 4 * (PAIR_COLORS + 2))
+    color_starts = plan.color_starts as int[]
+    next_row = carve(&carver, 4 * (PAIR_COLORS + 2)) as int[]
+    plan.blocks = carve(&carver, n * sizeof(SolverBlock))
+    memset(table as ptr, 255, 4 * slots)
+    memset(taken as ptr, 0, 8 * awake_bodies)
+    memset(color_starts as ptr, 0, 4 * (PAIR_COLORS + 2))
+
+    // The pairs, in the order the overflow meets them.
+    pairs = 0
+    linked = 0
+    i = 0
+    while i < n {
+        c = dynamics.contact_at(w, dynamics.contact_spec_at(overflow, i).contact_id)
+        pair_of[i] = NULL_INDEX
+        on_link = w.articulations.count > 0 &&
+                  (dynamics.body_link(w, c.edge_a.body_id).articulation != NULL_INDEX || dynamics.body_link(w, c.edge_b.body_id).articulation != NULL_INDEX)
+        if on_link == false {
+            side_a = moved_side(w, c.edge_a.body_id)
+            side_b = moved_side(w, c.edge_b.body_id)
+            key = (((math.min_int(side_a, side_b) + 1) as long) << 32) | ((math.max_int(side_a, side_b) + 1) as long)
+            at = basics.key_hash(key) & (slots - 1)
+            while table[at] != NULL_INDEX && keys[table[at]] != key { at = (at + 1) & (slots - 1) }
+            if table[at] == NULL_INDEX {
+                table[at] = pairs
+                keys[pairs] = key
+                sizes[pairs] = 0
+                pairs = pairs + 1
+            }
+            pair_of[i] = table[at]
+            sizes[table[at]] = sizes[table[at]] + 1
+            linked = linked + 1
+        }
+        i = i + 1
+    }
+    plan.linked = linked
+
+    // The largest first, each into the first colour neither body is in.
+    i = 0
+    while i < pairs {
+        by_size[i] = (((n - sizes[i]) as long) << 32) | (i as long)
+        i = i + 1
+    }
+    broad_phase.sort_longs(by_size, pairs)
+    i = 0
+    while i < pairs {
+        pair = (by_size[i] & 0x7fffffff) as int
+        low = (keys[pair] >> 32) as int - 1
+        high = (keys[pair] & 0x7fffffff) as int - 1
+        used = 0 as long
+        if low >= 0 { used = taken[low] }
+        if high >= 0 { used = used | taken[high] }
+        color = 0
+        while color < PAIR_COLORS && ((used >> color) & 1) != 0 { color = color + 1 }
+        if color < PAIR_COLORS {
+            bit = (1 as long) << color
+            if low >= 0 { taken[low] = taken[low] | bit }
+            if high >= 0 { taken[high] = taken[high] | bit }
+        }
+        color_of[pair] = color
+        color_starts[color + 1] = color_starts[color + 1] + 1
+        plan.color_count = math.max_int(plan.color_count, color + 1)
+        i = i + 1
+    }
+
+    // The pairs laid out colour by colour, the largest first in each, then
+    // every contact in its pair's run in the overflow's order.
+    i = 0
+    while i < plan.color_count {
+        if color_starts[i + 1] > 1 && i < PAIR_COLORS { plan.shared_count = plan.shared_count + 1 }
+        color_starts[i + 1] = color_starts[i + 1] + color_starts[i]
+        i = i + 1
+    }
+    i = 0
+    while i < plan.color_count {
+        next_row[i] = color_starts[i]
+        i = i + 1
+    }
+    i = 0
+    while i < pairs {
+        pair = (by_size[i] & 0x7fffffff) as int
+        color = color_of[pair]
+        row_pair[next_row[color]] = pair
+        next_row[color] = next_row[color] + 1
+        i = i + 1
+    }
+    at = 0
+    row = 0
+    while row < pairs {
+        pair_starts[row] = at
+        place_of[row_pair[row]] = at
+        at = at + sizes[row_pair[row]]
+        row = row + 1
+    }
+    pair_starts[row] = at
+    tail = linked
+    i = 0
+    while i < n {
+        pair = pair_of[i]
+        if pair == NULL_INDEX {
+            order[tail] = i
+            tail = tail + 1
+        } else {
+            order[place_of[pair]] = i
+            place_of[pair] = place_of[pair] + 1
+        }
+        i = i + 1
+    }
+    // The manifolds' constraints in the same order.
+    overflow.spec_order = plan.order
+    start = 0
+    i = 0
+    while i < n {
+        spec = dynamics.color_spec_at(overflow, i)
+        spec.manifold_start = start
+        start = start + spec.manifold_count
+        i = i + 1
+    }
+}
+
+// The stages of the pairs, `stage` the first: a colour's pairs in blocks of
+// whole pairs, the pairs that found no colour in one.
+plan_pair_stages(plan: *PairPlan, first: *SolverStage, max_block_count: int) {
+    pair_starts = plan.pair_starts as int[]
+    color_starts = plan.color_starts as int[]
+    next = 0
+    color = 0
+    while color < plan.color_count {
+        blocks = block_at(plan.blocks, next) as ptr
+        contacts = pair_starts[color_starts[color + 1]] - pair_starts[color_starts[color]]
+        size = math.max_int(MIN_CONTACTS_PER_PAIR_BLOCK, (contacts + max_block_count - 1) / max_block_count)
+        if color == PAIR_COLORS { size = contacts }
+        count = 0
+        pair = color_starts[color]
+        while pair < color_starts[color + 1] {
+            b = block_at(blocks, count)
+            b.sync_index = 0
+            b.start = pair_starts[pair]
+            b.count = 0
+            b.kind = BLOCK_CONTACT
+            b.color = dynamics.OVERFLOW_INDEX
+            while pair < color_starts[color + 1] && b.count < size {
+                pair = pair + 1
+                b.count = pair_starts[pair] - b.start
+            }
+            count = count + 1
+        }
+        next = next + count
+        pass = 0
+        while pass < PAIRS_PASS_COUNT {
+            kind = STAGE_WARM_START
+            if pass == PAIRS_SOLVE { kind = STAGE_SOLVE }
+            if pass == PAIRS_RELAX { kind = STAGE_RELAX }
+            if pass == PAIRS_RESTITUTION { kind = STAGE_RESTITUTION }
+            _s = init_stage(stage_at(first as ptr, pass * plan.color_count + color), kind, blocks, count, dynamics.OVERFLOW_INDEX)
+            pass = pass + 1
+        }
+        color = color + 1
+    }
+}
+
+// A pass over the overflow's contacts on plain bodies, from worker 0: by
+// pairs when they are planned, else in the overflow's order here. Returns the
+// next sync index over the pairs' blocks.
+overflow_contacts(sc: *SolverContext, pass: int, linked: int, sync: int) -> int {
+    ctx = sc.ctx
+    plan = sc.pairs
+    if plan.color_count == 0 {
+        constraints = dynamics.graph_color(ctx.world, dynamics.OVERFLOW_INDEX).contact_constraints
+        if pass == PAIRS_WARM_START { contact_solver.warm_start_contacts(ctx, constraints, linked) }
+        else if pass == PAIRS_RESTITUTION { contact_solver.apply_restitution(ctx, constraints, linked) }
+        else { contact_solver.solve_contacts(ctx, constraints, linked, pass == PAIRS_SOLVE) }
+        return sync
+    }
+    index = sc.pair_stage + pass * plan.color_count
+    color = 0
+    while color < plan.color_count {
+        execute_main_stage(stage_at(sc.stages, index + color), sc, sync_bits(sync, index + color))
+        color = color + 1
+    }
+    return sync + 1
+}
+
 // --- per-body solver iterations (#383) ---------------------------------------------------------------------
 
 // The overflow's largest counts, position in bits 0-7 and velocity in
@@ -2162,6 +2437,10 @@ orchestrate(sc: *SolverContext) {
     contact_sync = 1
     graph_sync = 1
     tree_sync = 1
+    pair_sync = 1
+    // An overflow planned by pairs is prepared and stored with the colours' contacts.
+    planned = 0
+    if sc.pairs.color_count > 0 { planned = sc.pairs.linked }
 
     // Prepare: the colours' joints, wide and scalar constraints in blocks, then the overflow's here.
     execute_main_stage(stage_at(stages, stage_index), sc, sync_bits(joint_sync, stage_index))
@@ -2175,7 +2454,7 @@ orchestrate(sc: *SolverContext) {
     contact_sync = contact_sync + 1
     tree_sync = tree_stage(sc, TREES_PREPARE, tree_sync)
     joint_solver.prepare_overflow_joints(ctx, overflow)
-    contact_solver.prepare_contacts(ctx, overflow, true)
+    contact_solver.prepare_contacts_range(ctx, overflow, true, planned, overflow.contact_constraint_count)
     // The contacts on articulations' links, moved to the overflow's end.
     linked = contact_solver.gather_articulated_contacts(ctx, overflow.contact_constraints, overflow.contact_constraint_count)
     group_contacts(ctx, sc.trees, overflow.contact_constraints, linked, overflow.contact_constraint_count)
@@ -2201,7 +2480,7 @@ orchestrate(sc: *SolverContext) {
         profile.integrate_velocities = profile.integrate_velocities + lap(&ticks)
         // Warm start: the overflow, then each colour.
         joint_solver.warm_start_overflow_joints(ctx, overflow)
-        contact_solver.warm_start_contacts(ctx, overflow.contact_constraints, linked)
+        pair_sync = overflow_contacts(sc, PAIRS_WARM_START, linked, pair_sync)
         tree_sync = tree_stage(sc, TREES_WARM_START, tree_sync)
         c = 0
         while c < active {
@@ -2213,7 +2492,7 @@ orchestrate(sc: *SolverContext) {
         profile.warm_start = profile.warm_start + lap(&ticks)
         // Solve with bias.
         joint_solver.solve_overflow_joints(ctx, overflow, true, &tc0.joint_state_bits)
-        contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, true)
+        pair_sync = overflow_contacts(sc, PAIRS_SOLVE, linked, pair_sync)
         if position_passes > 1 { solve_overflow_again(ctx, overflow, linked, position_passes, true) }
         tree_sync = solve_trees(sc, TREES_SOLVE, tree_sync, tree_position_passes)
         c = 0
@@ -2233,7 +2512,7 @@ orchestrate(sc: *SolverContext) {
         profile.integrate_positions = profile.integrate_positions + lap(&ticks)
         // Relax.
         joint_solver.solve_overflow_joints(ctx, overflow, false, &tc0.joint_state_bits)
-        contact_solver.solve_contacts(ctx, overflow.contact_constraints, linked, false)
+        pair_sync = overflow_contacts(sc, PAIRS_RELAX, linked, pair_sync)
         if velocity_passes > 1 { solve_overflow_again(ctx, overflow, linked, velocity_passes, false) }
         tree_sync = solve_trees(sc, TREES_RELAX, tree_sync, tree_velocity_passes)
         c = 0
@@ -2257,7 +2536,7 @@ orchestrate(sc: *SolverContext) {
     }
     iteration = 0
     while iteration < restitution_passes {
-        contact_solver.apply_restitution(ctx, overflow.contact_constraints, linked)
+        pair_sync = overflow_contacts(sc, PAIRS_RESTITUTION, linked, pair_sync)
         tree_sync = tree_stage(sc, TREES_RESTITUTION, tree_sync)
         c = 0
         while c < active {
@@ -2271,7 +2550,7 @@ orchestrate(sc: *SolverContext) {
     profile.apply_restitution = profile.apply_restitution + lap(&ticks)
 
     // Store: the overflow's impulses, then the colours' wide and scalar ones.
-    if contact_solver.store_impulses(ctx, overflow.contact_constraints, overflow.contact_constraint_count, &tc0.hit_event_bits) { tc0.has_hit_events = true }
+    if contact_solver.store_impulses(ctx, contact_solver.contact_constraint_at(overflow.contact_constraints, planned) as ptr, overflow.contact_constraint_count - planned, &tc0.hit_event_bits) { tc0.has_hit_events = true }
     execute_main_stage(stage_at(stages, stage_index), sc, sync_bits(wide_sync, stage_index))
     stage_index = stage_index + 1
     execute_main_stage(stage_at(stages, stage_index), sc, sync_bits(contact_sync, stage_index))
@@ -3058,6 +3337,10 @@ solve_step(w: *World, ctx: *StepContext) {
     contact_solver.count_color_constraints(overflow, true)
     overflow.contact_constraints = basics.stack_alloc(stack, overflow.contact_constraint_count * sizeof(ContactConstraint))
     overflow.manifold_constraints = basics.stack_alloc(stack, overflow.manifold_constraint_count * sizeof(ManifoldConstraint))
+    ctx.pair_scratch = null
+    ctx.pair_manifolds = overflow.manifold_constraints
+    ctx.pair_rounds = contact_solver.pair_counts()
+    if overflow_asks_pairs(w, overflow) { ctx.pair_scratch = basics.stack_alloc(stack, overflow.manifold_constraint_count * contact_solver.PAIR_STRIDE) }
 
     // The blocks: the bodies', and each active colour's joints, wide and
     // scalar constraints, at most four blocks a worker so the workers can
@@ -3081,6 +3364,12 @@ solve_step(w: *World, ctx: *StepContext) {
     if trees.group_count > 1 {
         units = units + UNITS_PER_LINK * trees.link_count
         barriers = barriers + 2 + 5 * ctx.sub_step_count
+    }
+    pairs = PairPlan { color_count: 0, shared_count: 0, linked: 0, order: null, pair_starts: null, color_starts: null, blocks: null, memory: null }
+    plan_pairs(w, overflow, &pairs, awake_body_count, ctx.pair_scratch != null)
+    if pairs.color_count > 0 {
+        units = units + (UNITS_PER_PAIR_CONTACT - 1) * pairs.linked
+        barriers = barriers + 3 * ctx.sub_step_count * pairs.shared_count
     }
     worker_count = stage_worker_count(units, barriers, all_workers)
     max_block_count = 4 * worker_count
@@ -3111,6 +3400,8 @@ solve_step(w: *World, ctx: *StepContext) {
         }
         c = c + 1
     }
+    pair_dim = block_dim(pairs.linked, MIN_CONTACTS_PER_BLOCK, max_block_count)
+    contact_block_count = contact_block_count + pair_dim.count
     body_blocks = basics.stack_alloc(stack, body_dim.count * sizeof(SolverBlock))
     graph_blocks = basics.stack_alloc(stack, graph_block_count * sizeof(SolverBlock))
     joint_blocks = basics.stack_alloc(stack, joint_block_count * sizeof(SolverBlock))
@@ -3118,6 +3409,8 @@ solve_step(w: *World, ctx: *StepContext) {
     contact_blocks = basics.stack_alloc(stack, contact_block_count * sizeof(SolverBlock))
     // Per sub-step: integrate velocities, warm start, solve, integrate positions, relax; then restitution and the stores.
     stage_count = 3 + (1 + active_count + active_count + 1 + active_count) + w.restitution_iterations * active_count + 2 + TREES_STAGE_COUNT
+    pair_stage = stage_count
+    stage_count = stage_count + PAIRS_PASS_COUNT * pairs.color_count
     stages = basics.stack_alloc(stack, stage_count * sizeof(SolverStage))
 
     init_blocks(body_blocks, body_dim, graph_bodies, BLOCK_BODY, NULL_INDEX)
@@ -3146,6 +3439,7 @@ solve_step(w: *World, ctx: *StepContext) {
         contact_next = contact_next + cb.contact_dim.count * sizeof(SolverBlock)
         i = i + 1
     }
+    init_blocks(contact_next, pair_dim, pairs.linked, BLOCK_CONTACT, dynamics.OVERFLOW_INDEX)
     stage = stages as *SolverStage
     stage = init_stage(stage, STAGE_PREPARE_JOINTS, joint_blocks, joint_block_count, NULL_INDEX)
     stage = init_stage(stage, STAGE_PREPARE_WIDE, wide_blocks, wide_block_count, NULL_INDEX)
@@ -3163,6 +3457,7 @@ solve_step(w: *World, ctx: *StepContext) {
         stage = init_stage(stage, i, trees.blocks, trees.group_count, NULL_INDEX)
         i = i + 1
     }
+    if pairs.color_count > 0 { plan_pair_stages(&pairs, stage, max_block_count) }
 
     // The workers' own bits, cleared; the tasks on the pool, worker 0 here.
     joint_capacity = basics.idpool_capacity(&w.joint_id_pool)
@@ -3176,7 +3471,8 @@ solve_step(w: *World, ctx: *StepContext) {
         i = i + 1
     }
     sc = SolverContext { sync_bits: 0, ctx: ctx, stages: stages, stage_count: stage_count, active_color_count: active_count,
-                         worker_count: worker_count, scalar_convex: scalar_convex, trees: &trees, tree_stage: stage_count - TREES_STAGE_COUNT }
+                         worker_count: worker_count, scalar_convex: scalar_convex, trees: &trees, tree_stage: pair_stage - TREES_STAGE_COUNT,
+                         pairs: &pairs, pair_stage: pair_stage }
     profile.solver_setup = lap(&ticks)
     // The batches prepared first, over every worker: the restitution the
     // colours' stages decide on asks of every prepare.
@@ -3267,7 +3563,11 @@ solve_step(w: *World, ctx: *StepContext) {
     basics.stack_free(stack, graph_blocks)
     basics.stack_free(stack, body_blocks)
     basics.stack_free(stack, colors_block)
+    overflow.spec_order = null
+    if pairs.memory != null { basics.stack_free(stack, pairs.memory) }
     if trees.memory != null { basics.stack_free(stack, trees.memory) }
+    if ctx.pair_scratch != null { basics.stack_free(stack, ctx.pair_scratch) }
+    ctx.pair_scratch = null
     basics.stack_free(stack, overflow.manifold_constraints)
     basics.stack_free(stack, overflow.contact_constraints)
     basics.stack_free(stack, ctx.wide_loads)
