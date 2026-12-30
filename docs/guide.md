@@ -1345,6 +1345,41 @@ joints) step in 0.7 to 0.9 ms with their bones at 1 and 1, 1.5 to 2.1 at
 2 and 2 and 2.8 to 3.7 at 4 and 4 (single thread, three runs each). Ask for passes on the bodies that need
 them: the figures a car is about to reach, not a whole crowd.
 
+### A pair's pushes at once
+
+`body_enable_pair_solve(body, true)` (#582), off by default, read with
+`body_is_pair_solve_enabled`, recorded and kept in snapshots. The solver
+takes the points of a contact one after another, as Box3D does. In a hard,
+square blow the first points take most of it, and the body has left the wall
+before the later ones can take the turning back: a car that meets a wall head
+on yaws and pitches off it. With the option, all the points the body shares
+with another one are solved together, whatever shapes they come from.
+
+![The same car after the same blow: its pushes one after another, it has lifted and yawed off the wall; at once, it stands square](images/square.webp)
+
+A 750 kg box, 4 m long, 20 m/s square into a wall, 240 Hz, 4 sub-steps,
+no friction and no bounce, so it ought to stop:
+
+| | one after another | at once |
+|---|---|---|
+| one box | -2.04 m/s, turning at 4.17 rad/s | 0, 0 |
+| its face split in two equal hulls | -2.16, 4.41 | 0, 0 |
+| split unevenly, one to two | -2.15, 4.34 | -0.0006, 0.002 |
+
+It holds at 60 Hz with 4 sub-steps and at 240 with one, and with friction; at
+a restitution of 0.5 the box comes straight back at 10 m/s. One of the two
+bodies asking is enough.
+
+The points of a pair all act on one relative motion, six numbers. Newton's
+method finds the motion that the pushes it calls for would make, in 2 or 3
+rounds on average; each is one pass over the points, so the cost grows with
+the points and not with their square. A pile of 36 cars of 100 hulls, every
+car asking, takes 1.40 ms a step on eight workers by 0.86 without. Ask for it
+on the bodies whose blows are seen or measured, the cars and not the rubble.
+
+A change moves the body's contacts at once. The contacts of an articulation's
+link do not take it, and friction is solved after the pushes, as ever.
+
 ### Speed caps
 
 PhysX's `setMaxLinearVelocity` and `setMaxAngularVelocity` (#369):

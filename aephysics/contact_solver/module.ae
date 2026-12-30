@@ -641,14 +641,17 @@ warm_start_contacts(ctx: *StepContext, constraints: ptr, count: int) {
 // the pair's wrench (three of force, three of torque about B's centre).
 
 const PAIR_EVENNESS = 0.001
-var g_pair_counts: ptr = null
-// For one worker: int[4] that take the solves, their rounds, the most of one and those that never settled.
-count_pair_solves(counts: @keep ptr) { g_pair_counts = counts }
-pair_counts() -> ptr { return g_pair_counts }
 const PAIR_ROUNDS = 40
 const PAIR_POINT_FLOATS = 14       // normal, moment, bias, D, old push part, cap, push, uncut push, its speed along the step, spare
 const PAIR_WORK_FLOATS = 160
 const PAIR_STRIDE = 1728           // a manifold's scratch: 4 points and the pair's work, in bytes
+
+var g_pair_counts: ptr = null
+
+// For a test, on one worker: int[4] that take the solves, their rounds, the
+// most of one and those that never settled; null for none.
+count_pair_solves(counts: @keep ptr) { g_pair_counts = counts }
+pair_counts() -> ptr { return g_pair_counts }
 
 // The contacts from `first` that are one pair's, solved at once.
 pair_run(constraints: ptr, first: int, count: int) -> int {
@@ -807,10 +810,26 @@ pair_step_length(points: float[], n: int, w6: float[], y: float[], dy: float[], 
 solve_pair_pushes(ctx: *StepContext, constraints: ptr, first: int, end: int, use_bias: bool) -> bool {
     dummy = dummy_state()
     c0 = contact_constraint_at(constraints, first)
+    // B is a body that moves: every lever is taken from its centre, and the
+    // run may hold contacts with several static bodies, whose centres differ.
+    index_a = c0.index_a
+    index_b = c0.index_b
+    m_a = c0.inv_mass_a
+    i_a = c0.inv_inertia_a
+    m_b = c0.inv_mass_b
+    i_b = c0.inv_inertia_b
+    if index_b == NULL_INDEX {
+        index_a = NULL_INDEX
+        index_b = c0.index_a
+        m_a = c0.inv_mass_b
+        i_a = c0.inv_inertia_b
+        m_b = c0.inv_mass_a
+        i_b = c0.inv_inertia_a
+    }
     state_a = dummy
-    if c0.index_a != NULL_INDEX { state_a = state_at(ctx.states, c0.index_a) }
+    if index_a != NULL_INDEX { state_a = state_at(ctx.states, index_a) }
     state_b = dummy
-    if c0.index_b != NULL_INDEX { state_b = state_at(ctx.states, c0.index_b) }
+    if index_b != NULL_INDEX { state_b = state_at(ctx.states, index_b) }
     v_a = math.widen3(state_a.v)
     w_a = math.widen3(state_a.w)
     dq_a = math.widen_quat(state_a.dq)
@@ -843,7 +862,7 @@ solve_pair_pushes(ctx: *StepContext, constraints: ptr, first: int, end: int, use
     index = first
     while index < end {
         cc = contact_constraint_at(constraints, index)
-        crossed = cc.index_a != c0.index_a || cc.index_b != c0.index_b
+        crossed = cc.index_a != index_a || cc.index_b != index_b
         softness = cc.softness
         k = 0
         while k < cc.manifold_count {
@@ -927,7 +946,7 @@ solve_pair_pushes(ctx: *StepContext, constraints: ptr, first: int, end: int, use
     now[3] = ang.x
     now[4] = ang.y
     now[5] = ang.z
-    pair_mobility(w6, c0.inv_mass_a, c0.inv_inertia_a, c0.inv_mass_b, c0.inv_inertia_b, d)
+    pair_mobility(w6, m_a, i_a, m_b, i_b, d)
     i = 0
     while i < 6 {
         y0[i] = y[i]
@@ -1062,7 +1081,7 @@ solve_pair_pushes(ctx: *StepContext, constraints: ptr, first: int, end: int, use
     index = first
     while index < end {
         cc = contact_constraint_at(constraints, index)
-        crossed = cc.index_a != c0.index_a || cc.index_b != c0.index_b
+        crossed = cc.index_a != index_a || cc.index_b != index_b
         k = 0
         while k < cc.manifold_count {
             mc = manifold_constraint_at(cc.constraints, k)
@@ -1079,10 +1098,10 @@ solve_pair_pushes(ctx: *StepContext, constraints: ptr, first: int, end: int, use
                     r_a = turned_lever(cp.r_b, state_a, mc.turns >> 1, dynamics.TURN_A)
                     r_b = turned_lever(cp.r_a, state_b, mc.turns << 1, dynamics.TURN_B)
                 }
-                v_a = math.mul_sub(v_a, c0.inv_mass_a, impulse)
-                w_a = math.sub(w_a, math.mul_mv(c0.inv_inertia_a, math.cross(r_a, impulse)))
-                v_b = math.mul_add(v_b, c0.inv_mass_b, impulse)
-                w_b = math.add(w_b, math.mul_mv(c0.inv_inertia_b, math.cross(r_b, impulse)))
+                v_a = math.mul_sub(v_a, m_a, impulse)
+                w_a = math.sub(w_a, math.mul_mv(i_a, math.cross(r_a, impulse)))
+                v_b = math.mul_add(v_b, m_b, impulse)
+                w_b = math.add(w_b, math.mul_mv(i_b, math.cross(r_b, impulse)))
                 n = n + 1
                 j = j + 1
             }
@@ -1113,14 +1132,17 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
     dummy = dummy_state()
     inv_h = ctx.inv_h
     index = 0
-    solved_to = 0                  // the end of the run whose pushes are solved already
+    run_end = 0                    // the end of the last run of one pair's contacts
+    pushed = false                 // whether that run's pushes were solved at once
     while index < count {
         cc = contact_constraint_at(constraints, index)
-        if cc.paired && index >= solved_to {
-            solved_to = pair_run(constraints, index, count)
-            if solve_pair_pushes(ctx, constraints, index, solved_to, use_bias) == false { solved_to = index }
+        if index >= run_end {
+            pushed = false
+            if cc.paired {
+                run_end = pair_run(constraints, index, count)
+                pushed = solve_pair_pushes(ctx, constraints, index, run_end, use_bias)
+            }
         }
-        pushed = index < solved_to
         contact_speed = cc.contact_speed
         max_impulse = cc.max_impulse
         m_a = cc.inv_mass_a

@@ -153,7 +153,7 @@ and runs each of them.
 
 | area | what you get |
 |---|---|
-| **[Bodies](docs/guide.md#bodies)** | static, kinematic and dynamic; sleeping islands; continuous collision; per-body speed caps, iterations, dominance and contact limits |
+| **[Bodies](docs/guide.md#bodies)** | static, kinematic and dynamic; sleeping islands; continuous collision; per-body speed caps, iterations, dominance and contact limits; [square hits that stay square](docs/guide.md#a-pairs-pushes-at-once) |
 | **[Shapes](docs/guide.md#shapes)** | spheres, capsules, boxes, convex hulls; exact cylinders, cones and ellipsoids that roll as round things do; meshes, also on moving bodies; height fields; compounds; your own convex shapes and triangle sources |
 | **[Materials](docs/guide.md#materials-and-filtering)** | static, sliding, rolling and torsional friction; restitution; soft surfaces with their own spring; conveyors; combine modes |
 | **[Joints](docs/guide.md#joints)** | distance, revolute, prismatic, spherical, weld, wheel, motor and parallel, with springs, motors and limits; gears, racks and pinions; joints that break |

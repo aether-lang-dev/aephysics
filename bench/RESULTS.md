@@ -5883,3 +5883,11 @@ A crash is chaotic, so the two orders' piles are not the same pile. From one sav
 Box3D from the same state on one worker (bench/pile_up_box3d.c): 3.41 in single precision,
 3.60 in double. The difference is the collide pass (1.64 against 1.13 and 1.15) and the
 first step, which makes every contact at once (9.9 against 5.6 and 7.0).
+
+With every car's pushes solved pair by pair (#582, `PAIR=1`), from the same saved state, the
+best of 10 runs on a quieter machine than the tables above, ms a step:
+
+| workers | off | on | of it the solve, off | on |
+|---|---|---|---|---|
+| 1 | 2.41 | 4.46 | 1.08 | 2.97 |
+| 8 | 0.86 | 1.40 | 0.49 | 1.03 |
