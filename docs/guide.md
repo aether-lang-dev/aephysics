@@ -3690,12 +3690,20 @@ How true it is, by [its test](testing.md):
 - A dam's front takes 1.57 to Martin and Moyce's 1.60 from 1.44 to 3.67 widths, and
   one of 2.16 m sinks as fast in drops of 3.6 cm as in drops of 12.
 - A wall holds one side from the other if it is half a drop thick.
+- A tank's walls may be thin, of boxes or of closed meshes, down to a fifth of a drop's
+  width: the water stands level and close behind them, as it does behind thick ones, and
+  does not push what stands outside.
+- A boat that is hollow needs a skin a drop's width thick. With one of half that it floats
+  13 cm too deep where it should draw 30
+  ([#599](https://github.com/aether-lang-dev/aephysics/issues/599)).
 - What it gives to a body it loses itself, to one part in a million.
 - What a heavy body crushes against a floor squirts out beside it, not through it. No
   drop gets faster in a sub-step by more than 4.8 m/s (at 4 of 1/240 s, 10 cm drops)
   than it was or than what strikes it.
 - Sheared faster than some 1 m/s in a metre it is thicker than `viscosity` says, by
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
+
+![A cut through a pool at rest behind walls 10 cm thick, near one of them: before, with gaps in it and its top 10 cm too low; now, closed and level](images/thin_walls.webp)
 
 ![Crates of 200, 600 and 1500 kg/m3 on the floor of a tank of water, at the start, after half a second and after 5 s: above, as it was, all three stay there; below, as it is now, the two lighter than water have come up and float](images/rise.webp)
 
