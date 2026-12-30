@@ -3598,6 +3598,8 @@ How true it is, by [its test](testing.md):
 
 ![Crates of 200, 600 and 1500 kg/m3 on the floor of a tank of water, at the start, after half a second and after 5 s: above, as it was, all three stay there; below, as it is now, the two lighter than water have come up and float](images/rise.webp)
 
+![A slab 1.6 m wide of 500 kg/m3 on the floor of a tank of water, at the start, after 1 s and after 10 s: above, where the film ends a little way in from its edges, it stays there; below, as it is now, it has come up and floats half out of the water](images/wide.webp)
+
 Not in it: two liquids that meet; cloths and soft solids. Grains in it are stepped with it:
 see [below](#grains-in-a-liquid).
 
