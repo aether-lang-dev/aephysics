@@ -5913,3 +5913,77 @@ On 8 workers the cheaper clearing takes the pass from 0.46 to 0.25 ms, and shari
 36 cars that only drive look at 3,600, stay on one thread and cost what they did. 24 ragdolls
 in a heap: pairs 0.059 to 0.049 ms, 0.040 without aggregates. The hash is the same before and
 after, with aggregates and without, on every worker count.
+
+## Trees rebuilt over six steps (2026-12-30, #596)
+
+A step rebuilt the trees of all that moved, on one thread beside the contacts (#486): for 36
+cars of 100 hulls more than half of a driving step on 8 workers. Now a step refits them, and
+the rebuild is spread over six steps. "All in one step" below is the simpler version tried
+first: seven steps that only refit, and the whole rebuild in the eighth.
+
+bench/pile_up.ae before the first strike, an aggregate a car (`AGG=1`), the cars set back
+every 61 steps, an i7-13700K that other builds were using too, the three run in turn six
+times for 5 s each. ms a step:
+
+| workers | version | mean | median | 90% | 99% | median of each step of the cycle |
+|---|---|---|---|---|---|---|
+| 1 | every step, as before | 0.698 | 0.645 | 0.933 | 1.456 | 0.650 |
+| 1 | all in one step | 0.620 | 0.588 | 0.847 | 1.517 | 0.556 to 0.595, then 0.751 |
+| 1 | **spread over six** | **0.627** | 0.614 | 0.824 | 1.488 | 0.591 to 0.653 |
+| 4 | every step, as before | 0.359 | 0.349 | 0.452 | 0.636 | 0.348 |
+| 4 | all in one step | 0.308 | 0.271 | 0.414 | 0.897 | 0.259 to 0.274, then 0.404 |
+| 4 | **spread over six** | **0.291** | 0.272 | 0.354 | 0.676 | 0.265 to 0.277 |
+| 8 | every step, as before | 0.338 | 0.334 | 0.425 | 0.603 | 0.333 |
+| 8 | all in one step | 0.238 | 0.212 | 0.355 | 0.638 | 0.202 to 0.212, then 0.352 |
+| 8 | **spread over six** | **0.230** | 0.208 | 0.272 | 0.487 | 0.202 to 0.211 |
+| 24 | every step, as before | 0.397 | 0.355 | 0.472 | 1.221 | 0.355 |
+| 24 | all in one step | 0.237 | 0.218 | 0.323 | 0.465 | 0.211 to 0.218, then 0.353 |
+| 24 | **spread over six** | **0.242** | 0.214 | 0.292 | 0.742 | 0.205 to 0.220 |
+
+Rebuilding all in one step costs the mean the same but leaves the worst step of the cycle
+where it was, or dearer. The 99% and the single worst step (0.8 to 16 ms, for all three) are
+the machine's: they change place between runs. Without aggregates, the mean before and now:
+0.970 and 0.813 on one worker, 0.385 and 0.255 on 8.
+
+Where the bodies press on each other, before and now:
+
+| scene | workers | step | pairs | collide |
+|---|---|---|---|---|
+| the pile, `AGG=1` (11 runs) | 1 | 2.942, **2.780** | 0.192, 0.195 | 1.389, 1.255 |
+| the pile, `AGG=1` (25 runs) | 8 | 0.959, **0.912** | 0.130, 0.136 | 0.300, 0.243 |
+| 100 ragdolls in a heap (11 runs) | 1 | 4.422, **4.109** | 0.438, 0.443 | 1.329, 1.167 |
+| 100 ragdolls in a heap (21 runs) | 8 | 1.478, 1.493 | 0.185, 0.201 | 0.289, 0.295 |
+| 24 ragdolls in a heap (21 runs) | 8 | 0.533, 0.511 | 0.042, 0.043 | 0.073, 0.064 |
+
+On 8 workers the heap of 100 ragdolls pays about 1% of its step (2% in a second set of 21
+runs): bodies that tumble past each other leave a tree that lags, and its pair search takes 8%
+more. A cycle of eight, spread, took 15 to 24% more there, so it is six.
+
+How long a tree can go without a rebuild at all: the pairs pass alone, one worker, ms a step,
+rebuilt in one step every so many (3 to 7 runs):
+
+| scene | 1 | 4 | 8 | 16 | 64 | 1000 |
+|---|---|---|---|---|---|---|
+| 24 ragdolls in a heap | 0.032 | 0.033 | 0.036 | 0.033 | 0.042 | 0.070 |
+| 100 ragdolls in a heap | 0.54 | 0.53 | 0.60 | 0.60 | 0.69 | 1.63 |
+| 36 cars, the whole crash | 0.65 | 0.66 | 0.69 | 0.71 | 0.73 | 1.38 |
+
+The hash is the same for every one of them and on every worker count.
+
+One thing the numbers showed: a leaf's place is kept as four lanes, the fourth its node's
+index, and the split subtracted and scaled all four. Read as a float an index is a denormal,
+and those take the slow way through the processor: the collide pass's 90% was 0.19 to 0.33 ms
+in the steps that split, and is 0.10 to 0.12 with only the three axes in the arithmetic.
+
+The collide pass also hands its contacts out 16 at a time, where it was 64: 504 contacts with
+the track were 8 blocks. Measured on the version that rebuilt all in one step, ms a step, the
+median of 7 to 9 runs:
+
+| scene | workers | step, 64 | step, 16 | collide, 64 | collide, 16 |
+|---|---|---|---|---|---|
+| driving, `AGG=1` | 8 | 0.324 | **0.301** | 0.144 | **0.124** |
+| driving, `AGG=1` | 24 | 0.307 | **0.280** | 0.141 | **0.111** |
+| the pile, `AGG=1` | 8 | 1.077 | 1.074 | 0.320 | 0.302 |
+| the pile, `AGG=1` | 24 | 1.075 | **1.024** | 0.311 | **0.274** |
+| 24 ragdolls in a heap | 8 | 0.517 | 0.495 | 0.061 | 0.060 |
+| 24 ragdolls in a heap | 24 | 0.542 | 0.553 | 0.073 | 0.081 |
