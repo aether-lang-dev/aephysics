@@ -43,7 +43,7 @@ unoptimized build.
 
 | test | what it holds the engine to |
 |---|---|
-| `test_dynamic_tree` | Box3D's test_dynamic_tree.c: queries against a linear scan, refit and rebuild, a tree rebuilt only every few updates (what came to rest in between taken up, a saved one rebuilt on the same update), save and load, ten corruptions refused, centimetre boxes at 10,000 km; a tree made without the queries' stacks (#429) builds and rebuilds into the same nodes and still answers a query |
+| `test_dynamic_tree` | Box3D's test_dynamic_tree.c: queries against a linear scan, refit and rebuild, a rebuild spread over several updates (right answers all the while, what came to rest since taken up by the next, dropped when a proxy goes, a tree saved half way finished on the same update to the same nodes), save and load, ten corruptions refused, centimetre boxes at 10,000 km; a tree made without the queries' stacks (#429) builds and rebuilds into the same nodes and still answers a query |
 | `test_hull` | Box3D's test_hull.c: analytic cubes and tetrahedra, the vertex limit, redundant input, the stress builds; hulls past the conflict queue's start pinned to the face walk's (#393); one workspace through builds of every size, each equal to a fresh builder's, its second round allocating nothing (#395) |
 | `test_distance` | Box3D's test_distance.c, plus spheres and capsules at analytic distances and warm against cold caches |
 | `test_manifold` | Box3D's test_sat.c (the separating axis against a brute-force oracle over 7,000 random pairs) and test_manifold.c's hull, sphere and capsule parts |
@@ -53,7 +53,7 @@ unoptimized build.
 | `test_height_field_change` | a height field changed in place (#497): after each of 200 random changes, over borders and holes, the field made anew bit for bit; in a world a crater wakes the crate over it alone, a hole lets one through, raised ground meets a ball hovering over it, a contact whose box reaches ground changed ahead of its ball asks again, the caller's block and a twin shape stay as they were, a recording replays and a snapshot goes on alike |
 | `test_height_field` | Box3D's test_height_field.c, casts against a brute force over a wave, its files read and written in Box3D's own format |
 | `test_watertight_rays` | rays along a grid's row, column and diagonal lines and through its points, on a mesh and a height field, every one a hit where it was aimed; 200,000 random rays answered as the edge-volume test answered |
-| `test_compound` | Box3D's test_compound.c, the byte round trip, ten corruptions refused |
+| `test_compound` | Box3D's test_compound.c, the byte round trip, ten corruptions refused, the size of the tree struct its saved bytes hold |
 | `test_shape` | Box3D's test_shape.c: masses, bounds, rays, the far-origin precision |
 | `test_collision` | Box3D's test_collision.c: box validity, a ray against a box in every case, fat bounds at 10,000 km |
 | `test_mover` | Box3D's test_mover.c: the plane solver and the shapes' mover collisions |
