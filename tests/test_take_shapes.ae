@@ -1,0 +1,467 @@
+// Shapes taken over by another body (#587, body_take_shapes):
+// - a car of three blocks on the ground loses one: the shape keeps its id,
+//   its hull and its contact with the ground, no event is sent, momentum
+//   and the point velocities are kept, the masses are what bodies made that
+//   way have, and the two pieces meet from the next step on;
+// - every kind of shape into a body in another frame stays where it is in
+//   the world, by its box and by a ray;
+// - contacts end where they must: with the shapes of the body that takes,
+//   with a body it is joined to, within an aggregate that does not collide;
+// - sleeping, disabled and kinematic bodies on either side;
+// - what is refused changes nothing;
+// - 400 random moves among the bodies of a heap, in aggregates and out, the
+//   world valid after each, on 1 and 4 workers alike; a snapshot and a
+//   recording of it step on alike.
+
+extern exit(code: int)
+
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.mesh
+import aephysics.shape
+import aephysics.manifold
+import aephysics.ellipsoid
+import aephysics.rounded_box
+import aephysics.dynamics
+import aephysics.snapshot
+import aephysics.recording
+import aephysics.physics_world
+
+var failures = 0
+var checks = 0
+
+ensure(name: string, ok: bool) {
+    checks = checks + 1
+    if !ok {
+        println("take_shapes: FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+near(a: float, b: float, by: float) -> bool { return math.abs_float(a - b) <= by }
+near3(a: Vec3, b: Vec3, by: float) -> bool { return math.distance(a, b) <= by }
+
+const DT = 1.0 / 60.0
+
+var g_block: ptr = null
+var g_slab: ptr = null
+
+fixtures() {
+    g_block = hull.make_box_hull(0.5, 0.5, 0.5) as ptr
+    g_slab = hull.make_box_hull(40.0, 1.0, 40.0) as ptr
+}
+
+ground(world: WorldId) -> BodyId {
+    def = dynamics.default_body_def()
+    def.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    id = dynamics.create_body(world, &def)
+    sdef = dynamics.default_shape_def()
+    dynamics.create_hull_shape(id, &sdef, g_slab as *HullData)
+    return id
+}
+
+body_of(world: WorldId, kind: int, t: Transform) -> BodyId {
+    def = dynamics.default_body_def()
+    def.kind = kind
+    def.position = t.p
+    def.rotation = t.q
+    return dynamics.create_body(world, &def)
+}
+
+block_on(body: BodyId, at: Vec3) -> ShapeId {
+    sdef = dynamics.default_shape_def()
+    sdef.enable_contact_events = true
+    return dynamics.create_transformed_hull_shape(body, &sdef, g_block as *HullData, math.transform(at, math.quat_identity()), math.vec3(1.0, 1.0, 1.0))
+}
+
+valid(name: string, world: WorldId) {
+    w = dynamics.get_world(world.index1 - 1)
+    ensure("${name}: contacts valid", dynamics.validate_contacts(w))
+    ensure("${name}: sets valid", dynamics.validate_solver_sets(w))
+}
+
+touching(body: BodyId) -> int {
+    many = dynamics.body_get_contact_capacity(body)
+    if many == 0 { return 0 }
+    block = basics.alloc(many * sizeof(ContactData))
+    got = dynamics.body_get_contact_data(body, block as ContactData[], many)
+    basics.free_bytes(block, many * sizeof(ContactData))
+    return got
+}
+
+momentum(a: BodyId) -> Vec3 { return math.mul_sv(dynamics.body_get_mass(a), dynamics.body_get_linear_velocity(a)) }
+
+// About the world's origin.
+spin(a: BodyId) -> Vec3 {
+    q = dynamics.body_get_rotation(a)
+    w = math.inv_rotate_vector(q, dynamics.body_get_angular_velocity(a))
+    own = math.rotate_vector(q, math.mul_mv(dynamics.body_get_local_rotational_inertia(a), w))
+    return math.add(own, math.cross(dynamics.body_get_world_center(a), momentum(a)))
+}
+
+one_comes_off() {
+    wdef = dynamics.default_world_def()
+    world = dynamics.create_world(&wdef)
+    ground(world)
+    car = body_of(world, dynamics.BODY_DYNAMIC, math.transform(math.vec3(0.0, 0.5, 0.0), math.quat_identity()))
+    block_on(car, math.vec3(0.0 - 1.0, 0.0, 0.0))
+    block_on(car, math.vec3_zero())
+    right = block_on(car, math.vec3(1.0, 0.0, 0.0))
+    dynamics.shape_set_user_data(right, g_block)
+    step = 0
+    while step < 20 {
+        physics_world.step(world, DT, 4)
+        step = step + 1
+    }
+    ensure("the car rests on its three blocks (${touching(car)})", touching(car) == 3)
+    dynamics.body_set_linear_velocity(car, math.vec3(1.0, 0.5, 0.2))
+    dynamics.body_set_angular_velocity(car, math.vec3(0.1, 0.7, 0.3))
+    before = momentum(car)
+    before_spin = spin(car)
+    t = dynamics.body_get_transform(car)
+    box = dynamics.shape_get_aabb(right)
+    held = dynamics.shape_get_hull(right) as ptr
+    hulls = dynamics.world_hull_count(world)
+
+    def = dynamics.default_body_def()
+    def.kind = dynamics.BODY_DYNAMIC
+    def.position = t.p
+    def.rotation = t.q
+    def.linear_velocity = dynamics.body_get_world_point_velocity(car, t.p)
+    def.angular_velocity = dynamics.body_get_angular_velocity(car)
+    part = dynamics.create_body(world, &def)
+    off = [right]
+    ensure("one block comes off", dynamics.body_take_shapes(part, off, 1, true))
+    valid("one off", world)
+    ensure("its id holds and names its new body", dynamics.shape_is_valid(right) && dynamics.shape_get_body(right).index1 == part.index1)
+    ensure("its data and its hull are the ones it had", dynamics.shape_get_user_data(right) == g_block && (dynamics.shape_get_hull(right) as ptr) == held && dynamics.world_hull_count(world) == hulls)
+    now = dynamics.shape_get_aabb(right)
+    ensure("it has not moved", near3(now.lower, box.lower, 0.0) && near3(now.upper, box.upper, 0.0))
+    ensure("the car has two shapes, the part one", dynamics.body_get_shape_count(car) == 2 && dynamics.body_get_shape_count(part) == 1)
+    ensure("the block still touches the ground (${touching(part)}), the others too (${touching(car)})", touching(part) == 1 && touching(car) == 2)
+    ensure("a third of the mass each block", near(dynamics.body_get_mass(part), 0.5 * dynamics.body_get_mass(car), 0.000001))
+    ensure("the part's centre is the block's", near3(dynamics.body_get_world_center(part), math.transform_point(t, math.vec3(1.0, 0.0, 0.0)), 0.0001))
+    ensure("momentum is kept", near3(math.add(momentum(car), momentum(part)), before, 0.01))
+    ensure("and its moment", near3(math.add(spin(car), spin(part)), before_spin, 0.02))
+    physics_world.step(world, DT, 4)
+    w = dynamics.get_world(world.index1 - 1)
+    // What begins is the part against the block beside it, no more.
+    ensure("only the two pieces begin to touch (${dynamics.world_contact_begin_event_count(w)})", dynamics.world_contact_begin_event_count(w) == 1)
+    ensure("nothing ended (${dynamics.world_contact_end_event_count(w)})", dynamics.world_contact_end_event_count(w) == 0)
+    valid("a step later", world)
+
+    // Back again: the contact between the two ends, as they are one body.
+    ensure("back on the car", dynamics.body_take_shapes(car, off, 1, true))
+    valid("back", world)
+    ensure("three shapes, all on the ground (${touching(car)})", dynamics.body_get_shape_count(car) == 3 && touching(car) == 3)
+    ensure("the part is empty, without mass", dynamics.body_get_shape_count(part) == 0 && dynamics.body_get_mass(part) == 0.0 && touching(part) == 0)
+    ensure("their contact's end is told (${dynamics.world_contact_end_event_count(w)})", dynamics.world_contact_end_event_count(w) == 1)
+
+    // Not with the masses' update: both keep what they had.
+    mass = dynamics.body_get_mass(car)
+    ensure("taken without the masses", dynamics.body_take_shapes(part, off, 1, false))
+    ensure("the car's mass is as it was", dynamics.body_get_mass(car) == mass && dynamics.body_get_mass(part) == 0.0)
+    dynamics.body_apply_mass_from_shapes(car)
+    dynamics.body_apply_mass_from_shapes(part)
+    ensure("until asked for", near(dynamics.body_get_mass(part), mass / 3.0, 0.000001))
+    dynamics.destroy_world(world)
+}
+
+const KINDS = 7
+
+one_of_kind(body: BodyId, kind: int) -> ShapeId {
+    sdef = dynamics.default_shape_def()
+    at = math.vec3(0.3, 0.2, 0.0 - 0.1)
+    stick = Capsule { center1: math.vec3(0.3, 0.0, 0.0 - 0.1), center2: math.vec3(0.5, 0.4, 0.0), radius: 0.2 }
+    if kind == 0 { return dynamics.create_sphere_shape(body, &sdef, manifold.sphere(at, 0.3)) }
+    if kind == 1 { return dynamics.create_capsule_shape(body, &sdef, stick) }
+    if kind == 2 { return dynamics.create_cylinder_shape(body, &sdef, stick) }
+    if kind == 3 { return dynamics.create_cone_shape(body, &sdef, stick, 0.02) }
+    if kind == 4 { return dynamics.create_ellipsoid_shape(body, &sdef, ellipsoid.ellipsoid(at, math.vec3(0.3, 0.3, 0.3))) }
+    if kind == 5 { return dynamics.create_rounded_box_shape(body, &sdef, RoundedBox { center: at, rotation: math.make_quat_from_axis_angle(math.vec3(0.0, 1.0, 0.0), 0.4), half_extents: math.vec3(0.3, 0.2, 0.1) }, 0.03) }
+    return dynamics.create_transformed_hull_shape(body, &sdef, g_block as *HullData, math.transform(at, math.make_quat_from_axis_angle(math.vec3(1.0, 0.0, 0.0), 0.3)), math.vec3(0.6, 0.4, 0.5))
+}
+
+other_frames() {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3_zero()
+    world = dynamics.create_world(&wdef)
+    from_at = math.transform(math.vec3(2.0, 3.0, 1.0), math.make_quat_from_axis_angle(math.normalize(math.vec3(1.0, 2.0, 0.5)), 0.8))
+    to_at = math.transform(math.vec3(1.6, 2.7, 1.4), math.make_quat_from_axis_angle(math.normalize(math.vec3(0.2, 0.0 - 1.0, 0.7)), 1.3))
+    kind = 0
+    while kind < KINDS {
+        from = body_of(world, dynamics.BODY_DYNAMIC, from_at)
+        to = body_of(world, dynamics.BODY_DYNAMIC, to_at)
+        s = one_of_kind(from, kind)
+        mass = dynamics.body_get_mass(from)
+        center = dynamics.body_get_world_center(from)
+        filter = shape.default_query_filter()
+        aim = math.sub(center, math.vec3(0.05, 5.0, 0.02))
+        way = math.vec3(0.0, 10.0, 0.0)
+        hit = physics_world.cast_ray_closest(world, aim, way, filter)
+        moved = [s]
+        ensure("kind ${kind}: taken into another frame", dynamics.body_take_shapes(to, moved, 1, true))
+        again = physics_world.cast_ray_closest(world, aim, way, filter)
+        ensure("kind ${kind}: a ray finds it where it was", hit.hit && again.hit && hit.shape_id.index1 == again.shape_id.index1 && near3(hit.point, again.point, 0.00001) && near3(hit.normal, again.normal, 0.0001))
+        ensure("kind ${kind}: its mass and centre", near(dynamics.body_get_mass(to), mass, 0.00001 * mass) && near3(dynamics.body_get_world_center(to), center, 0.00001))
+        valid("kind ${kind}", world)
+        physics_world.step(world, DT, 4)
+        dynamics.destroy_body(from)
+        dynamics.destroy_body(to)
+        kind = kind + 1
+    }
+    ensure("no hull is left behind (${dynamics.world_hull_count(world)})", dynamics.world_hull_count(world) == 0)
+    dynamics.destroy_world(world)
+}
+
+// Two blocks beside each other on two bodies touch; a third body takes one.
+who_may_touch() {
+    way = 0
+    while way < 3 {
+        wdef = dynamics.default_world_def()
+        wdef.gravity = math.vec3_zero()
+        world = dynamics.create_world(&wdef)
+        here = math.transform_identity()
+        a = body_of(world, dynamics.BODY_DYNAMIC, here)
+        b = body_of(world, dynamics.BODY_DYNAMIC, here)
+        c = body_of(world, dynamics.BODY_DYNAMIC, here)
+        on_a = block_on(a, math.vec3_zero())
+        block_on(b, math.vec3(0.995, 0.0, 0.0))
+        block_on(c, math.vec3(0.0, 0.0, 5.0))
+        physics_world.step(world, DT, 4)
+        ensure("way ${way}: they touch", touching(a) == 1 && touching(b) == 1)
+        if way == 1 {
+            jdef = dynamics.default_filter_joint_def()
+            jdef.base.body_id_a = b
+            jdef.base.body_id_b = c
+            dynamics.create_filter_joint(world, &jdef)
+        }
+        if way == 2 {
+            group = dynamics.create_aggregate(world, false)
+            dynamics.aggregate_add_body(world, group, b)
+            dynamics.aggregate_add_body(world, group, c)
+        }
+        // As the bodies have been pushed, all three are put in one frame.
+        dynamics.body_set_transform(a, here.p, here.q)
+        dynamics.body_set_transform(b, here.p, here.q)
+        dynamics.body_set_transform(c, here.p, here.q)
+        moved = [on_a]
+        ensure("way ${way}: taken", dynamics.body_take_shapes(c, moved, 1, true))
+        valid("way ${way}", world)
+        expected = 0
+        if way == 0 { expected = 1 }
+        ensure("way ${way}: ${touching(b)} contacts kept", touching(b) == expected && touching(c) == expected && touching(a) == 0)
+        physics_world.step(world, DT, 4)
+        ensure("way ${way}: and so a step later (${touching(b)})", touching(b) == expected)
+        valid("way ${way}, a step later", world)
+        dynamics.destroy_world(world)
+        way = way + 1
+    }
+}
+
+other_states() {
+    wdef = dynamics.default_world_def()
+    world = dynamics.create_world(&wdef)
+    ground(world)
+    here = math.transform(math.vec3(0.0, 0.5, 0.0), math.quat_identity())
+    sleeper = body_of(world, dynamics.BODY_DYNAMIC, here)
+    block_on(sleeper, math.vec3_zero())
+    loose = block_on(sleeper, math.vec3(1.0, 0.0, 0.0))
+    step = 0
+    while step < 200 && dynamics.body_is_awake(sleeper) {
+        physics_world.step(world, DT, 4)
+        step = step + 1
+    }
+    ensure("asleep after ${step} steps", dynamics.body_is_awake(sleeper) == false)
+    part = body_of(world, dynamics.BODY_DYNAMIC, dynamics.body_get_transform(sleeper))
+    moved = [loose]
+    ensure("taken from a sleeping body", dynamics.body_take_shapes(part, moved, 1, true))
+    ensure("which wakes, its contacts kept", dynamics.body_is_awake(sleeper) && touching(part) == 1 && touching(sleeper) == 1)
+    valid("from a sleeper", world)
+    physics_world.step(world, DT, 4)
+
+    dynamics.body_disable(part)
+    ensure("taken from a disabled body", dynamics.body_take_shapes(sleeper, moved, 1, true))
+    valid("from a disabled one", world)
+    physics_world.step(world, DT, 4)
+    ensure("it is in the world again (${touching(sleeper)})", touching(sleeper) == 2)
+    ensure("into a disabled body", dynamics.body_take_shapes(part, moved, 1, true))
+    valid("into a disabled one", world)
+    physics_world.step(world, DT, 4)
+    ensure("it is out of the world", touching(sleeper) == 1 && touching(part) == 0)
+    dynamics.body_enable(part)
+    valid("enabled", world)
+
+    pusher = body_of(world, dynamics.BODY_KINEMATIC, dynamics.body_get_transform(part))
+    ensure("into a kinematic body", dynamics.body_take_shapes(pusher, moved, 1, true))
+    valid("into a kinematic one", world)
+    physics_world.step(world, DT, 4)
+    ensure("and out of it", dynamics.body_take_shapes(part, moved, 1, true))
+    valid("out of a kinematic one", world)
+    step = 0
+    while step < 30 {
+        physics_world.step(world, DT, 4)
+        step = step + 1
+    }
+    ensure("the block lies on the ground (${dynamics.body_get_world_center(part).y})", touching(part) >= 1 && near(dynamics.body_get_world_center(part).y, 0.5, 0.02))
+    dynamics.destroy_world(world)
+}
+
+refusals() {
+    wdef = dynamics.default_world_def()
+    world = dynamics.create_world(&wdef)
+    floor = ground(world)
+    a = body_of(world, dynamics.BODY_DYNAMIC, math.transform(math.vec3(0.0, 3.0, 0.0), math.quat_identity()))
+    b = body_of(world, dynamics.BODY_DYNAMIC, math.transform(math.vec3(0.0, 3.5, 0.0), math.quat_identity()))
+    one = block_on(a, math.vec3_zero())
+    two = block_on(a, math.vec3(1.0, 0.0, 0.0))
+    of_b = block_on(b, math.vec3(5.0, 0.0, 0.0))
+    gone = block_on(a, math.vec3(9.0, 0.0, 0.0))
+    dynamics.destroy_shape(gone, true)
+    hulls = dynamics.world_hull_count(world)
+    before = dynamics.hash_world_state(dynamics.get_world(world.index1 - 1))
+    twice = [one, two, one]
+    ensure("refused: a shape twice", dynamics.body_take_shapes(b, twice, 3, true) == false)
+    own = [one, of_b]
+    ensure("refused: a shape already on it", dynamics.body_take_shapes(b, own, 2, true) == false)
+    dead = [one, gone]
+    ensure("refused: a shape destroyed", dynamics.body_take_shapes(b, dead, 2, true) == false)
+    good = [one, two]
+    ensure("refused: none", dynamics.body_take_shapes(b, good, 0, true) == false)
+    ensure("refused: a static body", dynamics.body_take_shapes(floor, good, 2, true) == false)
+    ensure("refused: no body", dynamics.body_take_shapes(dynamics.null_body_id(), good, 2, true) == false)
+    grid = mesh.create_box_mesh(math.vec3_zero(), math.vec3(1.0, 1.0, 1.0), false)
+    sdef = dynamics.default_shape_def()
+    k1 = body_of(world, dynamics.BODY_KINEMATIC, math.transform_identity())
+    k2 = body_of(world, dynamics.BODY_KINEMATIC, math.transform(math.vec3(0.0, 0.0, 0.1), math.quat_identity()))
+    k3 = body_of(world, dynamics.BODY_KINEMATIC, math.transform_identity())
+    surface = [dynamics.create_mesh_shape(k1, &sdef, grid, math.vec3(1.0, 1.0, 1.0))]
+    ensure("refused: a mesh into another frame", dynamics.body_take_shapes(k2, surface, 1, true) == false)
+    ensure("a mesh in its frame", dynamics.body_take_shapes(k3, surface, 1, true))
+    valid("a mesh taken", world)
+    ensure("nothing refused changed a thing", dynamics.body_get_shape_count(a) == 2 && dynamics.body_get_shape_count(b) == 1 && dynamics.world_hull_count(world) == hulls)
+    dynamics.destroy_body(k1)
+    dynamics.destroy_body(k2)
+    dynamics.destroy_body(k3)
+    ensure("not to the bit", dynamics.hash_world_state(dynamics.get_world(world.index1 - 1)) == before)
+    dynamics.destroy_world(world)
+    mesh.destroy_mesh(grid)
+}
+
+const BODIES = 24
+const BLOCKS = 6
+
+var g_seed = 1
+
+draw(below: int) -> int {
+    g_seed = (g_seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (g_seed >> 8) % below
+}
+
+state_hash(world: WorldId) -> long { return dynamics.hash_world_state(dynamics.get_world(world.index1 - 1)) }
+
+// A heap whose bodies keep taking blocks from each other. Returns the hash.
+reshuffled(workers: int, checked: bool) -> long {
+    g_seed = 4711
+    wdef = dynamics.default_world_def()
+    wdef.worker_count = workers
+    world = dynamics.create_world(&wdef)
+    ground(world)
+    r = recording.create_recording()
+    if checked { recording.start_recording(world, r) }
+    bodies_block = basics.alloc(BODIES * sizeof(BodyId))
+    bodies = bodies_block as BodyId[]
+    shapes_block = basics.alloc(BODIES * BLOCKS * sizeof(ShapeId))
+    shapes = shapes_block as ShapeId[]
+    group = 0
+    i = 0
+    while i < BODIES {
+        bodies[i] = body_of(world, dynamics.BODY_DYNAMIC, math.transform(math.vec3(1.2 * (i % 3), 1.0 + 1.1 * (i / 3), 0.3 * (i % 2)), math.quat_identity()))
+        if i % 6 == 0 { group = dynamics.create_aggregate(world, i % 12 == 0) }
+        if i % 3 != 2 { dynamics.aggregate_add_body(world, group, bodies[i]) }
+        k = 0
+        while k < BLOCKS {
+            sdef = dynamics.default_shape_def()
+            shapes[i * BLOCKS + k] = dynamics.create_transformed_hull_shape(bodies[i], &sdef, g_block as *HullData, math.transform(math.vec3(0.35 * (k % 3) - 0.35, 0.35 * (k / 3), 0.0), math.quat_identity()), math.vec3(0.34, 0.34, 0.6))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    bad = 0 - 1
+    done = 0
+    round = 0
+    while round < 400 {
+        if round % 4 == 0 { physics_world.step(world, DT, 4) }
+        first = draw(BODIES * BLOCKS)
+        many = 1 + draw(4)
+        picked = basics.alloc(many * sizeof(ShapeId))
+        list = picked as ShapeId[]
+        k = 0
+        while k < many {
+            list[k] = shapes[(first + 5 * k) % (BODIES * BLOCKS)]
+            k = k + 1
+        }
+        if dynamics.body_take_shapes(bodies[draw(BODIES)], list, many, true) { done = done + 1 }
+        basics.free_bytes(picked, many * sizeof(ShapeId))
+        if checked && bad < 0 {
+            w = dynamics.get_world(world.index1 - 1)
+            if dynamics.validate_contacts(w) == false || dynamics.validate_solver_sets(w) == false { bad = round }
+        }
+        round = round + 1
+    }
+    if checked {
+        ensure("reshuffled: ${done} of 400 moves made", done > 250)
+        ensure("reshuffled: valid after each (first bad at ${bad})", bad < 0)
+        recording.stop_recording(world)
+        p = recording.create_player(recording.data(r), recording.size(r), 1)
+        ensure("reshuffled: its recording plays", p != null)
+        if p != null {
+            while recording.player_step_frame(p) {}
+            ensure("reshuffled: and does not part (frame ${recording.player_diverge_frame(p)})", recording.player_has_diverged(p) == false && recording.player_frame(p) == 100)
+            recording.destroy_player(p)
+        }
+        block, bytes = snapshot.save_world(world)
+        ldef = dynamics.default_world_def()
+        loaded = snapshot.load_world(&ldef, block, bytes)
+        snapshot.free_snapshot(block, bytes)
+        i = 0
+        while i < 60 {
+            physics_world.step(world, DT, 4)
+            physics_world.step(loaded, DT, 4)
+            i = i + 1
+        }
+        ensure("reshuffled: a snapshot of it steps on alike", state_hash(world) == state_hash(loaded))
+        dynamics.destroy_world(loaded)
+    } else {
+        i = 0
+        while i < 60 {
+            physics_world.step(world, DT, 4)
+            i = i + 1
+        }
+    }
+    recording.destroy_recording(r)
+    hash = state_hash(world)
+    dynamics.destroy_world(world)
+    basics.free_bytes(bodies_block, BODIES * sizeof(BodyId))
+    basics.free_bytes(shapes_block, BODIES * BLOCKS * sizeof(ShapeId))
+    return hash
+}
+
+main() {
+    fixtures()
+    one_comes_off()
+    other_frames()
+    who_may_touch()
+    other_states()
+    refusals()
+    alone = reshuffled(1, true)
+    ensure("reshuffled: the same on 4 workers", reshuffled(4, false) == alone)
+    hull.destroy_hull(g_block as *HullData)
+    hull.destroy_hull(g_slab as *HullData)
+    if failures > 0 {
+        println("take_shapes: ${failures} of ${checks} checks failed")
+        exit(1)
+    }
+    println("take_shapes: ${checks} checks passed")
+}
