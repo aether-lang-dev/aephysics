@@ -3631,9 +3631,7 @@ How true it is, by [its test](testing.md):
   One of 950 floats a drop's width too deep, as a layer of drops stays on its lid, and can
   stay down ([#589](https://github.com/aether-lang-dev/aephysics/issues/589)). One that falls
   through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
-- A body that rises or sinks does not fall asleep on the way, however slowly it goes. (While
-  a world is recorded it can,
-  [#590](https://github.com/aether-lang-dev/aephysics/issues/590).)
+- A body that rises or sinks does not fall asleep on the way, however slowly it goes.
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
   2.2 times water's 190 N, and at a quarter of that by 61 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
