@@ -3580,11 +3580,15 @@ How true it is, by [its test](testing.md):
   film, with the pressure of what is about it, though no drop fits there. A crate lighter
   than the liquid comes up, one 5% heavier stays, however wide: of 700 kg/m3, with drops of
   10 cm, slabs 1 to 4 m across all come up to within 2 cm of where they float.
-- A crate of 900 kg/m3, nearly all under water, can float a drop's width too deep
-  ([#579](https://github.com/aether-lang-dev/aephysics/issues/579)). One that falls
+- A crate of 900 kg/m3, nearly all under water, comes up and floats right to half a drop.
+  One of 950 floats a drop's width too deep, as a layer of drops stays on its lid, and can
+  stay down ([#589](https://github.com/aether-lang-dev/aephysics/issues/589)). One that falls
   through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
+- A body that rises or sinks does not fall asleep on the way, however slowly it goes. (While
+  a world is recorded it can,
+  [#590](https://github.com/aether-lang-dev/aephysics/issues/590).)
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
-  2.4 times water's 190 N, and at a quarter of that by 100 N, not 12
+  2.2 times water's 190 N, and at a quarter of that by 61 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
 - A dam's front takes 1.57 to Martin and Moyce's 1.60 from 1.44 to 3.67 widths, and
   one of 2.16 m sinks as fast in drops of 3.6 cm as in drops of 12.
