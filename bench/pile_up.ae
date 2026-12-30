@@ -1,0 +1,267 @@
+// A pile-up (#585): CARS cars, each one body of PARTS convex pieces, go down a
+// track of triangles in rows of three and into a wall, the ones behind into those in
+// front. BREAK steps after the first strikes, each loses four lots of a tenth of its
+// pieces, as bodies of their own, all in one step. What counts is the worst step, so it is
+// told apart: driving, the pile, and the step after the parts leave.
+// Knobs (env): CARS, PARTS, SPEED (m/s), HZ, SUB, WORKERS, SECONDS, BREAK (0 for none).
+// A crash is chaotic: two engines' piles soon differ, and so do their contacts. To time
+// the same work, SAVE=file SAVE_AT=step writes the cars' state there, and LOAD=file starts
+// either engine from it (with BREAK=0): for some steps both then hold the same contacts.
+//   ae build bench/pile_up.ae -o target/pile_up
+//   WORKERS=8 target/pile_up
+import std.os
+import aephysics.math
+import aephysics.basics
+import aephysics.hull
+import aephysics.mesh
+import aephysics.dynamics
+import aephysics.physics_world
+
+extern getenv(name: string) -> string
+extern atof(s: string) -> float
+extern fopen(name: string, mode: string) -> ptr
+extern fread(p: ptr, size: long, many: long, f: ptr) -> long
+extern fwrite(p: ptr, size: long, many: long, f: ptr) -> long
+extern fclose(f: ptr) -> int
+
+const LOTS = 4
+const WALL = 420.0          // m along the track
+
+knob(name: string, fallback: float) -> float {
+    s = getenv(name)
+    if s == null { return fallback }
+    return atof(s)
+}
+
+ms() -> float { return (os.now_monotonic_ns() as float) / 1.0e6 }
+
+// `nx` by `nz` cells of `x` by `z` m on the floor, or upright across the track.
+sheet(ground: BodyId, nx: int, nz: int, x: float, z: float, upright: bool) {
+    count = (nx + 1) * (nz + 1)
+    points = basics.alloc(count * sizeof(Vec3))
+    i = 0
+    while i < count {
+        a = ((i % (nx + 1)) as float) * x - 0.5 * nx * x
+        b = ((i / (nx + 1)) as float) * z
+        (points as Vec3[])[i] = if upright { math.vec3(a, b, WALL) } else { math.vec3(a, 0.0, b) }
+        i = i + 1
+    }
+    names = basics.alloc(24 * nx * nz)
+    n = names as int[]
+    i = 0
+    while i < nx * nz {
+        a = i / nx * (nx + 1) + i % nx
+        n[6 * i] = a
+        n[6 * i + 1] = a + nx + 1
+        n[6 * i + 2] = a + 1
+        n[6 * i + 3] = a + 1
+        n[6 * i + 4] = a + nx + 1
+        n[6 * i + 5] = a + nx + 2
+        i = i + 1
+    }
+    d = mesh.def()
+    d.vertices = points
+    d.indices = names
+    d.vertex_count = count
+    d.triangle_count = 2 * nx * nz
+    s = dynamics.default_shape_def()
+    dynamics.create_mesh_shape(ground, &s, mesh.create_mesh(&d, null, 0), math.vec3(1.0, 1.0, 1.0))
+    basics.free_bytes(points, count * sizeof(Vec3))
+    basics.free_bytes(names, 24 * nx * nz)
+}
+
+// Where a piece is in its car: five across, and in five heights, the rest along its 4.5 m.
+place(piece: int, pieces: int) -> Vec3 {
+    long_way = (pieces + 24) / 25
+    return math.vec3(0.4 * (piece % 5 - 2), 0.18 * (piece / 5 % 5 - 2), 4.5 * ((piece / 25 + 0.5) / long_way - 0.5))
+}
+
+one_of(k: int, a: *HullData, b: *HullData, c: *HullData) -> *HullData { return if k % 3 == 0 { a } else if k % 3 == 1 { b } else { c } }
+
+struct Tally {
+    many: int
+    all: float
+    worst: float
+    at: int
+    pairs: float
+    collide: float
+    solve: float
+    transforms: float
+    bullets: float
+    contacts: int
+    touching: int
+    mean_pairs: float
+    mean_collide: float
+    mean_solve: float
+}
+
+count_in(t: *Tally, took: float, step: int, world: WorldId) {
+    t.many = t.many + 1
+    t.all = t.all + took
+    p = physics_world.get_profile(world)
+    t.mean_pairs = t.mean_pairs + p.pairs
+    t.mean_collide = t.mean_collide + p.collide
+    t.mean_solve = t.mean_solve + p.solve
+    if took <= t.worst { return }
+    c = physics_world.get_counters(world)
+    t.worst = took
+    t.at = step
+    t.pairs = p.pairs
+    t.collide = p.collide
+    t.solve = p.solve
+    t.transforms = p.transforms
+    t.bullets = p.bullets
+    t.contacts = c.contact_count
+    t.touching = c.awake_contact_count
+}
+
+tell(name: string, t: *Tally) {
+    if t.many == 0 { return }
+    println("${name}: ${t.many} steps, mean ${t.all / t.many} ms (pairs ${t.mean_pairs / t.many}, collide ${t.mean_collide / t.many}, solve ${t.mean_solve / t.many}), worst ${t.worst} at step ${t.at} (pairs ${t.pairs}, collide ${t.collide}, solve ${t.solve} of it transforms ${t.transforms}, bullets ${t.bullets}), ${t.contacts} contacts, ${t.touching} awake")
+}
+
+main() {
+    cars = knob("CARS", 36.0) as int
+    pieces = knob("PARTS", 100.0) as int
+    speed = knob("SPEED", 60.0)
+    hz = knob("HZ", 120.0)
+    substeps = knob("SUB", 4.0) as int
+    breaks = knob("BREAK", 40.0) as int
+    def = dynamics.default_world_def()
+    def.worker_count = knob("WORKERS", 1.0) as int
+    def.enable_sleep = false
+    world = dynamics.create_world(&def)
+    b = dynamics.default_body_def()
+    ground = dynamics.create_body(world, &b)
+    sheet(ground, 24, 240, 1.0, 2.0, false)
+    sheet(ground, 24, 4, 1.0, 1.0, true)
+    // A block, a panel and a rod.
+    block = hull.make_box_hull(0.19, 0.08, 0.4)
+    panel = hull.make_box_hull(0.3, 0.01, 0.35)
+    rod = hull.make_box_hull(0.003, 0.003, 0.2)
+    bodies_of = basics.alloc(cars * sizeof(BodyId))
+    bodies = bodies_of as BodyId[]
+    shapes_of = basics.alloc(cars * pieces * sizeof(ShapeId))
+    shapes = shapes_of as ShapeId[]
+    s = dynamics.default_shape_def()
+    s.density = 800.0 / (pieces * 0.019)
+    s.base_material.friction = 0.4
+    one = math.vec3(1.0, 1.0, 1.0)
+    c = 0
+    while c < cars {
+        b = dynamics.default_body_def()
+        b.kind = dynamics.BODY_DYNAMIC
+        // Rows 7 m apart, each a little aside, so that none meets the next square.
+        b.position = math.vec3(3.2 * (c % 3 - 1) + 0.4 * (c / 3 % 3 - 1), 0.46, WALL - 40.0 - 7.0 * (c / 3) - 1.3 * (c % 3))
+        b.linear_velocity = math.vec3(0.0, 0.0, speed)
+        bodies[c] = dynamics.create_body(world, &b)
+        k = 0
+        while k < pieces {
+            shapes[c * pieces + k] = dynamics.create_transformed_hull_shape(bodies[c], &s, one_of(k, block, panel, rod), math.transform(place(k, pieces), math.quat_identity()), one)
+            k = k + 1
+        }
+        c = c + 1
+    }
+    save_at = knob("SAVE_AT", 0.0 - 1.0) as int
+    from_file = getenv("LOAD")
+    block_ = basics.alloc(cars * 13 * 8)
+    q = block_ as float[]
+    if from_file != null {
+        f = fopen(from_file, "rb")
+        _r = fread(block_, 8 as long, (cars * 13) as long, f)
+        _c = fclose(f)
+        c = 0
+        while c < cars {
+            o = 13 * c
+            rot = Quat { x: q[o + 3], y: q[o + 4], z: q[o + 5], w: q[o + 6] }
+            dynamics.body_set_transform(bodies[c], math.vec3(q[o], q[o + 1], q[o + 2]), rot)
+            dynamics.body_set_linear_velocity(bodies[c], math.vec3(q[o + 7], q[o + 8], q[o + 9]))
+            dynamics.body_set_angular_velocity(bodies[c], math.vec3(q[o + 10], q[o + 11], q[o + 12]))
+            c = c + 1
+        }
+    }
+    drives = Tally {}
+    piles = Tally {}
+    parts = Tally {}
+    struck = 0 - 1
+    if from_file != null { struck = 0 }
+    left = 0.0
+    step = 0
+    steps = (knob("SECONDS", 4.0) * hz) as int
+    while step < steps {
+        c = 0
+        while struck < 0 && c < cars {
+            // Held up as by its wheels until the first strikes.
+            dynamics.body_apply_force_to_center(bodies[c], math.vec3(0.0, 10.0 * dynamics.body_get_mass(bodies[c]), 0.0), true)
+            if dynamics.body_get_linear_velocity(bodies[c]).z < 0.9 * speed { struck = step }
+            c = c + 1
+        }
+        broke = struck >= 0 && breaks > 0 && step == struck + breaks
+        if broke {
+            left = ms()
+            c = 0
+            while c < cars {
+                at = dynamics.body_get_transform(bodies[c])
+                v = dynamics.body_get_linear_velocity(bodies[c])
+                w = dynamics.body_get_angular_velocity(bodies[c])
+                lot = 0
+                while lot < LOTS {
+                    b = dynamics.default_body_def()
+                    b.kind = dynamics.BODY_DYNAMIC
+                    b.position = at.p
+                    b.rotation = at.q
+                    b.linear_velocity = v
+                    b.angular_velocity = w
+                    loose = dynamics.create_body(world, &b)
+                    k = lot * pieces / 10
+                    while k < (lot + 1) * pieces / 10 {
+                        dynamics.destroy_shape(shapes[c * pieces + k], false)
+                        _l = dynamics.create_transformed_hull_shape(loose, &s, one_of(k, block, panel, rod), math.transform(place(k, pieces), math.quat_identity()), one)
+                        k = k + 1
+                    }
+                    lot = lot + 1
+                }
+                dynamics.body_apply_mass_from_shapes(bodies[c])
+                c = c + 1
+            }
+            left = ms() - left
+        }
+        if step == save_at {
+            c = 0
+            while c < cars {
+                o = 13 * c
+                t = dynamics.body_get_transform(bodies[c])
+                v = dynamics.body_get_linear_velocity(bodies[c])
+                w = dynamics.body_get_angular_velocity(bodies[c])
+                q[o] = t.p.x
+                q[o + 1] = t.p.y
+                q[o + 2] = t.p.z
+                q[o + 3] = t.q.x
+                q[o + 4] = t.q.y
+                q[o + 5] = t.q.z
+                q[o + 6] = t.q.w
+                q[o + 7] = v.x
+                q[o + 8] = v.y
+                q[o + 9] = v.z
+                q[o + 10] = w.x
+                q[o + 11] = w.y
+                q[o + 12] = w.z
+                c = c + 1
+            }
+            f = fopen(getenv("SAVE"), "wb")
+            _w = fwrite(block_, 8 as long, (cars * 13) as long, f)
+            _d = fclose(f)
+        }
+        from = ms()
+        physics_world.step(world, 1.0 / hz, substeps)
+        took = ms() - from
+        if struck < 0 { count_in(&drives, took, step, world) } else if broke { count_in(&parts, took, step, world) } else { count_in(&piles, took, step, world) }
+        step = step + 1
+    }
+    println("${cars} cars of ${pieces} pieces at ${speed} m/s, ${hz} Hz, ${substeps} sub-steps, ${def.worker_count} workers")
+    tell("driving", &drives)
+    tell("piling up", &piles)
+    tell("the step the parts leave", &parts)
+    if parts.many > 0 { println("making ${LOTS * cars} bodies of them took ${left} ms besides") }
+    println("hash ${dynamics.hash_world_state(dynamics.get_world(world.index1 - 1))}")
+}

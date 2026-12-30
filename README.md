@@ -143,6 +143,12 @@ and runs each of them.
     <td align="center"><sub><b>Grains.</b> A column of gravel falls to a heap, and a steel ball into it.</sub></td>
     <td align="center"><sub><b>Cloth.</b> A sheet of 8,100 vertices over a ball and a box.</sub></td>
   </tr>
+  <tr>
+    <td colspan="2"><img src="docs/images/crash.webp" width="960" alt="Eighteen cars pile up against a wall, some riding up over the ones in front"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub><b>Crashes.</b> 18 cars, each one body of 72 pieces, whose contacts are solved side by side on every core.</sub></td>
+  </tr>
 </table>
 
 | area | what you get |
