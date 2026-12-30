@@ -3624,14 +3624,17 @@ How true it is, by [its test](testing.md):
   900 kg/m3 comes up and one of 1100 goes down.
 - What lies on the floor, or on another body, is lifted too: a liquid goes under it as a
   film, with the pressure of what is about it, though no drop fits there. A crate lighter
-  than the liquid comes up, one 5% heavier stays. The film does not reach the middle of a
-  wide one: with drops of 10 cm a slab 1.6 m across comes up at 300 kg/m3 and stays at 700
-  ([#580](https://github.com/aether-lang-dev/aephysics/issues/580)).
-- A crate of 900 kg/m3, nearly all under water, can float a drop's width too deep
-  ([#579](https://github.com/aether-lang-dev/aephysics/issues/579)). One that falls
+  than the liquid comes up, one 5% heavier stays, however wide: of 700 kg/m3, with drops of
+  10 cm, slabs 1 to 4 m across all come up to within 2 cm of where they float.
+- A crate of 900 kg/m3, nearly all under water, comes up and floats right to half a drop.
+  One of 950 floats a drop's width too deep, as a layer of drops stays on its lid, and can
+  stay down ([#589](https://github.com/aether-lang-dev/aephysics/issues/589)). One that falls
   through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
+- A body that rises or sinks does not fall asleep on the way, however slowly it goes. (While
+  a world is recorded it can,
+  [#590](https://github.com/aether-lang-dev/aephysics/issues/590).)
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
-  2.4 times water's 190 N, and at a quarter of that by 100 N, not 12
+  2.2 times water's 190 N, and at a quarter of that by 61 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
 - A dam's front takes 1.57 to Martin and Moyce's 1.60 from 1.44 to 3.67 widths, and
   one of 2.16 m sinks as fast in drops of 3.6 cm as in drops of 12.
@@ -3644,6 +3647,8 @@ How true it is, by [its test](testing.md):
   0.004 m2/s at most: its drops are moved apart there, or gaps would open in it.
 
 ![Crates of 200, 600 and 1500 kg/m3 on the floor of a tank of water, at the start, after half a second and after 5 s: above, as it was, all three stay there; below, as it is now, the two lighter than water have come up and float](images/rise.webp)
+
+![A slab 1.6 m wide of 500 kg/m3 on the floor of a tank of water, at the start, after 1 s and after 10 s: above, where the film ends a little way in from its edges, it stays there; below, as it is now, it has come up and floats half out of the water](images/wide.webp)
 
 Not in it: two liquids that meet; cloths and soft solids. Grains in it are stepped with it:
 see [below](#grains-in-a-liquid).
