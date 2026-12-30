@@ -5941,3 +5941,15 @@ every so many steps (3 to 7 runs):
 | 36 cars, the whole crash | 0.65 | 0.66 | 0.69 | 0.71 | 0.73 | 1.38 |
 
 The hash is the same for every one of them and on every worker count.
+
+The collide pass also hands its contacts out 16 at a time, where it was 64: 504 contacts with
+the track were 8 blocks. After the change above, ms a step, the median of 7 to 9 runs:
+
+| scene | workers | step, 64 | step, 16 | collide, 64 | collide, 16 |
+|---|---|---|---|---|---|
+| driving, `AGG=1` | 8 | 0.324 | **0.301** | 0.144 | **0.124** |
+| driving, `AGG=1` | 24 | 0.307 | **0.280** | 0.141 | **0.111** |
+| the pile, `AGG=1` | 8 | 1.077 | 1.074 | 0.320 | 0.302 |
+| the pile, `AGG=1` | 24 | 1.075 | **1.024** | 0.311 | **0.274** |
+| 24 ragdolls in a heap | 8 | 0.517 | 0.495 | 0.061 | 0.060 |
+| 24 ragdolls in a heap | 24 | 0.542 | 0.553 | 0.073 | 0.081 |
