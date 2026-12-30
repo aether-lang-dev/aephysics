@@ -188,7 +188,7 @@ The calls on a body, all in `dynamics`:
 | pushing it | `body_apply_force(body, force, point, wake)`, `body_apply_force_to_center`, `body_apply_torque`, `body_apply_linear_impulse`, `body_apply_linear_impulse_to_center`, `body_apply_angular_impulse` |
 | its mass | `body_get_mass`, `body_get_mass_data`, `body_set_mass_data`, `body_apply_mass_from_shapes`, `body_get_local_rotational_inertia` |
 | its behaviour | `body_set_linear_damping`, `body_set_angular_damping`, `body_set_gravity_scale`, `body_set_motion_locks`, `body_set_bullet`, `body_set_type`, `body_disable`, `body_enable` |
-| sleep | `body_is_awake`, `body_set_awake`, `body_enable_sleep`, `body_set_sleep_threshold`, `body_get_island`, `body_get_island_bodies`, `retire_island` |
+| sleep | `body_is_awake`, `body_set_awake`, `body_reset_sleep_time` (for one that is busy though it hardly moves), `body_enable_sleep`, `body_set_sleep_threshold`, `body_get_island`, `body_get_island_bodies`, `retire_island` |
 | what it holds | `body_get_shapes`, `body_get_joints`, `body_get_contact_data`, `body_set_user_data`, `body_set_name` |
 
 Forces last one step; apply them every step they act. A force or impulse
@@ -2309,7 +2309,8 @@ bits (the replay's vehicles: `recording.player_vehicle(player, i)`):
   never plays a different car. Data the host changes inside its own model
   is not seen.
 - The wheels' casts are the step's own work and are not recorded as the
-  host's queries. Seeking rebuilds the replay's vehicles from the
+  host's queries, nor is what keeps the car awake while its engine or
+  wheels turn (#590). Seeking rebuilds the replay's vehicles from the
   keyframe.
 - The state hash checked after each step takes in each vehicle's own
   state (#302), so a replay whose engine or wheels part from the
@@ -3630,9 +3631,7 @@ How true it is, by [its test](testing.md):
   One of 950 floats a drop's width too deep, as a layer of drops stays on its lid, and can
   stay down ([#589](https://github.com/aether-lang-dev/aephysics/issues/589)). One that falls
   through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
-- A body that rises or sinks does not fall asleep on the way, however slowly it goes. (While
-  a world is recorded it can,
-  [#590](https://github.com/aether-lang-dev/aephysics/issues/590).)
+- A body that rises or sinks does not fall asleep on the way, however slowly it goes.
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
   2.2 times water's 190 N, and at a quarter of that by 61 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
