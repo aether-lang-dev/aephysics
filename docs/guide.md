@@ -2078,6 +2078,17 @@ the process, `solver.set_island_batch_limit(n)` sets the size by hand (0
 for the step's own), and `get_counters(world).island_batch_count` gives
 how many islands the last step batched. With one worker it never runs.
 
+Bodies of many shapes that crash into each other (cars of a hundred hulls)
+hold dozens of contacts a pair, and a body may have one contact in each
+colour, so most of them end in the overflow. From 128 contacts on, the
+overflow is solved by pairs of bodies (#585): one pair's contacts stay
+together on one worker, and pairs that share no moving body are solved side
+by side. The result is the same bits on any number of workers. A smaller
+overflow keeps Box3D's order. `solver.set_overflow_pairs_from(n)` sets the
+size by hand (0 for the default).
+
+![Eighteen cars of 72 pieces each pile up against a wall](images/crash.webp)
+
 A host with its own job system lends it instead: create an
 `aephysics.parallel` scheduler, keep it, and set `world_def.scheduler` to
 it. The scheduler's worker count then rules.
