@@ -194,30 +194,47 @@ test_leaf_root() {
     dynamic_tree.tree_destroy(&tree)
 }
 
-// Nodes marked stale: moved in an update that only refitted the tree.
-stale_count(t: *DynamicTree) -> int {
+// The nodes that carry `flag`, the leaves alone or all.
+flagged(t: *DynamicTree, flag: int, leaves_only: bool) -> int {
     nodes = t.nodes as DynamicTreeNode[]
     count = 0
     i = 0
     while i < t.node_end {
         flags = nodes[i].flag_index
-        if dynamic_tree.is_empty_node(flags) == false && (flags & dynamic_tree.STALE_NODE) != 0 { count = count + 1 }
+        if dynamic_tree.is_empty_node(flags) == false && (flags & flag) != 0 && (leaves_only == false || dynamic_tree.is_leaf(flags)) { count = count + 1 }
         i = i + 1
     }
     return count
 }
 
 same_tree(a: *DynamicTree, b: *DynamicTree) -> bool {
-    if a.node_end != b.node_end || a.refits != b.refits { return false }
+    if a.node_end != b.node_end || dynamic_tree.tree_refits(a) != dynamic_tree.tree_refits(b) || dynamic_tree.tree_is_building(a) != dynamic_tree.tree_is_building(b) { return false }
     return memcmp(a.nodes, b.nodes, a.node_end * sizeof(DynamicTreeNode)) == 0
 }
 
-// A step's tree (tree_renew): marked, refitted and rebuilt only every
-// TREE_REBUILD_STEPS updates, it answers as the scan does all the while; a
-// proxy that moved between two rebuilds and then came to rest is taken up
-// by the next; a proxy made breaks the order, so the tree is rebuilt at
-// once; and a tree saved between two rebuilds is rebuilt on the same update
-// as the one it was saved from, to the same nodes.
+agrees_with_scan(name: string, t: *DynamicTree, boxes: AABB[]) -> int {
+    query = random_box(7.0, 3.0)
+    tree_hits = hitset_create()
+    dynamic_tree.tree_query(t, query, dynamic_tree.default_mask_bits(), false, collect, (&tree_hits) as ptr)
+    scan_hits = hitset_create()
+    scan(boxes, query, &scan_hits)
+    same_set(name, &tree_hits, &scan_hits)
+    hits = tree_hits.count
+    hitset_destroy(&tree_hits)
+    hitset_destroy(&scan_hits)
+    return hits
+}
+
+move_marked(t: *DynamicTree, boxes: AABB[], i: int) {
+    dynamic_tree.tree_mark_proxy_moved(t, i, math.aabb_round_out(boxes[i]))
+}
+
+// A step's tree (tree_renew): marked and refitted every update, its rebuild
+// spread over TREE_REBUILD_STEPS of them. It answers as the scan does all the
+// while. What moves after the rebuild began is stale in the new tree, and
+// the next rebuild takes it up though it has come to rest. A tree saved
+// while a rebuild is on the way finishes it on the same update as the one
+// it was saved from, to the same nodes.
 test_renew() {
     seed = 9119
     tree = dynamic_tree.tree_create(16)
@@ -231,61 +248,88 @@ test_renew() {
     }
     dynamic_tree.tree_rebuild(&tree, true)
     dynamic_tree.tree_renew(&tree)
-    ensure("renew: nothing moved, nothing done", tree.refits == 0)
+    ensure("renew: nothing moved, nothing done", dynamic_tree.tree_refits(&tree) == 0)
+    ensure("renew: large enough to be spread", PROXY_COUNT >= dynamic_tree.TREE_SPREAD_PROXIES)
     last = dynamic_tree.TREE_REBUILD_STEPS
     twin = dynamic_tree.tree_create(16)
+    twinned = false
     total_hits = 0
     update = 1
     while update <= 2 * last {
-        // A tenth of the proxies moves in the third update alone, a tenth in
-        // every one, but in the second round nothing past its third.
+        // Proxy 0 moves in every update; a tenth in every one of the first
+        // round; a tenth in the third of the first round alone.
         i = 0
         while i < PROXY_COUNT {
-            if (i % 10 == 0 && update <= last + 3) || (i % 10 == 5 && update % last == 3) {
+            if i == 0 || (i % 10 == 0 && update <= last) || (i % 10 == 5 && update == 3) {
                 boxes[i] = random_box(6.0, 1.0)
-                box = math.aabb_round_out(boxes[i])
-                dynamic_tree.tree_mark_proxy_moved(&tree, i, box)
-                if update > 2 && update <= last { dynamic_tree.tree_mark_proxy_moved(&twin, i, box) }
+                move_marked(&tree, boxes, i)
+                if twinned { move_marked(&twin, boxes, i) }
             }
             i = i + 1
         }
         dynamic_tree.tree_refit(&tree)
         ensure("renew: valid after the refit", dynamic_tree.tree_validate(&tree))
-        query = random_box(7.0, 3.0)
-        tree_hits = hitset_create()
-        dynamic_tree.tree_query(&tree, query, dynamic_tree.default_mask_bits(), false, collect, (&tree_hits) as ptr)
-        scan_hits = hitset_create()
-        scan(boxes, query, &scan_hits)
-        same_set("renew", &tree_hits, &scan_hits)
-        total_hits = total_hits + tree_hits.count
-        hitset_destroy(&tree_hits)
-        hitset_destroy(&scan_hits)
+        total_hits = total_hits + agrees_with_scan("renew", &tree, boxes)
 
         dynamic_tree.tree_renew(&tree)
         ensure("renew: valid after update ${update}", dynamic_tree.tree_validate(&tree))
         ensure("renew: nothing moved after update ${update}", dynamic_tree.tree_validate_no_moved(&tree))
-        if update < last {
-            ensure("renew: update ${update} only refits", tree.refits == update && stale_count(&tree) > 0)
-        } else if update == last {
-            ensure("renew: update ${update} rebuilds, the resting ones too", tree.refits == 0 && stale_count(&tree) == 0)
+        if update % last != 0 {
+            ensure("renew: update ${update} takes a share", dynamic_tree.tree_refits(&tree) == update % last && dynamic_tree.tree_is_building(&tree))
         } else {
-            // Updates in which nothing moves are not counted.
-            ensure("renew: ${tree.refits} refits after update ${update}", tree.refits == math.min_int(update - last, 3))
+            ensure("renew: update ${update} finishes", dynamic_tree.tree_refits(&tree) == 0 && dynamic_tree.tree_is_building(&tree) == false)
+            ensure("renew: nothing is left taken", flagged(&tree, dynamic_tree.TAKEN_NODE, false) == 0)
+            stale = flagged(&tree, dynamic_tree.STALE_NODE, true)
+            // The two tenths moved after the first rebuild began; after the
+            // second only proxy 0 had.
+            if update == last { ensure("renew: what moved since is stale (${stale})", stale == 2 * (PROXY_COUNT / 10)) } else { ensure("renew: what came to rest was taken up (${stale} left)", stale == 1) }
         }
-        if update == 2 {
-            block, byte_count = dynamic_tree.tree_save_bytes(&tree)
-            dynamic_tree.tree_destroy(&twin)
-            twin = dynamic_tree.tree_load_bytes(block, byte_count, 1.0)
-            basics.free_bytes(block, byte_count)
-            ensure("renew: the saved tree keeps its refits", same_tree(&tree, &twin))
-        } else if update > 2 && update <= last {
+        if twinned {
             dynamic_tree.tree_refit(&twin)
             dynamic_tree.tree_renew(&twin)
             ensure("renew: the loaded tree is the saved one's after update ${update}", same_tree(&tree, &twin))
+            if update % last == 0 { twinned = false }
+        }
+        if update == 2 || update == last + 5 {
+            block, byte_count = dynamic_tree.tree_save_bytes(&tree)
+            dynamic_tree.tree_destroy(&twin)
+            twin = dynamic_tree.tree_load_bytes(block, byte_count, 1.0)
+            twinned = twin.nodes != null
+            ensure("renew: a tree saved during its rebuild loads the same", twinned && same_tree(&tree, &twin))
+            ensure("renew: a place short is refused", refused(block, byte_count - 12, 1.0))
+            ensure("renew: bytes past the places are refused", refused_longer(block, byte_count))
+            places = (block + byte_count - 12) as f32[]
+            places[1] = (0.0 / g_zero) as f32
+            ensure("renew: a place that is no number is refused", refused(block, byte_count, 1.0))
+            basics.free_bytes(block, byte_count)
         }
         update = update + 1
     }
     ensure("renew: agreed on something (${total_hits})", total_hits > 50)
+
+    // A proxy gone in the middle: the plan's nodes are no longer where they
+    // were, so the tree is rebuilt whole when it is due.
+    update = 1
+    while update <= last {
+        i = 0
+        while i < PROXY_COUNT {
+            boxes[i] = random_box(6.0, 1.0)
+            move_marked(&tree, boxes, i)
+            i = i + 3
+        }
+        dynamic_tree.tree_refit(&tree)
+        if update == 4 {
+            ensure("renew: on the way before a proxy goes", dynamic_tree.tree_is_building(&tree))
+            dynamic_tree.tree_destroy_proxy(&tree, 7)
+            boxes[7] = math.aabb(math.vec3(1000.0, 1000.0, 1000.0), math.vec3(1000.5, 1000.5, 1000.5))
+            ensure("renew: dropped when a proxy goes", dynamic_tree.tree_is_building(&tree) == false)
+        }
+        agrees_with_scan("renew, one gone", &tree, boxes)
+        dynamic_tree.tree_renew(&tree)
+        ensure("renew: valid with one gone", dynamic_tree.tree_validate(&tree))
+        update = update + 1
+    }
+    ensure("renew: rebuilt whole, nothing stale or taken", dynamic_tree.tree_refits(&tree) == 0 && flagged(&tree, dynamic_tree.STALE_NODE | dynamic_tree.TAKEN_NODE, false) == 0)
 
     // Proxies made until one breaks the order.
     made = 0
@@ -295,10 +339,31 @@ test_renew() {
     }
     ensure("renew: a proxy made breaks the order", tree.dfs_ordered == false)
     dynamic_tree.tree_renew(&tree)
-    ensure("renew: a tree out of order is rebuilt at once", tree.dfs_ordered && tree.refits == 0 && stale_count(&tree) == 0 && dynamic_tree.tree_validate(&tree))
-    free(boxes_block)
+    ensure("renew: a tree out of order is rebuilt at once", tree.dfs_ordered && dynamic_tree.tree_refits(&tree) == 0 && dynamic_tree.tree_validate(&tree))
     dynamic_tree.tree_destroy(&twin)
     dynamic_tree.tree_destroy(&tree)
+
+    // A small tree is refitted and then rebuilt whole.
+    small = dynamic_tree.tree_create(16)
+    i = 0
+    while i < 60 {
+        dynamic_tree.tree_create_proxy(&small, boxes[i], dynamic_tree.default_category_bits(), i as long)
+        i = i + 1
+    }
+    dynamic_tree.tree_rebuild(&small, true)
+    update = 1
+    while update <= last {
+        boxes[update] = random_box(6.0, 1.0)
+        move_marked(&small, boxes, update)
+        dynamic_tree.tree_refit(&small)
+        dynamic_tree.tree_renew(&small)
+        ensure("renew: a small tree has no rebuild on the way", dynamic_tree.tree_is_building(&small) == false && dynamic_tree.tree_validate(&small))
+        ensure("renew: a small tree's refits after update ${update}", dynamic_tree.tree_refits(&small) == update % last)
+        update = update + 1
+    }
+    ensure("renew: a small tree is rebuilt whole", flagged(&small, dynamic_tree.STALE_NODE, false) == 0)
+    dynamic_tree.tree_destroy(&small)
+    free(boxes_block)
 }
 
 // The tree must agree with a linear scan over the stored boxes.
