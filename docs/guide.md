@@ -199,7 +199,7 @@ The calls on a body, all in `dynamics`:
 | its mass | `body_get_mass`, `body_get_mass_data`, `body_set_mass_data`, `body_apply_mass_from_shapes`, `body_get_local_rotational_inertia` |
 | its behaviour | `body_set_linear_damping`, `body_set_angular_damping`, `body_set_gravity_scale`, `body_set_motion_locks`, `body_set_bullet`, `body_set_type`, `body_disable`, `body_enable` |
 | sleep | `body_is_awake`, `body_set_awake`, `body_reset_sleep_time` (for one that is busy though it hardly moves), `body_enable_sleep`, `body_set_sleep_threshold`, `body_get_island`, `body_get_island_bodies`, `retire_island` |
-| what it holds | `body_get_shapes`, `body_get_joints`, `body_get_contact_data`, `body_set_user_data`, `body_set_name` |
+| what it holds | `body_take_shapes` ([parts that come off](#parts-that-come-off)), `body_get_shapes`, `body_get_joints`, `body_get_contact_data`, `body_set_user_data`, `body_set_name` |
 
 Forces last one step; apply them every step they act. A force or impulse
 with `wake` false on a sleeping body does nothing.
@@ -1114,6 +1114,44 @@ the body from its shapes, and removing a part gives back what was set
 before it. A massless part changes nothing. Removing all of the mass, or
 more, leaves none, at the old centre. Jolt handles an overridden mass the
 same way: the program composes the mass properties itself.
+
+### Parts that come off
+
+A bumper that breaks off, a wall that cracks: `body_take_shapes` hands shapes from one body
+to another as they are. Destroying them and making them again costs a hull, a place in the
+broad phase and new contacts for each; this keeps all three, and each shape's id, settings
+and user data.
+
+```aether
+def = dynamics.default_body_def()
+def.kind = dynamics.BODY_DYNAMIC
+t = dynamics.body_get_transform(car)
+def.position = t.p              // exactly the car's own transform
+def.rotation = t.q
+part = dynamics.create_body(world, &def)
+dynamics.aggregate_add_body(world, aggregate, part)   // if the car is in one
+dynamics.body_take_shapes(part, shapes, count, true)
+// It goes on as fast as the car did there:
+dynamics.body_set_linear_velocity(part, dynamics.body_get_world_point_velocity(car, dynamics.body_get_world_center(part)))
+dynamics.body_set_angular_velocity(part, dynamics.body_get_angular_velocity(car))
+```
+
+- The shapes stay where they are in the world and keep their contacts with other bodies, with
+  the impulses in them. No end and no begin event is sent for those.
+- Give the new body the old one's transform to the bit, as above. In another frame it works
+  too, but each hull is baked again, and a mesh, a custom shape or a triangle source is
+  refused.
+- With `true` at the end both bodies' masses are worked out from their shapes, once each. Pass
+  `false` if you set masses yourself (`shape.mass_data_remove`, above).
+- The part and the car may touch from the next step on. To keep them apart, join them with a
+  joint that does not let them collide, or leave the part in the car's aggregate, if that has
+  no `self_collision`, and take it out once it is clear of the car. That is also the fastest:
+  the aggregate does not have to be sorted anew in the step of the crash.
+- It returns false and changes nothing if any of it cannot be done: a shape that is on that
+  body already or comes twice, a static body on either side, a world in the middle of a step.
+
+36 cars that lose 1,440 parts in one step, on 8 workers: 5.6 ms for that step with the parts
+made again, 1.1 with them taken over ([times](../bench/RESULTS.md#parts-that-come-off-2026-12-30-587)).
 
 ## Materials and filtering
 

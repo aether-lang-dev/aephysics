@@ -112,7 +112,7 @@ exports (
     HAS_SPEED_LIMITS, body_set_max_linear_velocity, body_get_max_linear_velocity, body_set_max_angular_velocity, body_get_max_angular_velocity,
     OP_BODY_SET_MAX_LINEAR_VELOCITY, OP_BODY_SET_MAX_ANGULAR_VELOCITY,
     HAS_FORCE_THRESHOLD, body_set_contact_force_threshold, body_get_contact_force_threshold, OP_BODY_SET_CONTACT_FORCE_THRESHOLD,
-    body_enable_pair_solve, body_is_pair_solve_enabled, SOLVES_PAIRS, OP_BODY_ENABLE_PAIR_SOLVE, OP_BODY_RESET_SLEEP_TIME,
+    body_enable_pair_solve, body_is_pair_solve_enabled, SOLVES_PAIRS, OP_BODY_ENABLE_PAIR_SOLVE, OP_BODY_RESET_SLEEP_TIME, body_take_shapes, OP_BODY_TAKE_SHAPES,
     body_set_solver_iterations, body_get_position_iterations, body_get_velocity_iterations, OP_BODY_SET_SOLVER_ITERATIONS,
     MAX_SOLVER_ITERATIONS, pair_position_iterations, pair_velocity_iterations,
     Penetration, compute_penetration, shape_compute_penetration, PENETRATION_ITERATIONS,
@@ -4292,7 +4292,7 @@ struct RecordedGeometry {
 // which older players skip.
 const RECORDING_MAGIC = 0x43525041    // "APRC", little-endian
 const RECORDING_MAJOR_VERSION = 16      // 16: an articulation's links their joints' frames on their bodies (#475); 15: an articulation's joints their cones' centres, ellipses and locks (#475); 14: a spherical joint definition its axis drives (#401); 13: a query filter its body kinds (#423); 12: a body definition its solver iteration counts (#383); 2: a material records its contact spring (#253); 3: a spherical joint its spring per axis (#232); 4: a shape definition its rest offset (#254); 5: a body definition its contact controls (#337); 6: a material its torsional patch radii (#357); 7: a material its static friction (#360); 8: a material its combine modes and flags (#363); 9: a shape definition its contact modification flag (#367); 10: a body definition its speed caps (#369); 11: its contact force threshold (#371)
-const RECORDING_MINOR_VERSION = 10      // 10: a body's sleep timer started again (#590); 9: a body's pair solve (#582); 8: mesh vertices moved (#501); 7: height fields changed (#497); 1: articulations (#270); 2: a joint's serial flag (#248); 3: vehicles (#247); 4: retired islands (#424); 5: custom convex shapes (#445); 6: triangle sources (#445)
+const RECORDING_MINOR_VERSION = 11      // 11: shapes taken over by another body (#587); 10: a body's sleep timer started again (#590); 9: a body's pair solve (#582); 8: mesh vertices moved (#501); 7: height fields changed (#497); 1: articulations (#270); 2: a joint's serial flag (#248); 3: vehicles (#247); 4: retired islands (#424); 5: custom convex shapes (#445); 6: triangle sources (#445)
 const RECORDING_HEADER_BYTES = 32
 
 const OP_STATE_HASH = 2
@@ -4535,6 +4535,7 @@ const OP_SHAPE_CHANGE_HEIGHT_FIELD = 237
 const OP_SHAPE_MOVE_MESH_VERTICES = 238
 const OP_BODY_ENABLE_PAIR_SOLVE = 239
 const OP_BODY_RESET_SLEEP_TIME = 240
+const OP_BODY_TAKE_SHAPES = 241
 
 // The world's recording set aside while a call makes or frees what its
 // own record stands for (a vehicle's anchor and joint, #247), so a replay
@@ -5470,6 +5471,262 @@ destroy_shape(id: ShapeId, update_body_mass: bool) {
     s.id = NULL_INDEX
     if update_body_mass { update_body_mass_data(w, body) }
     w.locked = false
+}
+
+// --- shapes taken over by another body (#587) ----------------------------------------------
+
+// `count` shapes leave the bodies they are on for `to`, each staying where
+// it is in the world: parts that come off a car, a wall that cracks, pieces
+// welded into one. A shape keeps its id, its settings and its user data, and
+// what costs time to make again: its hull, its place in the broad phase and
+// its contacts with other bodies, with their impulses and without an end
+// and a begin event. Contacts with shapes already on `to` end, as shapes of
+// one body do not meet; those left behind on the old body may, from the
+// next step on, unless a joint or a filter forbids it before then.
+//
+// With `to` at exactly the transform of the body a shape leaves, its
+// geometry stays as it is; else it is expressed in `to`'s frame, which
+// bakes a hull anew. `to` keeps its own velocity: give it the one of the
+// point it stands at (body_get_world_point_velocity). With
+// `update_body_mass` the masses of `to` and of the bodies left are worked
+// out from their shapes, once each, and momentum is kept.
+//
+// All or nothing: false, with nothing changed, in a locked world, for an
+// id that is not valid, a shape twice or on `to` already, a static body on
+// either side, a shape `to` may not carry, or a mesh, a custom shape or a
+// triangle source that would have to change frames.
+body_take_shapes(to: BodyId, shapes: ShapeId[], count: int, update_body_mass: bool) -> bool {
+    if recording_on(to.world0) {
+        recorder = rec_begin(to.world0, OP_BODY_TAKE_SHAPES)
+        rec_id(recorder, to.index1, to.generation)
+        rec_int(recorder, count)
+        i = 0
+        while i < count {
+            rec_id(recorder, shapes[i].index1, shapes[i].generation)
+            i = i + 1
+        }
+        rec_bool(recorder, update_body_mass)
+        rec_end(recorder)
+    }
+    if body_is_valid(to) == false || count < 1 { return false }
+    w = world_at(to.world0)
+    if w.locked { return false }
+    taker = body_at(w, to.index1 - 1)
+    if taker.kind == BODY_STATIC { return false }
+    // Each shape's old body, then the hull baked for it.
+    notes = basics.alloc(count * 16)
+    left = notes as int[]
+    baked = (notes + count * 8) as ptr[]
+    good = take_checked(w, taker, to, shapes, count, left, baked)
+    if good {
+        w.locked = true
+        // Whoever loses or gains a shape is awake: a set falls asleep whole.
+        i = 0
+        while i < count {
+            wake_body(w, body_at(w, left[i]))
+            i = i + 1
+        }
+        wake_body(w, taker)
+        i = 0
+        while i < count {
+            take_shape(w, taker, world_shape_at(w, shapes[i].index1 - 1), baked[i] as *HullData)
+            i = i + 1
+        }
+        i = 0
+        while i < count {
+            // A body's shapes mostly come one after the other: a walk each.
+            if i == 0 || left[i] != left[i - 1] { take_contacts(w, body_at(w, left[i]), taker) }
+            i = i + 1
+        }
+        settle_mass(w, taker, update_body_mass)
+        i = 0
+        while i < count {
+            if i == 0 || left[i] != left[i - 1] { settle_mass(w, body_at(w, left[i]), update_body_mass) }
+            i = i + 1
+        }
+        w.locked = false
+    }
+    basics.free_bytes(notes, count * 16)
+    return good
+}
+
+settle_mass(w: *World, body: *Body, update: bool) {
+    if update {
+        update_body_mass_data(w, body)
+    } else if (body.flags & DIRTY_MASS) == 0 {
+        body.flags = body.flags | DIRTY_MASS
+        sync_body_flags(w, body)
+    }
+}
+
+same_transform(a: Transform, b: Transform) -> bool {
+    return a.p.x == b.p.x && a.p.y == b.p.y && a.p.z == b.p.z && a.q.x == b.q.x && a.q.y == b.q.y && a.q.z == b.q.z && a.q.w == b.q.w
+}
+
+// Whether body_take_shapes may take them all, with every shape's old body
+// noted and the hulls that change frames baked. Nothing is kept when not.
+take_checked(w: *World, taker: *Body, to: BodyId, shapes: ShapeId[], count: int, left: int[], baked: ptr[]) -> bool {
+    frame = get_body_transform(w, taker.id)
+    seen = basics.map_create(2 * count)
+    good = true
+    n = 0
+    while good && n < count {
+        id = shapes[n]
+        baked[n] = null
+        if id.world0 != to.world0 || shape_is_valid(id) == false || basics.map_has(&seen, id.index1 as long) {
+            good = false
+        } else {
+            basics.map_set(&seen, id.index1 as long, 1)
+            s = world_shape_at(w, id.index1 - 1)
+            kind = s.geometry.kind
+            from = body_at(w, s.body_id)
+            left[n] = from.id
+            if from.id == taker.id || from.kind == BODY_STATIC || kind == KIND_TRIANGLE_SOURCE && taker.kind == BODY_DYNAMIC {
+                good = false
+            } else if same_transform(get_body_transform(w, from.id), frame) == false {
+                if kind == KIND_MESH || kind == KIND_CUSTOM || kind == KIND_TRIANGLE_SOURCE {
+                    good = false
+                } else if kind == KIND_HULL {
+                    relative = math.inv_mul_transforms(frame, get_body_transform(w, from.id))
+                    baked[n] = hull.clone_and_transform_hull(s.geometry.hull, relative, math.vec3(1.0, 1.0, 1.0)) as ptr
+                    if baked[n] == null { good = false }
+                }
+            }
+        }
+        n = n + 1
+    }
+    basics.map_destroy(&seen)
+    if good == false {
+        i = 0
+        while i < n {
+            if baked[i] != null { hull.destroy_hull(baked[i] as *HullData) }
+            i = i + 1
+        }
+    }
+    return good
+}
+
+// The shape off its body's list and onto the taker's, its geometry in the
+// taker's frame, its proxy in the taker's aggregate or tree. Its contacts
+// still name the old body when that and the taker are dynamic and enabled
+// (take_contacts moves them); else they end here and are found again.
+take_shape(w: *World, taker: *Body, s: *WorldShape, baked: *HullData) {
+    from = body_at(w, s.body_id)
+    keeps = from.kind == BODY_DYNAMIC && taker.kind == BODY_DYNAMIC && from.set_index == AWAKE_SET && taker.set_index == AWAKE_SET
+    if keeps == false { destroy_shape_contacts(w, s, true) }
+    if s.prev_shape_id != NULL_INDEX { world_shape_at(w, s.prev_shape_id).next_shape_id = s.next_shape_id }
+    if s.next_shape_id != NULL_INDEX { world_shape_at(w, s.next_shape_id).prev_shape_id = s.prev_shape_id }
+    if from.head_shape_id == s.id { from.head_shape_id = s.next_shape_id }
+    from.shape_count = from.shape_count - 1
+    if taker.head_shape_id != NULL_INDEX { world_shape_at(w, taker.head_shape_id).prev_shape_id = s.id }
+    s.prev_shape_id = NULL_INDEX
+    s.next_shape_id = taker.head_shape_id
+    taker.head_shape_id = s.id
+    taker.shape_count = taker.shape_count + 1
+    s.body_id = taker.id
+    // What the continuous sweep keeps is about the old centre of mass.
+    forget_extents(s)
+
+    frame = get_body_transform(w, taker.id)
+    was = get_body_transform(w, from.id)
+    stays = same_transform(was, frame)
+    if stays == false {
+        change_frame(w, s, math.inv_mul_transforms(frame, was), baked)
+        update_shape_aabbs(w, s, frame, taker.kind)
+    }
+    if keeps && from.aggregate == taker.aggregate {
+        // The one pair that is new to the shape is with those it leaves.
+        if stays { broad_phase.mark_proxy_moved_serial(&w.broad_phase, s.proxy_key) }
+        else { broad_phase.move_proxy(&w.broad_phase, s.proxy_key, shape_fat_aabb(w, s.id)) }
+        return
+    }
+    if s.proxy_key != NULL_INDEX {
+        broad_phase.destroy_proxy(&w.broad_phase, s.proxy_key)
+        s.proxy_key = NULL_INDEX
+    }
+    if taker.set_index == DISABLED_SET { return }
+    if stays { update_shape_aabbs(w, s, frame, taker.kind) }
+    place_shape_proxy(w, s, taker.kind, true)
+}
+
+// A shape's geometry moved by `t`: into the frame of the body that takes it.
+change_frame(w: *World, s: *WorldShape, t: Transform, baked: *HullData) {
+    g = &s.geometry
+    kind = g.kind
+    if kind == KIND_HULL {
+        old = g.hull
+        g.hull = add_owned_hull_to_database(w, baked)
+        remove_hull_from_database(w, old)
+    } else if kind == KIND_SPHERE {
+        g.sphere.center = math.transform_point(t, g.sphere.center)
+    } else if kind == KIND_CAPSULE || kind == KIND_CYLINDER || kind == KIND_CONE {
+        g.capsule = moved_capsule(t, g.capsule)
+    } else if kind == KIND_ELLIPSOID {
+        g.ellipsoid.center = math.transform_point(t, g.ellipsoid.center)
+    } else if kind == KIND_ROUNDED_BOX {
+        g.box.center = math.transform_point(t, g.box.center)
+        g.box.rotation = math.normalize_quat(math.mul_quat(t.q, g.box.rotation))
+    }
+    s.local_centroid = shape.get_shape_centroid(g)
+    release_debug_shape(w, s)
+}
+
+// The contacts of shapes that have left `from` for the taker: those with
+// the taker's own shapes, or that a joint, a filter or an aggregate now
+// forbids, end; the others change bodies.
+take_contacts(w: *World, from: *Body, taker: *Body) {
+    key = from.head_contact_key
+    while key != NULL_INDEX {
+        c = contact_at(w, key >> 1)
+        side = key & 1
+        key = contact_edge_next(w, key)
+        shape_id = c.shape_id_a
+        other_id = c.shape_id_b
+        if side == 1 {
+            shape_id = c.shape_id_b
+            other_id = c.shape_id_a
+        }
+        if world_shape_at(w, shape_id).body_id == from.id { continue }
+        other = body_at(w, world_shape_at(w, other_id).body_id)
+        apart = other.id == taker.id || should_pair(shape_id, other_id, w as ptr) == false
+        if apart == false && taker.aggregate != NULL_INDEX && taker.aggregate == other.aggregate { apart = broad_phase.aggregate_self_collision(&w.broad_phase, taker.aggregate) == false }
+        if apart { destroy_contact(w, c, true) } else { take_contact(w, c, side, taker) }
+    }
+}
+
+// One side of a contact changes bodies: out of its island and colour, the
+// edge into the taker's list, then in again as it was, still touching.
+take_contact(w: *World, c: *Contact, side: int, taker: *Body) {
+    coloured = c.color_index != NULL_INDEX
+    if c.island_id != NULL_INDEX { unlink_contact(w, c) }
+    if coloured { remove_contact_from_graph(w, c.edge_a.body_id, c.edge_b.body_id, c.color_index, c.local_index, (c.flags & SIM_MESH_CONTACT) != 0) }
+    edge = c.edge_a
+    if side == 1 { edge = c.edge_b }
+    key = (c.contact_id << 1) | side
+    from = body_at(w, edge.body_id)
+    if edge.prev_key != NULL_INDEX { set_contact_edge_next(w, edge.prev_key, edge.next_key) }
+    if edge.next_key != NULL_INDEX { set_contact_edge_prev(w, edge.next_key, edge.prev_key) }
+    if from.head_contact_key == key { from.head_contact_key = edge.next_key }
+    from.contact_count = from.contact_count - 1
+    if taker.head_contact_key != NULL_INDEX { set_contact_edge_prev(w, taker.head_contact_key, key) }
+    edge = ContactEdge { body_id: taker.id, prev_key: NULL_INDEX, next_key: taker.head_contact_key }
+    if side == 0 { c.edge_a = edge } else { c.edge_b = edge }
+    taker.head_contact_key = key
+    taker.contact_count = taker.contact_count + 1
+
+    body_a = body_at(w, c.edge_a.body_id)
+    body_b = body_at(w, c.edge_b.body_id)
+    c.encoded_body_sim_a = encode_body_sim_index(body_a)
+    c.encoded_body_sim_b = encode_body_sim_index(body_b)
+    c.flags = c.flags & (0 - 1 - CONTACT_RECYCLE)
+    if (body_a.flags & body_b.flags & ENABLE_CONTACT_RECYCLING) != 0 { c.flags = c.flags | CONTACT_RECYCLE }
+    // Its anchors are from the old centre of mass: it collides anew, and
+    // asks its mesh again if that is what changed bodies.
+    if side == 0 { forget_contact_geometry(c) } else { c.flags = c.flags & (0 - 1 - RELATIVE_TRANSFORM_VALID) }
+    if coloured {
+        link_contact(w, c)
+        add_contact_to_graph(w, c)
+    }
 }
 
 shape_get_body(id: ShapeId) -> BodyId {
@@ -11411,6 +11668,7 @@ validate_contacts(w: *World) -> bool {
         if c.contact_id != NULL_INDEX {
             live = live + 1
             if c.contact_id != i { return false }
+            if c.edge_a.body_id != world_shape_at(w, c.shape_id_a).body_id || c.edge_b.body_id != world_shape_at(w, c.shape_id_b).body_id { return false }
             if broad_phase.has_pair(&w.broad_phase, basics.shape_pair_key(c.shape_id_a, c.shape_id_b, c.child_index)) == false { return false }
             touching = (c.flags & CONTACT_TOUCHING) != 0
             // A reported pair (#440) is in a set's list, touching or not, in no island.

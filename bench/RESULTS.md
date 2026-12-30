@@ -6013,3 +6013,19 @@ median of 7 to 9 runs:
 | the pile, `AGG=1` | 24 | 1.075 | **1.024** | 0.311 | **0.274** |
 | 24 ragdolls in a heap | 8 | 0.517 | 0.495 | 0.061 | 0.060 |
 | 24 ragdolls in a heap | 24 | 0.542 | 0.553 | 0.073 | 0.081 |
+
+## Parts that come off (2026-12-30, #587)
+
+bench/pile_up.ae: 36 cars of 100 hulls crash, and in one step each loses 40 of them as four
+bodies. `TAKE=0` destroys the shapes and makes them again on their new bodies, `TAKE=1` has
+them taken over (`body_take_shapes`). 8 workers, an i7-13700K, the two in turn, the median of
+13 runs; ms for all of that step, the parts' leaving with it, and for the one after:
+
+| the cars | made again | after | taken over | after |
+|---|---|---|---|---|
+| in no aggregate | 5.15 | 2.09 | **1.15** | 1.50 |
+| an aggregate a car, the parts leave it (`AGG=1`) | 4.50 | 1.97 | **2.11** | 1.70 |
+| an aggregate a car, the parts stay in it (`AGG=2`) | 5.55 | 1.70 | **1.09** | 1.09 |
+
+A second set of 13 runs with `AGG=1` gave 5.22 and 2.34 to 2.51 and 1.94. What is left there is
+one insertion into the world's tree for each shape that leaves its aggregate.
