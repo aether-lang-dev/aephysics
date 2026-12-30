@@ -1551,7 +1551,11 @@ itself.
 When aggregates pay off (`bench/RESULTS.md`, Aggregates):
 - 24 cars of 36 parts: candidate pairs go from 10,205 a step to 15, the
   pairs pass becomes 2.6 times faster, and the step 8% faster.
-- 24 limp ragdolls: level when they stand, and up to 0.015 ms slower a
+- 36 cars of 100 hulls, an aggregate a car: driving on one worker, the
+  pairs pass goes from 0.19 to 0.045 ms and the step from 0.92 to 0.74.
+  Piled into a wall they cost no more than without: 1.02 ms a step
+  against 1.09 on 8 workers.
+- 24 limp ragdolls: level when they stand, and about 0.01 ms slower a
   step in a heap. A limp body moves every limb every step, so the members
   are tested anyway, and overlapping aggregates test member against
   member.

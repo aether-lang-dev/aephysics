@@ -5891,3 +5891,25 @@ best of 10 runs on a quieter machine than the tables above, ms a step:
 |---|---|---|---|---|
 | 1 | 2.41 | 4.46 | 1.08 | 2.97 |
 | 8 | 0.86 | 1.40 | 0.49 | 1.03 |
+
+## Aggregates in a pile-up (2026-12-30, #594)
+
+One aggregate a car (`AGG=1`) made the pairs pass of a pile-up slower on several workers: the
+aggregates' members were tested on the calling thread after the shared walk, and before each
+test the bits of the moved members were cleared one at a time, 10,000 for two cars of 100
+hulls. Now only the bits that are set are visited, a box test is four lanes and one branch,
+and each test is an item of the walk the workers share. bench/pile_up.ae from the saved state
+above, an i7-13700K, old and new run in turn, the median of 9 runs, ms a step:
+
+| workers | pairs, no aggregates | pairs before | pairs now | step, no aggregates | step before | step now |
+|---|---|---|---|---|---|---|
+| 1 | 0.48 | 0.40 | **0.22** | 3.89 | 3.50 | **3.14** |
+| 4 | 0.18 | 0.35 | **0.16** | 1.26 | 1.41 | **1.27** |
+| 8 | 0.14 | 0.40 | **0.15** | 1.09 | 1.31 | **1.02** |
+| 24 | 0.16 | 0.38 | **0.16** | 1.10 | 1.35 | **1.07** |
+
+On 8 workers the cheaper clearing takes the pass from 0.46 to 0.25 ms, and sharing it to
+0.18 (another run, a busier machine). Sharing pays from about 7,000 members looked at a step;
+36 cars that only drive look at 3,600, stay on one thread and cost what they did. 24 ragdolls
+in a heap: pairs 0.059 to 0.049 ms, 0.040 without aggregates. The hash is the same before and
+after, with aggregates and without, on every worker count.
