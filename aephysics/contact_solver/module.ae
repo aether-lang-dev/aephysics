@@ -27,7 +27,7 @@ import aephysics.articulation
 
 exports (
     StepContext, ManifoldConstraintPoint, ManifoldConstraint, ContactConstraint,
-    MIN_FRICTION_WEIGHT,
+    MIN_FRICTION_WEIGHT, PAIR_STRIDE, count_pair_solves, pair_counts,
     default_step_context, compliant_softness, compliant_manifold_softness, contact_constraint_at, manifold_constraint_at, constraint_point_at, state_at, sim_at, dummy_state, note_restitution,
     prepare_contact, prepare_contacts, prepare_contacts_range, warm_start_contacts, solve_contacts, apply_restitution, store_impulses,
     gather_articulated_contacts, prepare_articulated_contacts, refresh_articulated_contacts, warm_start_articulated_contacts, solve_articulated_contacts, solve_articulated_contacts_again, apply_articulated_restitution,
@@ -83,6 +83,12 @@ struct StepContext {
     // The awake bodies in the order the stages take them (#410): the
     // graph's first, then each batched island's; null for the set's order.
     body_order: ptr
+    // The pairs solved at once (#582): their scratch, a stride per manifold
+    // from the overflow's first; null when no contact asks. And, for a test,
+    // the solves, their rounds, the most of one, and those that never settled.
+    pair_scratch: ptr
+    pair_manifolds: ptr
+    pair_rounds: ptr
 }
 
 default_step_context(w: *World) -> StepContext {
@@ -91,7 +97,7 @@ default_step_context(w: *World) -> StepContext {
                          restitution_threshold: w.restitution_threshold, max_linear_velocity: w.max_linear_speed, world: w,
                          states: null, sims: null, enlarged_shapes: null, enlarged_shape_count: 0, bullet_bodies: null, bullet_body_count: 0,
                          awake_contact_indices: null, awake_contact_count: 0, active_color_count: 0, enable_warm_starting: w.enable_warm_starting,
-                         any_restitution: 0, sub_step_index: 0, tree_pass: 0, body_inertias: null , load_scale: 0.0, limit_load_scale: 0.0, wide_loads: null, wide_base: null, body_order: null }
+                         any_restitution: 0, sub_step_index: 0, tree_pass: 0, body_inertias: null , load_scale: 0.0, limit_load_scale: 0.0, wide_loads: null, wide_base: null, body_order: null, pair_scratch: null, pair_manifolds: null, pair_rounds: null }
 }
 
 // One manifold point's constraint: the anchors relative to the centres
@@ -150,6 +156,7 @@ struct ContactConstraint {
     inv_inertia_a: Matrix3
     inv_inertia_b: Matrix3
     softness: Softness
+    paired: bool                   // solved with the pair's other contacts at once (#582)
     compliant: bool                // a material's spring (#253): soft in every pass, never clamped
     rolling_mass: Matrix3
     friction: float
@@ -317,6 +324,7 @@ prepare_contact(ctx: *StepContext, c: *Contact, cc: *ContactConstraint, manifold
     if index_a != NULL_INDEX { limit_a = sim_at(ctx.sims, index_a) }
     limit_b = null as *BodySim
     if index_b != NULL_INDEX { limit_b = sim_at(ctx.sims, index_b) }
+    cc.paired = ctx.pair_scratch != null && ((dynamics.body_at(ctx.world, c.edge_a.body_id).flags | dynamics.body_at(ctx.world, c.edge_b.body_id).flags) & (dynamics.SOLVES_PAIRS | dynamics.IS_ARTICULATION_LINK)) == dynamics.SOLVES_PAIRS
     contact_limits(ctx, limit_a, limit_b, cc)
     if (cc.held & 1) != 0 {
         m_a = 0.0
@@ -620,6 +628,498 @@ warm_start_contacts(ctx: *StepContext, constraints: ptr, count: int) {
     }
 }
 
+// --- a pair's pushes at once (#582) ----------------------------------------------------------------------------
+//
+// One after the other, the points solved first take most of a blow, and the
+// body leaves turning though it struck square. All the points of a pair act
+// on one relative motion, six numbers: here the motion is found that every
+// point's push follows from,
+//   push = clamp(D (e old push - (approach + bias)), 0, the cap),
+// with 1 / D the point's softness plus e, a small part of its own mass term
+// that shares the push out evenly where the points are more than the motion
+// needs. It is the least of a convex function, found by Newton's method on
+// the pair's wrench (three of force, three of torque about B's centre).
+
+const PAIR_EVENNESS = 0.001
+const PAIR_ROUNDS = 40
+const PAIR_POINT_FLOATS = 14       // normal, moment, bias, D, old push part, cap, push, uncut push, its speed along the step, spare
+const PAIR_WORK_FLOATS = 160
+const PAIR_STRIDE = 1728           // a manifold's scratch: 4 points and the pair's work, in bytes
+
+var g_pair_counts: ptr = null
+
+// For a test, on one worker: int[4] that take the solves, their rounds, the
+// most of one and those that never settled; null for none.
+count_pair_solves(counts: @keep ptr) { g_pair_counts = counts }
+pair_counts() -> ptr { return g_pair_counts }
+
+// The contacts from `first` that are one pair's, solved at once.
+pair_run(constraints: ptr, first: int, count: int) -> int {
+    c0 = contact_constraint_at(constraints, first)
+    end = first + 1
+    while end < count {
+        c = contact_constraint_at(constraints, end)
+        if c.paired == false { return end }
+        straight = c.index_a == c0.index_a && c.index_b == c0.index_b && c.inv_mass_a == c0.inv_mass_a && c.inv_mass_b == c0.inv_mass_b
+        crossed = c.index_a == c0.index_b && c.index_b == c0.index_a && c.inv_mass_a == c0.inv_mass_b && c.inv_mass_b == c0.inv_mass_a
+        if straight == false && crossed == false { return end }
+        end = end + 1
+    }
+    return end
+}
+
+// The wrench y's motion: u = u_now + W (y - y0), W the pair's mobility at B's centre.
+pair_mobility(w6: float[], m_a: float, i_a: Matrix3, m_b: float, i_b: Matrix3, d: Vec3) {
+    column = 0
+    while column < 6 {
+        f = math.vec3_zero()
+        t = math.vec3_zero()
+        if column == 0 { f = Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+        if column == 1 { f = Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        if column == 2 { f = Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+        if column == 3 { t = Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+        if column == 4 { t = Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+        if column == 5 { t = Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+        turn_a = math.mul_mv(i_a, math.add(t, math.cross(d, f)))
+        lin = math.add(math.mul_sv(m_a + m_b, f), math.cross(turn_a, d))
+        ang = math.add(math.mul_mv(i_b, t), turn_a)
+        w6[column] = lin.x
+        w6[6 + column] = lin.y
+        w6[12 + column] = lin.z
+        w6[18 + column] = ang.x
+        w6[24 + column] = ang.y
+        w6[30 + column] = ang.z
+        column = column + 1
+    }
+}
+
+// a x = b in place, b left the answer; false when a is singular.
+solve_six(a: float[], b: float[]) -> bool {
+    k = 0
+    while k < 6 {
+        best = k
+        i = k + 1
+        while i < 6 {
+            if math.abs_float(a[6 * i + k]) > math.abs_float(a[6 * best + k]) { best = i }
+            i = i + 1
+        }
+        if a[6 * best + k] == 0.0 { return false }
+        if best != k {
+            j = k
+            while j < 6 {
+                held = a[6 * k + j]
+                a[6 * k + j] = a[6 * best + j]
+                a[6 * best + j] = held
+                j = j + 1
+            }
+            held = b[k]
+            b[k] = b[best]
+            b[best] = held
+        }
+        i = k + 1
+        while i < 6 {
+            ratio = a[6 * i + k] / a[6 * k + k]
+            j = k + 1
+            while j < 6 {
+                a[6 * i + j] = a[6 * i + j] - ratio * a[6 * k + j]
+                j = j + 1
+            }
+            b[i] = b[i] - ratio * b[k]
+            i = i + 1
+        }
+        k = k + 1
+    }
+    k = 5
+    while k >= 0 {
+        sum = b[k]
+        j = k + 1
+        while j < 6 {
+            sum = sum - a[6 * k + j] * b[j]
+            j = j + 1
+        }
+        b[k] = sum / a[6 * k + k]
+        k = k - 1
+    }
+    return true
+}
+
+// How far to go along the step dy, 1 at most: to where the function stops
+// falling. Its slope along the step only rises, in straight pieces that bend
+// where a point begins or ends to push, so a few tries find its zero.
+// `du` is scratch, 6 floats.
+pair_step_length(points: float[], n: int, w6: float[], y: float[], dy: float[], du: float[]) -> float {
+    base_slope = 0.0
+    base_bend = 0.0
+    i = 0
+    while i < 6 {
+        sum = 0.0
+        j = 0
+        while j < 6 {
+            sum = sum + w6[6 * i + j] * dy[j]
+            j = j + 1
+        }
+        du[i] = sum
+        base_slope = base_slope + sum * y[i]
+        base_bend = base_bend + sum * dy[i]
+        i = i + 1
+    }
+    start = base_slope
+    p = 0
+    while p < n {
+        q = (points as ptr + 8 * PAIR_POINT_FLOATS * p) as float[]
+        q[12] = q[0] * du[0] + q[1] * du[1] + q[2] * du[2] + q[3] * du[3] + q[4] * du[4] + q[5] * du[5]
+        start = start - q[10] * q[12]
+        p = p + 1
+    }
+    low = 0.0
+    high = 1.0
+    t = 1.0
+    tries = 0
+    while tries < 30 {
+        slope = base_slope + t * base_bend
+        bend = base_bend
+        p = 0
+        while p < n {
+            q = (points as ptr + 8 * PAIR_POINT_FLOATS * p) as float[]
+            stiff = q[7]
+            if stiff > 0.0 {
+                asked = q[11] - t * stiff * q[12]
+                if asked >= q[9] {
+                    slope = slope - q[9] * q[12]
+                } else if asked > 0.0 {
+                    slope = slope - asked * q[12]
+                    bend = bend + stiff * q[12] * q[12]
+                }
+            }
+            p = p + 1
+        }
+        if t == 1.0 && slope <= 0.0 - 0.0000001 * start { return 1.0 }
+        if math.abs_float(slope) <= 0.0 - 0.01 * start { return t }
+        if slope > 0.0 { high = t } else { low = t }
+        next = 0.5 * (low + high)
+        if bend > 0.0 && t - slope / bend > low && t - slope / bend < high { next = t - slope / bend }
+        t = next
+        tries = tries + 1
+    }
+    return t
+}
+
+// The normal pushes of a run of one pair's contacts, at once, their
+// velocities written back. False, with nothing changed, when it did not
+// settle: the run is then solved a point at a time.
+solve_pair_pushes(ctx: *StepContext, constraints: ptr, first: int, end: int, use_bias: bool) -> bool {
+    dummy = dummy_state()
+    c0 = contact_constraint_at(constraints, first)
+    // B is a body that moves: every lever is taken from its centre, and the
+    // run may hold contacts with several static bodies, whose centres differ.
+    index_a = c0.index_a
+    index_b = c0.index_b
+    m_a = c0.inv_mass_a
+    i_a = c0.inv_inertia_a
+    m_b = c0.inv_mass_b
+    i_b = c0.inv_inertia_b
+    if index_b == NULL_INDEX {
+        index_a = NULL_INDEX
+        index_b = c0.index_a
+        m_a = c0.inv_mass_b
+        i_a = c0.inv_inertia_b
+        m_b = c0.inv_mass_a
+        i_b = c0.inv_inertia_a
+    }
+    state_a = dummy
+    if index_a != NULL_INDEX { state_a = state_at(ctx.states, index_a) }
+    state_b = dummy
+    if index_b != NULL_INDEX { state_b = state_at(ctx.states, index_b) }
+    v_a = math.widen3(state_a.v)
+    w_a = math.widen3(state_a.w)
+    dq_a = math.widen_quat(state_a.dq)
+    v_b = math.widen3(state_b.v)
+    w_b = math.widen3(state_b.w)
+    dq_b = math.widen_quat(state_b.dq)
+    dp = math.sub(math.widen3(state_b.dp), math.widen3(state_a.dp))
+    base = ctx.pair_scratch + ((c0.constraints - ctx.pair_manifolds) / sizeof(ManifoldConstraint)) * PAIR_STRIDE
+    work = base as float[]
+    points = (base + 8 * PAIR_WORK_FLOATS) as float[]
+    // work: W [0, 36), the system [36, 72), y [72, 78), y0 [78, 84), the step
+    // [84, 90), J^T push [96, 102), u now [102, 108),
+    // H [108, 144), u [144, 150).
+    w6 = work
+    system = (base + 8 * 36) as float[]
+    y = (base + 8 * 72) as float[]
+    y0 = (base + 8 * 78) as float[]
+    dy = (base + 8 * 84) as float[]
+    s6 = (base + 8 * 96) as float[]
+    now = (base + 8 * 102) as float[]
+    h6 = (base + 8 * 108) as float[]
+    u = (base + 8 * 144) as float[]
+    i = 0
+    while i < 6 {
+        y[i] = 0.0
+        i = i + 1
+    }
+    d = math.vec3_zero()
+    n = 0
+    index = first
+    while index < end {
+        cc = contact_constraint_at(constraints, index)
+        crossed = cc.index_a != index_a || cc.index_b != index_b
+        softness = cc.softness
+        k = 0
+        while k < cc.manifold_count {
+            mc = manifold_constraint_at(cc.constraints, k)
+            j = 0
+            while j < mc.point_count {
+                cp = constraint_point_at(mc, j)
+                r_a = cp.r_a
+                r_b = cp.r_b
+                normal = mc.normal
+                turn_a = (mc.turns & dynamics.TURN_A) != 0
+                turn_b = (mc.turns & dynamics.TURN_B) != 0
+                if crossed {
+                    r_a = cp.r_b
+                    r_b = cp.r_a
+                    normal = math.neg(normal)
+                    turn_a = (mc.turns & dynamics.TURN_B) != 0
+                    turn_b = (mc.turns & dynamics.TURN_A) != 0
+                }
+                rs_a = math.rotate_vector(dq_a, r_a)
+                rs_b = math.rotate_vector(dq_b, r_b)
+                s = math.dot(math.add(dp, math.sub(rs_b, rs_a)), normal) + cp.base_separation
+                if turn_a { r_a = rs_a }
+                if turn_b { r_b = rs_b }
+                if n == 0 { d = math.sub(r_a, r_b) }
+                bias = 0.0
+                scale = 1.0
+                give = 0.0
+                if s > 0.0 {
+                    bias = s * ctx.inv_h
+                    if cc.compliant { scale = 0.0 }
+                } else if cc.compliant || use_bias {
+                    scale = softness.mass_scale
+                    give = softness.impulse_scale
+                    if cp.load_stiffness > 0.0 && cc.compliant == false {
+                        scale = cp.load_stiffness / (1.0 + cp.load_stiffness)
+                        give = 1.0 / (1.0 + cp.load_stiffness)
+                    }
+                    bias = scale * softness.bias_rate * s
+                    if cc.compliant == false { bias = math.max_float(bias, 0.0 - cc.contact_speed) }
+                }
+                at = n * PAIR_POINT_FLOATS
+                moment = math.cross(r_b, normal)
+                points[at] = normal.x
+                points[at + 1] = normal.y
+                points[at + 2] = normal.z
+                points[at + 3] = moment.x
+                points[at + 4] = moment.y
+                points[at + 5] = moment.z
+                points[at + 6] = 0.0
+                points[at + 7] = 0.0
+                points[at + 8] = 0.0
+                points[at + 9] = cc.max_impulse
+                points[at + 10] = 0.0
+                if scale > 0.0 && cp.normal_mass > 0.0 {
+                    e = PAIR_EVENNESS / cp.normal_mass
+                    points[at + 6] = bias / scale
+                    points[at + 7] = 1.0 / (give / (scale * cp.normal_mass) + e)
+                    points[at + 8] = e * cp.normal_impulse
+                }
+                push = cp.normal_impulse
+                y[0] = y[0] + push * normal.x
+                y[1] = y[1] + push * normal.y
+                y[2] = y[2] + push * normal.z
+                y[3] = y[3] + push * moment.x
+                y[4] = y[4] + push * moment.y
+                y[5] = y[5] + push * moment.z
+                n = n + 1
+                j = j + 1
+            }
+            k = k + 1
+        }
+        index = index + 1
+    }
+    if n == 0 { return true }
+    lin = math.sub(math.sub(v_b, v_a), math.cross(w_a, d))
+    ang = math.sub(w_b, w_a)
+    now[0] = lin.x
+    now[1] = lin.y
+    now[2] = lin.z
+    now[3] = ang.x
+    now[4] = ang.y
+    now[5] = ang.z
+    pair_mobility(w6, m_a, i_a, m_b, i_b, d)
+    i = 0
+    while i < 6 {
+        y0[i] = y[i]
+        dy[i] = 0.0
+        i = i + 1
+    }
+    length = 0.0
+    round = 0
+    settled = false
+    pattern = 0 as long            // which points push, and which push their most
+    last_pattern = 0 as long
+    while round < PAIR_ROUNDS && settled == false {
+        // The motion the wrench makes, and the pushes that motion asks for.
+        i = 0
+        while i < 6 {
+            sum = 0.0
+            j = 0
+            while j < 6 {
+                sum = sum + w6[6 * i + j] * (y[j] - y0[j])
+                j = j + 1
+            }
+            u[i] = now[i] + sum
+            s6[i] = 0.0
+            i = i + 1
+        }
+        i = 0
+        while i < 36 {
+            h6[i] = 0.0
+            i = i + 1
+        }
+        pattern = 1 as long
+        p = 0
+        while p < n {
+            state = 1
+            q = (points as ptr + 8 * PAIR_POINT_FLOATS * p) as float[]
+            stiff = q[7]
+            if stiff > 0.0 {
+                asked = stiff * (q[8] - (q[0] * u[0] + q[1] * u[1] + q[2] * u[2] + q[3] * u[3] + q[4] * u[4] + q[5] * u[5] + q[6]))
+                push = math.min_float(math.max_float(asked, 0.0), q[9])
+                q[10] = push
+                q[11] = asked
+                if push > 0.0 {
+                    free = asked < q[9]
+                    state = 3
+                    if free { state = 2 }
+                    i = 0
+                    while i < 6 {
+                        s6[i] = s6[i] + push * q[i]
+                        if free {
+                            row = stiff * q[i]
+                            j = i
+                            while j < 6 {
+                                h6[6 * i + j] = h6[6 * i + j] + row * q[j]
+                                j = j + 1
+                            }
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+            pattern = pattern * (1000003 as long) + (state as long)
+            p = p + 1
+        }
+        // The pushes are linear in the motion while the same points push: a
+        // whole step that changed none of them has found the answer.
+        settled = length == 1.0 && pattern == last_pattern
+        last_pattern = pattern
+        if settled == false {
+            // How far the motion is from the one the pushes make.
+            off = 0.0
+            i = 0
+            while i < 6 {
+                sum = 0.0
+                j = 0
+                while j < 6 {
+                    sum = sum + w6[6 * i + j] * (s6[j] - y[j])
+                    j = j + 1
+                }
+                off = math.max_float(off, math.abs_float(sum))
+                i = i + 1
+            }
+            settled = off < 0.000001
+        }
+        if settled == false {
+            // (1 + H W) dy = J^T push - y
+            i = 0
+            while i < 6 {
+                j = 0
+                while j < i {
+                    h6[6 * i + j] = h6[6 * j + i]
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < 6 {
+                dy[i] = s6[i] - y[i]
+                j = 0
+                while j < 6 {
+                    sum = 0.0
+                    if i == j { sum = 1.0 }
+                    k = 0
+                    while k < 6 {
+                        sum = sum + h6[6 * i + k] * w6[6 * k + j]
+                        k = k + 1
+                    }
+                    system[6 * i + j] = sum
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            if solve_six(system, dy) == false { return false }
+            length = pair_step_length(points, n, w6, y, dy, u)
+            i = 0
+            while i < 6 {
+                y[i] = y[i] + length * dy[i]
+                i = i + 1
+            }
+        }
+        round = round + 1
+    }
+    if ctx.pair_rounds != null {
+        counts = ctx.pair_rounds as int[]
+        counts[0] = counts[0] + 1
+        counts[1] = counts[1] + round
+        counts[2] = math.max_int(counts[2], round)
+        if settled == false { counts[3] = counts[3] + 1 }
+    }
+    if settled == false { return false }
+
+    n = 0
+    index = first
+    while index < end {
+        cc = contact_constraint_at(constraints, index)
+        crossed = cc.index_a != index_a || cc.index_b != index_b
+        k = 0
+        while k < cc.manifold_count {
+            mc = manifold_constraint_at(cc.constraints, k)
+            j = 0
+            while j < mc.point_count {
+                cp = constraint_point_at(mc, j)
+                push = points[n * PAIR_POINT_FLOATS + 10]
+                impulse = math.mul_sv(push - cp.normal_impulse, mc.normal)
+                cp.normal_impulse = push
+                r_a = turned_lever(cp.r_a, state_a, mc.turns, dynamics.TURN_A)
+                r_b = turned_lever(cp.r_b, state_b, mc.turns, dynamics.TURN_B)
+                if crossed {
+                    impulse = math.neg(impulse)
+                    r_a = turned_lever(cp.r_b, state_a, mc.turns >> 1, dynamics.TURN_A)
+                    r_b = turned_lever(cp.r_a, state_b, mc.turns << 1, dynamics.TURN_B)
+                }
+                v_a = math.mul_sub(v_a, m_a, impulse)
+                w_a = math.sub(w_a, math.mul_mv(i_a, math.cross(r_a, impulse)))
+                v_b = math.mul_add(v_b, m_b, impulse)
+                w_b = math.add(w_b, math.mul_mv(i_b, math.cross(r_b, impulse)))
+                n = n + 1
+                j = j + 1
+            }
+            k = k + 1
+        }
+        index = index + 1
+    }
+    if (state_a.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        state_a.v = math.narrow3(v_a)
+        state_a.w = math.narrow3(w_a)
+    }
+    if (state_b.flags & dynamics.DYNAMIC_FLAG) != 0 {
+        state_b.v = math.narrow3(v_b)
+        state_b.w = math.narrow3(w_b)
+    }
+    return true
+}
+
 // One sequential impulse pass over the constraints (the normal and
 // friction loops merged, the reference's cure for the Jenga stack):
 // the current separation from the bodies' deltas; a speculative bias
@@ -632,8 +1132,17 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
     dummy = dummy_state()
     inv_h = ctx.inv_h
     index = 0
+    run_end = 0                    // the end of the last run of one pair's contacts
+    pushed = false                 // whether that run's pushes were solved at once
     while index < count {
         cc = contact_constraint_at(constraints, index)
+        if index >= run_end {
+            pushed = false
+            if cc.paired {
+                run_end = pair_run(constraints, index, count)
+                pushed = solve_pair_pushes(ctx, constraints, index, run_end, use_bias)
+            }
+        }
         contact_speed = cc.contact_speed
         max_impulse = cc.max_impulse
         m_a = cc.inv_mass_a
@@ -663,6 +1172,13 @@ solve_contacts(ctx: *StepContext, constraints: ptr, count: int, use_bias: bool) 
             total_twist_limit = 0.0
             turns = constraint.turns
             point_index = 0
+            while pushed && point_index < point_count {
+                cp = constraint_point_at(constraint, point_index)
+                if use_bias == false { cp.total_normal_impulse = cp.total_normal_impulse + cp.normal_impulse }
+                total_normal_impulse = total_normal_impulse + cp.normal_impulse
+                total_twist_limit = total_twist_limit + cp.lever_arm * cp.normal_impulse
+                point_index = point_index + 1
+            }
             while point_index < point_count {
                 cp = constraint_point_at(constraint, point_index)
                 r_a = cp.r_a
