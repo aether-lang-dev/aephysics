@@ -3575,10 +3575,13 @@ the first step on. Ids, planes, sleep and saving are as for grains. What differs
 
 `friction` and `rolling` do nothing in one: it slides along walls.
 
+![A dam breaks over nine crates and throws them at a wall, after 0.75, 1.5 and 3 s](images/rush.webp)
+
 How true it is, by [its test](testing.md):
 
 - 60 layers deep it is as dense at the bottom as at the top within 3%, and sleeps
-  some 6 s after it was poured.
+  some 6 s after it was poured. Of 128 pools poured 2 to 8 m deep and 0.8 to 1 m wide 127 slept
+  within 14 s, and in the last none went faster than 0.1 m/s.
 - Bodies float as deep as Archimedes says, to half a drop, and sleep there. So a
   body should be five drops wide or more, and a gap it is to flow through four.
 - What is under is held up by the weight of what it displaces, to 1%, whatever its
@@ -3593,7 +3596,7 @@ How true it is, by [its test](testing.md):
   ([#579](https://github.com/aether-lang-dev/aephysics/issues/579)). One that falls
   through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
 - What moves through it is held back too much still: a 0.6 m cube towed at 1 m/s by
-  about twice water's 190 N, and at a quarter of that by 98 N, not 12
+  2.4 times water's 190 N, and at a quarter of that by 100 N, not 12
   ([#560](https://github.com/aether-lang-dev/aephysics/issues/560)).
 - A dam's front takes 1.57 to Martin and Moyce's 1.60 from 1.44 to 3.67 widths, and
   one of 2.16 m sinks as fast in drops of 3.6 cm as in drops of 12.
@@ -3635,7 +3638,9 @@ rounds what is smaller than `sqrt(tension / (density * gravity))`: 14 cm for 200
   still comes to rest: 400 N/m at 10 cm, 4 at 1 cm; with crates in it up to 350. Above
   that it goes on moving, by 0.02 m/s at 500 N/m and 10 cm and 0.14 at 700
   ([#567](https://github.com/aether-lang-dev/aephysics/issues/567)).
-- A free drop swings as fast as Rayleigh says, to 10%, and the swing dies away in a few.
+- A free drop swings, but the swing dies away at once: let go 32% longer than wide, one 1 m
+  in radius ends its first half 6.5% shorter, after 1.05 s. By Rayleigh that is 0.88 s with as
+  much lost ([#583](https://github.com/aether-lang-dev/aephysics/issues/583)).
 - It meets walls and bodies at a right angle, neither drawn up them nor held off.
 - A body in it is pulled as much as the liquid, the other way, so the two keep their
   momentum.
