@@ -3578,9 +3578,8 @@ How true it is, by [its test](testing.md):
   900 kg/m3 comes up and one of 1100 goes down.
 - What lies on the floor, or on another body, is lifted too: a liquid goes under it as a
   film, with the pressure of what is about it, though no drop fits there. A crate lighter
-  than the liquid comes up, one 5% heavier stays. The film does not reach the middle of a
-  wide one: with drops of 10 cm a slab 1.6 m across comes up at 300 kg/m3 and stays at 700
-  ([#580](https://github.com/aether-lang-dev/aephysics/issues/580)).
+  than the liquid comes up, one 5% heavier stays, however wide: of 700 kg/m3, with drops of
+  10 cm, slabs 1 to 4 m across all come up to within 2 cm of where they float.
 - A crate of 900 kg/m3, nearly all under water, can float a drop's width too deep
   ([#579](https://github.com/aether-lang-dev/aephysics/issues/579)). One that falls
   through a liquid to its floor comes to lie on a layer of drops, a drop's width up.
