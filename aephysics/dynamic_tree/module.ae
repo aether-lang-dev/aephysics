@@ -27,13 +27,13 @@ import aephysics.basics
 exports (
     DynamicTreeNode, TreeProxy, TreeStats, DynamicTree, RayCastInput, BoxCastInput,
     NULL_INDEX, default_category_bits, default_mask_bits, TREE_STACK_SIZE, query_stack_bytes, query_dist_bytes, tree_stacks_bytes,
-    LEAF_NODE, MOVED_NODE, NODE_INDEX_MASK, EMPTY_NODE, ROOT_NODE,
+    LEAF_NODE, MOVED_NODE, STALE_NODE, NODE_INDEX_MASK, EMPTY_NODE, ROOT_NODE,
     is_leaf, is_node_moved, is_empty_node, left_child, proxy_id_of, node_height,
     tree_create, tree_create_unqueried, tree_destroy, tree_create_proxy, tree_destroy_proxy, tree_move_proxy,
     tree_enlarge_proxy, tree_set_category_bits, tree_get_category_bits,
     tree_query, tree_query_closest, tree_ray_cast, tree_box_cast,
     tree_get_height, tree_get_area_ratio, tree_get_root_bounds, tree_get_proxy_count, tree_proxy_in_use,
-    tree_rebuild, tree_get_byte_count, tree_validate, tree_validate_no_moved,
+    tree_rebuild, tree_renew, tree_rebuild_due, TREE_REBUILD_STEPS, tree_get_byte_count, tree_validate, tree_validate_no_moved,
     tree_get_user_data, tree_get_aabb, tree_get_aabbf, tree_enlarge_proxy_internal,
     tree_create_proxy_internal, tree_move_proxy_internal, tree_mark_proxy_moved_serial,
     tree_mark_proxy_moved, tree_clear_moved, tree_gather_moved_proxies, tree_refit,
@@ -51,14 +51,27 @@ default_category_bits() -> long { return (0 as long) - 1 }
 default_mask_bits() -> long { return (0 as long) - 1 }
 const TREE_STACK_SIZE = 512
 
-// bit 31: leaf; bit 30: moved; bits 0-29: the sibling pair below an internal
-// node, or the proxy id of a leaf.
+// bit 31: leaf; bit 30: moved; bit 29: stale (it moved in an update that only
+// refitted the tree, see tree_renew); bits 0-28: the sibling pair below an
+// internal node, or the proxy id of a leaf. Both flags are on every node
+// above one that has them.
 const LEAF_NODE = 1 << 31
 const MOVED_NODE = 1 << 30
-const NODE_INDEX_MASK = 0x3FFFFFFF
-// Empty nodes pass as leaves so internal node processing skips them.
-const EMPTY_NODE = NODE_INDEX_MASK | LEAF_NODE
+const STALE_NODE = 1 << 29
+const NODE_INDEX_MASK = 0x1FFFFFFF
+// Empty nodes pass as leaves so internal node processing skips them. Every
+// bit but the moved one, as before the stale bit was taken from the index:
+// a tree saved then still loads.
+const EMPTY_NODE = 0x3FFFFFFF | LEAF_NODE
 const ROOT_NODE = 0
+
+// Of so many updates in which something moved, one rebuilds the tree and the
+// others only refit it. A rebuild sorts every leaf that moved, on one
+// thread; bodies hardly change places in a few steps, and a refitted tree
+// finds the same pairs. With 8, the pair search of a pile-up or a heap of
+// ragdolls costs about what it did; past 16 it rises, and hardly ever
+// rebuilding doubles or triples it (bench/RESULTS.md).
+const TREE_REBUILD_STEPS = 8
 
 // The rebuild's item stack: six ints per item.
 const REBUILD_ITEM_INTS = 6
@@ -125,6 +138,7 @@ struct DynamicTree {
     leaf_centers: ptr   // Vec3[] for the rebuild
     rebuild_capacity: int
     dfs_ordered: bool   // children follow parents; a creation can break it
+    refits: int         // updates since the last rebuild that only refitted it
     stack: ptr          // int[]: TREE_STACK_SIZE * REBUILD_ITEM_INTS, the traversals' stack
     stack_dist: ptr     // float[]: TREE_STACK_SIZE, beside the stack for the closest query
     copy_stack: ptr     // int[]: TREE_STACK_SIZE * COPY_ITEM_INTS
@@ -134,6 +148,7 @@ struct DynamicTree {
 
 is_leaf(flag_index: int) -> bool { return (flag_index & LEAF_NODE) == LEAF_NODE }
 is_node_moved(flag_index: int) -> bool { return (flag_index & MOVED_NODE) == MOVED_NODE }
+is_node_stale(flag_index: int) -> bool { return (flag_index & STALE_NODE) == STALE_NODE }
 is_empty_node(flag_index: int) -> bool { return flag_index == EMPTY_NODE }
 left_child(flag_index: int) -> int { return flag_index & NODE_INDEX_MASK }
 proxy_id_of(flag_index: int) -> int { return flag_index & NODE_INDEX_MASK }
@@ -162,14 +177,14 @@ root_pair(nodes: DynamicTreeNode[]) -> int {
     return left_child(root.flag_index)
 }
 
-// The internal node above a sibling pair: their union, their moved flag,
+// The internal node above a sibling pair: their union, their flags,
 // one more than the taller.
 make_internal_node(nodes: DynamicTreeNode[], pair: int) -> DynamicTreeNode {
     c1 = nodes[pair]
     c2 = nodes[pair + 1]
     return DynamicTreeNode {
         aabb: math.aabbf_union(c1.aabb, c2.aabb),
-        flag_index: pair | ((c1.flag_index | c2.flag_index) & MOVED_NODE),
+        flag_index: pair | ((c1.flag_index | c2.flag_index) & (MOVED_NODE | STALE_NODE)),
         height: 1 + math.max_int(node_height(c1), node_height(c2))
     }
 }
@@ -278,7 +293,7 @@ tree_create_with(proxy_capacity: int, queried: bool) -> DynamicTree {
         node_end: 2, node_capacity: 2 * capacity, pair_free_list: NULL_INDEX,
         proxy_count: 0, proxy_capacity: capacity, proxy_free_list: 0,
         swap_nodes: null, leaf_indices: null, leaf_nodes: null, leaf_centers: null,
-        rebuild_capacity: 0, dfs_ordered: true,
+        rebuild_capacity: 0, dfs_ordered: true, refits: 0,
         stack: null, stack_dist: null, copy_stack: null
     }
     // A tree of n proxies has 2n - 1 nodes plus the empty node beside the root.
@@ -794,6 +809,7 @@ validate_subtree(t: *DynamicTree, node_index: int, leaf_count: int[]) -> int {
     c2 = nodes[pair + 1]
     if math.aabbf_contains(n.aabb, c1.aabb) == false || math.aabbf_contains(n.aabb, c2.aabb) == false { return 0 - 1 }
     if is_node_moved(n.flag_index) != (is_node_moved(c1.flag_index) || is_node_moved(c2.flag_index)) { return 0 - 1 }
+    if is_node_stale(n.flag_index) != (is_node_stale(c1.flag_index) || is_node_stale(c2.flag_index)) { return 0 - 1 }
 
     height1 = validate_subtree(t, pair, leaf_count)
     if height1 < 0 { return 0 - 1 }
@@ -875,7 +891,7 @@ struct TreeSaveHeader {
     proxy_capacity: int
     proxy_free_list: int
     dfs_ordered: int
-    padding: int
+    refits: int             // unset before it was kept: any count but a tree's own reads as none
 }
 
 // The reference's B3_DYNAMIC_TREE_VERSION with this port's layout folded
@@ -907,6 +923,7 @@ tree_save_bytes(t: *DynamicTree) -> (ptr, int) {
     h.proxy_free_list = t.proxy_free_list
     h.dfs_ordered = 0
     if t.dfs_ordered { h.dfs_ordered = 1 }
+    h.refits = t.refits
     memcpy(block + header_bytes, t.nodes, node_bytes)
     memcpy(block + header_bytes + node_bytes, t.parents, parent_bytes)
     memcpy(block + header_bytes + node_bytes + parent_bytes, t.proxies, proxy_bytes)
@@ -918,7 +935,7 @@ empty_tree() -> DynamicTree {
     return DynamicTree { nodes: null, parents: null, proxies: null, node_end: 0, node_capacity: 0, pair_free_list: NULL_INDEX,
                          proxy_count: 0, proxy_capacity: 0, proxy_free_list: NULL_INDEX,
                          swap_nodes: null, leaf_indices: null, leaf_nodes: null, leaf_centers: null,
-                         rebuild_capacity: 0, dfs_ordered: true, stack: null, stack_dist: null, copy_stack: null }
+                         rebuild_capacity: 0, dfs_ordered: true, refits: 0, stack: null, stack_dist: null, copy_stack: null }
 }
 
 // The tree in `byte_count` bytes saved by tree_save_bytes, its boxes
@@ -954,6 +971,7 @@ tree_load_bytes(block: ptr, byte_count: int, scale: float) -> DynamicTree {
     t.proxy_capacity = h.proxy_capacity
     t.proxy_free_list = h.proxy_free_list
     t.dfs_ordered = h.dfs_ordered == 1
+    if h.refits > 0 && h.refits < TREE_REBUILD_STEPS { t.refits = h.refits }
     t.nodes = basics.alloc(node_bytes)
     t.parents = basics.alloc(parent_bytes)
     t.proxies = basics.alloc(proxy_bytes)
@@ -1547,7 +1565,26 @@ build_tree(t: *DynamicTree, leaf_count: int) {
     }
 }
 
-// Rebuild the moved parts of the tree, or all of it. The result is in
+// What an update does with a tree its bodies moved in, once its pairs are
+// found: a rebuild of the parts that moved every TREE_REBUILD_STEPS updates,
+// or when a proxy made or moved by the client broke the depth-first order;
+// else the moved flags turn stale, and the refit has already set the boxes.
+// The next rebuild takes up the stale parts too, so a body that comes to
+// rest between two rebuilds is not left where it was.
+tree_renew(t: *DynamicTree) {
+    if tree_needs_rebuild(t) == false { return }
+    if tree_rebuild_due(t) {
+        tree_rebuild(t, false)
+        return
+    }
+    settle_moved(t, STALE_NODE)
+    t.refits = t.refits + 1
+}
+
+// Whether the next tree_renew of a tree that needs it rebuilds it.
+tree_rebuild_due(t: *DynamicTree) -> bool { return t.dfs_ordered == false || t.refits + 1 >= TREE_REBUILD_STEPS }
+
+// Rebuild the moved and the stale parts of the tree, or all of it. The result is in
 // depth-first order, which makes the refit a sweep. Returns the number of
 // build leaves sorted. Not safe to query during.
 tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
@@ -1555,8 +1592,9 @@ tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
     if proxy_count == 0 { return 0 }
     nodes = t.nodes as DynamicTreeNode[]
     root = nodes[ROOT_NODE]
+    changed = MOVED_NODE | STALE_NODE
     // An unordered tree is rebuilt even when nothing moved: the sweep needs the order.
-    if full_build == false && is_node_moved(root.flag_index) == false && t.dfs_ordered { return 0 }
+    if full_build == false && (root.flag_index & changed) == 0 && t.dfs_ordered { return 0 }
 
     if t.swap_nodes == null { t.swap_nodes = basics.alloc(t.node_capacity * sizeof(DynamicTreeNode)) }
 
@@ -1577,11 +1615,11 @@ tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
     leaf_centers = t.leaf_centers as Vec3[]
     stack = rebuild_stack(t) as int[]
 
-    // Gather the build leaves: a moved internal node is descended and left
+    // Gather the build leaves: a changed internal node is descended and left
     // behind, everything else is a build leaf, kept subtrees included.
     leaf_count = 0
     stack_count = 0
-    if is_leaf(root.flag_index) == false && (full_build || is_node_moved(root.flag_index)) {
+    if is_leaf(root.flag_index) == false && (full_build || (root.flag_index & changed) != 0) {
         stack[0] = left_child(root.flag_index)
         stack_count = 1
     } else {
@@ -1589,6 +1627,7 @@ tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
         // A full build keeps the moved flags (Box3D 79fc559): a proxy made
         // with pair creation forced, then rebuilt into a fresh static tree
         // before the step, still finds its pairs.
+        node.flag_index = node.flag_index & (0 - 1 - STALE_NODE)
         if full_build == false { node.flag_index = node.flag_index & (0 - 1 - MOVED_NODE) }
         leaf_indices[0] = 0
         leaves[0] = node
@@ -1603,13 +1642,14 @@ tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
         while i < 2 {
             node = nodes[pair + i]
             i = i + 1
-            if is_leaf(node.flag_index) == false && (full_build || is_node_moved(node.flag_index)) {
+            if is_leaf(node.flag_index) == false && (full_build || (node.flag_index & changed) != 0) {
                 if stack_count < TREE_STACK_SIZE {
                     stack[stack_count] = left_child(node.flag_index)
                     stack_count = stack_count + 1
                 }
                 continue
             }
+            node.flag_index = node.flag_index & (0 - 1 - STALE_NODE)
             if full_build == false { node.flag_index = node.flag_index & (0 - 1 - MOVED_NODE) }
             leaf_indices[leaf_count] = leaf_count
             leaves[leaf_count] = node
@@ -1627,6 +1667,7 @@ tree_rebuild(t: *DynamicTree, full_build: bool) -> int {
     t.swap_nodes = spare
     t.pair_free_list = NULL_INDEX
     t.dfs_ordered = true
+    t.refits = 0
     return leaf_count
 }
 
@@ -1666,10 +1707,13 @@ tree_mark_proxy_moved(t: *DynamicTree, proxy_id: int, box: AABBf) {
     }
 }
 
-tree_clear_moved(t: *DynamicTree) {
+tree_clear_moved(t: *DynamicTree) { settle_moved(t, 0) }
+
+// The moved flags cleared, `mark` (STALE_NODE or none) left on their nodes.
+settle_moved(t: *DynamicTree, mark: int) {
     nodes = t.nodes as DynamicTreeNode[]
     if is_node_moved(nodes[ROOT_NODE].flag_index) == false { return }
-    nodes[ROOT_NODE].flag_index = nodes[ROOT_NODE].flag_index & (0 - 1 - MOVED_NODE)
+    nodes[ROOT_NODE].flag_index = (nodes[ROOT_NODE].flag_index & (0 - 1 - MOVED_NODE)) | mark
     if is_leaf(nodes[ROOT_NODE].flag_index) { return }
     stack = query_stack(t) as int[]
     stack[0] = left_child(nodes[ROOT_NODE].flag_index)
@@ -1682,7 +1726,7 @@ tree_clear_moved(t: *DynamicTree) {
             index = pair + i
             i = i + 1
             if (nodes[index].flag_index & MOVED_NODE) != 0 {
-                nodes[index].flag_index = nodes[index].flag_index & (0 - 1 - MOVED_NODE)
+                nodes[index].flag_index = (nodes[index].flag_index & (0 - 1 - MOVED_NODE)) | mark
                 if is_leaf(nodes[index].flag_index) == false && stack_count < TREE_STACK_SIZE {
                     stack[stack_count] = left_child(nodes[index].flag_index)
                     stack_count = stack_count + 1

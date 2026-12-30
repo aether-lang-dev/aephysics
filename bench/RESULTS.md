@@ -5913,3 +5913,31 @@ On 8 workers the cheaper clearing takes the pass from 0.46 to 0.25 ms, and shari
 36 cars that only drive look at 3,600, stay on one thread and cost what they did. 24 ragdolls
 in a heap: pairs 0.059 to 0.049 ms, 0.040 without aggregates. The hash is the same before and
 after, with aggregates and without, on every worker count.
+
+## Trees rebuilt every eighth step (2026-12-30, #596)
+
+A step rebuilt the trees of all that moved, on one thread beside the contacts (#486): for 36
+cars of 100 hulls more than half of a driving step on 8 workers. Now a step only refits them,
+and every eighth rebuilds. bench/pile_up.ae before the first strike, an i7-13700K that was
+not idle, old and new run in turn, the median of 11 runs, ms a step:
+
+| workers | an aggregate a car (`AGG=1`): step before | now | collide pass before | now | no aggregates: step before | now |
+|---|---|---|---|---|---|---|
+| 1 | 0.90 | **0.76** | 0.46 | **0.32** | 1.11 | **0.96** |
+| 4 | 0.46 | **0.34** | 0.25 | **0.14** | 0.54 | **0.43** |
+| 8 | 0.44 | **0.33** | 0.24 | **0.15** | 0.54 | **0.40** |
+| 24 | 0.48 | **0.36** | 0.27 | **0.15** | 0.55 | **0.44** |
+
+These are means: the eighth step still takes what every step took. The piled-up cars and
+heaps of 24 and 100 ragdolls (`bench/ragdolls.ae`) differ by less than the noise.
+
+How long to go without a rebuild: the pairs pass alone, one worker, ms a step, for a rebuild
+every so many steps (3 to 7 runs):
+
+| scene | 1 | 4 | 8 | 16 | 64 | 1000 |
+|---|---|---|---|---|---|---|
+| 24 ragdolls in a heap | 0.032 | 0.033 | 0.036 | 0.033 | 0.042 | 0.070 |
+| 100 ragdolls in a heap | 0.54 | 0.53 | 0.60 | 0.60 | 0.69 | 1.63 |
+| 36 cars, the whole crash | 0.65 | 0.66 | 0.69 | 0.71 | 0.73 | 1.38 |
+
+The hash is the same for every one of them and on every worker count.

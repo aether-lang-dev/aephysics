@@ -43,7 +43,7 @@ unoptimized build.
 
 | test | what it holds the engine to |
 |---|---|
-| `test_dynamic_tree` | Box3D's test_dynamic_tree.c: queries against a linear scan, refit and rebuild, save and load, ten corruptions refused, centimetre boxes at 10,000 km; a tree made without the queries' stacks (#429) builds and rebuilds into the same nodes and still answers a query |
+| `test_dynamic_tree` | Box3D's test_dynamic_tree.c: queries against a linear scan, refit and rebuild, a tree rebuilt only every few updates (what came to rest in between taken up, a saved one rebuilt on the same update), save and load, ten corruptions refused, centimetre boxes at 10,000 km; a tree made without the queries' stacks (#429) builds and rebuilds into the same nodes and still answers a query |
 | `test_hull` | Box3D's test_hull.c: analytic cubes and tetrahedra, the vertex limit, redundant input, the stress builds; hulls past the conflict queue's start pinned to the face walk's (#393); one workspace through builds of every size, each equal to a fresh builder's, its second round allocating nothing (#395) |
 | `test_distance` | Box3D's test_distance.c, plus spheres and capsules at analytic distances and warm against cold caches |
 | `test_manifold` | Box3D's test_sat.c (the separating axis against a brute-force oracle over 7,000 random pairs) and test_manifold.c's hull, sphere and capsule parts |

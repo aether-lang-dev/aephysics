@@ -114,7 +114,10 @@ its shapes' fat boxes in a dense array by shape id.
    their members only where those boxes overlap something: only the
    members that moved, and only pairs that are new or were reset are
    passed to the pair set. The walks and the aggregates' tests are one
-   list, spread over the workers when it is long enough.
+   list, spread over the workers when it is long enough. The trees are
+   refitted every step, and rebuilt beside the contacts every eighth step
+   something moved in them, or at once when a shape came or was put
+   elsewhere (`dynamic_tree.tree_renew`).
 2. **Collide.** The narrow phase computes every awake contact's manifold
    in parallel: convex pairs through `manifold` and `sat`, meshes and
    height fields through `mesh_contact`, compounds child by child. Contacts
