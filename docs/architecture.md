@@ -133,7 +133,10 @@ its shapes' fat boxes in a dense array by shape id.
 Within the solve, joints come before contacts in each colour and the
 overflow colour comes first. The wide stages take a colour's convex
 contacts eight at a time; mesh contacts and the overflow are solved by the
-scalar `contact_solver`.
+scalar `contact_solver`. Each of its points needs the speeds the last one left,
+so lanes do not help it and the work a point takes is what counts: the normal
+is turned back into both bodies once a manifold, where turning the levers would
+be twice a point, and the warm start gives a body the sum of its pushes once.
 
 An articulation in a world steps inside the sub-steps: its velocities
 after the bodies' velocities are integrated, its poses after theirs, and

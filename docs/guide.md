@@ -128,9 +128,19 @@ The world definition's fields, with their defaults:
 | `restitution_threshold` | 1 | approach speed below which nothing bounces |
 | `hit_event_threshold` | 1 | approach speed that makes a hit event |
 | `maximum_linear_speed` | 400 | m/s |
+| `contact_count`, `dynamic_shape_count`, `static_shape_count`, `dynamic_body_count`, `static_body_count` | 0 | how many the world should have room for from the start |
 | `friction_callback`, `restitution_callback` | geometric mean, maximum | how two materials mix, unless a material sets a combine mode |
 | `enable_mesh_seams` | true | static meshes and height fields that meet edge to edge treat the seam as an inner edge (#412; see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d)) |
 | `enable_kinematic_static_softness`, `enable_kinematic_speculation`, `enable_travel_speculation`, `enable_round_contacts`, `enable_impact_response`, `canonical_begin_order`, `loaded_contacts`, `loaded_limits` | false | see [Where aephysics goes past Box3D](#where-aephysics-goes-past-box3d) |
+
+A world grows as it needs to, and the step that grows it pays for the memory.
+That is most noticeable in a crash, whose worst step is the one that makes
+all the contacts. Set `contact_count` and the world is created with that room
+already taken from the system: 36 cars of 100 hulls meeting at once (1,737
+contacts) then take 1.4 ms on eight workers, not 2.1. Results are the same to
+the bit, and a world that needs more still grows. It costs under 2 KB a
+contact. `physics_world.get_max_capacity(world)` gives the most a world has
+held: play the busiest scene once, read it, and ask for that.
 
 Most settings can change between steps through `physics_world`:
 `enable_sleeping`, `enable_continuous`, `enable_warm_starting`,

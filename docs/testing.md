@@ -37,7 +37,7 @@ unoptimized build.
 | `test_basics` | Box3D's test_bitset.c, test_id.c, test_table.c, test_container.c and test_allocator.c; the name cache with Box3D's own hash values |
 | `test_hash` | Box3D's test_hash.c's properties on the engine's content hash |
 | `test_parallel` | tasks run as the worker they were given; `parallel_for` covers every item of a range exactly once, however the blocks fall; a team does over twenty thousand ranges on end, and leaves the pool as it was (#551) |
-| `test_host_api` | a host's allocator takes every block a world on four workers makes, and gets each back; the log, the counters, the version |
+| `test_host_api` | a host's allocator takes every block a world on four workers makes, and gets each back; the log, the counters, the version; room asked for with `contact_count`: the first contacts take a small part of the memory, to the same bits |
 
 **Geometry**
 
