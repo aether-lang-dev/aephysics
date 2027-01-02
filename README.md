@@ -52,7 +52,7 @@ Install Aether, with the version CI pins:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aether-lang-dev/aeb/main/get.sh \
-  | AE_PIN=0.1055.0 AEB_REF=v0.356 sh
+  | AE_PIN=0.1059.0 AEB_REF=v0.356 sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
